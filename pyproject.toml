@@ -1,0 +1,34 @@
+[project]
+name = "armorer"
+version = "0.1.0"
+description = "A secure installer for agentic applications."
+authors = [
+    { name = "Armorer Team", email = "armorer@example.com" }
+]
+dependencies = [
+    "typer>=0.9.0",
+    "rich>=13.0.0",
+    "questionary>=1.10.0",
+    "python-dotenv>=1.0.0",
+    "pyyaml>=6.0",
+    "strands-agents>=0.1.0",
+    "strands-agents-tools>=0.2.20",
+    "bandit>=1.7.5",
+    "safety>=2.3.5",
+    "keyring>=24.0.0",
+    "mkdocs>=1.5.0",
+    "mkdocs-material>=9.5.0",
+    "openai>=1.0.0",
+    "anthropic>=0.3.0",
+    "google-genai>=0.1.0",
+    "boto3>=1.34.0",
+    "pytest>=8.0.0",
+]
+requires-python = ">=3.10"
+
+[project.scripts]
+armorer = "armorer.main:app"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
