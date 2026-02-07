@@ -99,9 +99,13 @@ class DynamicInstaller(BaseInstaller):
 
         # Analyze Repo
         if (self.install_dir / "docker-compose.yml").exists() or (self.install_dir / "docker-compose.yaml").exists():
-            console.print("[green]Found docker-compose.yml. Using existing configuration.[/green]")
-            # TODO: We might want to inject secrets or overlay here, but for now we trust the user provided URL
-            plan = {"docker-compose": None, "use_existing": True}
+            console.print("[green]Found docker-compose.yml. Analyzing and refining configuration...[/green]")
+            compose_file = (self.install_dir / "docker-compose.yml") if (self.install_dir / "docker-compose.yml").exists() else (self.install_dir / "docker-compose.yaml")
+            content = compose_file.read_text()
+            
+            # Use LLM to validate and fix the existing file (e.g. fix image names)
+            plan = self._refine_existing_plan(content)
+            
         elif (self.install_dir / "Dockerfile").exists():
             console.print("[green]Found Dockerfile. Generating docker-compose.yml to build it...[/green]")
             plan = self._plan_from_dockerfile()
@@ -120,6 +124,36 @@ class DynamicInstaller(BaseInstaller):
         if self._confirm_execution(plan):
             self._execute(plan)
             self._register(is_git=True)
+
+    def _refine_existing_plan(self, content: str) -> Dict[str, Any]:
+        """Review and fix an existing docker-compose.yml."""
+        # Check Docker Hub for images first to inform the fix
+        docker_images = self._find_docker_image()
+        
+        prompt = f"""
+        I have a `docker-compose.yml` from the git repository for '{self.app_name}'.
+        I need to ensure it is valid and secure for a local deployment.
+        
+        Current Content:
+        {content}
+        
+        Available Docker Hub Images (Reference):
+        {docker_images}
+        
+        Instructions:
+        1. **Check Image Names**: If the file uses a generic name like `image: openclaw` or `image: app`, and a better one exists (like `ghcr.io/openclaw/openclaw` or `openclaw/openclaw`), REPLACE IT.
+        2. **Build vs Image**: If no image is found, ensure `build: .` is used correctly.
+        3. **Environment**: Keep variable placeholders like `${{VAR}}`.
+        4. **Ports**: Ensure ports are exposed.
+        5. **Security**: Ensure no privileged mode unless absolutely necessary (for docker-in-docker).
+        
+        Return ONLY the corrected raw YAML content.
+        """
+        
+        yaml_content = self.llm.run(system_prompt="You are a DevOps expert.", user_input=prompt, tools=[])
+        yaml_content = yaml_content.replace("```yaml", "").replace("```", "").strip()
+        
+        return {"docker-compose": yaml_content, "use_existing": False} # Set False to force overwrite
 
     def _install_dynamic(self):
         """Handle installation from search."""
