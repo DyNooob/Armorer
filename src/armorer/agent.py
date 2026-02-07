@@ -7,21 +7,23 @@ from strands.handlers import null_callback_handler
 class BaseAgent:
     """Base class for Strands-based Agents in Armorer."""
 
-    def __init__(self, provider: str = "openai", model: str = "gpt-4o"):
-        self.provider = provider
-        self.model_name = model
+    def __init__(self, provider: Optional[str] = None, model: Optional[str] = None):
+        self.provider = provider or os.getenv("MODEL_PROVIDER") or "openai"
+        self.model_name = model or os.getenv("LLM_MODEL") or "gpt-4o"
 
     def _create_model(self, temperature: float = 0.0):
         """Create the underlying LLM model based on provider."""
         if self.provider == "openai":
-            return OpenAIModel(model=self.model_name, temperature=temperature, api_key=os.getenv("OPENAI_API_KEY"))
+            # API Key is read from env OPENAI_API_KEY by default
+            return OpenAIModel(model_id=self.model_name, params={"temperature": temperature})
         elif self.provider == "anthropic":
-            return AnthropicModel(model=self.model_name, temperature=temperature, api_key=os.getenv("ANTHROPIC_API_KEY"))
+            # API Key is read from env ANTHROPIC_API_KEY
+            return AnthropicModel(model_id=self.model_name, params={"temperature": temperature})
         elif self.provider == "bedrock":
             # Assuming AWS creds are in env or profile
-            return BedrockModel(model=self.model_name, temperature=temperature)
+            return BedrockModel(model_id=self.model_name, params={"temperature": temperature})
         elif self.provider == "gemini":
-            return GeminiModel(model=self.model_name, temperature=temperature, api_key=os.getenv("GOOGLE_API_KEY"))
+            return GeminiModel(model_id=self.model_name, params={"temperature": temperature})
         else:
             raise ValueError(f"Unsupported provider: {self.provider}")
 
@@ -47,5 +49,5 @@ class BaseAgent:
         Simple stateless run for prototype compatibility.
         """
         agent = self.get_agent(system_prompt)
-        response = agent.chat(user_input)
+        response = agent(user_input)
         return str(response)

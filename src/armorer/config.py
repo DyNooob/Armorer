@@ -1,4 +1,5 @@
 import os
+import platform
 import keyring
 from pathlib import Path
 from typing import Optional, Dict
@@ -14,6 +15,11 @@ class ConfigManager:
         if not self.env_path.exists():
             with open(self.env_path, "w") as f:
                 f.write("# Armorer Configuration\n")
+
+        # Detect headless environment (Linux without DISPLAY)
+        self.use_keyring = True
+        if platform.system() == "Linux" and "DISPLAY" not in os.environ:
+             self.use_keyring = False
 
     def load_env(self) -> Dict[str, str]:
         """Loads environment variables from .env file."""
@@ -32,8 +38,8 @@ class ConfigManager:
         return key.endswith("_KEY") or key.endswith("_SECRET") or "PASSWORD" in key
 
     def get_key(self, key: str) -> Optional[str]:
-        """Get value from keyring (if secret) or environment."""
-        if self.is_secret(key):
+        """Get value from keyring (if secret and available) or environment."""
+        if self.is_secret(key) and self.use_keyring:
             try:
                 val = keyring.get_password(self.SERVICE_NAME, key)
                 if val: return val
@@ -44,8 +50,8 @@ class ConfigManager:
         return config.get(key) or os.getenv(key)
 
     def set_key(self, key: str, value: str):
-        """Set value in keyring (if secret) or .env file."""
-        if self.is_secret(key):
+        """Set value in keyring (if secret and available) or .env file."""
+        if self.is_secret(key) and self.use_keyring:
             try:
                 keyring.set_password(self.SERVICE_NAME, key, value)
                 os.environ[key] = value # Update current session
