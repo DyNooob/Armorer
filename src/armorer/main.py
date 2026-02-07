@@ -474,5 +474,65 @@ def install(
         console.print(f"Or use `armorer run {installer.app_name}` to restart it.")
 
 
+@app.command()
+def uninstall(agent: str = typer.Argument(..., help="The name of the agent to uninstall")):
+    """
+    Uninstall an agentic application, removing containers, volumes, and files.
+    """
+    from armorer.registry import AppRegistry
+    import shutil
+    import questionary
+    from pathlib import Path
+    import subprocess
+
+    registry = AppRegistry()
+    app = registry.get_app(agent)
+
+    if not app:
+        console.print(f"[bold red]Error:[/bold red] Application '{agent}' not found in registry.")
+        raise typer.Exit(code=1)
+
+    install_dir = Path(app.install_path)
+
+    console.print(f"[bold red]Warning:[/bold red] This will stop '{agent}', remove its Docker containers/volumes, and delete: {install_dir}")
+    if not questionary.confirm(f"Are you sure you want to uninstall {agent}?", default=False).ask():
+        console.print("[yellow]Uninstall cancelled.[/yellow]")
+        raise typer.Exit()
+
+    console.print(f"[bold cyan]🗑️  Uninstalling {agent}...[/bold cyan]")
+
+    # 1. Stop Docker
+    if install_dir.exists() and (install_dir / "docker-compose.yml").exists():
+        try:
+            console.print("[dim]Stopping containers and removing volumes...[/dim]")
+            subprocess.run(
+                ["docker", "compose", "down", "-v"], 
+                cwd=install_dir, 
+                check=False, # Don't crash if already stopped/gone
+                capture_output=True 
+            )
+        except Exception as e:
+            console.print(f"[yellow]Warning: Failed to stop docker containers: {e}[/yellow]")
+
+    # 2. Remove Files
+    if install_dir.exists():
+        try:
+            # Fix permissions for docker-created files if possible (best effort)
+            # This is tricky without sudo, but let's try standard rmtree
+            shutil.rmtree(install_dir)
+            console.print(f"[green]Deleted {install_dir}[/green]")
+        except PermissionError:
+            console.print(f"[bold red]Permission denied deleting {install_dir}.[/bold red]")
+            console.print("Docker volumes might be owned by root. Try running: [bold]sudo rm -rf " + str(install_dir) + "[/bold]")
+            # Don't unregister if files remain? Or assume user will clean up?
+            # Let's unregister anyway if they confirmed.
+        except Exception as e:
+            console.print(f"[bold red]Failed to delete directory:[/bold red] {e}")
+
+    # 3. Unregister
+    registry.remove_app(agent)
+    console.print(f"[bold green]✅ {agent} has been uninstalled.[/bold green]")
+
+
 if __name__ == "__main__":
     app()

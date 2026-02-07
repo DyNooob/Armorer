@@ -219,6 +219,13 @@ services:
             {research_summary}
             
             Generate a `docker-compose.yml` to run this application. 
+            
+            CRITICAL DOCKER IMAGE RULES:
+            1. **Do NOT guess** image names. `image: openclaw` is likely WRONG unless you saw it on Docker Hub.
+            2. If the research mentions GitHub Container Registry, use `ghcr.io/owner/repo:latest`.
+            3. If you found an official image in research, use it.
+            4. If NO official image is found, but the repo has a Dockerfile (implied), use `build: .`.
+            
             If it's a Node.js app, use a node image and mount the volume.
             If it's Python, use python image.
             Try to infer the start command (e.g., `npm start`, `python main.py`).
@@ -234,6 +241,8 @@ services:
             
             Requirements:
             - Use official images where possible.
+            - **CRITICAL**: Do NOT invent image names. If the app is "OpenClaw", do NOT assume `image: openclaw` exists. Check for `ghcr.io` or `quay.io` paths in the research.
+            - If unsure of the image, assume `build: .` is safer if context allows, or fail gracefully.
             - Expose necessary ports to localhost only (127.0.0.1).
             - Use a restart policy.
             - Return ONLY the raw YAML content, no markdown blocks.
