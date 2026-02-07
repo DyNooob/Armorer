@@ -12,6 +12,7 @@ class AppMetadata:
     version: str = "latest"
     description: str = ""
     run_preference: Optional[str] = None
+    run_options_cache: Optional[List[dict]] = None
 
 class AppRegistry:
     """Manages the registry of installed applications."""

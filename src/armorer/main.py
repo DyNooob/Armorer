@@ -228,44 +228,64 @@ def run(
             
             # If no args provided, use Agent to guide the user
             if not extra_args:
-                console.print(f"[bold cyan]🤖 Analyzing CLI capabilities...[/bold cyan]")
-                try:
-                    # Fetch help text
-                    help_result = subprocess.run(
-                        ["docker", "compose", "run", "--rm", target_service, "--help"],
-                        cwd=install_dir,
-                        capture_output=True,
-                        text=True
-                    )
-                    help_text = help_result.stdout or help_result.stderr
-                    
-                    # Agent Guidance (Text Analysis Only)
-                    from armorer.agent import BaseAgent
-                    agent_instance = BaseAgent()
-                    
-                    analysis_prompt = f"""
-                    Here is the help output for the CLI application '{agent}':
-                    
-                    {help_text}
-                    
-                    Identify 3-4 distinct, useful startup commands (e.g. setup, onboard, tui, configure).
-                    Also always include a "Shell" option (cmd: 'sh').
-                    
-                    Return a JSON list of objects.
-                    Example: [{{"name": "Run Setup Wizard", "command": "setup"}}, {{"name": "Open Shell", "command": "sh"}}]
-                    Only return JSON.
-                    """
-                    
-                    response = agent_instance.run(
-                        system_prompt="You are a CLI expert.",
-                        user_input=analysis_prompt,
-                        tools=[] # Disable tools to force text response
-                    )
-                    
-                    import json
-                    clean_json = response.replace("```json", "").replace("```", "").strip()
-                    options = json.loads(clean_json)
-                    
+                options = app.run_options_cache
+                
+                if not options:
+                    console.print(f"[bold cyan]🤖 Analyzing CLI capabilities...[/bold cyan]")
+                    try:
+                        # Fetch help text
+                        help_result = subprocess.run(
+                            ["docker", "compose", "run", "--rm", target_service, "--help"],
+                            cwd=install_dir,
+                            capture_output=True,
+                            text=True
+                        )
+                        help_text = help_result.stdout or help_result.stderr
+                        
+                        # Agent Guidance (Text Analysis Only)
+                        from armorer.agent import BaseAgent
+                        agent_instance = BaseAgent()
+                        
+                        analysis_prompt = f"""
+                        Here is the help output for the CLI application '{agent}':
+                        
+                        {help_text}
+                        
+                        Your goal is to identify the best commands to run this application.
+                        
+                        Instructions:
+                        1. Identify the **PRIMARY** command to run the main application logic (e.g., 'tui', 'console', 'start', 'run', 'monitor'). Label this as "Run Application" or similar.
+                        2. Identify setup/initialization commands (e.g., 'onboard', 'setup', 'init', 'configure').
+                        3. Identify other useful utilities.
+                        4. Always include "Shell" (cmd: 'sh') as the last option.
+                        
+                        Return a JSON list of objects.
+                        Example: [
+                            {{"name": "Run Application (TUI)", "command": "tui"}}, 
+                            {{"name": "Run Setup Wizard", "command": "onboard"}}, 
+                            {{"name": "Open Shell", "command": "sh"}}
+                        ]
+                        Only return JSON.
+                        """
+                        
+                        response = agent_instance.run(
+                            system_prompt="You are a CLI expert.",
+                            user_input=analysis_prompt,
+                            tools=[] # Disable tools to force text response
+                        )
+                        
+                        import json
+                        clean_json = response.replace("```json", "").replace("```", "").strip()
+                        options = json.loads(clean_json)
+                        
+                        # Cache options
+                        app.run_options_cache = options
+                        registry.add_app(app)
+                        
+                    except Exception as e:
+                        console.print(f"[yellow]Agent guidance failed ({e}). Falling back to standard shell.[/yellow]")
+                
+                if options:
                     # Python UI
                     choices = [f"{opt['name']} (Runs: {opt['command']})" for opt in options]
                     
@@ -288,9 +308,6 @@ def run(
                             cwd=install_dir
                         )
                         return
-
-                except Exception as e:
-                    console.print(f"[yellow]Agent guidance failed ({e}). Falling back to standard shell.[/yellow]")
 
             console.print(f"[bold green]>> Entering {target_service} CLI...[/bold green]")
             
