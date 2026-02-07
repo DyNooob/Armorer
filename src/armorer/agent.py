@@ -1,8 +1,13 @@
 from typing import Optional, List, Dict, Any
 import os
 from strands import Agent
-from strands.models import OpenAIModel, AnthropicModel, BedrockModel, GeminiModel
+from strands.models.openai import OpenAIModel
+from strands.models.anthropic import AnthropicModel
+from strands.models.bedrock import BedrockModel
+from strands.models.gemini import GeminiModel
 from strands.handlers import null_callback_handler
+from strands_tools import file_read, file_write, handoff_to_user, shell, http_request
+from armorer.tools.interaction import ask_selection
 
 class BaseAgent:
     """Base class for Strands-based Agents in Armorer."""
@@ -30,24 +35,30 @@ class BaseAgent:
     def get_agent(self, system_prompt: str, tools: Optional[List] = None) -> Agent:
         """
         Create and return a Strands Agent configured with the selected model.
+        Default tools: file_read, file_write, handoff_to_user, ask_selection, shell, http_request.
         """
         model = self._create_model()
         
         # Langfuse Tracing ignored for now
         callback_handler = null_callback_handler()
+        
+        # Default tools if none provided
+        agent_tools = tools if tools is not None else [
+            file_read, file_write, handoff_to_user, ask_selection, shell, http_request
+        ]
 
         agent = Agent(
             model=model,
             system_prompt=system_prompt,
-            tools=tools or [],
+            tools=agent_tools,
             callback_handler=callback_handler
         )
         return agent
 
-    def run(self, system_prompt: str, user_input: str) -> str:
+    def run(self, system_prompt: str, user_input: str, tools: Optional[List] = None) -> str:
         """
         Simple stateless run for prototype compatibility.
         """
-        agent = self.get_agent(system_prompt)
+        agent = self.get_agent(system_prompt, tools=tools)
         response = agent(user_input)
         return str(response)

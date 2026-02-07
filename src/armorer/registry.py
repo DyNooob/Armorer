@@ -11,6 +11,7 @@ class AppMetadata:
     install_type: str = "docker-compose"
     version: str = "latest"
     description: str = ""
+    run_preference: Optional[str] = None
 
 class AppRegistry:
     """Manages the registry of installed applications."""

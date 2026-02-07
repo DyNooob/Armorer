@@ -100,14 +100,48 @@ def list_apps():
 
     console.print(table)
 
-@app.command()
-def run(agent: str = typer.Argument(..., help="The name of the agent to run (e.g., openclaw)")):
+@app.command(context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
+def run(
+    ctx: typer.Context,
+    agent: str = typer.Argument(..., help="The name of the agent to run (e.g., openclaw)")
+):
     """
-    Run an installed agentic application.
+    Run an installed agentic application with interactive options.
+    Pass additional arguments after the agent name to run specific commands (e.g., `armorer run openclaw onboard`).
     """
     from armorer.registry import AppRegistry
+    from armorer.config import ConfigManager
+    from dotenv import load_dotenv
     import subprocess
+    import yaml
+    import questionary
+    import os
+    from pathlib import Path
     
+    # Load Environment & Secrets
+    load_dotenv(override=True)
+    config_manager = ConfigManager()
+    
+    # Ensure AI Provider keys are available for Agent Guidance
+    provider = os.getenv("MODEL_PROVIDER") or config_manager.get_key("MODEL_PROVIDER")
+    if provider:
+        os.environ["MODEL_PROVIDER"] = provider
+        # Map provider to expected key env var
+        key_map = {
+            "openai": "OPENAI_API_KEY",
+            "anthropic": "ANTHROPIC_API_KEY",
+            "gemini": "GEMINI_API_KEY",
+            "bedrock": "AWS_PROFILE" # simplified
+        }
+        key_name = key_map.get(provider)
+        if key_name:
+            val = config_manager.get_key(key_name)
+            if val:
+                os.environ[key_name] = val
+
+    # Get extra args
+    extra_args = ctx.args
+
     registry = AppRegistry()
     app = registry.get_app(agent)
     
@@ -116,15 +150,216 @@ def run(agent: str = typer.Argument(..., help="The name of the agent to run (e.g
         console.print("Try `armorer list` to see installed apps.")
         raise typer.Exit(code=1)
 
-    console.print(f"[bold cyan]Starting {agent}...[/bold cyan]")
+    install_dir = Path(app.install_path)
+    compose_path = install_dir / "docker-compose.yml"
+    
+    if not compose_path.exists():
+        console.print(f"[red]docker-compose.yml not found in {install_dir}[/red]")
+        raise typer.Exit(code=1)
+
+    # Load services from compose
     try:
-        if app.install_type == "docker-compose":
-            subprocess.run(["docker", "compose", "up", "-d"], cwd=app.install_path, check=True)
-            console.print(f"[green]✅ {agent} started successfully! ({app.install_path})[/green]")
-        else:
-             console.print(f"[yellow]Unknown install type: {app.install_type}.[/yellow]")
+        with open(compose_path) as f:
+            compose_data = yaml.safe_load(f)
+        services = list(compose_data.get("services", {}).keys())
     except Exception as e:
-        console.print(f"[bold red]Failed to start {agent}:[/bold red] {e}")
+        console.print(f"[red]Failed to parse docker-compose.yml: {e}[/red]")
+        raise typer.Exit(code=1)
+
+    # Determine run mode
+    mode = app.run_preference
+    target_service = None
+
+    if not mode:
+        console.print(f"[bold cyan]🚀 Launching {agent}...[/bold cyan]")
+        
+        mode_choice = questionary.select(
+            "How do you want to run this application?",
+            choices=[
+                "Background (Headless) - Standard for servers",
+                "Interactive CLI - Drop into a shell/command",
+                "Stop Application"
+            ]
+        ).ask()
+
+        if not mode_choice: raise typer.Exit()
+
+        if "Background" in mode_choice:
+            mode = "background"
+        elif "Interactive" in mode_choice:
+            mode = "interactive"
+            if len(services) > 1:
+                # heuristic: prefer services ending in 'cli' or 'shell'
+                default_svc = next((s for s in services if 'cli' in s), services[0])
+                target_service = questionary.select(
+                    "Which service to attach to?",
+                    choices=services,
+                    default=default_svc
+                ).ask()
+            else:
+                target_service = services[0]
+        else:
+            subprocess.run(["docker", "compose", "down"], cwd=install_dir)
+            return
+
+        # Save preference?
+        if questionary.confirm("Remember this preference for future runs?").ask():
+            # Store nicely: "interactive:service_name" or "background"
+            pref_string = f"{mode}:{target_service}" if target_service else mode
+            app.run_preference = pref_string
+            registry.add_app(app) # Updates existing
+            console.print("[green]Preference saved.[/green]")
+
+    # Parse stored preference if loaded from registry
+    if ":" in mode:
+        mode, target_service = mode.split(":", 1)
+
+    # Execute
+    try:
+        if mode == "background":
+            console.print("[dim]Starting in detached mode...[/dim]")
+            subprocess.run(["docker", "compose", "up", "-d"], cwd=install_dir, check=True)
+            console.print(f"[green]✅ {agent} is running in the background.[/green]")
+            console.print(f"To stop: [bold]cd {install_dir} && docker compose down[/bold]")
+            
+        elif mode == "interactive":
+            console.print(f"[dim]Ensuring dependencies are up...[/dim]")
+            subprocess.run(["docker", "compose", "up", "-d"], cwd=install_dir, check=True)
+            
+            # If no args provided, use Agent to guide the user
+            if not extra_args:
+                console.print(f"[bold cyan]🤖 Analyzing CLI capabilities...[/bold cyan]")
+                try:
+                    # Fetch help text
+                    help_result = subprocess.run(
+                        ["docker", "compose", "run", "--rm", target_service, "--help"],
+                        cwd=install_dir,
+                        capture_output=True,
+                        text=True
+                    )
+                    help_text = help_result.stdout or help_result.stderr
+                    
+                    # Agent Guidance (Text Analysis Only)
+                    from armorer.agent import BaseAgent
+                    agent_instance = BaseAgent()
+                    
+                    analysis_prompt = f"""
+                    Here is the help output for the CLI application '{agent}':
+                    
+                    {help_text}
+                    
+                    Identify 3-4 distinct, useful startup commands (e.g. setup, onboard, tui, configure).
+                    Also always include a "Shell" option (cmd: 'sh').
+                    
+                    Return a JSON list of objects.
+                    Example: [{{"name": "Run Setup Wizard", "command": "setup"}}, {{"name": "Open Shell", "command": "sh"}}]
+                    Only return JSON.
+                    """
+                    
+                    response = agent_instance.run(
+                        system_prompt="You are a CLI expert.",
+                        user_input=analysis_prompt,
+                        tools=[] # Disable tools to force text response
+                    )
+                    
+                    import json
+                    clean_json = response.replace("```json", "").replace("```", "").strip()
+                    options = json.loads(clean_json)
+                    
+                    # Python UI
+                    choices = [f"{opt['name']} (Runs: {opt['command']})" for opt in options]
+                    
+                    selected = questionary.select(
+                        "How would you like to get started?",
+                        choices=choices
+                    ).ask()
+                    
+                    if selected:
+                        # Extract command back from selection
+                        idx = choices.index(selected)
+                        cmd_str = options[idx]['command']
+                        # Split command into list for subprocess
+                        cmd_args = cmd_str.split()
+                        
+                        console.print(f"[bold green]>> Executing: {cmd_str}...[/bold green]")
+                        
+                        subprocess.run(
+                            ["docker", "compose", "run", "--rm", "--service-ports", target_service] + cmd_args,
+                            cwd=install_dir
+                        )
+                        return
+
+                except Exception as e:
+                    console.print(f"[yellow]Agent guidance failed ({e}). Falling back to standard shell.[/yellow]")
+
+            console.print(f"[bold green]>> Entering {target_service} CLI...[/bold green]")
+            
+            cmd = ["docker", "compose", "run", "--rm", "--service-ports", target_service]
+            if extra_args:
+                cmd.extend(extra_args)
+            
+            subprocess.run(
+                cmd, 
+                cwd=install_dir
+            )
+            
+    except subprocess.CalledProcessError as e:
+        console.print(f"[bold red]Error running {agent}:[/bold red]")
+        error_msg = e.stderr or e.stdout or str(e)
+        console.print(f"[red]{error_msg}[/red]")
+        
+        # Agentic Recovery
+        if questionary.confirm("⚠️  The application failed to run. Do you want the Agent to attempt a fix?").ask():
+            console.print("[bold cyan]🚑 Agent is investigating...[/bold cyan]")
+            
+            try:
+                from armorer.agent import BaseAgent
+                agent_instance = BaseAgent()
+                
+                fix_prompt = f"""
+                The user tried to run the application '{agent}' but it failed.
+                
+                Command: {e.cmd}
+                Error Output:
+                {error_msg}
+                
+                Working Directory: {install_dir}
+                
+                Your Task:
+                1. Diagnose the cause of the error.
+                2. Use your tools (`file_read`, `file_write`, `shell`) to fix the configuration (e.g. docker-compose.yml, config files) or system state.
+                3. Do NOT run the application again yourself. Just apply the fix and report back.
+                4. Explain clearly what you changed.
+                """
+                
+                response = agent_instance.run(
+                    system_prompt="You are an expert DevOps engineer. You fix broken deployments.",
+                    user_input=fix_prompt
+                    # Tools are enabled by default in BaseAgent.run()
+                )
+                
+                console.print(f"[bold green]✅ Fix Applied:[/bold green] {response}")
+                
+                if questionary.confirm("Try running the application again?").ask():
+                    # Recursive retry? Or just re-run the subprocess?
+                    # Simple re-run logic:
+                    console.print("[bold cyan]🔄 Retrying...[/bold cyan]")
+                    # Re-determine command based on mode
+                    if mode == "background":
+                        subprocess.run(["docker", "compose", "up", "-d"], cwd=install_dir, check=True)
+                    elif mode == "interactive":
+                        cmd = ["docker", "compose", "run", "--rm", "--service-ports", target_service]
+                        if extra_args:
+                            cmd.extend(extra_args)
+                        subprocess.run(cmd, cwd=install_dir, check=True)
+                    
+                    console.print("[green]Success![/green]")
+
+            except Exception as fix_error:
+                console.print(f"[bold red]Agent failed to fix the issue:[/bold red] {fix_error}")
+
+    except KeyboardInterrupt:
+        console.print("\n[yellow]Interrupted.[/yellow]")
 
 
 @app.command()

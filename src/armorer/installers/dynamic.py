@@ -1,7 +1,10 @@
 import os
 import sys
+import time
 import yaml
 import subprocess
+import typer
+import json
 from typing import List, Dict, Any
 from pathlib import Path
 from rich.console import Console
@@ -27,6 +30,7 @@ class DynamicInstaller(BaseInstaller):
         self.install_dir = Path.cwd() / "installed" / self.app_name
 
     def install(self):
+        self._ensure_docker_running()
         console.print(f"[bold cyan]🔍 Researching installation for: {self.app_name}[/bold cyan]")
         
         # Check if it's a URL
@@ -34,6 +38,45 @@ class DynamicInstaller(BaseInstaller):
             self._install_from_git()
         else:
             self._install_dynamic()
+
+    def _ensure_docker_running(self):
+        """Check if Docker daemon is running and attempt to start it if not."""
+        try:
+            subprocess.run(["docker", "info"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return
+        except subprocess.CalledProcessError:
+            pass
+        except FileNotFoundError:
+             console.print("[bold red]Docker is not installed or not in PATH.[/bold red]")
+             raise typer.Exit(code=1)
+
+        console.print("[yellow]Docker daemon is not running.[/yellow]")
+        
+        if sys.platform == "darwin":
+            console.print("[cyan]Attempting to start Docker Desktop...[/cyan]")
+            try:
+                subprocess.run(["open", "-a", "Docker"], check=True)
+                
+                # Wait for Docker to start
+                max_retries = 30
+                with console.status("[bold green]Waiting for Docker to start...[/bold green]") as status:
+                    for i in range(max_retries):
+                        try:
+                            subprocess.run(["docker", "info"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                            console.print("[green]Docker started successfully![/green]")
+                            return
+                        except subprocess.CalledProcessError:
+                            time.sleep(2)
+                            continue
+                
+                console.print("[bold red]Timed out waiting for Docker to start.[/bold red]")
+                
+            except Exception as e:
+                console.print(f"[bold red]Failed to start Docker automatically: {e}[/bold red]")
+        
+        console.print("[bold red]Please start Docker Desktop manually and try again.[/bold red]")
+        # We raise an error or exit here to prevent further crashes
+        raise typer.Exit(code=1)
 
     def _is_git_url(self, source: str) -> bool:
         return source.startswith("http") and ("github.com" in source or "gitlab.com" in source)
@@ -92,6 +135,42 @@ class DynamicInstaller(BaseInstaller):
             self._execute(plan)
             self._register()
 
+    def _find_docker_image(self) -> str:
+        """Search Docker Hub for official or high-star images."""
+        try:
+            # Run docker search
+            result = subprocess.run(
+                ["docker", "search", "--format", "json", "--limit", "5", self.app_name],
+                capture_output=True,
+                text=True,
+                check=True
+            )
+            # Parse line-by-line JSON (Docker search outputs one JSON object per line)
+            images = []
+            for line in result.stdout.splitlines():
+                if line.strip():
+                    try:
+                        images.append(json.loads(line))
+                    except json.JSONDecodeError:
+                        pass
+            
+            if not images:
+                return "No Docker Hub images found."
+
+            # Format for LLM
+            info = "Available Docker Hub Images:\n"
+            for img in images:
+                name = img.get('Name')
+                stars = img.get('StarCount')
+                desc = img.get('Description')
+                official = "[OFFICIAL]" if img.get('IsOfficial') else ""
+                info += f"- {name} {official} (⭐ {stars}): {desc}\n"
+            
+            return info
+
+        except Exception as e:
+            return f"Docker search failed: {e}"
+
     def _plan_from_dockerfile(self) -> Dict[str, Any]:
         """Generate simple build compose."""
         yaml_content = f"""
@@ -110,18 +189,25 @@ services:
         query = f"how to install {self.app_name} using docker compose"
         search_results = self.search_tool.search(query)
         
+        # Search Docker Hub
+        docker_images = self._find_docker_image()
+        console.print(f"[dim]{docker_images}[/dim]")
+
         # Synthesize research
         prompt = f"""
         You are an expert DevOps engineer. 
         Analyze the following search results to determine the best way to install '{self.app_name}' using Docker Compose.
         Identify the official image, required environment variables, and any security best practices.
         
+        Docker Hub Results:
+        {docker_images}
+
         Search Results:
         {search_results}
         
         Summary:
         """
-        return self.llm.run(system_prompt="You are a helpful assistant.", user_input=prompt)
+        return self.llm.run(system_prompt="You are a helpful assistant.", user_input=prompt, tools=[])
 
     def _plan(self, research_summary: str, context: str = "search") -> Dict[str, Any]:
         """Generate docker-compose.yml content."""
@@ -152,7 +238,7 @@ services:
             - Use a restart policy.
             - Return ONLY the raw YAML content, no markdown blocks.
             """
-        yaml_content = self.llm.run(system_prompt="You are a DevOps expert.", user_input=prompt)
+        yaml_content = self.llm.run(system_prompt="You are a DevOps expert.", user_input=prompt, tools=[])
         # Clean up code blocks if present
         yaml_content = yaml_content.replace("```yaml", "").replace("```", "").strip()
         
@@ -233,69 +319,30 @@ services:
         
         {context}
         
-        Diagnose the error and provide fixed content for the files.
-        Common issues:
-        - Missing environment variables (add them to .env with valid defaults).
-        - Invalid volume paths (fix in docker-compose.yml or create directories).
-        - Port conflicts (change port in docker-compose.yml).
-        - Syntax errors.
-
-        Return a JSON object with the file names as keys and the FULL corrected content as values.
-        Example:
-        {{
-            "docker-compose.yml": "version: ...",
-            ".env": "VAR=VAL..."
-        }}
-        Only return the JSON.
+        Your task is to FIX the issue so the next attempt succeeds.
+        
+        Instructions:
+        1. Analyze the error log.
+        2. Use your tools (`file_write`, `shell`) to fix the `docker-compose.yml`, `.env`, or perform system cleanup (e.g. `docker system prune`, removing locks).
+        3. Do NOT try to start the application (docker compose up) yourself. I will do that after you return.
+        4. Briefly explain what you fixed.
         """
         
+        # Allow tools here!
         response = self.llm.run(system_prompt="You are an expert DevOps engineer who fixes broken configurations.", user_input=prompt)
         
-        # Parse JSON from response
-        import json
-        try:
-             # Clean up markdown
-            clean_response = response.replace("```json", "").replace("```", "").strip()
-            fixes = json.loads(clean_response)
-            
-            for filename, content in fixes.items():
-                if filename in ["docker-compose.yml", "docker-compose.yaml", ".env"]:
-                    file_path = self.install_dir / filename
-                    with open(file_path, "w") as f:
-                        f.write(content)
-                    console.print(f"[green]🛠️  Applied fix for {filename}[/green]")
-                    
-                    # If .env was updated, check for new directories to create
-                    if filename == ".env":
-                         for line in content.splitlines():
-                            if "=" in line and ("./" in line or "/" in line):
-                                try:
-                                    key, val = line.split("=", 1)
-                                    val = val.strip().strip("'").strip('"')
-                                    # Very basic heuristic for directory paths
-                                    if val.startswith("./") and "." not in val.split("/")[-1]:
-                                         (self.install_dir / val).mkdir(parents=True, exist_ok=True)
-                                except:
-                                    pass
-
-        except json.JSONDecodeError:
-            console.print("[red]Failed to parse fix from LLM. manual intervention required.[/red]")
-            # Fallback: maybe print the raw response?
-            console.print(response)
+        console.print(f"[bold green]🤖 Agent Report:[/bold green] {response}")
 
     def _configure_env(self):
-        """Analyze docker-compose.yml and generate .env if needed."""
+        """Analyze docker-compose.yml and interactively generate .env."""
         compose_path = self.install_dir / "docker-compose.yml"
         if not compose_path.exists():
             return
 
         content = compose_path.read_text()
         
-        # Simple regex to find ${VAR} without defaults
+        # Simple regex to find ${VAR}
         import re
-        # Matches ${VAR} but checks to ensure it doesn't have :-default inside (simplified)
-        # Actually we should look for all variables and let LLM decide valid values.
-        # But specifically we care about those that might break things if empty.
         vars_needed = set(re.findall(r'\$\{([A-Z_][A-Z0-9_]*)\}', content))
         
         if not vars_needed:
@@ -306,39 +353,94 @@ services:
             console.print("[yellow].env already exists. Skipping auto-configuration.[/yellow]")
             return
 
-        console.print(f"[bold cyan]🔧 Configuring environment variables: {', '.join(vars_needed)}[/bold cyan]")
+        console.print(f"[bold cyan]🔧 Analyzing configuration requirements...[/bold cyan]")
         
-        prompt = f"""
-        I am setting up '{self.app_name}' using docker-compose.
-        The docker-compose.yml uses the following environment variables which are currently unset:
+        # Step 1: Classify Variables
+        classification_prompt = f"""
+        I am installing '{self.app_name}'. The docker-compose.yml requires these environment variables:
         {list(vars_needed)}
 
-        Please generate a valid `.env` file content with secure and functional defaults for a local developer environment.
-        - For directories (like CONFIG_DIR, WORKSPACE_DIR), use relative paths like './config' or './workspace'.
-        - For secrets (keys, tokens), generate random secure strings.
-        - Ensure the values are compatible with Linux.
+        Classify each variable into one of these categories:
+        - "internal": Can be securely auto-generated (random secrets, tokens, internal paths like ./config).
+        - "required": Requires specific user input (External API keys, usernames, passwords for external services).
+        - "optional": Standard configuration options that have safe defaults (Port numbers, log levels).
+
+        Return a JSON list of objects with keys: "name", "category", "description".
+        Example: [{{"name": "API_KEY", "category": "required", "description": "The API key for Service X"}}]
+        Only return the JSON.
+        """
+        
+        response = self.llm.run(system_prompt="You are a DevOps expert.", user_input=classification_prompt, tools=[])
+        
+        import json
+        from rich.prompt import Prompt
+        
+        user_values = {}
+        
+        try:
+            # Clean up markdown
+            clean_response = response.replace("```json", "").replace("```", "").strip()
+            variables = json.loads(clean_response)
+            
+            # Step 2: Prompt User
+            required_vars = [v for v in variables if v['category'] == 'required']
+            
+            if required_vars:
+                should_prompt = self.options.get("confirm", True)
+                if should_prompt:
+                    should_configure = Confirm.ask(f"[bold yellow]Found {len(required_vars)} required configuration variables (e.g. {required_vars[0]['name']}).[/bold yellow]\nDo you want to configure them now? (Select 'No' to attempt starting with placeholders/wizard)")
+                else:
+                    should_configure = False
+                    console.print("[yellow]Non-interactive mode: Skipping variable configuration.[/yellow]")
+
+                if should_configure:
+                    for var in required_vars:
+                        val = Prompt.ask(f"[bold green]?[/bold green] Enter value for [cyan]{var['name']}[/cyan] ({var.get('description', '')})")
+                        user_values[var['name']] = val
+                else:
+                    console.print("[dim]Using placeholders for required variables.[/dim]")
+
+        except json.JSONDecodeError:
+            console.print("[yellow]Could not automatically classify variables. Falling back to auto-generation.[/yellow]")
+
+        # Step 3: Generate Final .env
+        console.print(f"[bold cyan]⚙️  Generating secure configuration...[/bold cyan]")
+        
+        generation_prompt = f"""
+        Generate a valid `.env` file content for '{self.app_name}'.
+        
+        Variables required: {list(vars_needed)}
+        
+        User provided values (MUST USE THESE EXACTLY):
+        {user_values}
+        
+        For all other variables (internal/optional):
+        - Generate secure random strings for secrets/tokens.
+        - Use './config' or './workspace' for directory paths.
+        - Use standard defaults for others.
+        - Ensure compatibility with Linux/Docker.
         
         Return ONLY the .env content.
         """
         
-        env_content = self.llm.run(system_prompt="You are a DevOps expert.", user_input=prompt)
-        # Clean up
+        env_content = self.llm.run(system_prompt="You are a DevOps expert.", user_input=generation_prompt, tools=[])
         env_content = env_content.replace("```env", "").replace("```", "").strip()
         
         with open(env_path, "w") as f:
             f.write(env_content)
             
         console.print(f"[green]✅ Generated .env configuration.[/green]")
-        # Create directories if they are referenced (heuristic)
+        
+        # Create directories
         for line in env_content.splitlines():
-            if "=" in line:
-                key, val = line.split("=", 1)
-                if val.startswith("./") or val.startswith("/"):
-                    # It's likely a path, try to create it if it looks like a directory config
-                    # This is a bit unsafe to blindly create, but for ./config etc it's fine.
-                    clean_val = val.strip().strip("'").strip('"')
-                    if clean_val.startswith("./"):
-                        (self.install_dir / clean_val).mkdir(parents=True, exist_ok=True)
+            if "=" in line and not line.startswith("#"):
+                try:
+                    key, val = line.split("=", 1)
+                    val = val.strip().strip("'").strip('"')
+                    if val.startswith("./") and "." not in val.split("/")[-1]:
+                        (self.install_dir / val).mkdir(parents=True, exist_ok=True)
+                except:
+                    pass
 
     def _register(self, is_git: bool = False):
         """Register the installed app."""
