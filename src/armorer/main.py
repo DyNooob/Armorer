@@ -312,7 +312,7 @@ def install(ctx: typer.Context, agent: str, yes: bool = False):
     from armorer.scanner import VulnerabilityScanner
     from armorer.installers.dynamic import DynamicInstaller
     with console.status("Scanning..."): scanner = VulnerabilityScanner(); scan_result = scanner.scan()
-    profile = assess_risk(agent, scan_result) if not yes else RiskProfile(name="DEFAULT", network_policy=NetworkPolicy.OPEN, filesystem_policy=FilesystemPolicy.SCOPED)
+    profile = assess_risk(agent, scan_result) if not yes else RiskProfile(name="DEFAULT", description="Default profile for automated installation", network_policy=NetworkPolicy.OPEN, filesystem_policy=FilesystemPolicy.SCOPED)
     installer = DynamicInstaller(app_name=agent, profile=profile, mount_paths=[os.getcwd()], options={"confirm": not yes, "run_after_install": False})
     installer.install(); app_name = installer.app_name
     choice = questionary.select(f"{app_name} installed. What's next?", choices=["🚀 Launch", "⚙️  Skills", "👋 Exit"]).ask()

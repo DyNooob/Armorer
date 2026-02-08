@@ -3,7 +3,6 @@ import os
 import json
 import time
 from pathlib import Path
-from pydantic import BaseModel, Field
 from strands import Agent
 from strands.models.openai import OpenAIModel
 from strands.models.anthropic import AnthropicModel
@@ -13,11 +12,6 @@ from strands.handlers import PrintingCallbackHandler
 from strands_tools import file_read, file_write as original_file_write, handoff_to_user, shell as original_shell, http_request
 from armorer.tools.interaction import ask_selection
 from strands import tool
-
-class ConversationResponse(BaseModel):
-    """Structured response from the agent."""
-    message: str = Field(description="The text response to the user.")
-    requires_confirmation: bool = Field(default=False, description="True if the user needs to confirm an action (e.g. redaction).")
 
 @tool
 def shell(command: str, work_dir: str = None, timeout: int = None) -> str:
@@ -127,7 +121,7 @@ class BaseAgent:
     def run(self, system_prompt: str, user_input: str, tools: Optional[List] = None, status_obj: Any = None, status_file: Optional[Path] = None) -> str:
         """
         Run the agent. Maintains state if called repeatedly on the same BaseAgent instance.
-        Returns a JSON string of ConversationResponse.
+        Returns the text response from the agent.
         """
         if not self._persistent_agent:
             self._persistent_agent = self.get_agent(system_prompt, tools=tools, status_obj=status_obj)
@@ -140,15 +134,7 @@ class BaseAgent:
         if status_obj or status_file:
             self._persistent_agent.callback_handler = StatusCallbackHandler(status_obj, status_file)
 
-        # Use structured output for robust client-side handling
-        try:
-            response_obj = self._persistent_agent.structured_output(ConversationResponse, user_input)
-            return response_obj.model_dump_json()
-        except Exception:
-            # Fallback for models/situations where structured output might fail
-            # (Though Strands handles this well, we wrap just in case)
-            response = self._persistent_agent(user_input)
-            return json.dumps({"message": str(response), "requires_confirmation": False})
+        return str(self._persistent_agent(user_input))
 
     def clear_history(self):
         """Clear conversation history."""
