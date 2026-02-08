@@ -241,7 +241,9 @@ def run(
                             1. Identify the **PRIMARY** command to run the main application logic (e.g., 'tui', 'console', 'start', 'run', 'monitor'). Label this as "Run Application" or similar.
                             2. Identify setup/initialization commands (e.g., 'onboard', 'setup', 'init', 'configure').
                             3. Identify other useful utilities.
-                            4. Always include "Shell" (cmd: 'sh') as the last option.
+                            4. IMPORTANT: The 'command' should NOT include the application name '{agent}' itself. 
+                               Example: If the command is 'openclaw tui', just return 'tui'.
+                            5. Always include "Shell" (cmd: 'sh') as the last option.
                             
                             Return a JSON list of objects.
                             Example: [
@@ -261,6 +263,11 @@ def run(
                             import json
                             clean_json = response.replace("```json", "").replace("```", "").strip()
                             options = json.loads(clean_json)
+                            
+                            # Clean up redundant app names if the LLM still includes them
+                            for opt in options:
+                                if opt['command'].startswith(f"{agent} "):
+                                    opt['command'] = opt['command'][len(agent)+1:].strip()
                             
                             # Cache options
                             app.run_options_cache = options
@@ -287,17 +294,32 @@ def run(
                         
                         console.print(f"[bold green]>> Executing: {cmd_str}...[/bold green]")
                         
+                        base_cmd = ["docker", "compose", "run", "--rm", "--service-ports"]
+                        
+                        # Handle shell override
+                        if cmd_str in ["sh", "bash"]:
+                            base_cmd.extend(["--entrypoint", cmd_str, target_service])
+                            cmd_args = []
+                        else:
+                            base_cmd.append(target_service)
+
                         subprocess.run(
-                            ["docker", "compose", "run", "--rm", "--service-ports", target_service] + cmd_args,
+                            base_cmd + cmd_args,
                             cwd=install_dir
                         )
                         return
 
             console.print(f"[bold green]>> Entering {target_service} CLI...[/bold green]")
             
-            cmd = ["docker", "compose", "run", "--rm", "--service-ports", target_service]
-            if extra_args:
-                cmd.extend(extra_args)
+            cmd = ["docker", "compose", "run", "--rm", "--service-ports"]
+            if extra_args and extra_args[0] in ["sh", "bash"]:
+                cmd.extend(["--entrypoint", extra_args[0], target_service])
+                if len(extra_args) > 1:
+                    cmd.extend(extra_args[1:])
+            else:
+                cmd.append(target_service)
+                if extra_args:
+                    cmd.extend(extra_args)
             
             subprocess.run(
                 cmd, 
