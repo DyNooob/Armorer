@@ -25,6 +25,8 @@ nav:
   - Features:
       - Vulnerability Scanning: features/scanning.md
       - Secure Credentials: features/credentials.md
+      - Global Oversight: features/oversight.md
+      - Skill Armory: features/skills.md
   - Architecture: architecture.md
 
 markdown_extensions:

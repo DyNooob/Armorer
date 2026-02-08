@@ -9,6 +9,7 @@ It bridges the gap between powerful AI capabilities and system security, ensurin
 *   **🛡️ Secure Installer**: High-integrity Docker-based setup with automatic Docker Hub search for official images.
 *   **🧠 AI Security Architect**: An interactive interview process to determine the least-privilege risk profile.
 *   **🔑 Credential Vault**: Enter API keys once; auto-fill them securely for any new agent installation.
+*   **👁️ Global Oversight Hub**: Real-time monitoring and autonomous secret redaction across all your agents.
 *   **⚔️ Skill Armory**: A centralized library of **MCP (Model Context Protocol)** servers that can be injected into any agent.
 *   **🚑 Agentic Recovery**: Autonomous self-healing for failed installations and configuration errors.
 *   **📦 Sandboxing**: Strict Network and Filesystem policies (e.g., Scoped access to specific folders).

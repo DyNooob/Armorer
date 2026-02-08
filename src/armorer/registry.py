@@ -18,6 +18,7 @@ class AppMetadata:
     injected_keys: List[str] = field(default_factory=list) # Keys from Vault used here
     injected_skills: List[str] = field(default_factory=list) # Skills from Armory used here
     capabilities: List[str] = field(default_factory=list) # e.g. ["mcp", "docker"]
+    monitor_targets: List[str] = field(default_factory=list) # Files/patterns to monitor (e.g. ["sessions/*.json"])
 
 class AppRegistry:
     """Manages the registry of installed applications."""

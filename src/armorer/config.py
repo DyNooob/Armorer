@@ -11,6 +11,7 @@ class ConfigManager:
     
     SERVICE_NAME = "armorer"
     VAULT_FILE = Path.home() / ".armorer" / "vault.json"
+    CONFIG_DIR = Path.home() / ".armorer"
 
     def __init__(self, env_path: str = ".env"):
         self.env_path = Path(env_path)
@@ -24,10 +25,21 @@ class ConfigManager:
             with open(self.VAULT_FILE, "w") as f:
                 json.dump({"keys": {}}, f)
 
+        # Detect Docker environment
+        self.is_docker = os.path.exists('/.dockerenv')
+        
         # Detect headless environment (Linux without DISPLAY)
         self.use_keyring = True
         if platform.system() == "Linux" and "DISPLAY" not in os.environ:
              self.use_keyring = False
+
+        if self.is_docker:
+            # Inside Docker, we use a file-based encrypted keyring backend 
+            # stored in the persistent volume.
+            from keyring.backends.file import EncryptedFileKeyring
+            kr = EncryptedFileKeyring()
+            kr.file_path = str(self.CONFIG_DIR / "vault.cfg")
+            keyring.set_keyring(kr)
 
     def _load_vault(self) -> Dict[str, Any]:
         try:
@@ -60,7 +72,6 @@ class ConfigManager:
                 return self.get_key(key_id)
         
         # 3. Fallback: Check Armorer's own environment/config for common matches
-        # This allows using keys set via 'armorer configure' or in the root .env
         return self.get_key(search_key)
 
     def save_to_vault(self, name: str, value: str, description: str = "", aliases: list = None):

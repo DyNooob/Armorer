@@ -59,19 +59,40 @@ armorer uninstall openclaw
 
 This ensures a clean system state by cleaning up Docker resources and local directories.
 
-## 5. Managing Skills (MCP)
+## 5. Secure Chat & Oversight
 
-Armorer can inject extra capabilities (MCP Servers) into your agents.
+Armorer includes a powerful conversational interface that allows you to interact with the **Armorer Core** (the background security service).
 
 ```bash
-# List available skills
-armorer skills list
-
-# Add a new skill definition
-armorer skills add
-
-# Inject a skill into an installed agent
-armorer inject openclaw brave-search
+armorer chat
 ```
 
-See the [Skills Documentation](features/skills.md) for more details.
+Through this chat, you can:
+-   **Audit History**: "Check openclaw's history for leaked keys."
+-   **Manage Metadata**: "I moved my logs to .hidden_logs, please monitor that folder."
+-   **Perform Redactions**: If Armorer finds a secret, it will prompt you via an interactive menu to redact it.
+
+### Sandbox Mode (Optional)
+By default, the CLI runs on your host machine for speed. To run the CLI itself inside a Docker container for maximum isolation ("Inception Mode"), use:
+
+```bash
+ARMORER_SANDBOX=1 armorer chat
+```
+
+## 6. Managing the Core Service
+
+The **Armorer Core** runs in the background to monitor agents and process chat commands.
+
+```bash
+# Check if the Core is active
+armorer core status
+
+# View internal logs (debugging)
+armorer core logs
+
+# Restart/Update the Core
+armorer core restart
+```
+
+For more details on how the oversight system works, see the [Oversight Hub Documentation](features/oversight.md).
+

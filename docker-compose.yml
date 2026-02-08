@@ -1,0 +1,14 @@
+services:
+  armorer:
+    build: .
+    container_name: armorer-cli
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./.armorer:/root/.armorer
+      - ./installed:/app/installed
+      - .env:/app/.env
+    environment:
+      - HOST_PROJECT_ROOT=${PWD} # Crucial for sibling container mapping
+    stdin_open: true
+    tty: true
+    entrypoint: ["/bin/bash"] # Allows you to drop into shell and run 'armorer chat'
