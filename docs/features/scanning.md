@@ -1,34 +1,24 @@
-# Vulnerability Scanning
+# Risk Discovery & Scanning
 
-Armorer automatically detects security risks in agent code before installation.
+Armorer automatically detects security risks in agent code and configuration before and during installation.
 
-## How it works
+## Automated Discovery
 
-The scanner runs two industry-standard tools:
+The system performs a multi-stage analysis:
 
-1.  **Safety**: Checks `requirements.txt` or installed packages against a database of known vulnerable dependencies.
-2.  **Bandit**: Performs static code analysis (AST) to find common security issues in Python code.
+1.  **Vulnerability Scan**: Initial pass to check for critical system-level vulnerabilities.
+2.  **AI Analysis**: The Agent analyzes the repository's `docker-compose.yml` and `Dockerfile` to detect dangerous patterns:
+    *   **Privileged Mode**: Flagged as a high security risk.
+    *   **Sensitive Mounts**: Detects if an agent is trying to mount the host's `/var/run/docker.sock` or home directory.
+3.  **Risk Interview**: The **AI Security Architect** reviews these findings and interviews the user to select an appropriate isolation profile (`SANDBOXED`, `SCOPED`, etc.).
 
-## Agent-Specific Risks
+## Proactive Defense
 
-Standard scanners often miss context. Armorer refines the results to specifically hunt for risks dangerous to **Autonomous Agents**:
+### 1. Network Gating
+During the analysis phase, the Agent identifies required ports. Armorer then generates firewall and network rules to ensure the agent only talks to the outside world if explicitly allowed.
 
-### 1. Shell Injection (`B60x`)
-Agents often try to use `subprocess` to execute system commands.
--   **Risk**: If an agent generates the command string based on user input or its own hallucination, it can lead to Remote Code Execution (RCE).
--   **Detection**: Armorer flags `subprocess.run(..., shell=True)` and other unsafe variants as **CRITICAL**.
+### 2. Secret Protection
+By scanning for required environment variables, Armorer ensures that high-value secrets (like API keys) are **never** committed to disk in plain text, instead routing them through the [Credential Vault](credentials.md).
 
-### 2. Dynamic Execution (`B102`, `B307`)
--   **Risk**: Usage of `eval()` or `exec()` allows the agent to execute arbitrary code string.
--   **Detection**: Any usage of these functions is flagged.
+> **Note**: Traditional static analysis tools (`bandit`, `safety`) are currently being refactored to better handle containerized agent contexts.
 
-### 3. Unsafe Deserialization (`B301`, `B403`)
--   **Risk**: `pickle` module can execute code during object loading.
--   **Detection**: Armorer flags `pickle.load` usage.
-
-## Impact on Installation
-
-If **Agent Risks** are found:
--   The **AI Security Architect** is notified.
--   The recommendation engine will aggressively push for `SANDBOXED` or `SCOPED` profiles.
--   The user is warned explicitly about the detected risks.

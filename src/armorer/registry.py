@@ -1,8 +1,7 @@
-import json
-import os
-from pathlib import Path
+from dataclasses import dataclass, asdict, field
 from typing import Dict, List, Optional
-from dataclasses import dataclass, asdict
+import json
+from pathlib import Path
 
 @dataclass
 class AppMetadata:
@@ -13,6 +12,12 @@ class AppMetadata:
     description: str = ""
     run_preference: Optional[str] = None
     run_options_cache: Optional[List[dict]] = None
+    
+    # Enhanced Metadata
+    config_files: Dict[str, str] = field(default_factory=dict) # e.g. {"env": ".env", "main": "config/app.json"}
+    injected_keys: List[str] = field(default_factory=list) # Keys from Vault used here
+    injected_skills: List[str] = field(default_factory=list) # Skills from Armory used here
+    capabilities: List[str] = field(default_factory=list) # e.g. ["mcp", "docker"]
 
 class AppRegistry:
     """Manages the registry of installed applications."""

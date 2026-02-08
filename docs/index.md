@@ -6,21 +6,26 @@ It bridges the gap between powerful AI capabilities and system security, ensurin
 
 ## Key Features
 
-*   **🛡️ Secure Installer**: Only standard Docker containers are used. No hidden scripts.
-*   **🧠 AI Security Architect**: An interactive interview process to determine the least-privilege risk profile for your use case.
-*   **🔍 Vulnerability Scanning**: Automatically detects dangerous dependencies (`safety`) and risky code patterns (`bandit`) like RCE or unsafe deserialization.
-*   **🔑 Secure Credentials**: Stores API keys in your System Keyring and injects them via Docker Secrets—never exposing them in plain text.
-*   **📦 Sandboxing**: Defines strict Network and Filesystem policies (e.g., Read-Only access to specific folders).
+*   **🛡️ Secure Installer**: High-integrity Docker-based setup with automatic Docker Hub search for official images.
+*   **🧠 AI Security Architect**: An interactive interview process to determine the least-privilege risk profile.
+*   **🔑 Credential Vault**: Enter API keys once; auto-fill them securely for any new agent installation.
+*   **⚔️ Skill Armory**: A centralized library of **MCP (Model Context Protocol)** servers that can be injected into any agent.
+*   **🚑 Agentic Recovery**: Autonomous self-healing for failed installations and configuration errors.
+*   **📦 Sandboxing**: Strict Network and Filesystem policies (e.g., Scoped access to specific folders).
 
 ## Quick Start
 
 ```bash
-# Global Install (Recommended)
-uv tool install .
-
-# Configure Keys (Securely)
+# Configure AI Provider Keys (Securely)
 armorer configure
 
-# Install & Secure an Agent
+# Install an Agent
 armorer install openclaw
+
+# Run with Guided Startup
+armorer run openclaw
+
+# Inject a new capability
+armorer inject openclaw brave-search
 ```
+

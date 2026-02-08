@@ -1,30 +1,42 @@
 import typer
 import os
+import subprocess
+import yaml
+import json
+import shutil
+import questionary
+from pathlib import Path
+from typing import List, Optional
 from rich.console import Console
+from rich.rule import Rule
+from rich.panel import Panel
+from rich.table import Table
+from dotenv import load_dotenv
+
 from armorer.interview import assess_risk
 from armorer.profiles import RiskProfile, FilesystemPolicy, NetworkPolicy
 from armorer.registry import AppRegistry, AppMetadata
+from armorer.config import ConfigManager
+from armorer.agent import BaseAgent
 
-app = typer.Typer(help="Armorer: Secure Agent Installer")
+app = typer.Typer(help="🛡️ Armorer: Secure AI Agent Orchestrator", no_args_is_help=True)
 console = Console()
 
 @app.command()
 def configure():
     """
-    Configure AI Model Provider and API Keys.
+    Configure AI model providers and secure vault credentials.
     """
-    import questionary
-    from armorer.config import ConfigManager
-
-    console.print("[bold cyan]Armorer Configuration[/bold cyan]\n")
+    console.print(Rule("Configure Armorer", style="cyan"))
+    console.print()
 
     provider = questionary.select(
-        "Select your AI Provider:",
+        "Select your primary AI Provider:",
         choices=[
-            "OpenAI",
             "Anthropic",
-            "AWS Bedrock",
+            "OpenAI",
             "Google Gemini",
+            "AWS Bedrock",
             "Ollama (Local)"
         ]
     ).ask()
@@ -38,7 +50,6 @@ def configure():
         key = questionary.password("Enter OpenAI API Key:").ask()
         if key:
             config_manager.set_key("OPENAI_API_KEY", key)
-            console.print("[green]Saved OPENAI_API_KEY to .env[/green]")
             config_manager.set_key("MODEL_PROVIDER", "openai")
         
         model = questionary.text("Enter OpenAI Model:", default="gpt-4o").ask()
@@ -49,7 +60,6 @@ def configure():
         key = questionary.password("Enter Anthropic API Key:").ask()
         if key:
             config_manager.set_key("ANTHROPIC_API_KEY", key)
-            console.print("[green]Saved ANTHROPIC_API_KEY to .env[/green]")
             config_manager.set_key("MODEL_PROVIDER", "anthropic")
         
         model = questionary.text("Enter Anthropic Model:", default="claude-3-5-sonnet-20240620").ask()
@@ -57,7 +67,6 @@ def configure():
             config_manager.set_key("LLM_MODEL", model)
 
     elif provider == "AWS Bedrock":
-        console.print("[yellow]Ensure AWS credentials are configured in your environment (AWS_PROFILE or keys).[/yellow]")
         config_manager.set_key("MODEL_PROVIDER", "bedrock")
         model = questionary.text("Enter Bedrock Model ID:", default="anthropic.claude-3-sonnet-20240229-v1:0").ask()
         if model:
@@ -67,7 +76,6 @@ def configure():
         key = questionary.password("Enter Gemini API Key:").ask()
         if key:
             config_manager.set_key("GEMINI_API_KEY", key)
-            console.print("[green]Saved GEMINI_API_KEY to .env[/green]")
             config_manager.set_key("MODEL_PROVIDER", "gemini")
         
         model = questionary.text("Enter Gemini Model:", default="gemini-1.5-pro").ask()
@@ -75,219 +83,195 @@ def configure():
             config_manager.set_key("LLM_MODEL", model)
 
     if provider:
-        console.print(f"\n[bold green]Configuration Complete![/bold green] You can now run `armorer install <agent>`.")
+        console.print(Panel(f"[bold green]Configuration Complete[/bold green]\nArmorer is now ready to secure your agents.", border_style="green", expand=False))
 
 @app.command(name="list")
 def list_apps():
     """
-    List installed applications.
+    List currently installed agents and their running status.
     """
     registry = AppRegistry()
     apps = registry.list_apps()
     
+    console.print(Rule("Secured Applications", style="cyan"))
+    console.print()
+
     if not apps:
-        console.print("[yellow]No applications installed.[/yellow]")
+        console.print("[dim]No applications installed yet.[/dim]")
         return
 
-    from rich.table import Table
-    table = Table(title="Installed Applications")
-    table.add_column("Name", style="cyan")
-    table.add_column("Description", style="white")
-    table.add_column("Install Path", style="dim")
+    table = Table(box=None, header_style="bold cyan")
+    table.add_column("Status", width=12)
+    table.add_column("Agent", style="bold")
+    table.add_column("Capabilities", style="dim")
+    table.add_column("Path", style="dim")
 
-    for app in apps:
-        table.add_row(app.name, app.description, app.install_path)
+    with console.status("[bold cyan]Gathering agent statuses..."):
+        for app in apps:
+            status = "[dim]○ Stopped[/dim]"
+            try:
+                result = subprocess.run(
+                    ["docker", "compose", "ps", "--format", "json"],
+                    cwd=app.install_path,
+                    capture_output=True,
+                    text=True,
+                    check=False
+                )
+                if result.stdout.strip():
+                    ps_data = []
+                    for line in result.stdout.splitlines():
+                        try: ps_data.append(json.loads(line))
+                        except: pass
+                    
+                    if any(c.get("State") == "running" for c in ps_data):
+                        status = "[green]● Running[/green]"
+            except:
+                pass
+                
+            caps = ", ".join(app.capabilities) if app.capabilities else "standard"
+            table.add_row(status, app.name, caps, app.install_path)
 
     console.print(table)
 
 @app.command(context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
 def run(
     ctx: typer.Context,
-    agent: str = typer.Argument(..., help="The name of the agent to run (e.g., openclaw)")
+    agent: str = typer.Argument(..., help="The name of the agent to run (e.g., openclaw)"),
+    change: bool = typer.Option(False, "--change", "-c", help="Change the saved run preference")
 ):
     """
-    Run an installed agentic application with interactive options.
-    Pass additional arguments after the agent name to run specific commands (e.g., `armorer run openclaw onboard`).
+    Run an installed agentic application with guided assistance.
     """
-    from armorer.registry import AppRegistry
-    from armorer.config import ConfigManager
-    from dotenv import load_dotenv
-    import subprocess
-    import yaml
-    import questionary
-    import os
-    from pathlib import Path
-    
-    # Load Environment & Secrets
     load_dotenv(override=True)
     config_manager = ConfigManager()
     
-    # Ensure AI Provider keys are available for Agent Guidance
     provider = os.getenv("MODEL_PROVIDER") or config_manager.get_key("MODEL_PROVIDER")
     if provider:
         os.environ["MODEL_PROVIDER"] = provider
-        # Map provider to expected key env var
-        key_map = {
-            "openai": "OPENAI_API_KEY",
-            "anthropic": "ANTHROPIC_API_KEY",
-            "gemini": "GEMINI_API_KEY",
-            "bedrock": "AWS_PROFILE" # simplified
-        }
+        key_map = {"openai": "OPENAI_API_KEY", "anthropic": "ANTHROPIC_API_KEY", "gemini": "GEMINI_API_KEY"}
         key_name = key_map.get(provider)
         if key_name:
             val = config_manager.get_key(key_name)
-            if val:
-                os.environ[key_name] = val
+            if val: os.environ[key_name] = val
 
-    # Get extra args
     extra_args = ctx.args
-
     registry = AppRegistry()
     app = registry.get_app(agent)
     
     if not app:
-        console.print(f"[bold red]Error:[/bold red] Application '{agent}' not found in registry.")
-        console.print("Try `armorer list` to see installed apps.")
+        console.print(f"[bold red]Error:[/bold red] Agent '{agent}' not found.")
         raise typer.Exit(code=1)
 
     install_dir = Path(app.install_path)
     compose_path = install_dir / "docker-compose.yml"
-    
-    if not compose_path.exists():
-        console.print(f"[red]docker-compose.yml not found in {install_dir}[/red]")
-        raise typer.Exit(code=1)
-
-    # Load services from compose
-    try:
-        with open(compose_path) as f:
-            compose_data = yaml.safe_load(f)
-        services = list(compose_data.get("services", {}).keys())
-    except Exception as e:
-        console.print(f"[red]Failed to parse docker-compose.yml: {e}[/red]")
-        raise typer.Exit(code=1)
-
-    # Determine run mode
-    mode = app.run_preference
+    mode = None if change else app.run_preference
     target_service = None
 
     if not mode:
-        console.print(f"[bold cyan]🚀 Launching {agent}...[/bold cyan]")
+        console.print(Rule(f"Launch {agent}", style="cyan"))
+        console.print()
         
         mode_choice = questionary.select(
-            "How do you want to run this application?",
-            choices=[
-                "Background (Headless) - Standard for servers",
-                "Interactive CLI - Drop into a shell/command",
-                "Stop Application"
-            ]
+            "Select run mode:",
+            choices=["Headless Service (Background)", "Interactive Shell (CLI)", "Stop Service"]
         ).ask()
 
         if not mode_choice: raise typer.Exit()
 
-        if "Background" in mode_choice:
+        if "Headless" in mode_choice:
             mode = "background"
         elif "Interactive" in mode_choice:
             mode = "interactive"
-            if len(services) > 1:
-                # heuristic: prefer services ending in 'cli' or 'shell'
-                default_svc = next((s for s in services if 'cli' in s), services[0])
-                target_service = questionary.select(
-                    "Which service to attach to?",
-                    choices=services,
-                    default=default_svc
-                ).ask()
-            else:
+            try:
+                with open(compose_path) as f:
+                    services = list(yaml.safe_load(f).get("services", {}).keys())
                 target_service = services[0]
+                if len(services) > 1:
+                    target_service = questionary.select("Select service:", choices=services, default=next((s for s in services if 'cli' in s), services[0])).ask()
+            except:
+                target_service = agent
         else:
-            subprocess.run(["docker", "compose", "down"], cwd=install_dir)
+            with console.status("[bold red]Stopping service..."):
+                subprocess.run(["docker", "compose", "down"], cwd=install_dir, capture_output=True)
             return
 
-        # Save preference?
-        if questionary.confirm("Remember this preference for future runs?").ask():
-            # Store nicely: "interactive:service_name" or "background"
-            pref_string = f"{mode}:{target_service}" if target_service else mode
-            app.run_preference = pref_string
-            registry.add_app(app) # Updates existing
-            console.print("[green]Preference saved.[/green]")
+        if questionary.confirm("Remember preference?").ask():
+            app.run_preference = f"{mode}:{target_service}" if target_service else mode
+            registry.add_app(app)
 
-    # Parse stored preference if loaded from registry
     if ":" in mode:
         mode, target_service = mode.split(":", 1)
 
-    # Execute
     try:
         if mode == "background":
-            console.print("[dim]Starting in detached mode...[/dim]")
-            subprocess.run(["docker", "compose", "up", "-d"], cwd=install_dir, check=True)
-            console.print(f"[green]✅ {agent} is running in the background.[/green]")
-            console.print(f"To stop: [bold]cd {install_dir} && docker compose down[/bold]")
+            with console.status(f"[bold cyan]Deploying {agent}..."):
+                subprocess.run(["docker", "compose", "up", "-d"], cwd=install_dir, check=True)
+            console.print(Panel(f"Agent [bold]{agent}[/bold] is active.\n[dim]cd {install_dir} && docker compose logs -f[/dim]", border_style="green", expand=False))
             
         elif mode == "interactive":
-            console.print(f"[dim]Ensuring dependencies are up...[/dim]")
-            subprocess.run(["docker", "compose", "up", "-d"], cwd=install_dir, check=True)
+            with console.status("[dim]Checking environment..."):
+                subprocess.run(["docker", "compose", "up", "-d"], cwd=install_dir, check=True)
             
-            # If no args provided, use Agent to guide the user
             if not extra_args:
                 options = app.run_options_cache
-                
                 if not options:
-                    console.print(f"[bold cyan]🤖 Analyzing CLI capabilities...[/bold cyan]")
-                    try:
-                        # Fetch help text
-                        help_result = subprocess.run(
-                            ["docker", "compose", "run", "--rm", target_service, "--help"],
-                            cwd=install_dir,
-                            capture_output=True,
-                            text=True
-                        )
-                        help_text = help_result.stdout or help_result.stderr
-                        
-                        # Agent Guidance (Text Analysis Only)
-                        from armorer.agent import BaseAgent
-                        agent_instance = BaseAgent()
-                        
-                        analysis_prompt = f"""
-                        Here is the help output for the CLI application '{agent}':
-                        
-                        {help_text}
-                        
-                        Your goal is to identify the best commands to run this application.
-                        
-                        Instructions:
-                        1. Identify the **PRIMARY** command to run the main application logic (e.g., 'tui', 'console', 'start', 'run', 'monitor'). Label this as "Run Application" or similar.
-                        2. Identify setup/initialization commands (e.g., 'onboard', 'setup', 'init', 'configure').
-                        3. Identify other useful utilities.
-                        4. Always include "Shell" (cmd: 'sh') as the last option.
-                        
-                        Return a JSON list of objects.
-                        Example: [
-                            {{"name": "Run Application (TUI)", "command": "tui"}}, 
-                            {{"name": "Run Setup Wizard", "command": "onboard"}}, 
-                            {{"name": "Open Shell", "command": "sh"}}
-                        ]
-                        Only return JSON.
-                        """
-                        
-                        response = agent_instance.run(
-                            system_prompt="You are a CLI expert.",
-                            user_input=analysis_prompt,
-                            tools=[] # Disable tools to force text response
-                        )
-                        
-                        import json
-                        clean_json = response.replace("```json", "").replace("```", "").strip()
-                        options = json.loads(clean_json)
-                        
-                        # Cache options
-                        app.run_options_cache = options
-                        registry.add_app(app)
-                        
-                    except Exception as e:
-                        console.print(f"[yellow]Agent guidance failed ({e}). Falling back to standard shell.[/yellow]")
+                    with console.status("[bold cyan]Agent is analyzing capabilities..."):
+                        try:
+                            # Fetch help text
+                            help_result = subprocess.run(
+                                ["docker", "compose", "run", "--rm", target_service, "--help"],
+                                cwd=install_dir,
+                                capture_output=True,
+                                text=True
+                            )
+                            help_text = help_result.stdout or help_result.stderr
+                            
+                            # Agent Guidance (Text Analysis Only)
+                            from armorer.agent import BaseAgent
+                            agent_instance = BaseAgent()
+                            
+                            analysis_prompt = f"""
+                            Here is the help output for the CLI application '{agent}':
+                            
+                            {help_text}
+                            
+                            Your goal is to identify the best commands to run this application.
+                            
+                            Instructions:
+                            1. Identify the **PRIMARY** command to run the main application logic (e.g., 'tui', 'console', 'start', 'run', 'monitor'). Label this as "Run Application" or similar.
+                            2. Identify setup/initialization commands (e.g., 'onboard', 'setup', 'init', 'configure').
+                            3. Identify other useful utilities.
+                            4. Always include "Shell" (cmd: 'sh') as the last option.
+                            
+                            Return a JSON list of objects.
+                            Example: [
+                                {{"name": "Run Application (TUI)", "command": "tui"}}, 
+                                {{"name": "Run Setup Wizard", "command": "onboard"}}, 
+                                {{"name": "Open Shell", "command": "sh"}}
+                            ]
+                            Only return JSON.
+                            """
+                            
+                            response = agent_instance.run(
+                                system_prompt="You are a CLI expert.",
+                                user_input=analysis_prompt,
+                                tools=[] # Disable tools to force text response
+                            )
+                            
+                            import json
+                            clean_json = response.replace("```json", "").replace("```", "").strip()
+                            options = json.loads(clean_json)
+                            
+                            # Cache options
+                            app.run_options_cache = options
+                            registry.add_app(app)
+                            
+                        except Exception as e:
+                            console.print(f"[yellow]Agent guidance failed ({e}). Falling back to standard shell.[/yellow]")
                 
                 if options:
                     # Python UI
-                    choices = [f"{opt['name']} (Runs: {opt['command']})" for opt in options]
+                    choices = [f"{opt['name']} [dim]({opt['command']})[/dim]" for opt in options]
                     
                     selected = questionary.select(
                         "How would you like to get started?",
@@ -321,105 +305,53 @@ def run(
             )
             
     except subprocess.CalledProcessError as e:
-        console.print(f"[bold red]Error running {agent}:[/bold red]")
         error_msg = e.stderr or e.stdout or str(e)
-        console.print(f"[red]{error_msg}[/red]")
-        
-        # Agentic Recovery
-        if questionary.confirm("⚠️  The application failed to run. Do you want the Agent to attempt a fix?").ask():
-            console.print("[bold cyan]🚑 Agent is investigating...[/bold cyan]")
-            
-            try:
-                from armorer.agent import BaseAgent
-                agent_instance = BaseAgent()
-                
-                fix_prompt = f"""
-                The user tried to run the application '{agent}' but it failed.
-                
-                Command: {e.cmd}
-                Error Output:
-                {error_msg}
-                
-                Working Directory: {install_dir}
-                
-                Your Task:
-                1. Diagnose the cause of the error.
-                2. Use your tools (`file_read`, `file_write`, `shell`) to fix the configuration (e.g. docker-compose.yml, config files) or system state.
-                3. Do NOT run the application again yourself. Just apply the fix and report back.
-                4. Explain clearly what you changed.
-                """
-                
-                response = agent_instance.run(
-                    system_prompt="You are an expert DevOps engineer. You fix broken deployments.",
-                    user_input=fix_prompt
-                    # Tools are enabled by default in BaseAgent.run()
-                )
-                
-                console.print(f"[bold green]✅ Fix Applied:[/bold green] {response}")
-                
-                if questionary.confirm("Try running the application again?").ask():
-                    # Recursive retry? Or just re-run the subprocess?
-                    # Simple re-run logic:
-                    console.print("[bold cyan]🔄 Retrying...[/bold cyan]")
-                    # Re-determine command based on mode
-                    if mode == "background":
-                        subprocess.run(["docker", "compose", "up", "-d"], cwd=install_dir, check=True)
-                    elif mode == "interactive":
-                        cmd = ["docker", "compose", "run", "--rm", "--service-ports", target_service]
-                        if extra_args:
-                            cmd.extend(extra_args)
-                        subprocess.run(cmd, cwd=install_dir, check=True)
-                    
-                    console.print("[green]Success![/green]")
-
-            except Exception as fix_error:
-                console.print(f"[bold red]Agent failed to fix the issue:[/bold red] {fix_error}")
-
+        console.print(Panel(f"[bold red]Execution Error[/bold red]\n{error_msg}", border_style="red"))
+        if questionary.confirm("Attempt agentic recovery?").ask():
+            with console.status("[bold yellow]Agent is repairing configuration..."):
+                try:
+                    from armorer.agent import BaseAgent
+                    agent_instance = BaseAgent()
+                    fix_prompt = f"Fix error for '{agent}' in {install_dir}. Error: {error_msg}. Use file_write/shell tools. Do not restart. Briefly explain."
+                    response = agent_instance.run(system_prompt="Expert DevOps.", user_input=fix_prompt)
+                    console.print(Panel(response, title="Agent Report", border_style="green"))
+                    if questionary.confirm("Retry?").ask():
+                        run(ctx, agent)
+                except Exception as fix_err:
+                    console.print(f"[red]Repair failed: {fix_err}[/red]")
     except KeyboardInterrupt:
-        console.print("\n[yellow]Interrupted.[/yellow]")
-
+        console.print("\n[dim]Session ended.[/dim]")
 
 @app.command()
 def install(
-    agent: str = typer.Argument(..., help="The name of the agent or GitHub URL to install"),
-    yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompts")
+    ctx: typer.Context,
+    agent: str = typer.Argument(..., help="GitHub URL or agent name"),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Skip safety interview")
 ):
     """
-    Securely install an agentic application (via name or GitHub URL).
+    Audit and install a new AI agent securely.
     """
     # Load environment
-    # Load environment explicitly from CWD
     from dotenv import load_dotenv, find_dotenv
+    from armorer.scanner import VulnerabilityScanner
+    from armorer.installers.dynamic import DynamicInstaller
     
-    # Try to find .env in CWD
-    env_file = os.path.join(os.getcwd(), ".env")
-    if os.path.exists(env_file):
-        load_dotenv(env_file, override=True)
-    else:
-        # Fallback to standard search
-        load_dotenv(override=True)
+    load_dotenv(override=True)
+    console.print(Rule(f"Secure Install: {agent}", style="cyan"))
+    console.print()
 
     # Fail fast if no provider configured
-    if not os.getenv("MODEL_PROVIDER"):
-        console.print(f"[yellow]Debug: CWD is {os.getcwd()}[/yellow]")
-        console.print(f"[yellow]Debug: .env found: {os.path.exists(env_file)}[/yellow]")
-        console.print("[yellow]Warning: No AI provider configured (MODEL_PROVIDER missing). Running 'armorer configure'...[/yellow]")
+    config_manager = ConfigManager()
+    if not os.getenv("MODEL_PROVIDER") and not config_manager.get_key("MODEL_PROVIDER"):
         configure()
 
     # 0. Vulnerability Scan
-    from armorer.scanner import VulnerabilityScanner
-    scanner = VulnerabilityScanner()
-    scan_result = scanner.scan()
+    with console.status("[bold cyan]Scanning for vulnerabilities..."):
+        scanner = VulnerabilityScanner()
+        scan_result = scanner.scan()
 
     # 1. Interview
-    # If --yes is used, we might want to skip the interview or assume defaults, 
-    # but for security, let's keep the risk assessment or use a default profile if feasible.
-    # Currently `assess_risk` is interactive. For now, we keep it interactive unless forced.
-    # To truly support non-interactive, we'd need a default profile.
     if yes:
-        console.print("[bold yellow]Skipping risk interview due to --yes flag. Assuming default profile.[/bold yellow]")
-        # Mocking a default profile for now, or we'd need to refactor `assess_risk`
-        # Let's assume a moderate profile for dynamic installs if skipped.
         profile = RiskProfile(
              name="DEFAULT_DYNAMIC",
              description="Default profile for dynamic installation (Network: OPEN, FS: SCOPED)",
@@ -430,13 +362,11 @@ def install(
     else:
         profile = assess_risk(agent, scan_result)
     
-    console.print(f"\n[bold]Selected Security Profile:[/bold] {profile.name}")
-    console.print(f"[italic]{profile.description}[/italic]\n")
+    console.print(f"Security Profile: [bold cyan]{profile.name}[/bold cyan] [dim]({profile.description})[/dim]\n")
 
     # 2. Scoping (if needed)
     mount_paths = []
     if profile.filesystem_policy == FilesystemPolicy.SCOPED or profile.filesystem_policy == FilesystemPolicy.ISOLATED:
-        # Simple fallback for now if Agent didn't gather paths (Agent support for paths is TODO)
         if not yes:
             import questionary
             while True:
@@ -448,90 +378,180 @@ def install(
                 else:
                     break
         else:
-             # Default scope to current directory if yes
              mount_paths.append(os.getcwd())
     
     # 3. Installation Handoff
-    console.print(f"[bold yellow]Next Step:[/bold yellow] Generating secure configuration for {agent}...")
-    
-    from armorer.installers.dynamic import DynamicInstaller
     installer = DynamicInstaller(
         app_name=agent, 
         profile=profile, 
         mount_paths=mount_paths,
-        options={"confirm": not yes}
+        options={"confirm": not yes, "run_after_install": False}
     )
 
     installer.install()
+    
+    # Use real app name from installer (derived from URL)
+    app_name = installer.app_name
 
-    # 4. Prompt to Run
-    if yes:
-         console.print(f"[bold green]Skipping run prompt due to --yes. To run, use `armorer run <app_name>`.[/bold green]")
+    # 4. Prompt to Run (ALWAYS ask unless yes is used AND it's a script? No, user wants to be asked)
+    # If stdin is not a tty, we skip.
+    if not os.isatty(0):
+        console.print(Panel(f"Agent [bold]{app_name}[/bold] installed successfully.", border_style="green", expand=False))
+        return
+
+    import questionary
+    choice = questionary.select(
+        f"Installation of {app_name} is complete. What's next?",
+        choices=[
+            "🚀 Launch Application",
+            "⚙️  Inject Skills (MCP)",
+            "👋 Exit (run later)"
+        ]
+    ).ask()
+
+    if choice and "Launch" in choice:
+        run(ctx, app_name)
+    elif choice and "Inject" in choice:
+        skill = questionary.text("Enter skill name to inject:").ask()
+        if skill:
+            inject(app_name, skill)
     else:
-        # DynamicInstaller.install() already starts the application using docker compose up -d
-        console.print(f"[green]Application '{installer.app_name}' installed and started successfully![/green]")
-        console.print(f"To stop or restart, use `docker compose down` or `docker compose up -d` in {installer.install_path}")
-        console.print(f"Or use `armorer run {installer.app_name}` to restart it.")
+        console.print(f"[dim]You can run this agent any time with: [bold]armorer run {app_name}[/bold][/dim]")
 
 
 @app.command()
-def uninstall(agent: str = typer.Argument(..., help="The name of the agent to uninstall")):
+def stop(agent: str = typer.Argument(..., help="Agent name")):
     """
-    Uninstall an agentic application, removing containers, volumes, and files.
+    Stop a running agent without removing data.
+    """
+    registry = AppRegistry()
+    app = registry.get_app(agent)
+    if not app:
+        console.print(f"[red]Agent '{agent}' not found.[/red]")
+        raise typer.Exit(1)
+
+    with console.status(f"[bold yellow]Stopping {agent}..."):
+        subprocess.run(["docker", "compose", "stop"], cwd=app.install_path, capture_output=True)
+    console.print(Panel(f"Agent [bold]{agent}[/bold] stopped.", border_style="yellow", expand=False))
+
+@app.command()
+def uninstall(agent: str = typer.Argument(..., help="Agent name")):
+    """
+    Permanently remove an agent and its data.
+    """
+    registry = AppRegistry()
+    app = registry.get_app(agent)
+    if not app:
+        console.print(f"[red]Agent '{agent}' not found.[/red]")
+        raise typer.Exit(1)
+
+    console.print(Rule(f"Uninstall {agent}", style="red"))
+    if not questionary.confirm(f"Permanently delete {agent} data?", default=False).ask():
+        return
+
+    with console.status(f"[bold red]Removing {agent}..."):
+        install_dir = Path(app.install_path)
+        if install_dir.exists() and (install_dir / "docker-compose.yml").exists():
+            subprocess.run(["docker", "compose", "down", "-v"], cwd=install_dir, capture_output=True)
+        if install_dir.exists():
+            shutil.rmtree(install_dir, ignore_errors=True)
+        registry.remove_app(agent)
+    
+    console.print(Panel(f"Agent [bold]{agent}[/bold] has been uninstalled.", border_style="green", expand=False))
+
+# --- Skills Management ---
+skills_app = typer.Typer(help="Manage the Skill Armory (MCP Servers)")
+app.add_typer(skills_app, name="skills")
+
+@skills_app.command("list")
+def list_skills():
+    """List available skills in the Armory."""
+    from armorer.skills import SkillManager
+    manager = SkillManager()
+    skills = manager.list_skills()
+    
+    console.print(Rule("Skill Armory", style="cyan"))
+    console.print()
+
+    if not skills:
+        console.print("[dim]No skills found in the Armory.[/dim]")
+        return
+
+    table = Table(box=None, header_style="bold cyan")
+    table.add_column("Name", style="bold")
+    table.add_column("Description", style="white")
+    table.add_column("Command", style="dim")
+
+    for skill in skills:
+        cmd = skill.config.get("command", "")
+        args = " ".join(skill.config.get("args", []))
+        table.add_row(skill.name, skill.description, f"{cmd} {args}")
+
+    console.print(table)
+
+@skills_app.command("add")
+def add_skill():
+    """Interactively add a new skill."""
+    import questionary
+    from armorer.skills import SkillManager, Skill
+    
+    console.print(Rule("Add Skill", style="cyan"))
+    name = questionary.text("Skill Name:").ask()
+    desc = questionary.text("Description:").ask()
+    cmd = questionary.text("Command:", default="npx").ask()
+    args_str = questionary.text("Arguments:").ask()
+    args = args_str.split() if args_str else []
+    
+    manager = SkillManager()
+    manager.add_skill(Skill(name=name, description=desc, config={"command": cmd, "args": args}))
+    console.print(f"[green]Skill '{name}' registered.[/green]")
+
+@app.command()
+def inject(
+    agent: str = typer.Argument(..., help="Target agent name"),
+    skill: str = typer.Argument(..., help="Skill name from Armory")
+):
+    """
+    Inject a skill into an installed agent configuration.
     """
     from armorer.registry import AppRegistry
-    import shutil
-    import questionary
+    from armorer.skills import SkillManager
+    from armorer.agent import BaseAgent
     from pathlib import Path
+    import json
     import subprocess
 
     registry = AppRegistry()
     app = registry.get_app(agent)
+    skill_obj = SkillManager().get_skill(skill)
+    if not app or not skill_obj:
+        console.print("[red]Missing agent or skill.[/red]"); raise typer.Exit(1)
 
-    if not app:
-        console.print(f"[bold red]Error:[/bold red] Application '{agent}' not found in registry.")
-        raise typer.Exit(code=1)
+    config_path = Path(app.install_path) / app.config_files.get("main", "")
+    if not config_path.exists():
+        console.print(f"[red]Config file not found: {config_path}[/red]"); raise typer.Exit(1)
 
-    install_dir = Path(app.install_path)
+    with console.status(f"[bold cyan]Injecting '{skill}' into {agent}..."):
+        content = config_path.read_text()
+        skill_json = json.dumps(skill_obj.config, indent=2)
+        
+        agent_instance = BaseAgent()
+        prompt = f"Merge this MCP config into the JSON below. Key: '{skill}'.\nConfig: {skill_json}\nJSON: {content}\nReturn ONLY updated JSON."
+        new_content = agent_instance.run(system_prompt="Config Expert.", user_input=prompt, tools=[])
+        
+        if "```" in new_content:
+            new_content = "\n".join(new_content.splitlines()[1:-1])
 
-    console.print(f"[bold red]Warning:[/bold red] This will stop '{agent}', remove its Docker containers/volumes, and delete: {install_dir}")
-    if not questionary.confirm(f"Are you sure you want to uninstall {agent}?", default=False).ask():
-        console.print("[yellow]Uninstall cancelled.[/yellow]")
-        raise typer.Exit()
+        with open(config_path, "w") as f:
+            f.write(new_content)
+        
+        if skill not in app.injected_skills:
+            app.injected_skills.append(skill)
+            registry.add_app(app)
 
-    console.print(f"[bold cyan]🗑️  Uninstalling {agent}...[/bold cyan]")
-
-    # 1. Stop Docker
-    if install_dir.exists() and (install_dir / "docker-compose.yml").exists():
-        try:
-            console.print("[dim]Stopping containers and removing volumes...[/dim]")
-            subprocess.run(
-                ["docker", "compose", "down", "-v"], 
-                cwd=install_dir, 
-                check=False, # Don't crash if already stopped/gone
-                capture_output=True 
-            )
-        except Exception as e:
-            console.print(f"[yellow]Warning: Failed to stop docker containers: {e}[/yellow]")
-
-    # 2. Remove Files
-    if install_dir.exists():
-        try:
-            # Fix permissions for docker-created files if possible (best effort)
-            # This is tricky without sudo, but let's try standard rmtree
-            shutil.rmtree(install_dir)
-            console.print(f"[green]Deleted {install_dir}[/green]")
-        except PermissionError:
-            console.print(f"[bold red]Permission denied deleting {install_dir}.[/bold red]")
-            console.print("Docker volumes might be owned by root. Try running: [bold]sudo rm -rf " + str(install_dir) + "[/bold]")
-            # Don't unregister if files remain? Or assume user will clean up?
-            # Let's unregister anyway if they confirmed.
-        except Exception as e:
-            console.print(f"[bold red]Failed to delete directory:[/bold red] {e}")
-
-    # 3. Unregister
-    registry.remove_app(agent)
-    console.print(f"[bold green]✅ {agent} has been uninstalled.[/bold green]")
+    console.print(f"[green]Successfully enhanced {agent} with {skill}.[/green]")
+    if questionary.confirm("Restart to apply?").ask():
+        subprocess.run(["docker", "compose", "restart"], cwd=app.install_path)
 
 
 if __name__ == "__main__":

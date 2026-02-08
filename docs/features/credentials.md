@@ -26,3 +26,14 @@ When you run `armorer run openclaw`, the key is handled as follows:
 -   The key is **never** written to `docker-compose.yml`.
 -   The key is **never** exposed as an environment variable (which can be read via `docker inspect`).
 -   The key exists in plaintext only in the temporary execution scope of the process.
+
+## The Credential Vault (Enter Once, Use Everywhere)
+
+Armorer remembers your secrets so you don't have to look them up for every new agent.
+
+### How it Works
+1.  **Auto-Detection**: During `armorer install`, if the agent requires an API key (e.g., `OPENAI_API_KEY`), Armorer checks your personal Vault.
+2.  **Auto-Fill**: If you've saved this key before, Armorer asks: *"Found existing credential. Use it?"*
+3.  **Auto-Save**: If you enter a *new* key manually, Armorer offers to save it to the secure Vault for future use.
+
+The Vault mapping is stored in `~/.armorer/vault.json`, but the actual secret values remain encrypted in your OS Keyring.

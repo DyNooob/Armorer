@@ -5,7 +5,7 @@ from strands.models.openai import OpenAIModel
 from strands.models.anthropic import AnthropicModel
 from strands.models.bedrock import BedrockModel
 from strands.models.gemini import GeminiModel
-from strands.handlers import null_callback_handler
+from strands.handlers import PrintingCallbackHandler
 from strands_tools import file_read, file_write, handoff_to_user, shell, http_request
 from armorer.tools.interaction import ask_selection
 
@@ -39,9 +39,13 @@ class BaseAgent:
         """
         model = self._create_model()
         
-        # Langfuse Tracing ignored for now
-        callback_handler = null_callback_handler()
-        
+        # Add Gemini-specific instruction to avoid thought_signature errors
+        if self.provider == "gemini":
+            system_prompt += "\n\nIMPORTANT: Respond ONLY with tool calls or direct text. Do NOT explain your thought process or internal reasoning."
+
+        # Use PrintingCallbackHandler to show tool calls in the terminal
+        callback_handler = PrintingCallbackHandler()
+
         # Default tools if none provided
         agent_tools = tools if tools is not None else [
             file_read, file_write, handoff_to_user, ask_selection, shell, http_request
@@ -54,7 +58,6 @@ class BaseAgent:
             callback_handler=callback_handler
         )
         return agent
-
     def run(self, system_prompt: str, user_input: str, tools: Optional[List] = None) -> str:
         """
         Simple stateless run for prototype compatibility.

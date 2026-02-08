@@ -19,7 +19,17 @@ cd Armorer
 pip install -e .
 ```
 
-### Installation (Recommended)
+## ✨ Key Features
+
+-   **AI-Driven Security Interview**: Automatically determines risk profiles based on your use case.
+-   **Credential Vault**: Store API keys once in your system keyring and auto-fill them for any agent installation.
+-   **Skill Armory**: A centralized library of MCP (Model Context Protocol) servers that can be injected into any agent.
+-   **Intelligent Launcher**: Automatic detection of CLI capabilities with guided startup menus.
+-   **Clean Uninstallation**: One-command cleanup of containers, volumes, and files.
+
+## 🚀 Quick Start
+
+### Installation
 
 To run `armorer` directly from anywhere, install it as a tool using `uv`:
 
@@ -34,29 +44,15 @@ armorer install openclaw
 armorer run openclaw
 ```
 
-### Development
-
-If you are developing locally, you can use:
-```bash
-uv run armorer
-```
-
-### Usage
-
-Once installed, you can simply run:
-
-```bash
-armorer
-```
-
-This will launch the interactive security interview.
-
 ### Example Workflow
 
 1.  **Launch**: Run `armorer`
-2.  **Interview**: The AI Security Architect will ask you about your use case (e.g., "I just want to chat" vs "I need it to refactor my entire codebase").
-3.  **Assessment**: Armorer determines a **Risk Profile** (e.g., `SANDBOXED` or `SCOPED_WRITE`).
-4.  **Install**: It generates a secure configuration (docker-compose) tailored to that profile.
+2.  **Interview**: The AI Security Architect will determine a **Risk Profile**.
+3.  **Install**: Armorer clones the repo and searches Docker Hub for the best official images.
+4.  **Configure**: API keys are auto-filled from your **Credential Vault**.
+5.  **Inject**: Add a skill from the **Armory** (e.g., `armorer inject openclaw brave-search`).
+6.  **Run**: Launch the app with guided startup assistance.
+
 
 ## 🛠️ Development
 

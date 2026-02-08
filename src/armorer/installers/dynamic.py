@@ -122,8 +122,10 @@ class DynamicInstaller(BaseInstaller):
 
         # Execute
         if self._confirm_execution(plan):
-            self._execute(plan)
+            self._prepare_files(plan)
             self._register(is_git=True)
+            if self.options.get("run_after_install", True):
+                self._start_service()
 
     def _refine_existing_plan(self, content: str) -> Dict[str, Any]:
         """Review and fix an existing docker-compose.yml."""
@@ -166,8 +168,56 @@ class DynamicInstaller(BaseInstaller):
         
         # 3. Review & Execute
         if self._confirm_execution(plan):
-            self._execute(plan)
+            self._prepare_files(plan)
             self._register()
+            if self.options.get("run_after_install", True):
+                self._start_service()
+
+    def _prepare_files(self, plan: Dict[str, Any]):
+        """Write config and configure environment."""
+        self.install_dir.mkdir(parents=True, exist_ok=True)
+        
+        if not plan.get("use_existing"):
+            # Write docker-compose.yml
+            compose_path = self.install_dir / "docker-compose.yml"
+            with open(compose_path, "w") as f:
+                f.write(plan["docker-compose"])
+            console.print(f"[green]✅ Configuration saved to {self.install_dir}[/green]")
+        
+        # Initial Env Configuration
+        self._configure_env()
+
+    def _start_service(self):
+        """Start service with iterative recovery."""
+        max_retries = 3
+        attempt = 1
+        
+        while attempt <= max_retries:
+            try:
+                with console.status(f"[bold cyan]Starting {self.app_name}..."):
+                    # Check for build requirement
+                    result = subprocess.run(
+                        ["docker", "compose", "up", "-d", "--build"], 
+                        cwd=self.install_dir, 
+                        check=True,
+                        capture_output=True,
+                        text=True
+                    )
+                console.print(f"[green]✅ {self.app_name} started successfully![/green]")
+                break
+                
+            except subprocess.CalledProcessError as e:
+                console.print(f"[bold red]Installation failed on attempt {attempt}:[/bold red]")
+                error_msg = e.stderr or e.stdout
+                console.print(f"[red]{error_msg}[/red]")
+                
+                if attempt == max_retries:
+                    console.print("[bold red]❌ max retries reached. Installation failed.[/bold red]")
+                    raise
+                
+                console.print("[bold yellow]🚑 Attempting to diagnose and fix...[/bold yellow]")
+                self._diagnose_and_fix(error_msg)
+                attempt += 1
 
     def _find_docker_image(self) -> str:
         """Search Docker Hub for official or high-star images."""
@@ -299,51 +349,6 @@ services:
             return Confirm.ask(f"\nProceed with installation of {self.app_name}?")
         return True
 
-    def _execute(self, plan: Dict[str, Any]):
-        """Write config and start service with iterative recovery."""
-        self.install_dir.mkdir(parents=True, exist_ok=True)
-        
-        if not plan.get("use_existing"):
-            # Write docker-compose.yml
-            compose_path = self.install_dir / "docker-compose.yml"
-            with open(compose_path, "w") as f:
-                f.write(plan["docker-compose"])
-            console.print(f"[green]✅ Configuration saved to {self.install_dir}[/green]")
-        
-        # Initial Env Configuration
-        self._configure_env()
-        
-        max_retries = 3
-        attempt = 1
-        
-        while attempt <= max_retries:
-            try:
-                console.print(f"[bold cyan]🚀 Starting {self.app_name} (Attempt {attempt}/{max_retries})...[/bold cyan]")
-                
-                # Check for build requirement
-                result = subprocess.run(
-                    ["docker", "compose", "up", "-d", "--build"], 
-                    cwd=self.install_dir, 
-                    check=True,
-                    capture_output=True,
-                    text=True
-                )
-                console.print(f"[green]✅ {self.app_name} started successfully![/green]")
-                break
-                
-            except subprocess.CalledProcessError as e:
-                console.print(f"[bold red]Installation failed on attempt {attempt}:[/bold red]")
-                error_msg = e.stderr or e.stdout
-                console.print(f"[red]{error_msg}[/red]")
-                
-                if attempt == max_retries:
-                    console.print("[bold red]❌ max retries reached. Installation failed.[/bold red]")
-                    raise
-                
-                console.print("[bold yellow]🚑 Attempting to diagnose and fix...[/bold yellow]")
-                self._diagnose_and_fix(error_msg)
-                attempt += 1
-
     def _diagnose_and_fix(self, error_log: str):
         """Use LLM to fix configuration based on error log."""
         compose_path = self.install_dir / "docker-compose.yml"
@@ -420,6 +425,9 @@ services:
         
         user_values = {}
         
+        from armorer.config import ConfigManager
+        config_manager = ConfigManager()
+        
         try:
             # Clean up markdown
             clean_response = response.replace("```json", "").replace("```", "").strip()
@@ -430,18 +438,37 @@ services:
             
             if required_vars:
                 should_prompt = self.options.get("confirm", True)
-                if should_prompt:
-                    should_configure = Confirm.ask(f"[bold yellow]Found {len(required_vars)} required configuration variables (e.g. {required_vars[0]['name']}).[/bold yellow]\nDo you want to configure them now? (Select 'No' to attempt starting with placeholders/wizard)")
-                else:
-                    should_configure = False
-                    console.print("[yellow]Non-interactive mode: Skipping variable configuration.[/yellow]")
-
-                if should_configure:
-                    for var in required_vars:
-                        val = Prompt.ask(f"[bold green]?[/bold green] Enter value for [cyan]{var['name']}[/cyan] ({var.get('description', '')})")
-                        user_values[var['name']] = val
-                else:
-                    console.print("[dim]Using placeholders for required variables.[/dim]")
+                
+                for var in required_vars:
+                    var_name = var['name']
+                    description = var.get('description', '')
+                    
+                    # Try to find in Vault
+                    vault_value = config_manager.find_vault_key(var_name)
+                    
+                    if vault_value:
+                        if should_prompt:
+                            console.print(f"[green]🔓 Found existing credential for {var_name} in Vault.[/green]")
+                            if Confirm.ask(f"Use stored value for {var_name}?"):
+                                user_values[var_name] = vault_value
+                                continue
+                        else:
+                            # Silent Auto-fill
+                            user_values[var_name] = vault_value
+                            console.print(f"[green]🔓 Auto-filled {var_name} from Vault.[/green]")
+                            continue
+                    
+                    # Not in vault or user said no: Prompt if allowed
+                    if should_prompt:
+                        val = Prompt.ask(f"[bold green]?[/bold green] Enter value for [cyan]{var_name}[/cyan] ({description})")
+                        user_values[var_name] = val
+                        
+                        # Save to Vault?
+                        if val and Confirm.ask(f"Save {var_name} to Secure Vault for future use?"):
+                            config_manager.save_to_vault(var_name, val, description=description, aliases=[var_name])
+                            console.print(f"[dim]Saved to Vault.[/dim]")
+                    else:
+                        console.print(f"[dim]No vault match for {var_name}, using placeholder.[/dim]")
 
         except json.JSONDecodeError:
             console.print("[yellow]Could not automatically classify variables. Falling back to auto-generation.[/yellow]")
@@ -457,13 +484,16 @@ services:
         User provided values (MUST USE THESE EXACTLY):
         {user_values}
         
-        For all other variables (internal/optional):
-        - Generate secure random strings for secrets/tokens.
-        - Use './config' or './workspace' for directory paths.
-        - Use standard defaults for others.
-        - Ensure compatibility with Linux/Docker.
+        CRITICAL RULES:
+        1. Every variable in the list above MUST have a value assigned.
+        2. Do NOT leave variables empty (e.g. `VAR=`).
+        3. For all other variables not in user provided values:
+           - If it is a directory (CONFIG_DIR, WORKSPACE_DIR), use './config' or './workspace'.
+           - If it is a secret/token, generate a secure random 32-character hex string.
+           - If it is a port, use the standard default or a high port like 18789.
+           - If unsure, provide a reasonable default.
         
-        Return ONLY the .env content.
+        Return ONLY the raw .env content.
         """
         
         env_content = self.llm.run(system_prompt="You are a DevOps expert.", user_input=generation_prompt, tools=[])
@@ -485,14 +515,47 @@ services:
                 except:
                     pass
 
+    def _discover_config_structure(self) -> Dict[str, str]:
+        """Analyze the installation to find config files."""
+        # Simple heuristic first
+        files = [f.name for f in self.install_dir.glob("**/*") if f.is_file()]
+        files_str = "\n".join(files[:50]) # Limit context
+        
+        prompt = f"""
+        I have installed an application in this directory.
+        File list:
+        {files_str}
+        
+        Identify the paths for:
+        1. "env": The environment variable file (usually .env).
+        2. "main": The main configuration file (usually config.json, app.yaml, etc).
+        
+        Return a JSON object. Use relative paths.
+        Example: {{"env": ".env", "main": "config/openclaw.json"}}
+        If not found, return null for that key.
+        """
+        
+        try:
+            response = self.llm.run(system_prompt="You are a file structure analyzer.", user_input=prompt, tools=[])
+            clean = response.replace("```json", "").replace("```", "").strip()
+            return json.loads(clean)
+        except:
+            return {}
+
     def _register(self, is_git: bool = False):
         """Register the installed app."""
         description = f"Installed from git: {self.app_name}" if is_git else f"Dynamically installed {self.app_name}"
+        
+        config_files = self._discover_config_structure()
+        
         metadata = AppMetadata(
             name=self.app_name,
             install_path=str(self.install_dir),
             description=description,
-            install_type="docker-compose"
+            install_type="docker-compose",
+            config_files=config_files
         )
         self.registry.add_app(metadata)
         console.print(f"[bold green]🎉 {self.app_name} installed and registered successfully![/bold green]")
+        if config_files:
+            console.print(f"[dim]Detected config files: {config_files}[/dim]")

@@ -31,13 +31,47 @@ Armorer's **AI Security Architect** will interview you to determine the risk pro
 
 ## 3. Run the Agent
 
-You can start the installed agent immediately after installation or at any time using:
+Start an installed agent with the `run` command:
 
 ```bash
 armorer run openclaw
 ```
 
-This command:
-1.  Retrieves your API Key from the Secure Keychain.
-2.  Injects it into the container via **Docker Secrets**.
-3.  Starts the agent with the defined Security Profile constraints.
+### Interactive Mode & Agent Guidance
+If the application is a CLI tool, Armorer will ask how you want to run it:
+-   **Background**: Runs silently as a server (ideal for persistent gateways).
+-   **Interactive CLI**: Drops you directly into the application's shell.
+
+**Agent Guidance**: If you run a CLI app without arguments, Armorer's AI Agent will analyze the help text and offer a menu of common startup commands (e.g., "Run Setup Wizard").
+
+You can also pass arguments directly:
+```bash
+armorer run openclaw -- onboard
+```
+
+## 4. Uninstalling
+
+To remove an agent, its containers, volumes, and files:
+
+```bash
+armorer uninstall openclaw
+```
+
+This ensures a clean system state by cleaning up Docker resources and local directories.
+
+## 5. Managing Skills (MCP)
+
+Armorer can inject extra capabilities (MCP Servers) into your agents.
+
+```bash
+# List available skills
+armorer skills list
+
+# Add a new skill definition
+armorer skills add
+
+# Inject a skill into an installed agent
+armorer inject openclaw brave-search
+```
+
+See the [Skills Documentation](features/skills.md) for more details.
