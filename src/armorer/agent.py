@@ -36,6 +36,12 @@ def file_write(path: str, content: str) -> str:
     """
     return original_file_write(path=path, content=content, non_interactive=True)
 
+class SilentCallbackHandler:
+    """Callback handler that suppresses all output (for background LLM calls)."""
+    def __call__(self, **kwargs: Any):
+        pass
+
+
 class StatusCallbackHandler:
     """Callback handler that updates a Rich Status spinner or a status file."""
     def __init__(self, status_obj=None, status_file: Optional[Path] = None):
@@ -82,6 +88,10 @@ class BaseAgent:
             self.model_name = "gemini-2.0-flash" if self.provider == "gemini" else "gpt-4o"
         self._persistent_agent = None
 
+        # Knowledge base — available to any caller via self.kb
+        from armorer.knowledge import KnowledgeBase
+        self.kb = KnowledgeBase()
+
     def _create_model(self, temperature: float = 0.0):
         """Create the underlying LLM model based on provider."""
         if self.provider == "openai":
@@ -118,7 +128,7 @@ class BaseAgent:
         )
         return agent
 
-    def run(self, system_prompt: str, user_input: str, tools: Optional[List] = None, status_obj: Any = None, status_file: Optional[Path] = None) -> str:
+    def run(self, system_prompt: str, user_input: str, tools: Optional[List] = None, status_obj: Any = None, status_file: Optional[Path] = None, silent: bool = False) -> str:
         """
         Run the agent. Maintains state if called repeatedly on the same BaseAgent instance.
         Returns the text response from the agent.
@@ -131,7 +141,9 @@ class BaseAgent:
             self._persistent_agent.tool_registry.process_tools(tools)
             
         # Update callback handler
-        if status_obj or status_file:
+        if silent:
+            self._persistent_agent.callback_handler = SilentCallbackHandler()
+        elif status_obj or status_file:
             self._persistent_agent.callback_handler = StatusCallbackHandler(status_obj, status_file)
 
         return str(self._persistent_agent(user_input))

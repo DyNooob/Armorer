@@ -108,18 +108,42 @@ def _ensure_armorer_core():
     subprocess.run(["docker", "rm", "-f", core_name], capture_output=True)
 
     # 3. Launch/Recreate NEW Core
-    with console.status("[bold cyan]Initializing Armorer Core Service..."):
-        project_root = Path.cwd()
-        host_root = os.getenv("HOST_PROJECT_ROOT", str(project_root))
+    project_root = Path.cwd()
+    host_root = os.getenv("HOST_PROJECT_ROOT", str(project_root))
+    
+    # Resolve config path on HOST (for volume mounting)
+    # If passed from self-dockerize, use that. Otherwise use local home.
+    host_config = os.getenv("HOST_ARMORER_CONFIG", str(Path.home() / ".armorer"))
+    host_installed = str(Path(host_root) / "installed")
         
-        # Resolve config path on HOST (for volume mounting)
-        # If passed from self-dockerize, use that. Otherwise use local home.
-        host_config = os.getenv("HOST_ARMORER_CONFIG", str(Path.home() / ".armorer"))
-        host_installed = str(Path(host_root) / "installed")
-        
-        # Ensure image is up to date
-        subprocess.run(["docker", "build", "-t", "armorer-cli", "."], cwd=project_root, capture_output=True)
-        
+    # Check if image already exists (first build can be slow)
+    image_check = subprocess.run(
+        ["docker", "image", "inspect", "armorer-cli"],
+        capture_output=True
+    )
+    if image_check.returncode != 0:
+        console.print("[bold cyan]📦 Building Armorer image (first time — this may take a few minutes)...[/bold cyan]")
+        build_result = subprocess.run(
+            ["docker", "build", "-t", "armorer-cli", "."],
+            cwd=project_root,
+        )
+        if build_result.returncode != 0:
+            console.print("[bold red]❌ Docker build failed. Check output above.[/bold red]")
+            raise SystemExit(1)
+    else:
+        # Image exists — rebuild quietly to pick up any code changes
+        with console.status("[bold cyan]Updating Armorer image..."):
+            build_result = subprocess.run(
+                ["docker", "build", "-t", "armorer-cli", "."],
+                cwd=project_root,
+                capture_output=True,
+            )
+            if build_result.returncode != 0:
+                console.print("[bold red]❌ Docker build failed:[/bold red]")
+                console.print(build_result.stderr.decode() if build_result.stderr else "Unknown error")
+                raise SystemExit(1)
+    
+    with console.status("[bold cyan]Starting Armorer Core Service..."):
         cmd = [
             "docker", "run", "-d", "--name", core_name,
             "-v", f"{host_installed}:/app/installed:rw",
@@ -132,7 +156,11 @@ def _ensure_armorer_core():
             "--entrypoint", "python", # Override the default entrypoint
             "armorer-cli", "src/armorer/core.py"
         ]
-        subprocess.run(cmd, capture_output=True)
+        run_result = subprocess.run(cmd, capture_output=True)
+        if run_result.returncode != 0:
+            console.print("[bold red]❌ Failed to start Core container:[/bold red]")
+            console.print(run_result.stderr.decode() if run_result.stderr else "Unknown error")
+            raise SystemExit(1)
         console.print("[dim]🛡️  Armorer Core Service is active.[/dim]")
 
 @app.command()
@@ -284,52 +312,421 @@ def chat():
             
         except KeyboardInterrupt: break
 
+def _resolve_setup_cmd(service_name: str, install_dir: Path, setup_parts: list):
+    """
+    Figure out the right service + args to run a CLI command (e.g. ['openclaw', 'setup'])
+    inside the compose stack.  Returns (service, docker_flags, cmd_args).
+
+    Strategy:
+      1. If current service has an explicit entrypoint → use it, pass subcommand args.
+      2. Look for a CLI-oriented sibling service with an entrypoint (prefer 'cli' in name).
+      3. Extract the base interpreter from the current service's command field.
+      4. Fallback: pass the full command as-is.
+    """
+    import yaml
+
+    sub_args = setup_parts[1:]  # e.g. ["setup"]
+
+    compose_path = install_dir / "docker-compose.yml"
+    if not compose_path.exists():
+        compose_path = install_dir / "docker-compose.yaml"
+    if not compose_path.exists():
+        return service_name, [], setup_parts
+
+    try:
+        with open(compose_path) as f:
+            data = yaml.safe_load(f)
+        services = data.get("services", {})
+
+        # 1. Current service already has an explicit entrypoint
+        if services.get(service_name, {}).get("entrypoint"):
+            return service_name, [], sub_args
+
+        # 2. Find a sibling service with an entrypoint (prefer "cli" in name)
+        cli_svc = None
+        fallback_svc = None
+        for svc_name, svc_def in services.items():
+            if svc_name == service_name:
+                continue
+            if svc_def.get("entrypoint"):
+                if "cli" in svc_name.lower():
+                    cli_svc = svc_name
+                    break
+                elif not fallback_svc:
+                    fallback_svc = svc_name
+
+        if cli_svc:
+            return cli_svc, [], sub_args
+        if fallback_svc:
+            return fallback_svc, [], sub_args
+
+        # 3. Extract base interpreter from this service's command
+        #    e.g. command: ["node", "dist/index.js", "gateway", ...]
+        #    → --entrypoint node, args = ["dist/index.js"] + sub_args
+        cmd = services.get(service_name, {}).get("command", [])
+        if isinstance(cmd, list) and len(cmd) >= 2:
+            if cmd[0] in ("node", "python", "python3", "ruby", "java", "bun", "deno"):
+                return service_name, ["--entrypoint", cmd[0]], [cmd[1]] + sub_args
+    except Exception:
+        pass
+
+    # 4. Ultimate fallback
+    return service_name, [], setup_parts
+
+
+def _handle_run_failure(service_name: str, install_dir: Path, extra_args: list):
+    """Detect setup/config hints from a failed container run and offer remediation."""
+    import re
+
+    console.print(f"\n[yellow]⚠  {service_name} exited with an error. Checking for setup hints...[/yellow]")
+
+    # Re-run briefly with output capture to detect actionable messages
+    try:
+        diag = subprocess.run(
+            ["docker", "compose", "run", "--rm", "-T", service_name],
+            cwd=install_dir, capture_output=True, text=True, timeout=30,
+        )
+        output = (diag.stdout or "") + (diag.stderr or "")
+    except subprocess.TimeoutExpired:
+        console.print("[dim]Could not diagnose — the container didn't exit quickly enough.[/dim]")
+        return
+    except Exception:
+        return
+
+    # Look for actionable patterns:
+    #   "Run `app setup`", "run 'app init'", "Run app configure"
+    cmd_hints = re.findall(
+        r'[Rr]un [`\'"]?([a-zA-Z][\w-]+ (?:setup|init|configure|config|install))\b[`\'"]?',
+        output,
+    )
+    #   "pass --some-flag"
+    flag_hints = re.findall(r'pass (--[\w-]+)', output)
+
+    if not cmd_hints and not flag_hints:
+        console.print("[dim]No automatic fix detected. Check the error output above.[/dim]")
+        return
+
+    console.print(f"[bold cyan]🔍 Armorer detected a setup step for {service_name}.[/bold cyan]")
+
+    choices = []
+    for cmd in dict.fromkeys(cmd_hints):          # dedupe, preserve order
+        choices.append(f"🔧 Run '{cmd}' inside the container")
+    for flag in dict.fromkeys(flag_hints):
+        choices.append(f"🏁 Re-launch with {flag}")
+    choices.append("👋 Skip")
+
+    choice = questionary.select("How would you like to proceed?", choices=choices).ask()
+    if not choice or "Skip" in choice:
+        return
+
+    if "Run '" in choice:
+        setup_cmd_str = re.search(r"Run '(.+?)'", choice).group(1)
+        setup_parts = setup_cmd_str.split()
+
+        # Resolve the best service + invocation for this command
+        run_svc, docker_flags, cmd_args = _resolve_setup_cmd(
+            service_name, install_dir, setup_parts
+        )
+
+        via = f" (via {run_svc})" if run_svc != service_name else ""
+        console.print(f"\n[cyan]Running {setup_cmd_str}{via}...[/cyan]\n")
+        subprocess.run(
+            ["docker", "compose", "run", "--rm", "--service-ports"]
+            + docker_flags + [run_svc] + cmd_args,
+            cwd=install_dir,
+        )
+        # After setup, offer to re-launch the original service
+        if questionary.confirm(f"\nLaunch {service_name} normally now?", default=True).ask():
+            subprocess.run(
+                ["docker", "compose", "run", "--rm", "--service-ports", service_name] + extra_args,
+                cwd=install_dir,
+            )
+    elif "Re-launch with" in choice:
+        flag = re.search(r'(--[\w-]+)', choice).group(1)
+        subprocess.run(
+            ["docker", "compose", "run", "--rm", "--service-ports", service_name] + extra_args + [flag],
+            cwd=install_dir,
+        )
+
+def _pick_interactive_service(
+    services_data: dict, services: list, extra_args: list
+) -> str:
+    """
+    Intelligently choose which Docker Compose service to run interactively.
+
+    Rules:
+    1. If there's only one service, use it.
+    2. If extra args are provided (e.g. `onboard`, `setup`), prefer a CLI
+       service (one with an explicit entrypoint and no ports) since the args
+       are subcommands.
+    3. Otherwise ask the user.
+    """
+    if len(services) == 1:
+        return services[0]
+
+    # Classify services into CLI-like vs server-like
+    cli_services = []
+    server_services = []
+    for svc_name in services:
+        svc_cfg = services_data.get(svc_name, {})
+        has_entrypoint = bool(svc_cfg.get("entrypoint"))
+        has_ports = bool(svc_cfg.get("ports"))
+        has_tty = svc_cfg.get("tty", False) or svc_cfg.get("stdin_open", False)
+        if has_entrypoint and (has_tty or not has_ports):
+            cli_services.append(svc_name)
+        else:
+            server_services.append(svc_name)
+
+    # If the user passed subcommand args, auto-select the CLI service
+    if extra_args and cli_services:
+        svc = cli_services[0]
+        console.print(f"[dim]Auto-selected [bold]{svc}[/bold] for subcommand '{' '.join(extra_args)}'[/dim]")
+        return svc
+
+    # No extra args — ask the user, but put CLI services first
+    ordered = cli_services + server_services
+    choice = questionary.select(
+        "Which service to run interactively?", choices=ordered
+    ).ask()
+    if not choice:
+        raise typer.Exit()
+    return choice
+
+
 @app.command(context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
 def run(ctx: typer.Context, agent: str, change: bool = False):
     load_dotenv(override=True); _ensure_armorer_core(); _check_notifications()
     config_manager = ConfigManager()
-    registry = AppRegistry(); app_meta = registry.get_app(agent)
-    if not app_meta: console.print(f"[red]Error: Agent '{agent}' not found.[/red]"); raise typer.Exit(1)
-    install_dir = Path(app_meta.install_path); mode = None if change else app_meta.run_preference
+    registry = AppRegistry()
+    app_meta = registry.get_app(agent)
+    if not app_meta:
+        console.print(f"[red]Error: Agent '{agent}' not found.[/red]  Run [bold]armorer list[/bold] to see installed agents.")
+        raise typer.Exit(1)
+
+    install_dir = Path(app_meta.install_path)
+    if not install_dir.exists():
+        console.print(f"[red]Error: Install path no longer exists:[/red] {install_dir}")
+        console.print("[dim]The agent may have been moved or deleted. You can uninstall and reinstall it.[/dim]")
+        raise typer.Exit(1)
+
+    compose_file = install_dir / "docker-compose.yml"
+    if not compose_file.exists() and not (install_dir / "docker-compose.yaml").exists():
+        console.print(f"[red]Error: No docker-compose file found in:[/red] {install_dir}")
+        raise typer.Exit(1)
+
+    mode = None if change else app_meta.run_preference
     if not mode:
         mode_choice = questionary.select("Select run mode:", choices=["Headless (Background)", "Interactive (CLI)", "Stop"]).ask()
         if not mode_choice: raise typer.Exit()
         if "Headless" in mode_choice: mode = "background"
         elif "Interactive" in mode_choice: mode = "interactive"
         else: subprocess.run(["docker", "compose", "down"], cwd=install_dir); return
-        if questionary.confirm("Remember preference?").ask(): app_meta.run_preference = mode; registry.add_app(app_meta)
+        if questionary.confirm("Remember preference?").ask():
+            app_meta.run_preference = mode
+            registry.add_app(app_meta)
     
     if mode == "background":
         subprocess.run(["docker", "compose", "up", "-d"], cwd=install_dir)
         console.print(Panel(f"Agent [bold]{agent}[/bold] active in background.", border_style="green"))
     else:
-        subprocess.run(["docker", "compose", "run", "--rm", "--service-ports", agent] + ctx.args, cwd=install_dir)
+        # Resolve the actual service name from docker-compose.yml
+        import yaml
+        compose_path = install_dir / "docker-compose.yml"
+        if not compose_path.exists():
+            compose_path = install_dir / "docker-compose.yaml"
+        with open(compose_path) as f:
+            compose_data = yaml.safe_load(f)
+        services_data = compose_data.get("services", {})
+        services = list(services_data.keys())
+        if not services:
+            console.print("[red]Error: No services found in docker-compose file.[/red]")
+            raise typer.Exit(1)
+
+        service_name = _pick_interactive_service(services_data, services, ctx.args)
+
+        # Stop any background containers first to avoid port conflicts
+        running = subprocess.run(
+            ["docker", "compose", "ps", "-q"],
+            cwd=install_dir, capture_output=True, text=True,
+        )
+        if running.stdout.strip():
+            console.print("[dim]Stopping background services to free ports...[/dim]")
+            subprocess.run(["docker", "compose", "down"], cwd=install_dir,
+                           capture_output=True)
+
+        result = subprocess.run(
+            ["docker", "compose", "run", "--rm", "--service-ports", service_name] + ctx.args,
+            cwd=install_dir,
+        )
+
+        # If the container exited with an error, try to detect setup hints
+        if result.returncode != 0:
+            _handle_run_failure(service_name, install_dir, ctx.args)
 
 @app.command()
 def install(ctx: typer.Context, agent: str, yes: bool = False):
-    load_dotenv(override=True); _check_notifications(); _print_logo()
+    load_dotenv(override=True)
+    _check_notifications()
+    _print_logo()
+
     config_manager = ConfigManager()
+
     from armorer.scanner import VulnerabilityScanner
     from armorer.installers.dynamic import DynamicInstaller
-    with console.status("Scanning..."): scanner = VulnerabilityScanner(); scan_result = scanner.scan()
-    profile = assess_risk(agent, scan_result) if not yes else RiskProfile(name="DEFAULT", description="Default profile for automated installation", network_policy=NetworkPolicy.OPEN, filesystem_policy=FilesystemPolicy.SCOPED)
-    installer = DynamicInstaller(app_name=agent, profile=profile, mount_paths=[os.getcwd()], options={"confirm": not yes, "run_after_install": False})
-    installer.install(); app_name = installer.app_name
-    choice = questionary.select(f"{app_name} installed. What's next?", choices=["🚀 Launch", "⚙️  Skills", "👋 Exit"]).ask()
-    if choice and "Launch" in choice: run(ctx, app_name)
+
+    # Security scan
+    scanner = VulnerabilityScanner()
+    scan_result = scanner.scan()
+
+    # Risk interview (or auto-profile with --yes)
+    if yes:
+        profile = RiskProfile(
+            name="DEFAULT",
+            description="Default profile for automated installation",
+            network_policy=NetworkPolicy.OPEN,
+            filesystem_policy=FilesystemPolicy.SCOPED,
+        )
+    else:
+        profile = assess_risk(agent, scan_result)
+
+    # Run installer (it shows its own step-by-step UI)
+    installer = DynamicInstaller(
+        app_name=agent,
+        profile=profile,
+        mount_paths=[os.getcwd()],
+        options={"confirm": not yes, "run_after_install": False},
+    )
+    installer.install()
+    app_name = installer.app_name
+
+    console.print()
+    console.print(Panel(
+        f"[bold green]✅ {app_name}[/bold green] installed successfully!",
+        border_style="green",
+    ))
+
+    # Offer to launch the agent
+    if yes:
+        # --yes means auto-launch in the background
+        console.print("[dim]Launching agent in background (--yes)...[/dim]")
+        install_dir = Path(installer.install_dir)
+        subprocess.run(["docker", "compose", "up", "-d"], cwd=install_dir)
+        console.print(Panel(f"Agent [bold]{app_name}[/bold] is now running in the background.", border_style="green"))
+    else:
+        launch = questionary.confirm(
+            f"Would you like to launch {app_name} now?", default=True
+        ).ask()
+        if launch:
+            run(ctx, app_name)
+
+@app.command(name="list")
+def list_apps():
+    """Show all installed agents and their current status."""
+    registry = AppRegistry()
+    apps = registry.list_apps()
+
+    if not apps:
+        console.print("[yellow]No agents installed yet.[/yellow]  Run [bold]armorer install <agent>[/bold] to get started.")
+        return
+
+    # Batch-query docker for all compose projects at once
+    container_statuses: dict[str, str] = {}
+    try:
+        result = subprocess.run(
+            ["docker", "ps", "-a", "--format", "{{.Names}}\t{{.Status}}"],
+            capture_output=True, text=True,
+        )
+        for line in result.stdout.strip().splitlines():
+            if "\t" in line:
+                name, status = line.split("\t", 1)
+                container_statuses[name] = status
+    except Exception:
+        pass
+
+    table = Table(title="🛡️  Installed Agents", border_style="cyan", show_lines=True)
+    table.add_column("Agent", style="bold white", no_wrap=True)
+    table.add_column("Status", no_wrap=True)
+    table.add_column("Path", style="dim")
+    table.add_column("Monitor Targets", style="dim")
+
+    for app_meta in apps:
+        # Determine container status by checking compose project containers
+        agent_statuses = []
+        for cname, cstatus in container_statuses.items():
+            # docker compose names containers as <project>-<service>-<n>
+            if cname.startswith(f"{app_meta.name}-") or cname == app_meta.name:
+                agent_statuses.append(cstatus)
+
+        if not agent_statuses:
+            # Try docker compose ps for this specific project
+            try:
+                res = subprocess.run(
+                    ["docker", "compose", "ps", "--format", "json"],
+                    cwd=app_meta.install_path,
+                    capture_output=True, text=True, timeout=5,
+                )
+                if res.returncode == 0 and res.stdout.strip():
+                    for line in res.stdout.strip().splitlines():
+                        try:
+                            info = json.loads(line)
+                            state = info.get("State", info.get("status", ""))
+                            agent_statuses.append(state)
+                        except json.JSONDecodeError:
+                            pass
+            except Exception:
+                pass
+
+        if not agent_statuses:
+            status_str = "[dim]○ Not running[/dim]"
+        elif all("running" in s.lower() or "up" in s.lower() for s in agent_statuses):
+            status_str = f"[green]● Running[/green]  [dim]({len(agent_statuses)} container{'s' if len(agent_statuses) > 1 else ''})[/dim]"
+        elif any("running" in s.lower() or "up" in s.lower() for s in agent_statuses):
+            running = sum(1 for s in agent_statuses if "running" in s.lower() or "up" in s.lower())
+            status_str = f"[yellow]◐ Partial[/yellow]  [dim]({running}/{len(agent_statuses)} up)[/dim]"
+        else:
+            status_str = f"[red]○ Stopped[/red]  [dim]({len(agent_statuses)} container{'s' if len(agent_statuses) > 1 else ''})[/dim]"
+
+        targets = ", ".join(app_meta.monitor_targets) if app_meta.monitor_targets else "—"
+
+        table.add_row(
+            app_meta.name,
+            status_str,
+            app_meta.install_path,
+            targets,
+        )
+
+    console.print()
+    console.print(table)
+    console.print()
 
 @app.command()
 def stop(agent: str):
-    registry = AppRegistry(); app = registry.get_app(agent)
-    if app: subprocess.run(["docker", "compose", "stop"], cwd=app.install_path)
+    registry = AppRegistry()
+    app = registry.get_app(agent)
+    if not app:
+        console.print(f"[red]Error: Agent '{agent}' not found.[/red]  Run [bold]armorer list[/bold] to see installed agents.")
+        raise typer.Exit(1)
+    install_dir = Path(app.install_path)
+    if not install_dir.exists():
+        console.print(f"[red]Error: Install path no longer exists:[/red] {install_dir}")
+        raise typer.Exit(1)
+    subprocess.run(["docker", "compose", "stop"], cwd=install_dir)
 
 @app.command()
 def uninstall(agent: str):
-    registry = AppRegistry(); app = registry.get_app(agent)
-    if app and questionary.confirm(f"Delete {agent}?").ask():
-        subprocess.run(["docker", "compose", "down", "-v"], cwd=app.install_path)
-        shutil.rmtree(app.install_path, ignore_errors=True)
+    registry = AppRegistry()
+    app = registry.get_app(agent)
+    if not app:
+        console.print(f"[red]Error: Agent '{agent}' not found.[/red]  Run [bold]armorer list[/bold] to see installed agents.")
+        raise typer.Exit(1)
+    if not questionary.confirm(f"Delete {agent}?").ask():
+        return
+    install_dir = Path(app.install_path)
+    if install_dir.exists():
+        subprocess.run(["docker", "compose", "down", "-v"], cwd=install_dir, capture_output=True)
+        shutil.rmtree(install_dir, ignore_errors=True)
         registry.remove_app(agent)
+    console.print(f"[green]✓ {agent} uninstalled.[/green]")
 
 # --- Core Management ---
 core_app = typer.Typer(help="Manage the Armorer Core Service")
