@@ -78,8 +78,11 @@ class ArmorerCoreHandler(FileSystemEventHandler):
     def _process_inbox_task(self, task_path: str):
         """Execute a command received from an interface (CLI/Signal)."""
         if self.is_processing:
-            logger.info(f"Skipping task {Path(task_path).name} - Agent busy.")
+            # We don't skip, we just let the poller try again later
             return
+
+        task_file = Path(task_path)
+        if not task_file.exists(): return
 
         self.is_processing = True
         status_file = None 
@@ -93,57 +96,50 @@ class ArmorerCoreHandler(FileSystemEventHandler):
             source = task.get("source", "cli")
             
             status_file = self.status_dir / f"{task_id}.json"
-            logger.info(f"📨  CORE: Received task '{task_id}' from {source}")
+            logger.info(f"📨  CORE: Processing task '{task_id}' from {source}")
 
-            # Build Context dynamically
+            # 1. Clear busy status file if it exists from a previous failed run
+            if status_file.exists(): os.remove(status_file)
+
+            # 2. Build Context dynamically
             apps = self.registry.list_apps()
             apps_context = ""
             if apps:
                 apps_context = "Registered Applications:\n"
                 for app in apps:
-                    container_install_path = self._translate_to_container_path(app.install_path)
-                    apps_context += f"- {app.name} at {container_install_path}\n"
+                    container_path = self._translate_to_container_path(app.install_path)
+                    apps_context += f"- {app.name} at {container_path}\n"
                     if app.monitor_targets:
-                        targets = app.monitor_targets
-                        if isinstance(targets, str):
-                            try: targets = json.loads(targets.replace("'", '"'))
-                            except: targets = [targets]
-                        
-                        abs_targets = []
-                        if isinstance(targets, list):
-                            for t in targets:
-                                abs_targets.append(str(Path(container_install_path) / t))
-                        
-                        apps_context += f"  Absolute Monitor targets: {abs_targets}\n"
+                        apps_context += f"  Monitor targets: {app.monitor_targets}\n"
 
             system_prompt = f"""
-            You are the Armorer Core. You help users manage their AI agents and monitor security.
+            You are the Armorer Core, a powerful security-first orchestrator for AI agents.
             
             Current System Context:
             {apps_context}
             
-            CRITICAL GUIDELINES:
-            1. CONTEXT AWARENESS: You already know where the files are! Look at "Monitor targets".
-            2. INTERVENTION PROTOCOL (MANDATORY):
-               - If you find a secret, you MUST STOP and ask the user for confirmation.
-               - DO NOT redact it immediately. You are not authorized to edit files without explicit consent.
-               - Say exactly: "I found [SECRET]. Do you want me to redact it?"
-               - WAIT for the user's "Yes" in the next message before calling 'redact_secret'.
-            3. EXECUTION:
-               - ONLY after the user says "Yes", use the 'redact_secret' tool.
-               - If the user says "No", do nothing.
-            4. PERMISSIONS: You have write access, but you need *user authorization* first.
+            YOUR CAPABILITIES:
+            1. AGENT MANAGEMENT: You can update configuration files, environment variables (.env), and metadata for registered agents.
+            2. SECURITY OVERSIGHT: You monitor agent files for exposed secrets and offer redaction.
+            3. TOOL USAGE: You have tools to write files, run shell commands, and update registry info.
+            
+            CRITICAL PROTOCOLS:
+            1. CONFIRMATION FIRST: Before calling ANY tool that modifies a file or system state (like 'file_write', 'redact_secret', or 'shell'), you MUST explain what you intend to do and ask for explicit confirmation.
+            2. SECRETS: If you detect a secret (like an API key) in a location it shouldn't be, offer to redact it.
+            3. AGENTIC INDEPENDENCE: Be helpful and proactive. If a user asks to update a token, use your tools to find the correct file and apply the change once confirmed.
             """
 
-            # Execute via Agent
+            # 3. Execute via Agent (maintain state by using the same self.agent)
+            from armorer.agent import shell, file_write, file_read
+            
             response = self.agent.run(
                 system_prompt=system_prompt,
                 user_input=prompt,
                 status_file=status_file,
-                tools=[redact_secret, update_app_metadata]
+                tools=[redact_secret, update_app_metadata, file_read, file_write, shell]
             )
 
-            # Write response to outbox
+            # 4. Write response to outbox
             result_path = self.outbox / f"{task_id}.json"
             with open(result_path, "w") as f:
                 json.dump({
@@ -152,15 +148,24 @@ class ArmorerCoreHandler(FileSystemEventHandler):
                     "timestamp": time.time()
                 }, f, indent=4)
             
-            # Clean up task
+            # 5. Mark task as processed and clean up
+            self.last_processed[str(task_path)] = time.time()
             os.remove(task_path)
             logger.info(f"✅ CORE: Task '{task_id}' completed.")
 
         except Exception as e:
             logger.error(f"Failed to process task: {e}")
+            # If it failed, don't leave the user hanging
+            try:
+                result_path = self.outbox / f"{task_id}.json"
+                with open(result_path, "w") as f:
+                    json.dump({"id": task_id, "response": f"Error: {str(e)}", "timestamp": time.time()}, f)
+                os.remove(task_path)
+            except: pass
         finally:
             if status_file and status_file.exists():
-                os.remove(status_file)
+                try: os.remove(status_file)
+                except: pass
             self.is_processing = False
 
     def _identify_app(self, file_path: Path):

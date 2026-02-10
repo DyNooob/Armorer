@@ -19,6 +19,7 @@ class AppMetadata:
     injected_skills: List[str] = field(default_factory=list) # Skills from Armory used here
     capabilities: List[str] = field(default_factory=list) # e.g. ["mcp", "docker"]
     monitor_targets: List[str] = field(default_factory=list) # Files/patterns to monitor (e.g. ["sessions/*.json"])
+    run_commands: List[Dict[str, str]] = field(default_factory=list) # e.g. [{"label": "Setup", "service": "cli", "command": "onboard"}]
 
 class AppRegistry:
     """Manages the registry of installed applications."""

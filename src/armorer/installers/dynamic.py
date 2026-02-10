@@ -14,6 +14,8 @@ from rich.panel import Panel
 from rich.syntax import Syntax
 from rich.text import Text
 from rich.rule import Rule
+from rich.table import Table
+from questionary import Separator
 
 from armorer.installers.base import BaseInstaller
 from armorer.profiles import RiskProfile
@@ -238,20 +240,135 @@ class DynamicInstaller(BaseInstaller):
 
         self._maybe_configure_env()
 
+        # NEW: Validate config before proceeding
+        if not self._validate_config():
+            return # Validation/Auto-fix failed
+
+        # NEW: Detect and offer run commands (setup, onboard, etc)
+        run_commands = self._detect_run_commands()
+
         label = "Registering with Armorer"
         with _step_start(label):
-            self._register(is_git=is_git)
+            self._register(is_git=is_git, run_commands=run_commands)
         _step_done(label)
 
         if self.options.get("run_after_install", True):
             self._start_service()
             self._verify_and_fix()
+        
+        # NEW: Post-install menu
+        if run_commands:
+            self._offer_run_menu(run_commands)
 
         console.print()
         console.print(
             f"[bold green]✅ {self.app_name} installed successfully![/bold green]"
         )
         console.print()
+
+    def _detect_run_commands(self) -> List[Dict[str, str]]:
+        """Ask LLM to identify setup/run commands from docs, mapped to services."""
+        repo_docs = self._gather_repo_docs(max_chars=4000)
+        
+        compose_content = ""
+        compose_path = self.install_dir / "docker-compose.yml"
+        if not compose_path.exists(): compose_path = self.install_dir / "docker-compose.yaml"
+        if compose_path.exists(): compose_content = compose_path.read_text()
+
+        prompt = (
+            f"Analyze the documentation for '{self.app_name}' and its docker-compose.yml to find useful setup/run commands.\n\n"
+            f"--- docker-compose.yml ---\n{compose_content}\n\n"
+            f"--- Documentation ---\n{repo_docs}\n\n"
+            "Your goal is to identify commands that should be run via 'docker compose run <service> <command>'.\n"
+            "Identify commands for:\n"
+            "- First-time setup/onboarding\n"
+            "- Running the main CLI tool\n"
+            "- Database migrations\n\n"
+            "Return ONLY a JSON list of objects with these keys:\n"
+            '  "label": "Friendly name (e.g. Setup Wizard)",\n'
+            '  "service": "The service name from docker-compose.yml (e.g. openclaw-cli)",\n'
+            '  "command": "The actual command to run (e.g. onboard)"\n'
+        )
+        try:
+            raw = self.llm.run(
+                system_prompt="You are a DevOps analyst. Map setup commands to their correct Docker services.",
+                user_input=prompt,
+                tools=[],
+                silent=True,
+            )
+            data = _extract_json(raw)
+            return data if isinstance(data, list) else []
+        except:
+            return []
+
+    def _offer_run_menu(self, commands: List[Dict[str, str]]):
+        if not commands: return
+        
+        console.print()
+        console.print(Panel(
+            "[bold cyan]🚀 Available Commands[/bold cyan]\n"
+            "I found some commands that might be useful for setting up or running this agent.",
+            border_style="cyan", expand=False
+        ))
+        
+        # Build display labels
+        menu_options = [c.get("label", "Unknown") for c in commands] + ["Skip"]
+        import questionary
+        
+        while True:
+            choice = questionary.select("Run a command?", choices=menu_options).ask()
+            if not choice or choice == "Skip": break
+            
+            # Find the command data
+            cmd_data = next((c for c in commands if c.get("label") == choice), None)
+            if not cmd_data: continue
+
+            service = cmd_data.get("service")
+            cmd = cmd_data.get("command")
+            
+            console.print(f"\n[cyan]▶ Running: docker compose run --rm {service} {cmd}[/cyan]")
+            
+            subprocess.run(
+                ["docker", "compose", "run", "--rm", service] + cmd.split(),
+                cwd=self.install_dir
+            )
+            console.print()
+
+    def _validate_config(self) -> bool:
+        """Run docker compose config to catch syntax/spec errors early."""
+        label = "Validating configuration"
+        
+        # We try to validate, and if it fails, we let the LLM try to fix it once.
+        for attempt in range(2):
+            result = subprocess.run(
+                ["docker", "compose", "config"],
+                cwd=self.install_dir, capture_output=True, text=True
+            )
+            
+            if result.returncode == 0:
+                _step_done(label)
+                return True
+            
+            if attempt == 0:
+                console.print(f"  [yellow]⚠  {label} failed. Attempting agentic fix...[/yellow]")
+                error_msg = (result.stdout or "") + (result.stderr or "")
+                
+                # Get current content
+                compose_path = self.install_dir / "docker-compose.yml"
+                compose_content = compose_path.read_text()
+                repo_docs = self._gather_repo_docs(max_chars=3000)
+                
+                # Ask LLM to fix the SPEC error (like the empty volume spec)
+                fix = self._get_auto_fix(compose_content, f"VALIDATION ERROR:\n{error_msg}", repo_docs, [])
+                if fix and self._apply_fix(fix):
+                    continue # Retry validation
+            
+            # If we reach here, it failed and couldn't be auto-fixed
+            _step_fail(label, "Invalid docker-compose specification.")
+            err_str = str(result.stderr or "Unknown error")
+            console.print(Panel(err_str, title="Docker Config Error", border_style="red"))
+            return False
+        return False
 
     # ── Internal helpers ─────────────────────────────────────────────────────
 
@@ -543,146 +660,173 @@ class DynamicInstaller(BaseInstaller):
 
     # ── Post-start Health Check & Auto-fix Loop ──────────────────────────────
 
-    def _verify_and_fix(self, max_attempts: int = 3):
-        """Check if containers are healthy after start; auto-fix if not."""
+    def _verify_and_fix(self, max_attempts: int = 10):
+        """
+        Aggressively monitor and fix container health.
+        - Polls for stability (up to 30s)
+        - If crash: Grabs logs, asks LLM for fix, applies fix, retries.
+        - Maintains history of failed attempts to avoid loops.
+        """
+        history = []
+        
         for attempt in range(1, max_attempts + 1):
-            time.sleep(5)
-
-            result = subprocess.run(
-                ["docker", "compose", "ps", "--format", "json"],
-                cwd=self.install_dir,
-                capture_output=True,
-                text=True,
-            )
-            containers: list[dict] = []
-            for line in (result.stdout or "").splitlines():
-                line = line.strip()
-                if line:
-                    try:
-                        containers.append(json.loads(line))
-                    except json.JSONDecodeError:
+            label = f"Health Check (Attempt {attempt}/{max_attempts})"
+            
+            # 1. Stabilization Loop (Wait for up to 30s for containers to settle)
+            #    We check every 2s. If they crash early, we catch it fast.
+            stable = False
+            start_time = time.time()
+            
+            with console.status(f"[bold cyan]  ⠿ {label} — Monitoring stability...[/bold cyan]") as status:
+                while time.time() - start_time < 30:
+                    containers = self._get_containers()
+                    
+                    if not containers:
+                        # No containers found yet? Wait.
+                        time.sleep(2)
+                        continue
+                    
+                    # Check for explicit failures (ExitCode != 0)
+                    failed = [c for c in containers if c.get("ExitCode", 0) != 0]
+                    if failed:
+                        status.update("[bold red]  ! Crash detected![/bold red]")
+                        time.sleep(1) # Let logs flush
+                        break
+                    
+                    # Check if all critical services are running
+                    # Ignore CLI/setup containers that are expected to exit cleanly
+                    critical = [
+                        c for c in containers 
+                        if not (c.get("ExitCode") == 0 and "cli" in (c.get("Service","").lower()))
+                    ]
+                    
+                    if all("running" in (c.get("State", "") or "").lower() for c in critical):
+                        # Looks good so far...
                         pass
+                    else:
+                        # Still starting or restarting...
+                        pass
+                    
+                    time.sleep(2)
+                else:
+                    # If we exited the loop without breaking, it means we survived 30s
+                    stable = True
 
-            if containers:
-                all_up = all(
-                    "running" in (c.get("State", "") or "").lower()
-                    for c in containers
-                    if not (
-                        c.get("ExitCode") == 0
-                        and "cli" in (c.get("Service", "") or "").lower()
-                    )
-                )
-                if all_up:
-                    _step_done("Health check", "all containers running")
+            if stable:
+                # Final verify
+                containers = self._get_containers()
+                failed = [c for c in containers if c.get("ExitCode", 0) != 0]
+                if not failed:
+                    _step_done("Health check", "System stable")
                     return
 
-            # Something is wrong
-            if attempt >= max_attempts:
-                _step_fail(
-                    "Health check",
-                    f"containers unhealthy after {max_attempts} attempts",
-                )
-                logs = subprocess.run(
-                    ["docker", "compose", "logs", "--tail", "30"],
-                    cwd=self.install_dir,
-                    capture_output=True,
-                    text=True,
-                )
-                if logs.stdout:
-                    console.print(
-                        Panel(
-                            logs.stdout[-2000:],
-                            title="📋 Container Logs",
-                            border_style="yellow",
-                            expand=False,
-                        )
-                    )
-                return
-
-            label = f"Health check (attempt {attempt}/{max_attempts})"
-            console.print(
-                f"  [yellow]⚠  {label} — some containers exited, "
-                "diagnosing...[/yellow]"
-            )
-
+            # 2. Diagnosis & Repair
+            console.print(f"  [yellow]⚠  {label} — Unstable. Gathering diagnostics...[/yellow]")
+            
+            # Fetch deeper logs (100 lines)
             logs = subprocess.run(
-                ["docker", "compose", "logs", "--tail", "50"],
-                cwd=self.install_dir,
-                capture_output=True,
-                text=True,
+                ["docker", "compose", "logs", "--tail", "100"],
+                cwd=self.install_dir, capture_output=True, text=True,
             )
             error_logs = (logs.stdout or "") + (logs.stderr or "")
 
             compose_content = ""
             compose_path = self.install_dir / "docker-compose.yml"
-            if compose_path.exists():
-                compose_content = compose_path.read_text()
+            if compose_path.exists(): compose_content = compose_path.read_text()
 
             repo_docs = self._gather_repo_docs(max_chars=3000)
 
-            fix = self._get_auto_fix(compose_content, error_logs, repo_docs)
+            # Get Agentic Fix
+            fix = self._get_auto_fix(compose_content, error_logs, repo_docs, history)
+            
             if not fix:
-                _step_fail(label, "could not determine a fix")
-                return
+                _step_fail(label, "Auto-fixer ran out of ideas.")
+                break # Give up if LLM gives up
 
+            # Apply
             applied = self._apply_fix(fix)
             if not applied:
-                _step_fail(label, "fix could not be applied")
-                return
+                _step_fail(label, "Fix application failed.")
+                continue # Retry loop might trigger different logic?
 
-            console.print("  [cyan]↻  Restarting after fix...[/cyan]")
-            subprocess.run(
-                ["docker", "compose", "down"],
-                cwd=self.install_dir,
-                capture_output=True,
+            # Record history
+            history.append({
+                "diagnosis": fix.get("diagnosis"),
+                "attempt": attempt
+            })
+
+            console.print("  [cyan]↻  Restarting stack with new configuration...[/cyan]")
+            subprocess.run(["docker", "compose", "down"], cwd=self.install_dir, capture_output=True)
+            subprocess.run(["docker", "compose", "up", "-d"], cwd=self.install_dir, capture_output=True)
+            # Loop continues to next attempt...
+
+        # If we fall through here, we failed all attempts
+        _step_fail("Installation failed", f"Could not stabilize after {max_attempts} attempts.")
+        console.print(Panel(
+             "Armorer exhausted all retry attempts. \n"
+             "You may need to manually inspect 'docker logs' or edit docker-compose.yml.",
+             title="❌ Auto-Recovery Failed", border_style="red"
+        ))
+
+    def _get_containers(self) -> list:
+        try:
+            result = subprocess.run(
+                ["docker", "compose", "ps", "--format", "json"],
+                cwd=self.install_dir, capture_output=True, text=True,
             )
-            subprocess.run(
-                ["docker", "compose", "up", "-d"],
-                cwd=self.install_dir,
-                capture_output=True,
-            )
+            containers = []
+            for line in (result.stdout or "").splitlines():
+                if line.strip():
+                    try: containers.append(json.loads(line))
+                    except: pass
+            return containers
+        except: return []
 
     def _get_auto_fix(
-        self, compose_yml: str, error_logs: str, repo_docs: str,
+        self, compose_yml: str, error_logs: str, repo_docs: str, history: list
     ) -> Optional[dict]:
+        
+        # Format history for the LLM
+        history_text = ""
+        if history:
+            history_text = "PREVIOUS FAILED FIXES (DO NOT REPEAT):\n"
+            for h in history:
+                history_text += f"- {h.get('diagnosis')}\n"
+
         prompt = (
-            f"The deployment of '{self.app_name}' failed after "
-            "`docker compose up -d`.\n\n"
+            f"Deployment of '{self.app_name}' is FAILING.\n"
+            "Your goal is to aggressively debug and fix it. \n\n"
             f"docker-compose.yml:\n```yaml\n{compose_yml}\n```\n\n"
-            f"Container logs (last 50 lines):\n```\n{error_logs[-3000:]}\n```\n\n"
+            f"Recent Logs:\n```\n{error_logs[-4000:]}\n```\n\n"
+            f"{history_text}\n\n"
         )
         if repo_docs:
-            prompt += f"App documentation:\n{repo_docs}\n\n"
+            prompt += f"Docs Context:\n{repo_docs[:2000]}\n\n"
+            
         prompt += (
-            "Diagnose the issue and provide a fix.\n"
-            "Respond with ONLY a JSON object (no markdown, no explanation):\n"
-            '  "diagnosis": "one-line description of the problem",\n'
-            '  "fix_type": one of "compose_edit", "run_command", "skip",\n'
-            '  "compose_yml": "full corrected docker-compose.yml" '
-            '(only if fix_type=compose_edit),\n'
-            '  "commands": ["shell commands to run"] '
-            '(only if fix_type=run_command),\n'
-            '  "service": "service name" (only if fix_type=run_command)\n'
+            "INSTRUCTIONS:\n"
+            "1. Analyze the logs for crashes, port conflicts, missing env vars, or wrong commands.\n"
+            "2. Suggest a specific fix.\n"
+            "3. If previous fixes failed, try a DIFFERENT approach (e.g. different image tag, simpler command).\n"
+            "4. Respond ONLY with valid JSON:\n"
+            '  "diagnosis": "concise reason",\n'
+            '  "fix_type": "compose_edit" OR "run_command" OR "skip",\n'
+            '  "compose_yml": "full new content" (if compose_edit),\n'
+            '  "commands": ["cmd1", "cmd2"] (if run_command),\n'
+            '  "service": "service_name" (if run_command)\n'
         )
         try:
             raw = self.llm.run(
-                system_prompt=self._build_system_prompt(
-                    "DevOps troubleshooter",
-                    topics=["docker", "troubleshooting"],
-                ),
+                system_prompt=self._build_system_prompt("Expert debugger", ["troubleshooting", "docker"]),
                 user_input=prompt,
                 tools=[],
                 silent=True,
             )
             fix = _extract_json(raw)
             if fix and fix.get("fix_type"):
-                console.print(
-                    f"  [cyan]🔍 Diagnosis:[/cyan] "
-                    f"{fix.get('diagnosis', 'unknown')}"
-                )
+                console.print(f"  [cyan]🔍 Diagnosis:[/cyan] {fix.get('diagnosis')}")
                 return fix
-        except Exception:
-            pass
+        except Exception: pass
         return None
 
     def _apply_fix(self, fix: dict) -> bool:
@@ -763,60 +907,98 @@ class DynamicInstaller(BaseInstaller):
             _step_done("Configuring environment", ".env already exists")
             return
 
-        # Non-interactive mode (--yes) — generate template silently
-        if not self.options.get("confirm", True):
-            label = "Generating .env template"
-            with _step_start(label):
-                from armorer.config import ConfigManager
+        from armorer.config import ConfigManager
+        config_manager = ConfigManager()
+        
+        env_content = [f"# {self.app_name} — Environment Configuration", ""]
+        missing_vars = []
 
-                config_manager = ConfigManager()
-                lines = [f"# {self.app_name} — Environment Configuration", ""]
-                for var in sorted(vars_needed):
-                    vault_val = config_manager.find_vault_key(var)
-                    lines.append(f"{var}={vault_val or ''}")
-                env_path.write_text("\n".join(lines) + "\n")
-            _step_done(label, str(env_path))
-            return
-
-        console.print()
-        console.print("  [bold yellow]⚠  Environment variables needed:[/bold yellow]")
+        # 1. Try to auto-resolve from Vault
         for var in sorted(vars_needed):
-            console.print(f"    [dim]•[/dim] {var}")
-        console.print()
+            vault_val = config_manager.find_vault_key(var)
+            if vault_val:
+                env_content.append(f"{var}={vault_val}")
+            else:
+                missing_vars.append(var)
 
-        import questionary
-
-        choice = questionary.select(
-            "How would you like to configure these?",
-            choices=[
-                "📝 Generate a template .env (I'll fill in values later)",
-                "⏭️  Skip (the app may create its own during setup)",
-            ],
-        ).ask()
-
-        if not choice or "Skip" in choice:
-            _step_done(
-                "Configuring environment", "skipped — app may self-configure"
-            )
+        # 2. If non-interactive, just dump empty placeholders for missing
+        if not self.options.get("confirm", True):
+            for var in missing_vars:
+                env_content.append(f"{var}=")
+            env_path.write_text("\n".join(env_content) + "\n")
+            _step_done("Configuring environment", f"generated template at {env_path}")
             return
 
-        label = "Generating .env template"
-        with _step_start(label):
-            from armorer.config import ConfigManager
+        # 3. Interactive: Dashboard for missing variables
+        if missing_vars:
+            import questionary
+            
+            # Map of var_name -> current_value
+            config_state = {v: "" for v in missing_vars}
+            
+            console.print(Panel(
+                "[bold yellow]🛡️  Configuration Dashboard[/bold yellow]\n"
+                "Select a variable to set its value. You can configure as many or as few as you like.\n\n"
+                "• [bold cyan]Save & Proceed[/bold cyan]: Writes currently SET values to .env and continues.\n"
+                "• [bold cyan]Skip All[/bold cyan]: Continues without writing these missing variables.",
+                border_style="yellow",
+                expand=False
+            ))
 
-            config_manager = ConfigManager()
-            lines = [
-                f"# {self.app_name} — Environment Configuration",
-                "# Fill in your values below.\n",
-            ]
-            for var in sorted(vars_needed):
-                vault_val = config_manager.find_vault_key(var)
-                if vault_val:
-                    lines.append(f"{var}={vault_val}")
+            while True:
+                console.print()
+                table = Table(title=f"Environment Variables: {self.app_name}", border_style="yellow", expand=False)
+                table.add_column("Variable", style="bold cyan")
+                table.add_column("Status", justify="center")
+                table.add_column("Value (Masked)", style="dim")
+                
+                for var in sorted(missing_vars):
+                    val = config_state.get(var, "")
+                    status = "[green]SET[/green]" if val else "[red]MISSING[/red]"
+                    masked = "*" * len(val) if val else "-"
+                    table.add_row(var, status, masked)
+                
+                console.print(table)
+                
+                # Build choices for selection
+                action_choices = [f"Set {v}" for v in sorted(missing_vars)]
+                action_choices.append(Separator())
+                action_choices.append("Save & Proceed")
+                action_choices.append("Skip All (I'll edit .env later)")
+
+                action = questionary.select(
+                    "What would you like to do?",
+                    choices=action_choices,
+                    style=questionary.Style([('separator', 'fg:#666666 italic')])
+                ).ask()
+
+                if not action or "Skip All" in action:
+                    # Write placeholders anyway to prevent Docker WARN spam
+                    for var in missing_vars:
+                        env_content.append(f"{var}=")
+                    _step_done("Configuring environment", "skipped (placeholders created to mute warnings)")
+                    break
+                
+                if action == "Save & Proceed":
+                    # Update env_content with whatever was set
+                    for var, val in config_state.items():
+                        env_content.append(f"{var}={val or ''}")
+                    break
+                
+                # Extract variable name from "Set VAR_NAME"
+                var_to_set = action.replace("Set ", "")
+                val = questionary.text(f"Enter value for {var_to_set}:").ask()
+                
+                if val:
+                    config_state[var_to_set] = val
+                    if config_manager.is_secret(var_to_set):
+                        if questionary.confirm(f"Save {var_to_set} to vault for future use?", default=True).ask():
+                            config_manager.save_to_vault(var_to_set, val, description=f"Saved during {self.app_name} installation")
                 else:
-                    lines.append(f"{var}=")
-            env_path.write_text("\n".join(lines) + "\n")
-        _step_done(label, str(env_path))
+                    config_state[var_to_set] = "" # Allow clearing if they change their mind
+                
+        env_path.write_text("\n".join(env_content) + "\n")
+        _step_done("Configuring environment", "configuration finalized")
 
     # ── Registration ─────────────────────────────────────────────────────────
 
@@ -854,7 +1036,7 @@ class DynamicInstaller(BaseInstaller):
             pass
         return {"env": ".env", "main": None, "monitor_targets": []}
 
-    def _register(self, is_git: bool = False):
+    def _register(self, is_git: bool = False, run_commands: List[Dict[str, str]] = None):
         discovery = self._discover_config_structure()
         metadata = AppMetadata(
             name=self.app_name,
@@ -864,6 +1046,7 @@ class DynamicInstaller(BaseInstaller):
                 k: v for k, v in discovery.items() if k in ["env", "main"]
             },
             monitor_targets=discovery.get("monitor_targets", []),
+            run_commands=run_commands or [],
         )
         self.registry.add_app(metadata)
         (self.install_dir / ".armorer_monitor.json").write_text(

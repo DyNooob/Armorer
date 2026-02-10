@@ -18,7 +18,6 @@ from rich.align import Align
 from rich.text import Text
 from dotenv import load_dotenv
 
-from armorer.interview import assess_risk
 from armorer.profiles import RiskProfile, FilesystemPolicy, NetworkPolicy
 from armorer.registry import AppRegistry, AppMetadata
 from armorer.config import ConfigManager
@@ -509,6 +508,27 @@ def run(ctx: typer.Context, agent: str, change: bool = False):
         console.print("[dim]The agent may have been moved or deleted. You can uninstall and reinstall it.[/dim]")
         raise typer.Exit(1)
 
+    # NEW: Check for Updates (if Git repo)
+    if (install_dir / ".git").exists():
+        try:
+            with console.status("[bold cyan]Checking for agent updates..."):
+                # Fetch silently
+                subprocess.run(["git", "fetch"], cwd=install_dir, capture_output=True, timeout=5)
+                # Check if local is behind remote
+                status = subprocess.run(
+                    ["git", "status", "-uno"], 
+                    cwd=install_dir, capture_output=True, text=True
+                ).stdout
+                
+                if "behind" in status.lower():
+                    console.print("\n[bold yellow]✨ New version available![/bold yellow]")
+                    if questionary.confirm(f"Would you like to update {agent} now?", default=True).ask():
+                        console.print(f"[cyan]Updating {agent}...[/cyan]")
+                        subprocess.run(["git", "pull"], cwd=install_dir)
+                        console.print("[green]✓ Updated successfully.[/green]\n")
+        except Exception:
+            pass # Skip update check if network/git fails
+
     compose_file = install_dir / "docker-compose.yml"
     if not compose_file.exists() and not (install_dir / "docker-compose.yaml").exists():
         console.print(f"[red]Error: No docker-compose file found in:[/red] {install_dir}")
@@ -516,7 +536,26 @@ def run(ctx: typer.Context, agent: str, change: bool = False):
 
     mode = None if change else app_meta.run_preference
     if not mode:
-        mode_choice = questionary.select("Select run mode:", choices=["Headless (Background)", "Interactive (CLI)", "Stop"]).ask()
+        # Smart default: check for cli services
+        choices = ["Headless (Background)", "Interactive (CLI)", "Stop"]
+        default_choice = "Headless (Background)"
+        try:
+            compose_path = install_dir / "docker-compose.yml"
+            if not compose_path.exists(): compose_path = install_dir / "docker-compose.yaml"
+            if compose_path.exists():
+                content = compose_path.read_text().lower()
+                if "cli" in content or "onboard" in content or "setup" in content:
+                    default_choice = "Interactive (CLI)"
+                    # Swap order to put the likely better choice first
+                    choices = ["Interactive (CLI)", "Headless (Background)", "Stop"]
+        except: pass
+
+        mode_choice = questionary.select(
+            f"Select run mode for {agent}:", 
+            choices=choices,
+            default=default_choice
+        ).ask()
+        
         if not mode_choice: raise typer.Exit()
         if "Headless" in mode_choice: mode = "background"
         elif "Interactive" in mode_choice: mode = "interactive"
@@ -564,30 +603,58 @@ def run(ctx: typer.Context, agent: str, change: bool = False):
             _handle_run_failure(service_name, install_dir, ctx.args)
 
 @app.command()
-def install(ctx: typer.Context, agent: str, yes: bool = False):
+def scan(agent: str):
+    """Perform a deep security audit on an installed agent."""
+    registry = AppRegistry()
+    app_meta = registry.get_app(agent)
+    if not app_meta:
+        console.print(f"[red]Error: Agent '{agent}' not found.[/red]")
+        raise typer.Exit(1)
+        
+    from armorer.scanner import VulnerabilityScanner
+    scanner = VulnerabilityScanner(target_dir=app_meta.install_path)
+    
+    with console.status(f"[bold cyan]🛡️  Scanning {agent}..."):
+        result = scanner.scan()
+    
+    scanner.render_report(result, agent)
+
+@app.command()
+def install(ctx: typer.Context, agent: str, yes: bool = False, skip_scan: bool = False):
     load_dotenv(override=True)
     _check_notifications()
     _print_logo()
 
-    config_manager = ConfigManager()
-
     from armorer.scanner import VulnerabilityScanner
     from armorer.installers.dynamic import DynamicInstaller
 
-    # Security scan
-    scanner = VulnerabilityScanner()
-    scan_result = scanner.scan()
+    # Security scan (Interactive or via Flag)
+    scan_result = None
+    should_scan = not skip_scan
+    
+    if not yes and not skip_scan:
+        should_scan = questionary.confirm("Perform a security scan before installing?", default=True).ask()
+    
+    if should_scan:
+        with console.status("[bold cyan]🛡️  Scanning for vulnerabilities..."):
+            scanner = VulnerabilityScanner()
+            scan_result = scanner.scan()
+        
+        if scan_result and scan_result.issues:
+            scanner.render_report(scan_result, agent)
+            if not yes:
+                if not questionary.confirm("Vulnerabilities found. Do you still want to proceed?", default=False).ask():
+                    raise typer.Exit()
 
-    # Risk interview (or auto-profile with --yes)
-    if yes:
-        profile = RiskProfile(
-            name="DEFAULT",
-            description="Default profile for automated installation",
-            network_policy=NetworkPolicy.OPEN,
-            filesystem_policy=FilesystemPolicy.SCOPED,
-        )
-    else:
-        profile = assess_risk(agent, scan_result)
+    # Default profile for agentic installation
+    # We default to OPEN network (to fetch images/docs) and SCOPED filesystem (safe default)
+    # The user confirms the final plan anyway.
+    profile = RiskProfile(
+        name="AGENTIC_DEFAULT",
+        description="Standard profile for assisted installation",
+        network_policy=NetworkPolicy.OPEN,
+        filesystem_policy=FilesystemPolicy.SCOPED,
+    )
 
     # Run installer (it shows its own step-by-step UI)
     installer = DynamicInstaller(
@@ -727,6 +794,55 @@ def uninstall(agent: str):
         shutil.rmtree(install_dir, ignore_errors=True)
         registry.remove_app(agent)
     console.print(f"[green]✓ {agent} uninstalled.[/green]")
+
+@app.command()
+def config():
+    """Manage Armorer configuration and model settings."""
+    _print_logo()
+    config_manager = ConfigManager()
+    
+    choices = [
+        "Change Model Provider",
+        "Update API Keys",
+        "View Current Config",
+        "Back"
+    ]
+    
+    while True:
+        choice = questionary.select("Settings:", choices=choices).ask()
+        if not choice or choice == "Back": break
+        
+        if choice == "Change Model Provider":
+            provider = questionary.select("Select Provider:", choices=["openai", "anthropic", "gemini", "bedrock"]).ask()
+            if provider:
+                config_manager.set_key("MODEL_PROVIDER", provider)
+                console.print(f"[green]✓ Provider set to {provider}[/green]")
+        
+        elif choice == "Update API Keys":
+            provider = questionary.select("Which provider?", choices=["openai", "anthropic", "gemini", "bedrock"]).ask()
+            if provider:
+                key_name = f"{provider.upper()}_API_KEY"
+                key_val = questionary.password(f"Enter {key_name}:").ask()
+                if key_val:
+                    config_manager.save_to_vault(key_name, key_val, description=f"{provider.capitalize()} API Key")
+                    console.print(f"[green]✓ {key_name} updated in vault.[/green]")
+
+        elif choice == "View Current Config":
+            table = Table(title="Current Configuration", border_style="cyan")
+            table.add_column("Key", style="bold")
+            table.add_column("Value")
+            
+            env = config_manager.load_env()
+            table.add_row("MODEL_PROVIDER", env.get("MODEL_PROVIDER", os.getenv("MODEL_PROVIDER", "openai")))
+            table.add_row("LLM_MODEL", env.get("LLM_MODEL", os.getenv("LLM_MODEL", "gpt-4o")))
+            
+            # Check vault for keys (mask them)
+            for p in ["OPENAI", "ANTHROPIC", "GEMINI", "BEDROCK"]:
+                k = f"{p}_API_KEY"
+                val = config_manager.find_vault_key(k)
+                table.add_row(k, "********" if val else "[red]Missing[/red]")
+                
+            console.print(table)
 
 # --- Core Management ---
 core_app = typer.Typer(help="Manage the Armorer Core Service")
