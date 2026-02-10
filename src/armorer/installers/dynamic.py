@@ -320,7 +320,7 @@ class DynamicInstaller(BaseInstaller):
         console.print()
         console.print(Panel(
             "[bold cyan]🚀 Available Commands[/bold cyan]\n"
-            "I found some commands that might be useful for setting up or running this agent.",
+            "Armorer found some commands that might be useful for setting up or running this agent.",
             border_style="cyan", expand=False
         ))
         
@@ -339,13 +339,67 @@ class DynamicInstaller(BaseInstaller):
             service = cmd_data.get("service")
             cmd = cmd_data.get("command")
             
-            console.print(f"\n[cyan]▶ Running: docker compose run --rm {service} {cmd}[/cyan]")
-            
-            subprocess.run(
-                ["docker", "compose", "run", "--rm", service] + cmd.split(),
-                cwd=self.install_dir
-            )
+            history = []
+            for attempt in range(10):
+                console.print(f"\n[cyan]▶ Armorer Running: docker compose run --rm {service} {cmd}[/cyan]")
+                
+                # IMPORTANT: We MUST run this with stdin/stdout connected for interactive wizards
+                # to work correctly. We don't capture_output on the first try.
+                res = subprocess.run(
+                    ["docker", "compose", "run", "--rm", service] + cmd.split(),
+                    cwd=self.install_dir, stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr
+                )
+                
+                if res.returncode == 0:
+                    break
+                
+                # Command failed - Now we run it once with capture to get logs for Armorer diagnosis
+                diag_res = subprocess.run(
+                    ["docker", "compose", "run", "--rm", "-T", service] + cmd.split(),
+                    cwd=self.install_dir, capture_output=True, text=True
+                )
+                error_context = (diag_res.stdout or "") + (diag_res.stderr or "")
+                
+                console.print(f"  [yellow]⚠  Command failed. Armorer is diagnosing...[/yellow]")
+                
+                fix = self._get_auto_fix_for_command(service, cmd, error_context, history)
+                if fix and fix.get("fix_type") == "command_edit":
+                    cmd = fix.get("new_command", cmd)
+                    console.print(f"  [cyan]↻  Armorer adjusted the command. Retrying...[/cyan]")
+                    history.append({"diagnosis": fix.get("diagnosis"), "attempt": attempt+1})
+                    continue
+                elif fix and self._apply_fix(fix):
+                    console.print(f"  [cyan]↻  Armorer fixed the environment. Retrying command...[/cyan]")
+                    history.append({"diagnosis": fix.get("diagnosis"), "attempt": attempt+1})
+                    continue
+                else:
+                    console.print("[red]❌ Armorer could not resolve this command failure.[/red]")
+                    break
+
             console.print()
+
+    def _get_auto_fix_for_command(self, service: str, command: str, error: str, history: list) -> Optional[dict]:
+        """Specific brain for fixing failed run-menu commands."""
+        prompt = (
+            f"The following command failed for '{self.app_name}' in service '{service}':\n"
+            f"COMMAND: {command}\n"
+            f"ERROR: {error}\n\n"
+            "Goal: Determine if the command is wrong, if the container is missing a tool, or if the environment needs fixing.\n"
+            "Return JSON with:\n"
+            '  "diagnosis": "why it failed",\n'
+            '  "fix_type": "command_edit" OR "compose_edit" OR "skip",\n'
+            '  "new_command": "the corrected command string" (if command_edit),\n'
+            '  "compose_yml": "full content" (if compose_edit)\n'
+        )
+        try:
+            raw = self.armorer(
+                user_input=prompt,
+                system_prompt=self._build_system_prompt("Expert troubleshooter"),
+                tools=[]
+            )
+            return _extract_json(raw)
+        except:
+            return None
 
     def _start_and_stabilize(self, max_attempts: int = 10):
         """
@@ -411,11 +465,17 @@ class DynamicInstaller(BaseInstaller):
         compose_content = compose_path.read_text()
         repo_docs = self._gather_repo_docs(max_chars=3000)
         
-        # Get actual filesystem view and system status
+        # Get actual filesystem view, system status, AND config validation
         fs_view = subprocess.run(["ls", "-R"], cwd=self.install_dir, capture_output=True, text=True).stdout
         sys_context = subprocess.run(["docker", "ps", "-a"], capture_output=True, text=True).stdout
+        config_check = subprocess.run(["docker", "compose", "config"], cwd=self.install_dir, capture_output=True, text=True).stderr
         
-        full_error = f"ERROR:\n{error_context}\n\nFILESYSTEM:\n{fs_view}\n\nSYSTEM DOCKER STATUS:\n{sys_context}"
+        full_error = (
+            f"ERROR CONTEXT:\n{error_context}\n\n"
+            f"DOCKER CONFIG ERROR (stderr):\n{config_check}\n\n"
+            f"FILESYSTEM:\n{fs_view}\n\n"
+            f"SYSTEM DOCKER STATUS:\n{sys_context}"
+        )
 
         fix = self._get_auto_fix(compose_content, full_error, repo_docs, history)
         if fix and self._apply_fix(fix):
@@ -835,13 +895,13 @@ class DynamicInstaller(BaseInstaller):
             
         prompt += (
             "INSTRUCTIONS:\n"
-            "1. ANALYZE: Compare the error against the File Structure. If a file is missing (e.g. Dockerfile), DO NOT guess a subfolder unless you see it.\n"
-            "2. MISSING FILES: If a file is missing (e.g. a secret .txt file or a config .yaml), USE the `file_write` tool to create it with appropriate default content.\n"
-            "3. COMMAND DISCOVERY: If you are unsure about the correct 'command' or 'entrypoint' for an image, USE the `shell` tool to run `docker run --rm <image_name> --help` to see the available options.\n"
-            "4. KNOWLEDGE CHECK: Use `get_knowledge_topic` to check for app-specific fixes. If the KB recommends a specific image (e.g. 'alpine/openclaw'), USE IT immediately instead of retrying a failed build.\n"
+            "1. LITERAL ERROR FIRST: If the error logs contain a specific error (e.g. 'invalid spec', 'no such file', 'port already in use'), you MUST fix that exact problem immediately. Do NOT use exploratory tools if the error is obvious.\n"
+            "2. ANALYZE: Compare the error against the File Structure. If a file is missing, use `file_write` to create it.\n"
+            "3. VOLUME SPECS: If you see 'invalid spec' for volumes, it means a path is empty. Use literal relative paths like `./data` instead of variables that might be empty.\n"
+            "4. KNOWLEDGE CHECK: Use `get_knowledge_topic` to check for app-specific fixes.\n"
             "5. STRATEGY: If build fails due to missing files, switch to using a public image.\n"
-            "   - CRITICAL: If you remove 'build:', you MUST change 'image:' to a valid public image (e.g. 'alpine/openclaw').\n"
-            "6. PERSISTENCE: You have access to your previous attempts in this chat history. LEARN from them. If a previous fix didn't work, DO NOT suggest it again. Try a different strategy.\n"
+            "   - CRITICAL: If you use 'alpine/openclaw', do NOT override the command or entrypoint.\n"
+            "6. PERSISTENCE: You have access to your previous attempts in this chat history. LEARN from them. If a previous fix didn't work, DO NOT suggest it again.\n"
             "7. FIX: Respond ONLY with valid JSON:\n"
             '  "diagnosis": "concise reason",\n'
             '  "fix_type": "compose_edit" OR "run_command" OR "skip",\n'

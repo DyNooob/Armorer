@@ -26,25 +26,25 @@ The `OPENCLAW_GATEWAY_TOKEN` is critical for securing the connection between the
 ## Deployment Best Practices
 
 ### Docker Configuration
-- **Recommended Image**: `alpine/openclaw:latest` is the preferred lightweight image.
-- **Daemon Configuration**: 
-    - **Do NOT** override the `command` or `entrypoint` for the daemon service. The default entrypoint correctly handles initialization and config loading.
-    - Expose port `8080`.
-- **CLI Configuration**: 
-    - Use the `openclaw` binary as the default entrypoint to ensure ad-hoc commands (like `onboard` or `status`) work immediately.
-    - Example:
-      ```yaml
-      entrypoint: ["openclaw"]
-      ```
-    - This allows you to run `armorer run openclaw -- onboard` successfully.
+- **Recommended Image**: `alpine/openclaw:latest`
+- **Stable docker-compose.yml**:
+  ```yaml
+  services:
+    openclaw:
+      image: alpine/openclaw:latest
+      ports:
+        - "8080:8080"
+      volumes:
+        - ./data:/home/node/.openclaw
+      restart: unless-stopped
+  ```
+- **Volumes**: Always use relative paths (e.g., `./data`) to avoid "empty section" spec errors.
 
-### Common Issues & Debugging
-1.  **"Pull access denied"**: The `docker-compose.yml` is missing a `build` context or trying to pull a private/non-existent image.
-    - *Fix*: Use `alpine/openclaw`.
-2.  **Daemon Restarting Loop**: Often caused by an incorrect `command` override in `docker-compose.yml` that conflicts with the image's internal entrypoint script.
-    - *Fix*: Remove the `command:` line for the daemon service.
-3.  **CLI Exits Immediately**: The CLI container finishes its default command and stops.
-    - *Fix*: Use `command: ["sleep infinity"]` to keep it running as a utility service.
+### Common Issues
+1. **Invalid Spec (Empty Section between colons)**: This happens when you use an environment variable in a volume mapping that isn't set. 
+   - *Fix*: Use literal relative paths like `./openclaw_data`.
+2. **Permission Denied**: The container needs to write to the volume.
+   - *Fix*: Armorer will automatically pre-create these directories.
 
 ## How Armorer Helps
 Armorer provides several specialized features to make OpenClaw deployments more secure and manageable:
