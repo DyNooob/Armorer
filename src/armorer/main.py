@@ -190,6 +190,9 @@ def _ensure_armorer_core():
             docker_version = ver_res.stdout.strip()
     except: pass
 
+    # Fetch keys using ConfigManager (checks env, .env, and Keychain)
+    config_manager = ConfigManager()
+    
     with console.status("[bold cyan]Starting Armorer Core Service..."):
         cmd = [
             "docker", "run", "-d", "--name", core_name,
@@ -198,11 +201,12 @@ def _ensure_armorer_core():
             "-v", f"{host_config}:/root/.armorer:rw",
             "-e", f"DOCKER_API_VERSION={docker_version}",
             "-e", f"HOST_PROJECT_ROOT={host_root}",
-            "-e", f"MODEL_PROVIDER={os.getenv('MODEL_PROVIDER', 'openai')}",
-            "-e", f"LLM_MODEL={os.getenv('LLM_MODEL', '')}",
-            "-e", f"OPENAI_API_KEY={os.getenv('OPENAI_API_KEY', '')}",
-            "-e", f"ANTHROPIC_API_KEY={os.getenv('ANTHROPIC_API_KEY', '')}",
-            "-e", f"GEMINI_API_KEY={os.getenv('GEMINI_API_KEY', '')}",
+            "-e", f"MODEL_PROVIDER={config_manager.get_key('MODEL_PROVIDER') or 'openai'}",
+            "-e", f"Armorer_MODEL={config_manager.get_key('Armorer_MODEL') or ''}",
+            "-e", f"OPENAI_API_KEY={config_manager.get_key('OPENAI_API_KEY') or ''}",
+            "-e", f"OPENROUTER_API_KEY={config_manager.get_key('OPENROUTER_API_KEY') or ''}",
+            "-e", f"ANTHROPIC_API_KEY={config_manager.get_key('ANTHROPIC_API_KEY') or ''}",
+            "-e", f"GEMINI_API_KEY={config_manager.get_key('GEMINI_API_KEY') or ''}",
             "-e", "PYTHONPATH=/app/src",
             "--entrypoint", "python", # Override the default entrypoint
             "armorer-cli", "src/armorer/core.py"
@@ -455,7 +459,7 @@ def _handle_run_failure(service_name: str, install_dir: Path, extra_args: list) 
     if not compose_path.exists(): compose_path = install_dir / "docker-compose.yaml"
     compose_content = compose_path.read_text() if compose_path.exists() else ""
     
-    # Ask the LLM to fix the specific error
+    # Ask the Armorer to fix the specific error
     fix = dummy_installer._get_auto_fix(compose_content, error_logs, "", [])
     
     if fix and fix.get("fix_type") != "skip":
@@ -868,6 +872,7 @@ def config():
     choices = [
         "Change Model Provider",
         "Update API Keys",
+        "Change Default Model",
         "View Current Config",
         "Back"
     ]
@@ -877,19 +882,25 @@ def config():
         if not choice or choice == "Back": break
         
         if choice == "Change Model Provider":
-            provider = questionary.select("Select Provider:", choices=["openai", "anthropic", "gemini", "bedrock"]).ask()
+            provider = questionary.select("Select Provider:", choices=["openai", "anthropic", "gemini", "bedrock", "openrouter"]).ask()
             if provider:
                 config_manager.set_key("MODEL_PROVIDER", provider)
                 console.print(f"[green]✓ Provider set to {provider}[/green]")
         
         elif choice == "Update API Keys":
-            provider = questionary.select("Which provider?", choices=["openai", "anthropic", "gemini", "bedrock"]).ask()
+            provider = questionary.select("Which provider?", choices=["openai", "anthropic", "gemini", "bedrock", "openrouter"]).ask()
             if provider:
                 key_name = f"{provider.upper()}_API_KEY"
                 key_val = questionary.password(f"Enter {key_name}:").ask()
                 if key_val:
                     config_manager.save_to_vault(key_name, key_val, description=f"{provider.capitalize()} API Key")
                     console.print(f"[green]✓ {key_name} updated in vault.[/green]")
+
+        elif choice == "Change Default Model":
+            model = questionary.text("Enter Model Name (e.g. gpt-4o, qwen/qwen-2.5-coder-32b-instruct):").ask()
+            if model:
+                config_manager.set_key("Armorer_MODEL", model)
+                console.print(f"[green]✓ Default model set to {model}[/green]")
 
         elif choice == "View Current Config":
             table = Table(title="Current Configuration", border_style="cyan")
@@ -898,10 +909,10 @@ def config():
             
             env = config_manager.load_env()
             table.add_row("MODEL_PROVIDER", env.get("MODEL_PROVIDER", os.getenv("MODEL_PROVIDER", "openai")))
-            table.add_row("LLM_MODEL", env.get("LLM_MODEL", os.getenv("LLM_MODEL", "gpt-4o")))
+            table.add_row("Armorer_MODEL", env.get("Armorer_MODEL", os.getenv("Armorer_MODEL", "gpt-4o")))
             
             # Check vault for keys (mask them)
-            for p in ["OPENAI", "ANTHROPIC", "GEMINI", "BEDROCK"]:
+            for p in ["OPENAI", "ANTHROPIC", "GEMINI", "BEDROCK", "OPENROUTER"]:
                 k = f"{p}_API_KEY"
                 val = config_manager.find_vault_key(k)
                 table.add_row(k, "********" if val else "[red]Missing[/red]")

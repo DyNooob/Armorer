@@ -117,15 +117,14 @@ class ConfigManager:
         return config.get(key) or os.getenv(key)
 
     def set_key(self, key: str, value: str):
-        """Set value in keyring (if secret and available) or .env file."""
+        """Set value in keyring (if secret and available) and ALWAYS in .env file."""
         if self.is_secret(key) and self.use_keyring:
             try:
                 keyring.set_password(self.SERVICE_NAME, key, value)
-                os.environ[key] = value # Update current session
-                return
             except Exception as e:
-                print(f"Warning: Keyring failed ({e}). Falling back to .env")
+                print(f"Warning: Keyring failed ({e}).")
 
+        # Always update .env for visibility and Docker bridge
         config = self.load_env()
         config[key] = value
         self._write_env(config)

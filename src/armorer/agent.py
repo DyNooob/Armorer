@@ -78,7 +78,7 @@ def file_read(path: str) -> str:
 
 
 class SilentCallbackHandler:
-    """Callback handler that suppresses all output (for background LLM calls)."""
+    """Callback handler that suppresses all output (for background Armorer calls)."""
     def __call__(self, **kwargs: Any):
         pass
 
@@ -123,10 +123,19 @@ class BaseAgent:
     """Base class for Strands-based Agents in Armorer."""
 
     def __init__(self, provider: Optional[str] = None, model: Optional[str] = None):
-        self.provider = provider or os.getenv("MODEL_PROVIDER") or "openai"
-        self.model_name = model or os.getenv("LLM_MODEL")
+        from armorer.config import ConfigManager
+        cm = ConfigManager()
+        
+        self.provider = provider or cm.get_key("MODEL_PROVIDER") or "openai"
+        self.model_name = model or cm.get_key("Armorer_MODEL")
+        
         if not self.model_name:
-            self.model_name = "gemini-2.0-flash" if self.provider == "gemini" else "gpt-4o"
+            if self.provider == "gemini":
+                self.model_name = "gemini-2.0-flash"
+            elif self.provider == "openrouter":
+                self.model_name = "qwen/qwen-2.5-coder-32b-instruct"
+            else:
+                self.model_name = "gpt-4o"
         
         self._persistent_agent = None
 
@@ -135,15 +144,65 @@ class BaseAgent:
         self.kb = KnowledgeBase()
 
     def _create_model(self, temperature: float = 0.0):
-        """Create the underlying LLM model based on provider."""
+        """Create the underlying Armorer model based on provider."""
+        from armorer.config import ConfigManager
+        cm = ConfigManager()
+        
         if self.provider == "openai":
-            return OpenAIModel(model_id=self.model_name, params={"temperature": temperature})
+            key = cm.get_key("OPENAI_API_KEY")
+            if not key:
+                raise ValueError("Missing OPENAI_API_KEY. Run 'armorer config' to set it.")
+            return OpenAIModel(
+                model_id=self.model_name, 
+                params={"temperature": temperature},
+                client_args={"api_key": key}
+            )
+            
+        elif self.provider == "openrouter":
+            key = cm.get_key("OPENROUTER_API_KEY")
+            if not key:
+                raise ValueError("Missing OPENROUTER_API_KEY. Run 'armorer config' to set it.")
+            return OpenAIModel(
+                model_id=self.model_name, 
+                params={
+                    "temperature": temperature,
+                    "extra_headers": {
+                        "HTTP-Referer": "https://github.com/secureneural/armorer",
+                        "X-Title": "Armorer CLI"
+                    }
+                },
+                client_args={
+                    "api_key": key,
+                    "base_url": "https://openrouter.ai/api/v1"
+                }
+            )
+            
         elif self.provider == "anthropic":
-            return AnthropicModel(model_id=self.model_name, params={"temperature": temperature})
+            key = cm.get_key("ANTHROPIC_API_KEY")
+            if not key:
+                raise ValueError("Missing ANTHROPIC_API_KEY. Run 'armorer config' to set it.")
+            return AnthropicModel(
+                model_id=self.model_name, 
+                params={"temperature": temperature},
+                client_args={"api_key": key}
+            )
+            
+        elif self.provider == "gemini":
+            key = cm.get_key("GEMINI_API_KEY")
+            if not key:
+                raise ValueError("Missing GEMINI_API_KEY. Run 'armorer config' to set it.")
+            # Use Google's OpenAI-compatible endpoint
+            return OpenAIModel(
+                model_id=self.model_name, 
+                params={"temperature": temperature},
+                client_args={
+                    "api_key": key,
+                    "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/"
+                }
+            )
+            
         elif self.provider == "bedrock":
             return BedrockModel(model_id=self.model_name, params={"temperature": temperature})
-        elif self.provider == "gemini":
-            return GeminiModel(model_id=self.model_name, params={"temperature": temperature})
         else:
             raise ValueError(f"Unsupported provider: {self.provider}")
 
@@ -171,14 +230,21 @@ class BaseAgent:
         )
         return agent
 
+    def __call__(self, user_input: str, system_prompt: Optional[str] = None, tools: Optional[List] = None) -> str:
+        """Directly call the persistent agent, maintaining conversation state."""
+        return self.run(system_prompt or "You are a helpful AI assistant.", user_input, tools=tools)
+
     def run(self, system_prompt: str, user_input: str, tools: Optional[List] = None, status_obj: Any = None, status_file: Optional[Path] = None, silent: bool = False) -> str:
         """
         Run the agent. Maintains state if called repeatedly on the same BaseAgent instance.
-        Returns the text response from the agent.
         """
         if not self._persistent_agent:
             self._persistent_agent = self.get_agent(system_prompt, tools=tools, status_obj=status_obj)
         
+        # Update system prompt if it changed
+        if system_prompt and self._persistent_agent.system_prompt != system_prompt:
+            self._persistent_agent.system_prompt = system_prompt
+
         # Update tools if they changed
         if tools:
             self._persistent_agent.tool_registry.process_tools(tools)
@@ -241,7 +307,7 @@ class BaseAgent:
         from armorer.config import ConfigManager
         cm = ConfigManager()
         
-        provider = questionary.select("Select new Provider:", choices=["openai", "anthropic", "gemini", "bedrock"]).ask()
+        provider = questionary.select("Select new Provider:", choices=["openai", "anthropic", "gemini", "bedrock", "openrouter"]).ask()
         if provider:
             cm.set_key("MODEL_PROVIDER", provider)
             self.provider = provider
@@ -254,10 +320,15 @@ class BaseAgent:
                     cm.save_to_vault(key_name, key_val, description=f"Updated during reconfig")
             
             # Allow changing model name
-            default_model = "gpt-4o" if provider == "openai" else "claude-3-5-sonnet-20240620"
+            default_model = "gpt-4o"
+            if provider == "openrouter":
+                default_model = "qwen/qwen-2.5-coder-32b-instruct"
+            elif provider == "anthropic":
+                default_model = "claude-3-5-sonnet-20240620"
+            
             model_name = questionary.text(f"Enter Model Name (default {default_model}):").ask()
             if model_name:
-                cm.set_key("LLM_MODEL", model_name)
+                cm.set_key("Armorer_MODEL", model_name)
                 self.model_name = model_name
             else:
                 self.model_name = default_model

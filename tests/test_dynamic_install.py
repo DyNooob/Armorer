@@ -5,7 +5,7 @@ from armorer.profiles import RiskProfile, NetworkPolicy, FilesystemPolicy
 from armorer.registry import AppRegistry, AppMetadata
 
 @patch("armorer.installers.dynamic.SearchTool")
-@patch("armorer.installers.dynamic.LLMAgent")
+@patch("armorer.installers.dynamic.ArmorerAgent")
 @patch("subprocess.run")
 def test_dynamic_install_flow(mock_subprocess, mock_llm_class, mock_search_class, tmp_path):
     # Setup Mocks
@@ -45,7 +45,7 @@ def test_dynamic_install_flow(mock_subprocess, mock_llm_class, mock_search_class
         # Execute
         installer.install()
 
-        # Verify LLM was utilized for research and planning
+        # Verify Armorer was utilized for research and planning
         assert mock_llm.run.called
         
         # Verify File Creation

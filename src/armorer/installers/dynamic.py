@@ -22,7 +22,7 @@ from armorer.installers.base import BaseInstaller
 from armorer.profiles import RiskProfile
 from armorer.registry import AppRegistry, AppMetadata
 from armorer.tools.search import SearchTool
-from armorer.agent import BaseAgent as LLMAgent
+from armorer.agent import BaseAgent as ArmorerAgent
 
 console = Console()
 
@@ -70,9 +70,28 @@ def _extract_fenced_block(text: str, lang: str = "") -> Optional[str]:
 
 
 def _extract_yaml(text: str) -> str:
+    """Aggressively extract YAML from text."""
+    # Try fenced blocks first
     block = _extract_fenced_block(text, "yaml") or _extract_fenced_block(text, "yml")
     if block:
         return block
+    
+    # Try searching for YAML keywords if no blocks found
+    lines = text.splitlines()
+    yaml_lines = []
+    found_start = False
+    for line in lines:
+        if not found_start and (line.strip().startswith("version:") or line.strip().startswith("services:")):
+            found_start = True
+        if found_start:
+            # Stop if we hit prose (non-indented text after indentation started)
+            if yaml_lines and line.strip() and not line.startswith(" ") and not line.strip().startswith(("#", "version", "services", "volumes", "networks")):
+                break
+            yaml_lines.append(line)
+            
+    if yaml_lines:
+        return "\n".join(yaml_lines).strip()
+
     return text.replace("```yaml", "").replace("```yml", "").replace("```", "").strip()
 
 
@@ -108,7 +127,7 @@ class DynamicInstaller(BaseInstaller):
         self.app_name = app_name
         self.options = options or {}
         self.search_tool = SearchTool()
-        self.llm = LLMAgent()
+        self.armorer = ArmorerAgent()
         self.registry = AppRegistry()
         self.install_dir = Path.cwd() / "installed" / self.app_name
 
@@ -261,7 +280,7 @@ class DynamicInstaller(BaseInstaller):
         console.print()
 
     def _detect_run_commands(self) -> List[Dict[str, str]]:
-        """Ask LLM to identify setup/run commands from docs, mapped to services."""
+        """Ask Armorer to identify setup/run commands from docs, mapped to services."""
         repo_docs = self._gather_repo_docs(max_chars=4000)
         
         compose_content = ""
@@ -284,7 +303,7 @@ class DynamicInstaller(BaseInstaller):
             '  "command": "The actual command to run (e.g. onboard)"\n'
         )
         try:
-            raw = self.llm.run(
+            raw = self.armorer.run(
                 system_prompt="You are a DevOps analyst. Map setup commands to their correct Docker services.",
                 user_input=prompt,
                 tools=[],
@@ -334,8 +353,10 @@ class DynamicInstaller(BaseInstaller):
         """
         label = f"Deploying {self.app_name}"
         history = []
+        actual_attempts = 0
 
         for attempt in range(1, max_attempts + 1):
+            actual_attempts = attempt
             # 1. Attempt Deployment
             console.print(f"\n[bold cyan]  ⠿ {label} — Launching...[/bold cyan]")
             
@@ -345,36 +366,33 @@ class DynamicInstaller(BaseInstaller):
                 cwd=self.install_dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
             )
             
+            output_lines = []
             for line in process.stdout:
-                console.print(f"    [dim]{line.strip()}[/dim]")
+                line_text = line.strip()
+                output_lines.append(line_text)
+                console.print(f"    [dim]{line_text}[/dim]")
             
             process.wait()
             
             if process.returncode != 0:
                 console.print(f"  [yellow]⚠  {label} — Deployment failed. Investigating...[/yellow]")
-                if self._diagnose_and_repair("DOCKER UP FAILED", history):
-                    continue
-                else:
-                    break
+                self._diagnose_and_repair(f"DOCKER UP FAILED:\n" + "\n".join(output_lines), history)
+                continue # Try next attempt
 
-            # 2. Stabilization Check (Wait for health)
+            # 2. Stabilization Check
             stable = False
             start_time = time.time()
             with console.status(f"[bold cyan]  ⠿ {label} — Verifying stability...[/bold cyan]") as status:
                 while time.time() - start_time < 30:
                     containers = self._get_containers()
-                    # Check for non-zero exit codes (crashes)
                     failed = [c for c in containers if c.get("ExitCode", 0) != 0]
                     
                     if failed:
                         status.update("[bold red]  ! Crash detected![/bold red]")
-                        # Get logs for the specific failed container
                         failed_name = failed[0].get("Name", "unknown")
                         logs = subprocess.run(["docker", "logs", failed_name], capture_output=True, text=True).stdout
-                        if self._diagnose_and_repair(f"CONTAINER CRASH: {failed_name}\nLOGS:\n{logs}", history):
-                            break # Fix applied, restart loop
-                        else:
-                            break # No fix determined
+                        self._diagnose_and_repair(f"CONTAINER CRASH: {failed_name}\nLOGS:\n{logs}", history)
+                        break # Go to next attempt
                     
                     time.sleep(2)
                 else:
@@ -384,7 +402,7 @@ class DynamicInstaller(BaseInstaller):
                 _step_done(label, "System is stable")
                 return
 
-        _step_fail(label, f"Could not stabilize {self.app_name} after {max_attempts} attempts.")
+        _step_fail(label, f"Could not stabilize {self.app_name}.")
         raise typer.Exit(1)
 
     def _diagnose_and_repair(self, error_context: str, history: list) -> bool:
@@ -473,7 +491,7 @@ class DynamicInstaller(BaseInstaller):
 
         return "\n\n".join(docs_parts) if docs_parts else ""
 
-    # ── LLM calls ────────────────────────────────────────────────────────────
+    # ── Armorer calls ────────────────────────────────────────────────────────────
 
     def _build_system_prompt(
         self,
@@ -502,8 +520,10 @@ class DynamicInstaller(BaseInstaller):
             "KNOWLEDGE ON-DEMAND: You have access to a Knowledge Base via tools. "
             "If you need information on Docker best practices, security, or specific platforms, "
             f"use `search_knowledge` or `get_knowledge_topic` to retrieve relevant guidance.{knowledge_hint}\n\n"
-            "CRITICAL: Follow established best practices. "
-            "Read the app documentation carefully before generating YAML. "
+            "UNIVERSAL RULES:\n"
+            "1. IMAGE VALIDATION: If you decide to use an existing image (e.g. 'alpine/openclaw'), you MUST first use the `shell` tool to run `docker search <image_name>` to verify it exists and is reputable (check stars).\n"
+            "2. NO EMPTY PROPOSALS: You are strictly forbidden from proposing an empty docker-compose.yml. Every plan must contain at least one functional service.\n"
+            "3. ACCURACY: Follow established best practices. Read the app documentation carefully before generating YAML.\n"
             "Output ONLY what is asked — no prose, no explanations."
         )
 
@@ -530,7 +550,7 @@ class DynamicInstaller(BaseInstaller):
             "Start by listing the files in the repo to see if a Dockerfile exists, then search for the app on Docker Hub."
         )
         
-        return self.llm.run(
+        return self.armorer.run(
             system_prompt=self._build_system_prompt("DevOps researcher"),
             user_input=prompt,
             tools=[web_search, shell],
@@ -551,23 +571,38 @@ class DynamicInstaller(BaseInstaller):
             )
         prompt += (
             "IMPORTANT RULES:\n"
-            "- Read the app docs above to understand correct CLI flags, "
-            "bind options, env vars.\n"
+            "- IMAGE VALIDATION: Before deciding on an image, use the `shell` tool to run `docker search <image_name>`.\n"
+            "- Read the app docs above to understand correct CLI flags, bind options, env vars.\n"
             "- Do NOT invent flags or env vars the app doesn't actually use.\n"
             "- MINIMAL INTERFERENCE: If using a public image (like 'alpine/openclaw'), TRUST its default `entrypoint` and `command`. Do NOT override them unless the documentation explicitly says to.\n"
             "- If the app has a CLI and a daemon, create separate services.\n"
             "- For utility CLI services (like 'openclaw-cli'), use `command: sleep infinity` to keep them running if needed.\n"
+            "- NO EMPTY OUTPUT: You must provide a full, valid YAML file. Proposing an empty file is an absolute failure.\n"
             "- Add a YAML comment at the top if first-time setup is needed.\n\n"
             "Reply with ONLY the YAML content inside a ```yaml fenced block. "
             "No explanations, no markdown headings, no extra text."
         )
-        raw = self.llm.run(
-            system_prompt=self._build_system_prompt(),
-            user_input=prompt,
-            tools=[],
-            silent=True,
-        )
-        return {"docker-compose": _extract_yaml(raw)}
+        from armorer.agent import shell
+        
+        last_error = None
+        for _ in range(10):
+            try:
+                raw = self.armorer.run(
+                    system_prompt=self._build_system_prompt(),
+                    user_input=prompt,
+                    tools=[shell],
+                    silent=True,
+                )
+                yaml_content = _extract_yaml(raw)
+                if not yaml_content:
+                    raise ValueError("Armorer failed to generate a valid docker-compose.yml")
+                    
+                return {"docker-compose": yaml_content}
+            except Exception as e:
+                last_error = e
+                time.sleep(1)
+                
+        raise ValueError(f"Armorer failed to generate a valid docker-compose.yml: {last_error}")
 
     def _plan_from_dockerfile(self) -> Dict[str, Any]:
         dockerfile_content = (self.install_dir / "Dockerfile").read_text()[:3000]
@@ -602,16 +637,29 @@ class DynamicInstaller(BaseInstaller):
             "Reply with ONLY the fixed YAML inside a ```yaml fenced block. "
             "No explanations, no markdown headings, no extra text."
         )
-        raw = self.llm.run(
-            system_prompt=self._build_system_prompt(),
-            user_input=prompt,
-            tools=[],
-            silent=True,
-        )
-        return {
-            "docker-compose": _extract_yaml(raw),
-            "use_existing": False,
-        }
+        
+        last_error = None
+        for _ in range(10):
+            try:
+                raw = self.armorer.run(
+                    system_prompt=self._build_system_prompt(),
+                    user_input=prompt,
+                    tools=[],
+                    silent=True,
+                )
+                yaml_content = _extract_yaml(raw)
+                if not yaml_content:
+                    raise ValueError("Armorer failed to generate a valid docker-compose.yml")
+                    
+                return {
+                    "docker-compose": yaml_content,
+                    "use_existing": False,
+                }
+            except Exception as e:
+                last_error = e
+                time.sleep(1)
+                
+        raise ValueError(f"Armorer failed to generate a valid docker-compose.yml: {last_error}")
 
     def _confirm_execution(self, plan: Dict[str, Any]) -> bool:
         if not self.options.get("confirm", True):
@@ -640,7 +688,7 @@ class DynamicInstaller(BaseInstaller):
         """
         Aggressively monitor and fix container health.
         - Polls for stability (up to 30s)
-        - If crash: Grabs logs, asks LLM for fix, applies fix, retries.
+        - If crash: Grabs logs, asks Armorer for fix, applies fix, retries.
         - Maintains history of failed attempts to avoid loops.
         """
         history = []
@@ -717,7 +765,7 @@ class DynamicInstaller(BaseInstaller):
             
             if not fix:
                 _step_fail(label, "Auto-fixer ran out of ideas.")
-                break # Give up if LLM gives up
+                break # Give up if Armorer gives up
 
             # Apply
             applied = self._apply_fix(fix)
@@ -767,13 +815,6 @@ class DynamicInstaller(BaseInstaller):
         self, compose_yml: str, error_logs: str, repo_docs: str, history: list
     ) -> Optional[dict]:
         
-        # Format history for the LLM
-        history_text = ""
-        if history:
-            history_text = "PREVIOUS FAILED FIXES (DO NOT REPEAT):\n"
-            for h in history:
-                history_text += f"- {h.get('diagnosis')}\n"
-
         # Gather file structure context
         try:
             file_structure = subprocess.run(
@@ -788,7 +829,6 @@ class DynamicInstaller(BaseInstaller):
             f"--- docker-compose.yml ---\n```yaml\n{compose_yml}\n```\n\n"
             f"--- Actual File Structure (Use this to fix paths!) ---\n```\n{file_structure}\n```\n\n"
             f"--- Recent Logs/Errors ---\n```\n{error_logs[-4000:]}\n```\n\n"
-            f"{history_text}\n\n"
         )
         if repo_docs:
             prompt += f"--- Docs Context ---\n{repo_docs[:2000]}\n\n"
@@ -801,7 +841,8 @@ class DynamicInstaller(BaseInstaller):
             "4. KNOWLEDGE CHECK: Use `get_knowledge_topic` to check for app-specific fixes. If the KB recommends a specific image (e.g. 'alpine/openclaw'), USE IT immediately instead of retrying a failed build.\n"
             "5. STRATEGY: If build fails due to missing files, switch to using a public image.\n"
             "   - CRITICAL: If you remove 'build:', you MUST change 'image:' to a valid public image (e.g. 'alpine/openclaw').\n"
-            "6. FIX: Respond ONLY with valid JSON:\n"
+            "6. PERSISTENCE: You have access to your previous attempts in this chat history. LEARN from them. If a previous fix didn't work, DO NOT suggest it again. Try a different strategy.\n"
+            "7. FIX: Respond ONLY with valid JSON:\n"
             '  "diagnosis": "concise reason",\n'
             '  "fix_type": "compose_edit" OR "run_command" OR "skip",\n'
             '  "compose_yml": "full new content" (if compose_edit),\n'
@@ -812,27 +853,41 @@ class DynamicInstaller(BaseInstaller):
             from armorer.agent import shell, file_write
             from armorer.tools.knowledge import search_knowledge, get_knowledge_topic
             
-            raw = self.llm.run(
-                system_prompt=self._build_system_prompt("Expert debugger", ["troubleshooting", "docker"]),
+            # Use stateful __call__ to persist conversation
+            raw = self.armorer(
                 user_input=prompt,
-                tools=[shell, file_write, search_knowledge, get_knowledge_topic],
-                silent=True,
+                system_prompt=self._build_system_prompt("Expert debugger", ["troubleshooting", "docker"]),
+                tools=[shell, file_write, search_knowledge, get_knowledge_topic]
             )
+            
+            # DEBUG LOGGING
+            console.print(f"[dim]DEBUG: Armorer Raw Response:\n{raw}[/dim]")
+            
             fix = _extract_json(raw)
             if fix and fix.get("fix_type"):
                 console.print(f"  [cyan]🔍 Diagnosis:[/cyan] {fix.get('diagnosis')}")
+                console.print(f"  [cyan]🛠️  Proposed Fix:[/cyan] {fix.get('fix_type')}")
                 return fix
-        except Exception: pass
+            else:
+                console.print("[red]❌ Failed to parse valid JSON fix from Armorer response.[/red]")
+        except Exception as e:
+            console.print(f"[red]❌ Error in auto-fix generation: {e}[/red]")
         return None
+
 
     def _apply_fix(self, fix: dict) -> bool:
         fix_type = fix.get("fix_type", "")
 
         if fix_type == "compose_edit":
             new_yml = fix.get("compose_yml", "")
-            if not new_yml:
+            if not new_yml or not new_yml.strip():
+                console.print("[red]❌ Armorer proposed an empty docker-compose.yml. Ignoring fix.[/red]")
                 return False
             clean = _extract_yaml(new_yml) if "```" in new_yml else new_yml
+            if not clean or not clean.strip():
+                console.print("[red]❌ Failed to extract valid YAML from proposal. Ignoring fix.[/red]")
+                return False
+            
             compose_path = self.install_dir / "docker-compose.yml"
             compose_path.write_text(clean)
             self._precreate_volume_dirs()
@@ -877,7 +932,7 @@ class DynamicInstaller(BaseInstaller):
 
         if fix_type == "skip":
             console.print(
-                "  [dim]○  LLM suggests no fix needed "
+                "  [dim]○  Armorer suggests no fix needed "
                 "— may be expected behaviour.[/dim]"
             )
             return False
@@ -1016,7 +1071,7 @@ class DynamicInstaller(BaseInstaller):
             '  "monitor_targets": ["list", "of", "file patterns to monitor"]\n'
         )
         try:
-            raw = self.llm.run(
+            raw = self.armorer.run(
                 system_prompt=(
                     "You are a system analyst. "
                     "Output only valid JSON, nothing else."

@@ -1,6 +1,6 @@
 """
 Armorer Knowledge Base — a collection of domain-specific knowledge files
-that are injected into LLM prompts for better decision-making.
+that are injected into Armorer prompts for better decision-making.
 
 Knowledge files are plain Markdown (.md) stored in this directory.
 Each file represents a topic (e.g. docker.md, security.md).

@@ -4,7 +4,7 @@ from typing import List, Optional
 
 class NetworkPolicy(Enum):
     NONE = auto()       # No network access
-    WHITELIST = auto()  # Only specific domains (e.g., LLM APIs)
+    WHITELIST = auto()  # Only specific domains (e.g., Armorer APIs)
     OPEN = auto()       # Full internet access
 
 class FilesystemPolicy(Enum):

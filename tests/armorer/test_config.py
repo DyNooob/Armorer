@@ -61,20 +61,19 @@ class TestConfigManager(unittest.TestCase):
     @patch("armorer.config.keyring")
     @patch("armorer.config.platform.system")
     def test_set_key_headful(self, mock_system, mock_keyring):
-        """Test set_key uses keyring in headful mode."""
+        """Test set_key uses keyring in headful mode AND writes to .env."""
         mock_system.return_value = "Linux"
-        
+    
         with patch.dict(os.environ, {"DISPLAY": ":0"}):
             config = ConfigManager(env_path=self.env_path)
             config.set_key("TEST_SECRET_KEY", "secret_value")
-            
+    
             # Verify keyring WAS used
             mock_keyring.set_password.assert_called_with("armorer", "TEST_SECRET_KEY", "secret_value")
-            
-            # Verify NOT written to .env
+    
+            # Verify ALSO written to .env (new behavior for visibility/Docker)
             with open(self.env_path, "r") as f:
                 content = f.read()
-            self.assertNotIn("TEST_SECRET_KEY=secret_value", content)
-
-if __name__ == "__main__":
-    unittest.main()
+            self.assertIn("TEST_SECRET_KEY=secret_value", content)
+    if __name__ == "__main__":
+        unittest.main()
