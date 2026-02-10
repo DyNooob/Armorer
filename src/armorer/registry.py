@@ -56,13 +56,24 @@ class AppRegistry:
         registry = self._load_registry()
         data = registry.get(name)
         if data:
-            return AppMetadata(**data)
+            # Safe instantiation: ignore extra keys that might exist in the registry file
+            import inspect
+            valid_keys = inspect.signature(AppMetadata).parameters.keys()
+            filtered_data = {k: v for k, v in data.items() if k in valid_keys}
+            return AppMetadata(**filtered_data)
         return None
 
     def list_apps(self) -> List[AppMetadata]:
         """List all registered applications."""
         registry = self._load_registry()
-        return [AppMetadata(**data) for data in registry.values()]
+        import inspect
+        valid_keys = inspect.signature(AppMetadata).parameters.keys()
+        
+        apps = []
+        for data in registry.values():
+            filtered_data = {k: v for k, v in data.items() if k in valid_keys}
+            apps.append(AppMetadata(**filtered_data))
+        return apps
 
     def remove_app(self, name: str):
         """Remove an application from the registry."""

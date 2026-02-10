@@ -36,8 +36,8 @@ class ConfigManager:
         if self.is_docker:
             # Inside Docker, we use a file-based encrypted keyring backend 
             # stored in the persistent volume.
-            from keyring.backends.file import EncryptedFileKeyring
-            kr = EncryptedFileKeyring()
+            from keyrings.alt.file import EncryptedKeyring
+            kr = EncryptedKeyring()
             kr.file_path = str(self.CONFIG_DIR / "vault.cfg")
             keyring.set_keyring(kr)
 

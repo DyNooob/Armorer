@@ -28,6 +28,7 @@ def test_dynamic_install_flow(mock_subprocess, mock_llm_class, mock_search_class
         m.returncode = 0
         m.stdout = ""
         m.stderr = ""
+        # Simulate successful config and pull
         return m
     mock_subprocess.side_effect = sub_run_side_effect
 
@@ -44,10 +45,7 @@ def test_dynamic_install_flow(mock_subprocess, mock_llm_class, mock_search_class
         # Execute
         installer.install()
 
-        # Verify Search
-        mock_search.search.assert_called_with("how to install test-redis using docker compose")
-        
-        # Verify LLM was utilized (at least once)
+        # Verify LLM was utilized for research and planning
         assert mock_llm.run.called
         
         # Verify File Creation

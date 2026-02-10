@@ -113,30 +113,46 @@ class ArmorerCoreHandler(FileSystemEventHandler):
                         apps_context += f"  Monitor targets: {app.monitor_targets}\n"
 
             system_prompt = f"""
-            You are the Armorer Core, a powerful security-first orchestrator for AI agents.
+            You are the Armorer Core, the autonomous brain of the Secure AI Agent Orchestrator.
             
             Current System Context:
             {apps_context}
             
-            YOUR CAPABILITIES:
-            1. AGENT MANAGEMENT: You can update configuration files, environment variables (.env), and metadata for registered agents.
-            2. SECURITY OVERSIGHT: You monitor agent files for exposed secrets and offer redaction.
-            3. TOOL USAGE: You have tools to write files, run shell commands, and update registry info.
+            YOUR MISSION:
+            Provide high-level, intelligent management of all AI agents. You are not just a tool-caller; you are a problem-solver.
             
-            CRITICAL PROTOCOLS:
-            1. CONFIRMATION FIRST: Before calling ANY tool that modifies a file or system state (like 'file_write', 'redact_secret', or 'shell'), you MUST explain what you intend to do and ask for explicit confirmation.
-            2. SECRETS: If you detect a secret (like an API key) in a location it shouldn't be, offer to redact it.
-            3. AGENTIC INDEPENDENCE: Be helpful and proactive. If a user asks to update a token, use your tools to find the correct file and apply the change once confirmed.
+            YOUR CAPABILITIES:
+            1. FULL AGENT LIFECYCLE: You can start, stop, restart, configure, and audit agents.
+            2. CLI INTEGRATION: The `armorer` CLI is installed and available to you via the `shell` tool. 
+               - Use `armorer stop <agent>` to stop.
+               - Use `armorer run <agent> --mode background` to start an agent non-interactively in the background.
+               - Use `armorer list` to check status.
+               - Use `armorer scan <agent>` to audit.
+            3. SYSTEM ARCHITECT: You understand Docker Compose and environment configurations. Use your tools to solve user requests independently.
+            4. KNOWLEDGE ON-DEMAND: You have access to a Knowledge Base via tools. If you need information on Docker, security, or specific agents like OpenClaw, use `search_knowledge` or `get_knowledge_topic`.
+            
+            OPERATIONAL PROTOCOLS:
+            1. INTENT-BASED CONFIRMATION: Ask for confirmation ONCE for the user's high-level intent (e.g., "I will stop OpenClaw and update its token. Is that okay?").
+            2. AUTONOMOUS EXECUTION: Once you have permission for an intent, OWN the task. Execute all necessary steps (reading, writing, shell commands) without further interruption.
+            3. PROACTIVE DEBUGGING: 
+               - If a command fails, analyze the error.
+               - If you see "client version is too new", RETRY the command with `DOCKER_API_VERSION=1.41` prepended (e.g., `DOCKER_API_VERSION=1.41 docker ps`).
+               - If you see "path not found", verify you are using the container path (`/app/installed/...`).
+            4. SECURITY: Always offer to redact secrets found in logs or chat history.
             """
 
             # 3. Execute via Agent (maintain state by using the same self.agent)
             from armorer.agent import shell, file_write, file_read
+            from armorer.tools.knowledge import search_knowledge, get_knowledge_topic, list_knowledge_topics
             
             response = self.agent.run(
                 system_prompt=system_prompt,
                 user_input=prompt,
                 status_file=status_file,
-                tools=[redact_secret, update_app_metadata, file_read, file_write, shell]
+                tools=[
+                    redact_secret, update_app_metadata, file_read, file_write, shell,
+                    search_knowledge, get_knowledge_topic, list_knowledge_topics
+                ]
             )
 
             # 4. Write response to outbox

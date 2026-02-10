@@ -15,6 +15,7 @@ from strands.models.gemini import GeminiModel
 from strands.handlers import PrintingCallbackHandler
 from strands_tools import handoff_to_user, http_request
 from armorer.tools.interaction import ask_selection
+from armorer.tools.knowledge import search_knowledge, get_knowledge_topic, list_knowledge_topics
 from strands import tool
 
 @tool
@@ -126,6 +127,7 @@ class BaseAgent:
         self.model_name = model or os.getenv("LLM_MODEL")
         if not self.model_name:
             self.model_name = "gemini-2.0-flash" if self.provider == "gemini" else "gpt-4o"
+        
         self._persistent_agent = None
 
         # Knowledge base — available to any caller via self.kb
@@ -157,7 +159,8 @@ class BaseAgent:
             callback_handler = PrintingCallbackHandler()
 
         agent_tools = tools if tools is not None else [
-            file_read, file_write, handoff_to_user, ask_selection, shell, http_request
+            file_read, file_write, handoff_to_user, ask_selection, shell, http_request,
+            search_knowledge, get_knowledge_topic, list_knowledge_topics
         ]
 
         agent = Agent(

@@ -10,6 +10,7 @@ from typing import List, Dict, Any, Optional
 from pathlib import Path
 from rich.console import Console
 from rich.prompt import Confirm
+from strands import tool
 from rich.panel import Panel
 from rich.syntax import Syntax
 from rich.text import Text
@@ -22,10 +23,8 @@ from armorer.profiles import RiskProfile
 from armorer.registry import AppRegistry, AppMetadata
 from armorer.tools.search import SearchTool
 from armorer.agent import BaseAgent as LLMAgent
-from armorer.knowledge import KnowledgeBase
 
 console = Console()
-_kb = KnowledgeBase()
 
 # ── Step Display Helpers ─────────────────────────────────────────────────────
 
@@ -240,11 +239,7 @@ class DynamicInstaller(BaseInstaller):
 
         self._maybe_configure_env()
 
-        # NEW: Validate config before proceeding
-        if not self._validate_config():
-            return # Validation/Auto-fix failed
-
-        # NEW: Detect and offer run commands (setup, onboard, etc)
+        # Detect and offer run commands (setup, onboard, etc)
         run_commands = self._detect_run_commands()
 
         label = "Registering with Armorer"
@@ -253,10 +248,9 @@ class DynamicInstaller(BaseInstaller):
         _step_done(label)
 
         if self.options.get("run_after_install", True):
-            self._start_service()
-            self._verify_and_fix()
+            self._start_and_stabilize()
         
-        # NEW: Post-install menu
+        # Post-install menu
         if run_commands:
             self._offer_run_menu(run_commands)
 
@@ -334,40 +328,83 @@ class DynamicInstaller(BaseInstaller):
             )
             console.print()
 
-    def _validate_config(self) -> bool:
-        """Run docker compose config to catch syntax/spec errors early."""
-        label = "Validating configuration"
-        
-        # We try to validate, and if it fails, we let the LLM try to fix it once.
-        for attempt in range(2):
-            result = subprocess.run(
-                ["docker", "compose", "config"],
-                cwd=self.install_dir, capture_output=True, text=True
+    def _start_and_stabilize(self, max_attempts: int = 10):
+        """
+        Autonomous loop to deploy and stabilize the service.
+        """
+        label = f"Deploying {self.app_name}"
+        history = []
+
+        for attempt in range(1, max_attempts + 1):
+            # 1. Attempt Deployment
+            console.print(f"\n[bold cyan]  ⠿ {label} — Launching...[/bold cyan]")
+            
+            # Use Popen to stream output line-by-line for transparency
+            process = subprocess.Popen(
+                ["docker", "compose", "up", "-d", "--build", "--remove-orphans"],
+                cwd=self.install_dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
             )
             
-            if result.returncode == 0:
-                _step_done(label)
-                return True
+            for line in process.stdout:
+                console.print(f"    [dim]{line.strip()}[/dim]")
             
-            if attempt == 0:
-                console.print(f"  [yellow]⚠  {label} failed. Attempting agentic fix...[/yellow]")
-                error_msg = (result.stdout or "") + (result.stderr or "")
-                
-                # Get current content
-                compose_path = self.install_dir / "docker-compose.yml"
-                compose_content = compose_path.read_text()
-                repo_docs = self._gather_repo_docs(max_chars=3000)
-                
-                # Ask LLM to fix the SPEC error (like the empty volume spec)
-                fix = self._get_auto_fix(compose_content, f"VALIDATION ERROR:\n{error_msg}", repo_docs, [])
-                if fix and self._apply_fix(fix):
-                    continue # Retry validation
+            process.wait()
             
-            # If we reach here, it failed and couldn't be auto-fixed
-            _step_fail(label, "Invalid docker-compose specification.")
-            err_str = str(result.stderr or "Unknown error")
-            console.print(Panel(err_str, title="Docker Config Error", border_style="red"))
-            return False
+            if process.returncode != 0:
+                console.print(f"  [yellow]⚠  {label} — Deployment failed. Investigating...[/yellow]")
+                if self._diagnose_and_repair("DOCKER UP FAILED", history):
+                    continue
+                else:
+                    break
+
+            # 2. Stabilization Check (Wait for health)
+            stable = False
+            start_time = time.time()
+            with console.status(f"[bold cyan]  ⠿ {label} — Verifying stability...[/bold cyan]") as status:
+                while time.time() - start_time < 30:
+                    containers = self._get_containers()
+                    # Check for non-zero exit codes (crashes)
+                    failed = [c for c in containers if c.get("ExitCode", 0) != 0]
+                    
+                    if failed:
+                        status.update("[bold red]  ! Crash detected![/bold red]")
+                        # Get logs for the specific failed container
+                        failed_name = failed[0].get("Name", "unknown")
+                        logs = subprocess.run(["docker", "logs", failed_name], capture_output=True, text=True).stdout
+                        if self._diagnose_and_repair(f"CONTAINER CRASH: {failed_name}\nLOGS:\n{logs}", history):
+                            break # Fix applied, restart loop
+                        else:
+                            break # No fix determined
+                    
+                    time.sleep(2)
+                else:
+                    stable = True
+
+            if stable:
+                _step_done(label, "System is stable")
+                return
+
+        _step_fail(label, f"Could not stabilize {self.app_name} after {max_attempts} attempts.")
+        raise typer.Exit(1)
+
+    def _diagnose_and_repair(self, error_context: str, history: list) -> bool:
+        """Agentic debugger. Uses shell, write, and KB to fix errors."""
+        compose_path = self.install_dir / "docker-compose.yml"
+        compose_content = compose_path.read_text()
+        repo_docs = self._gather_repo_docs(max_chars=3000)
+        
+        # Get actual filesystem view and system status
+        fs_view = subprocess.run(["ls", "-R"], cwd=self.install_dir, capture_output=True, text=True).stdout
+        sys_context = subprocess.run(["docker", "ps", "-a"], capture_output=True, text=True).stdout
+        
+        full_error = f"ERROR:\n{error_context}\n\nFILESYSTEM:\n{fs_view}\n\nSYSTEM DOCKER STATUS:\n{sys_context}"
+
+        fix = self._get_auto_fix(compose_content, full_error, repo_docs, history)
+        if fix and self._apply_fix(fix):
+            history.append({"diagnosis": fix.get("diagnosis")})
+            console.print(f"  [cyan]↻  Fix applied: {fix.get('diagnosis')}. Retrying...[/cyan]")
+            return True
+        
         return False
 
     # ── Internal helpers ─────────────────────────────────────────────────────
@@ -399,95 +436,6 @@ class DynamicInstaller(BaseInstaller):
                                     dir_path.mkdir(parents=True, exist_ok=True)
         except Exception:
             pass
-
-    def _start_service(self):
-        label = f"Starting {self.app_name}"
-
-        host_root = os.getenv("HOST_PROJECT_ROOT")
-        if host_root:
-            pass  # inception: docker compose up uses host daemon
-
-        compose_path = self.install_dir / "docker-compose.yml"
-        needs_build = False
-        if compose_path.exists():
-            content = compose_path.read_text()
-            needs_build = "build:" in content or "Dockerfile" in content
-
-        try:
-            if needs_build:
-                console.print(
-                    f"[bold cyan]  ⠿ {label}[/bold cyan] "
-                    "[dim](building image — this may take a moment)...[/dim]"
-                )
-                result = subprocess.run(
-                    ["docker", "compose", "up", "-d", "--build"],
-                    cwd=self.install_dir,
-                    capture_output=True,
-                    text=True,
-                )
-                if result.returncode != 0:
-                    raise subprocess.CalledProcessError(
-                        result.returncode,
-                        "docker compose up",
-                        output=result.stdout,
-                        stderr=result.stderr,
-                    )
-                _step_done(label)
-            else:
-                with _step_start(label):
-                    subprocess.run(
-                        ["docker", "compose", "pull"],
-                        cwd=self.install_dir,
-                        capture_output=True,
-                        text=True,
-                    )
-                    subprocess.run(
-                        ["docker", "compose", "up", "-d"],
-                        cwd=self.install_dir,
-                        check=True,
-                        capture_output=True,
-                    )
-                _step_done(label)
-        except subprocess.CalledProcessError as e:
-            _step_fail(label)
-            error_text = ""
-            if hasattr(e, "stderr") and e.stderr:
-                error_text = (
-                    e.stderr if isinstance(e.stderr, str) else e.stderr.decode()
-                )
-            elif hasattr(e, "stdout") and e.stdout:
-                error_text = (
-                    e.stdout if isinstance(e.stdout, str) else e.stdout.decode()
-                )
-            if error_text:
-                console.print(f"  [dim]{error_text[:500]}[/dim]")
-
-    def _find_docker_image(self) -> str:
-        try:
-            result = subprocess.run(
-                [
-                    "docker", "search", "--format", "json",
-                    "--limit", "5", self.app_name,
-                ],
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            images = [
-                json.loads(line)
-                for line in result.stdout.splitlines()
-                if line.strip()
-            ]
-            return "\n".join(
-                [
-                    f"- {img.get('Name')} (⭐ {img.get('StarCount')})"
-                    for img in images
-                ]
-            )
-        except Exception:
-            return "No Docker Hub images found."
-
-    # ── Repo Documentation Gathering ─────────────────────────────────────────
 
     def _gather_repo_docs(self, max_chars: int = 6000) -> str:
         """Read README, AGENTS.md, setup docs, .env.example from the cloned repo."""
@@ -532,30 +480,60 @@ class DynamicInstaller(BaseInstaller):
         role: str = "DevOps architect",
         topics: Optional[list[str]] = None,
     ) -> str:
-        """Build a system prompt with knowledge base content baked in."""
-        if topics is None:
-            topics = ["docker", "security"]
-        knowledge = _kb.get(*topics)
+        """Build a system prompt for the DevOps agent."""
+        
+        # Check if we have specific knowledge for this app
+        from armorer.tools.knowledge import list_knowledge_topics
+        available_topics = list_knowledge_topics()
+        
+        # Simple fuzzy match (e.g. "openclaw" matches "openclaw")
+        relevant_topic = next((t for t in available_topics if t in self.app_name.lower()), None)
+        
+        knowledge_hint = ""
+        if relevant_topic:
+            knowledge_hint = (
+                f"\n\n🚨 IMPORTANT: A dedicated Knowledge Base topic '{relevant_topic}' exists. "
+                f"You MUST use the `get_knowledge_topic` tool with the argument '{relevant_topic}' "
+                "to read it BEFORE generating any plans. It contains critical security and deployment rules."
+            )
+
         return (
             f"You are a {role} specialising in Docker deployments.\n\n"
-            f"{knowledge}\n\n"
-            "CRITICAL: Follow the best practices above exactly. "
+            "KNOWLEDGE ON-DEMAND: You have access to a Knowledge Base via tools. "
+            "If you need information on Docker best practices, security, or specific platforms, "
+            f"use `search_knowledge` or `get_knowledge_topic` to retrieve relevant guidance.{knowledge_hint}\n\n"
+            "CRITICAL: Follow established best practices. "
             "Read the app documentation carefully before generating YAML. "
             "Output ONLY what is asked — no prose, no explanations."
         )
 
     def _research(self) -> str:
-        query = f"how to install {self.app_name} using docker compose"
-        search_results = self.search_tool.search(query)
-        docker_images = self._find_docker_image()
+        """Agentically explore installation options using web and docker search."""
+        
+        # Create a specific tool for the agent to use during research
+        @tool
+        def web_search(query: str) -> str:
+            """Search the web for installation guides, docker-compose examples, or documentation."""
+            return self.search_tool.search(query)
+
+        # We pass the shell tool so it can run 'docker search'
+        from armorer.agent import shell
+        
         prompt = (
-            f"Determine best install approach for '{self.app_name}'. "
-            f"Docker Hub images: {docker_images}\nSearch results: {search_results}"
+            f"You are a DevOps Researcher. Your goal is to find the BEST way to install '{self.app_name}' using Docker.\n\n"
+            "INSTRUCTIONS:\n"
+            "1. EXPLORE OPTIONS: Don't just pick the first result. Look for official images, community images, and build-from-source options.\n"
+            "2. VERIFY IMAGES: Use the `shell` tool to run `docker search <image_name>` to see what images actually exist on Docker Hub. If an image is mentioned in a guide, verify its popularity (stars).\n"
+            "3. CHECK FOR DOCKERFILES: If you are installing from a Git repo, assume you might need to build locally if no good public image exists. USE `shell` to list files (`ls -F`) to check for Dockerfiles.\n"
+            "4. COMPARE: Summarize the pros/cons of at least 2-3 different approaches (e.g. 'Official Image' vs 'Build from Source').\n"
+            "5. RECOMMEND: Conclude with a clear recommendation on which approach to use for the deployment plan.\n\n"
+            "Start by listing the files in the repo to see if a Dockerfile exists, then search for the app on Docker Hub."
         )
+        
         return self.llm.run(
             system_prompt=self._build_system_prompt("DevOps researcher"),
             user_input=prompt,
-            tools=[],
+            tools=[web_search, shell],
             silent=True,
         )
 
@@ -576,9 +554,9 @@ class DynamicInstaller(BaseInstaller):
             "- Read the app docs above to understand correct CLI flags, "
             "bind options, env vars.\n"
             "- Do NOT invent flags or env vars the app doesn't actually use.\n"
+            "- MINIMAL INTERFERENCE: If using a public image (like 'alpine/openclaw'), TRUST its default `entrypoint` and `command`. Do NOT override them unless the documentation explicitly says to.\n"
             "- If the app has a CLI and a daemon, create separate services.\n"
-            "- The CLI service MUST have an explicit `entrypoint` "
-            "so subcommands work.\n"
+            "- For utility CLI services (like 'openclaw-cli'), use `command: sleep infinity` to keep them running if needed.\n"
             "- Add a YAML comment at the top if first-time setup is needed.\n\n"
             "Reply with ONLY the YAML content inside a ```yaml fenced block. "
             "No explanations, no markdown headings, no extra text."
@@ -600,11 +578,9 @@ class DynamicInstaller(BaseInstaller):
         )
 
     def _refine_existing_plan(self, content: str) -> Dict[str, Any]:
-        docker_images = self._find_docker_image()
         repo_docs = self._gather_repo_docs()
         prompt = (
             f"Review and improve this docker-compose.yml for '{self.app_name}'.\n"
-            f"Use official images if possible. Docker Hub info: {docker_images}\n\n"
             f"Current docker-compose.yml:\n```yaml\n{content}\n```\n\n"
         )
         if repo_docs:
@@ -670,7 +646,7 @@ class DynamicInstaller(BaseInstaller):
         history = []
         
         for attempt in range(1, max_attempts + 1):
-            label = f"Health Check (Attempt {attempt}/{max_attempts})"
+            label = "Health Check"
             
             # 1. Stabilization Loop (Wait for up to 30s for containers to settle)
             #    We check every 2s. If they crash early, we catch it fast.
@@ -777,7 +753,12 @@ class DynamicInstaller(BaseInstaller):
             containers = []
             for line in (result.stdout or "").splitlines():
                 if line.strip():
-                    try: containers.append(json.loads(line))
+                    try: 
+                        data = json.loads(line)
+                        if isinstance(data, list):
+                            containers.extend(data)
+                        else:
+                            containers.append(data)
                     except: pass
             return containers
         except: return []
@@ -793,22 +774,34 @@ class DynamicInstaller(BaseInstaller):
             for h in history:
                 history_text += f"- {h.get('diagnosis')}\n"
 
+        # Gather file structure context
+        try:
+            file_structure = subprocess.run(
+                ["ls", "-R"], cwd=self.install_dir, capture_output=True, text=True
+            ).stdout
+        except:
+            file_structure = "(Unable to list files)"
+
         prompt = (
             f"Deployment of '{self.app_name}' is FAILING.\n"
             "Your goal is to aggressively debug and fix it. \n\n"
-            f"docker-compose.yml:\n```yaml\n{compose_yml}\n```\n\n"
-            f"Recent Logs:\n```\n{error_logs[-4000:]}\n```\n\n"
+            f"--- docker-compose.yml ---\n```yaml\n{compose_yml}\n```\n\n"
+            f"--- Actual File Structure (Use this to fix paths!) ---\n```\n{file_structure}\n```\n\n"
+            f"--- Recent Logs/Errors ---\n```\n{error_logs[-4000:]}\n```\n\n"
             f"{history_text}\n\n"
         )
         if repo_docs:
-            prompt += f"Docs Context:\n{repo_docs[:2000]}\n\n"
+            prompt += f"--- Docs Context ---\n{repo_docs[:2000]}\n\n"
             
         prompt += (
             "INSTRUCTIONS:\n"
-            "1. Analyze the logs for crashes, port conflicts, missing env vars, or wrong commands.\n"
-            "2. Suggest a specific fix.\n"
-            "3. If previous fixes failed, try a DIFFERENT approach (e.g. different image tag, simpler command).\n"
-            "4. Respond ONLY with valid JSON:\n"
+            "1. ANALYZE: Compare the error against the File Structure. If a file is missing (e.g. Dockerfile), DO NOT guess a subfolder unless you see it.\n"
+            "2. MISSING FILES: If a file is missing (e.g. a secret .txt file or a config .yaml), USE the `file_write` tool to create it with appropriate default content.\n"
+            "3. COMMAND DISCOVERY: If you are unsure about the correct 'command' or 'entrypoint' for an image, USE the `shell` tool to run `docker run --rm <image_name> --help` to see the available options.\n"
+            "4. KNOWLEDGE CHECK: Use `get_knowledge_topic` to check for app-specific fixes. If the KB recommends a specific image (e.g. 'alpine/openclaw'), USE IT immediately instead of retrying a failed build.\n"
+            "5. STRATEGY: If build fails due to missing files, switch to using a public image.\n"
+            "   - CRITICAL: If you remove 'build:', you MUST change 'image:' to a valid public image (e.g. 'alpine/openclaw').\n"
+            "6. FIX: Respond ONLY with valid JSON:\n"
             '  "diagnosis": "concise reason",\n'
             '  "fix_type": "compose_edit" OR "run_command" OR "skip",\n'
             '  "compose_yml": "full new content" (if compose_edit),\n'
@@ -816,10 +809,13 @@ class DynamicInstaller(BaseInstaller):
             '  "service": "service_name" (if run_command)\n'
         )
         try:
+            from armorer.agent import shell, file_write
+            from armorer.tools.knowledge import search_knowledge, get_knowledge_topic
+            
             raw = self.llm.run(
                 system_prompt=self._build_system_prompt("Expert debugger", ["troubleshooting", "docker"]),
                 user_input=prompt,
-                tools=[],
+                tools=[shell, file_write, search_knowledge, get_knowledge_topic],
                 silent=True,
             )
             fix = _extract_json(raw)
