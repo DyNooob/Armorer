@@ -37,7 +37,15 @@ The `OPENCLAW_GATEWAY_TOKEN` is critical for securing the connection between the
       volumes:
         - ./data:/home/node/.openclaw
       restart: unless-stopped
+
+    openclaw-cli:
+      image: alpine/openclaw:latest
+      entrypoint: ["openclaw"]
+      volumes:
+        - ./data:/home/node/.openclaw
+      profiles: ["cli"]
   ```
+- **CLI Entrypoint**: You MUST use `entrypoint: ["openclaw"]`. Without this, Docker will try to use `node` to run your commands, which will fail with a "MODULE_NOT_FOUND" error.
 - **Volumes**: Always use relative paths (e.g., `./data`) to avoid "empty section" spec errors.
 
 ### Common Issues

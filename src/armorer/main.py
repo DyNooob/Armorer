@@ -661,6 +661,11 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
             )
             if result.returncode == 0:
                 break
+            
+            # Check for user interrupt (Ctrl+C) or SIGKILL
+            if result.returncode in (130, 137):
+                console.print("\n[yellow]○ Run interrupted by user.[/yellow]")
+                raise typer.Exit(0)
 
         # If we reach here, the container exited with an error
         if not _handle_run_failure(service_name if 'service_name' in locals() else "app", install_dir, ctx.args):

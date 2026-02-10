@@ -258,8 +258,8 @@ class DynamicInstaller(BaseInstaller):
 
         self._maybe_configure_env()
 
-        # Detect and offer run commands (setup, onboard, etc)
-        run_commands = self._detect_run_commands()
+        # REALITY CHECK: Verify identified commands actually exist in the container
+        run_commands = self._verify_run_commands(plan.get("run_commands", []))
 
         label = "Registering with Armorer"
         with _step_start(label):
@@ -279,50 +279,61 @@ class DynamicInstaller(BaseInstaller):
         )
         console.print()
 
-    def _detect_run_commands(self) -> List[Dict[str, str]]:
-        """Ask Armorer to identify setup/run commands from docs, mapped to services."""
-        repo_docs = self._gather_repo_docs(max_chars=4000)
+    def _verify_run_commands(self, found_commands: List[Dict[str, str]]) -> List[Dict[str, str]]:
+        """Verify that Armorer-identified commands actually exist in the container."""
+        if not found_commands: return []
         
-        compose_content = ""
-        compose_path = self.install_dir / "docker-compose.yml"
-        if not compose_path.exists(): compose_path = self.install_dir / "docker-compose.yaml"
-        if compose_path.exists(): compose_content = compose_path.read_text()
-
-        prompt = (
-            f"Analyze the documentation for '{self.app_name}' and its docker-compose.yml to find useful setup/run commands.\n\n"
-            f"--- docker-compose.yml ---\n{compose_content}\n\n"
-            f"--- Documentation ---\n{repo_docs}\n\n"
-            "Your goal is to identify commands that should be run via 'docker compose run <service> <command>'.\n"
-            "Identify commands for:\n"
-            "- First-time setup/onboarding\n"
-            "- Running the main CLI tool\n"
-            "- Database migrations\n\n"
-            "Return ONLY a JSON list of objects with these keys:\n"
-            '  "label": "Friendly name (e.g. Setup Wizard)",\n'
-            '  "service": "The service name from docker-compose.yml (e.g. openclaw-cli)",\n'
-            '  "command": "The actual command to run (e.g. onboard)"\n'
-        )
-        try:
-            raw = self.armorer.run(
-                system_prompt="You are a DevOps analyst. Map setup commands to their correct Docker services.",
-                user_input=prompt,
-                tools=[],
-                silent=True,
+        verified = []
+        for cmd_data in found_commands:
+            service = cmd_data.get("service")
+            command_str = cmd_data.get("command", "")
+            if not command_str: continue
+            
+            cmd_binary = command_str.split()[0]
+            
+            # Check for the binary
+            check = subprocess.run(
+                ["docker", "compose", "run", "--rm", "-T", "--entrypoint", "which", service, cmd_binary],
+                cwd=self.install_dir, capture_output=True, text=True
             )
-            data = _extract_json(raw)
-            return data if isinstance(data, list) else []
-        except:
-            return []
+            
+            if check.returncode == 0:
+                verified.append(cmd_data)
+            else:
+                # Try help check
+                check_help = subprocess.run(
+                    ["docker", "compose", "run", "--rm", "-T", service, cmd_binary, "--help"],
+                    cwd=self.install_dir, capture_output=True, text=True
+                )
+                if check_help.returncode == 0 or "Usage:" in (check_help.stdout or ""):
+                    verified.append(cmd_data)
+        
+        return verified
 
     def _offer_run_menu(self, commands: List[Dict[str, str]]):
         if not commands: return
         
         console.print()
-        console.print(Panel(
-            "[bold cyan]🚀 Available Commands[/bold cyan]\n"
-            "Armorer found some commands that might be useful for setting up or running this agent.",
-            border_style="cyan", expand=False
-        ))
+        
+        # Identify critical setup commands
+        setup_cmds = [
+            c for c in commands 
+            if any(k in c.get("label", "").lower() for k in ["setup", "onboard", "init", "wizard"])
+        ]
+        
+        if setup_cmds:
+            console.print(Panel(
+                f"[bold yellow]💡 Recommended Next Step[/bold yellow]\n"
+                f"Armorer identified that this agent requires a setup process.\n"
+                f"It is highly recommended to run: [bold cyan]{setup_cmds[0].get('label')}[/bold cyan]",
+                border_style="yellow", expand=False
+            ))
+        else:
+            console.print(Panel(
+                "[bold cyan]🚀 Available Commands[/bold cyan]\n"
+                "Armorer found some commands that might be useful for setting up or running this agent.",
+                border_style="cyan", expand=False
+            ))
         
         # Build display labels
         menu_options = [c.get("label", "Unknown") for c in commands] + ["Skip"]
@@ -344,7 +355,7 @@ class DynamicInstaller(BaseInstaller):
                 console.print(f"\n[cyan]▶ Armorer Running: docker compose run --rm {service} {cmd}[/cyan]")
                 
                 # IMPORTANT: We MUST run this with stdin/stdout connected for interactive wizards
-                # to work correctly. We don't capture_output on the first try.
+                # to work correctly.
                 res = subprocess.run(
                     ["docker", "compose", "run", "--rm", service] + cmd.split(),
                     cwd=self.install_dir, stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr
@@ -353,21 +364,26 @@ class DynamicInstaller(BaseInstaller):
                 if res.returncode == 0:
                     break
                 
-                # Command failed - Now we run it once with capture to get logs for Armorer diagnosis
-                diag_res = subprocess.run(
-                    ["docker", "compose", "run", "--rm", "-T", service] + cmd.split(),
-                    cwd=self.install_dir, capture_output=True, text=True
-                )
-                error_context = (diag_res.stdout or "") + (diag_res.stderr or "")
+                # Check for user interrupt (Ctrl+C) or SIGKILL
+                if res.returncode in (130, 137):
+                    console.print("\n[yellow]○ Command interrupted by user.[/yellow]")
+                    break
                 
-                console.print(f"  [yellow]⚠  Command failed. Armorer is diagnosing...[/yellow]")
+                # Command failed - Instead of re-running (which hangs), 
+                # we tell Armorer the command failed and provide the context we have.
+                console.print(f"  [yellow]⚠  Command failed (Exit Code {res.returncode}). Armorer is diagnosing...[/yellow]")
                 
-                fix = self._get_auto_fix_for_command(service, cmd, error_context, history)
+                # Provide the compose file and filesystem state as context since we can't easily capture the TTY failure logs
+                fix = self._get_auto_fix_for_command(service, cmd, f"Interactive command failed with exit code {res.returncode}. Likely a permission or config issue.", history)
+                
                 if fix and fix.get("fix_type") == "command_edit":
                     cmd = fix.get("new_command", cmd)
                     console.print(f"  [cyan]↻  Armorer adjusted the command. Retrying...[/cyan]")
                     history.append({"diagnosis": fix.get("diagnosis"), "attempt": attempt+1})
                     continue
+                elif fix and fix.get("fix_type") == "skip":
+                    console.print(f"  [dim]○  Armorer suggests no fix needed — may be expected behaviour.[/dim]")
+                    break # Stop retrying, but don't show failure
                 elif fix and self._apply_fix(fix):
                     console.print(f"  [cyan]↻  Armorer fixed the environment. Retrying command...[/cyan]")
                     history.append({"diagnosis": fix.get("diagnosis"), "attempt": attempt+1})
@@ -380,22 +396,35 @@ class DynamicInstaller(BaseInstaller):
 
     def _get_auto_fix_for_command(self, service: str, command: str, error: str, history: list) -> Optional[dict]:
         """Specific brain for fixing failed run-menu commands."""
+        # Add exploration context: what's inside this container?
+        ls_context = subprocess.run(
+            ["docker", "compose", "run", "--rm", "-T", "--entrypoint", "ls", service, "-F", "/usr/local/bin"],
+            cwd=self.install_dir, capture_output=True, text=True
+        ).stdout or "(ls failed)"
+
         prompt = (
-            f"The following command failed for '{self.app_name}' in service '{service}':\n"
-            f"COMMAND: {command}\n"
+            f"The command '{command}' failed for service '{service}' in app '{self.app_name}'.\n"
             f"ERROR: {error}\n\n"
-            "Goal: Determine if the command is wrong, if the container is missing a tool, or if the environment needs fixing.\n"
-            "Return JSON with:\n"
+            f"BINARY DISCOVERY (/usr/local/bin):\n{ls_context}\n\n"
+            "INSTRUCTIONS:\n"
+            "1. LITERAL ERROR: If the error says 'MODULE_NOT_FOUND', it means the image's default entrypoint (e.g. node) is trying to run your command as a script. You likely need to change the 'entrypoint' in docker-compose.yml to the actual binary.\n"
+            "2. KNOWLEDGE CHECK: Use `get_knowledge_topic` to see the MANDATORY configuration for this app.\n"
+            "3. EXPLORE: If binaries aren't where you expect, use the `shell` tool to run `docker run --rm <image_name> ls -F /` to find them.\n"
+            "4. PERSISTENCE: You have your previous attempts in history. LEARN from them. Do NOT suggest the same fix twice.\n"
+            "5. FIX: Respond ONLY with JSON:\n"
             '  "diagnosis": "why it failed",\n'
             '  "fix_type": "command_edit" OR "compose_edit" OR "skip",\n'
             '  "new_command": "the corrected command string" (if command_edit),\n'
             '  "compose_yml": "full content" (if compose_edit)\n'
         )
         try:
+            from armorer.agent import shell
+            from armorer.tools.knowledge import get_knowledge_topic
+            
             raw = self.armorer(
                 user_input=prompt,
                 system_prompt=self._build_system_prompt("Expert troubleshooter"),
-                tools=[]
+                tools=[shell, get_knowledge_topic]
             )
             return _extract_json(raw)
         except:
@@ -407,10 +436,8 @@ class DynamicInstaller(BaseInstaller):
         """
         label = f"Deploying {self.app_name}"
         history = []
-        actual_attempts = 0
 
         for attempt in range(1, max_attempts + 1):
-            actual_attempts = attempt
             # 1. Attempt Deployment
             console.print(f"\n[bold cyan]  ⠿ {label} — Launching...[/bold cyan]")
             
@@ -420,17 +447,25 @@ class DynamicInstaller(BaseInstaller):
                 cwd=self.install_dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
             )
             
-            output_lines = []
+            output_buffer = []
             for line in process.stdout:
                 line_text = line.strip()
-                output_lines.append(line_text)
+                output_buffer.append(line_text)
                 console.print(f"    [dim]{line_text}[/dim]")
             
             process.wait()
             
             if process.returncode != 0:
+                # VISION FIX: If it failed, we run it one more time with full capture 
+                # to ensure we didn't miss early stderr/parser errors.
+                full_capture = subprocess.run(
+                    ["docker", "compose", "up", "-d"], 
+                    cwd=self.install_dir, capture_output=True, text=True
+                )
+                error_context = (full_capture.stdout or "") + (full_capture.stderr or "") + "\n" + "\n".join(output_buffer)
+                
                 console.print(f"  [yellow]⚠  {label} — Deployment failed. Investigating...[/yellow]")
-                self._diagnose_and_repair(f"DOCKER UP FAILED:\n" + "\n".join(output_lines), history)
+                self._diagnose_and_repair(error_context, history)
                 continue # Try next attempt
 
             # 2. Stabilization Check
@@ -494,6 +529,7 @@ class DynamicInstaller(BaseInstaller):
         self._precreate_volume_dirs()
 
     def _precreate_volume_dirs(self):
+        """Ensure host directories for volumes exist and have correct permissions."""
         compose_path = self.install_dir / "docker-compose.yml"
         if not compose_path.exists():
             return
@@ -501,17 +537,26 @@ class DynamicInstaller(BaseInstaller):
             compose_data = yaml.safe_load(compose_path.read_text())
             for svc in (compose_data or {}).get("services", {}).values():
                 for vol in svc.get("volumes", []):
+                    host_part = None
                     if isinstance(vol, str):
                         parts = vol.split(":")
                         if len(parts) >= 2:
                             host_part = parts[0].strip()
-                            resolved = re.sub(
-                                r'\$\{[^:}]+:-([^}]+)\}', r'\1', host_part
-                            )
-                            if resolved.startswith("./") or resolved.startswith("../"):
-                                dir_path = self.install_dir / resolved
-                                if not dir_path.exists():
-                                    dir_path.mkdir(parents=True, exist_ok=True)
+                    elif isinstance(vol, dict):
+                        host_part = vol.get("source")
+
+                    if host_part:
+                        # Resolve variables if any
+                        resolved = re.sub(r'\$\{[^:}]+:-([^}]+)\}', r'\1', host_part)
+                        if resolved.startswith("./") or resolved.startswith("../"):
+                            dir_path = (self.install_dir / resolved).resolve()
+                            if not dir_path.exists():
+                                dir_path.mkdir(parents=True, exist_ok=True)
+                            
+                            # CRITICAL: Ensure the directory is writable by the container user
+                            try:
+                                os.chmod(dir_path, 0o777)
+                            except: pass
         except Exception:
             pass
 
@@ -620,27 +665,24 @@ class DynamicInstaller(BaseInstaller):
     def _plan(self, research_summary: str, context: str = "search") -> Dict[str, Any]:
         repo_docs = self._gather_repo_docs() if self.install_dir.exists() else ""
         prompt = (
-            f"Generate a secure docker-compose.yml for '{self.app_name}'.\n"
+            f"Generate a secure deployment plan for '{self.app_name}'.\n"
             f"Research: {research_summary}\n\n"
         )
         if repo_docs:
             prompt += (
-                "App documentation (READ CAREFULLY for CLI flags, "
+                "App documentation (READ CAREFULLY for entrypoints, CLI flags, "
                 "setup steps, env vars):\n"
                 f"{repo_docs}\n\n"
             )
         prompt += (
             "IMPORTANT RULES:\n"
             "- IMAGE VALIDATION: Before deciding on an image, use the `shell` tool to run `docker search <image_name>`.\n"
-            "- Read the app docs above to understand correct CLI flags, bind options, env vars.\n"
-            "- Do NOT invent flags or env vars the app doesn't actually use.\n"
-            "- MINIMAL INTERFERENCE: If using a public image (like 'alpine/openclaw'), TRUST its default `entrypoint` and `command`. Do NOT override them unless the documentation explicitly says to.\n"
-            "- If the app has a CLI and a daemon, create separate services.\n"
-            "- For utility CLI services (like 'openclaw-cli'), use `command: sleep infinity` to keep them running if needed.\n"
-            "- NO EMPTY OUTPUT: You must provide a full, valid YAML file. Proposing an empty file is an absolute failure.\n"
-            "- Add a YAML comment at the top if first-time setup is needed.\n\n"
-            "Reply with ONLY the YAML content inside a ```yaml fenced block. "
-            "No explanations, no markdown headings, no extra text."
+            "- ENTRYPOINTS: Identify all useful CLI commands (setup, onboard, migrate, etc) and which service they belong to.\n"
+            "- MINIMAL INTERFERENCE: If using a public image, TRUST its default `entrypoint` and `command`.\n"
+            "- NO EMPTY OUTPUT: You must provide a full, valid YAML file.\n\n"
+            "Reply ONLY with a JSON object:\n"
+            '  "docker-compose": "the full YAML content",\n'
+            '  "run_commands": [ {"label": "Friendly Name", "service": "service_name", "command": "cmd_string"} ]\n'
         )
         from armorer.agent import shell
         
@@ -653,49 +695,35 @@ class DynamicInstaller(BaseInstaller):
                     tools=[shell],
                     silent=True,
                 )
-                yaml_content = _extract_yaml(raw)
-                if not yaml_content:
-                    raise ValueError("Armorer failed to generate a valid docker-compose.yml")
+                data = _extract_json(raw)
+                if not data or not data.get("docker-compose"):
+                    raise ValueError("Armorer failed to generate a valid deployment plan")
                     
-                return {"docker-compose": yaml_content}
+                return data
             except Exception as e:
                 last_error = e
                 time.sleep(1)
                 
-        raise ValueError(f"Armorer failed to generate a valid docker-compose.yml: {last_error}")
-
-    def _plan_from_dockerfile(self) -> Dict[str, Any]:
-        dockerfile_content = (self.install_dir / "Dockerfile").read_text()[:3000]
-        repo_docs = self._gather_repo_docs()
-        return self._plan(
-            f"Existing Dockerfile:\n{dockerfile_content}\n\nApp docs:\n{repo_docs}",
-            context="dockerfile",
-        )
+        raise ValueError(f"Armorer failed to generate a valid plan: {last_error}")
 
     def _refine_existing_plan(self, content: str) -> Dict[str, Any]:
         repo_docs = self._gather_repo_docs()
         prompt = (
-            f"Review and improve this docker-compose.yml for '{self.app_name}'.\n"
+            f"Review and improve this deployment for '{self.app_name}'.\n"
             f"Current docker-compose.yml:\n```yaml\n{content}\n```\n\n"
         )
         if repo_docs:
             prompt += (
-                "App documentation (READ CAREFULLY — this tells you the correct "
-                "CLI flags, bind options, env vars, and setup steps):\n"
+                "App documentation (READ CAREFULLY for entrypoints and setup steps):\n"
                 f"{repo_docs}\n\n"
             )
         prompt += (
-            "IMPORTANT RULES:\n"
-            "- Keep the existing structure but fix any issues.\n"
-            "- Read the app docs to verify correct CLI flags "
-            "(e.g. --bind values).\n"
-            "- Do NOT change flags/options to values the app doesn't support.\n"
-            "- Ensure CLI services have explicit `entrypoint` "
-            "for subcommand support.\n"
-            "- Add a YAML comment at the top if first-time setup is needed.\n"
-            "- Remove env vars the app doesn't actually use.\n\n"
-            "Reply with ONLY the fixed YAML inside a ```yaml fenced block. "
-            "No explanations, no markdown headings, no extra text."
+            "INSTRUCTIONS:\n"
+            "- Fix any issues in the YAML.\n"
+            "- Identify all useful CLI commands (setup, onboard, etc) from the docs.\n"
+            "Reply ONLY with a JSON object:\n"
+            '  "docker-compose": "the updated YAML content",\n'
+            '  "run_commands": [ {"label": "Friendly Name", "service": "service_name", "command": "cmd_string"} ]\n'
         )
         
         last_error = None
@@ -707,19 +735,17 @@ class DynamicInstaller(BaseInstaller):
                     tools=[],
                     silent=True,
                 )
-                yaml_content = _extract_yaml(raw)
-                if not yaml_content:
-                    raise ValueError("Armorer failed to generate a valid docker-compose.yml")
+                data = _extract_json(raw)
+                if not data or not data.get("docker-compose"):
+                    raise ValueError("Armorer failed to refine the deployment plan")
                     
-                return {
-                    "docker-compose": yaml_content,
-                    "use_existing": False,
-                }
+                data["use_existing"] = False
+                return data
             except Exception as e:
                 last_error = e
                 time.sleep(1)
                 
-        raise ValueError(f"Armorer failed to generate a valid docker-compose.yml: {last_error}")
+        raise ValueError(f"Armorer failed to refine the plan: {last_error}")
 
     def _confirm_execution(self, plan: Dict[str, Any]) -> bool:
         if not self.options.get("confirm", True):
@@ -875,6 +901,13 @@ class DynamicInstaller(BaseInstaller):
         self, compose_yml: str, error_logs: str, repo_docs: str, history: list
     ) -> Optional[dict]:
         
+        # Format history for Armorer (explicit memory)
+        history_text = ""
+        if history:
+            history_text = "PREVIOUS FAILED FIXES (DO NOT REPEAT):\n"
+            for h in history:
+                history_text += f"- {h.get('diagnosis')}\n"
+
         # Gather file structure context
         try:
             file_structure = subprocess.run(
@@ -884,26 +917,25 @@ class DynamicInstaller(BaseInstaller):
             file_structure = "(Unable to list files)"
 
         prompt = (
-            f"Deployment of '{self.app_name}' is FAILING.\n"
-            "Your goal is to aggressively debug and fix it. \n\n"
+            f"Deployment of '{self.app_name}' has DEFINITELY FAILED.\n"
+            "Even if you think the logs look clean, the system reported a non-zero exit code. \n\n"
             f"--- docker-compose.yml ---\n```yaml\n{compose_yml}\n```\n\n"
-            f"--- Actual File Structure (Use this to fix paths!) ---\n```\n{file_structure}\n```\n\n"
-            f"--- Recent Logs/Errors ---\n```\n{error_logs[-4000:]}\n```\n\n"
+            f"--- Actual File Structure ---\n```\n{file_structure}\n```\n\n"
+            f"--- RECENT LOGS/ERRORS (LOOK HERE FOR 'invalid spec' or 'decoding' errors!) ---\n```\n{error_logs[-4000:]}\n```\n\n"
+            f"{history_text}\n\n"
         )
         if repo_docs:
             prompt += f"--- Docs Context ---\n{repo_docs[:2000]}\n\n"
             
         prompt += (
             "INSTRUCTIONS:\n"
-            "1. LITERAL ERROR FIRST: If the error logs contain a specific error (e.g. 'invalid spec', 'no such file', 'port already in use'), you MUST fix that exact problem immediately. Do NOT use exploratory tools if the error is obvious.\n"
-            "2. ANALYZE: Compare the error against the File Structure. If a file is missing, use `file_write` to create it.\n"
-            "3. VOLUME SPECS: If you see 'invalid spec' for volumes, it means a path is empty. Use literal relative paths like `./data` instead of variables that might be empty.\n"
-            "4. KNOWLEDGE CHECK: Use `get_knowledge_topic` to check for app-specific fixes.\n"
-            "5. STRATEGY: If build fails due to missing files, switch to using a public image.\n"
-            "   - CRITICAL: If you use 'alpine/openclaw', do NOT override the command or entrypoint.\n"
-            "6. PERSISTENCE: You have access to your previous attempts in this chat history. LEARN from them. If a previous fix didn't work, DO NOT suggest it again.\n"
-            "7. FIX: Respond ONLY with valid JSON:\n"
-            '  "diagnosis": "concise reason",\n'
+            "1. QUOTE THE ERROR: In your 'diagnosis', you MUST first quote the exact error message you found in the logs (e.g. '* error decoding...').\n"
+            "2. LITERAL ERROR FIRST: If you see 'invalid spec' or 'empty section between colons', it means a variable like ${VAR} is empty. YOU MUST change the docker-compose.yml to use a literal path like './data' instead.\n"
+            "3. NO RUN_COMMAND FOR PARSE ERRORS: If Docker failed to decode the YAML, do NOT suggest 'run_command'. You MUST fix the YAML first using 'compose_edit'.\n"
+            "4. MISSING FILES: If a file is missing, use `file_write` to create it.\n"
+            "5. PERSISTENCE: LEARN from the previous attempts listed above. Do NOT suggest the same fix twice.\n"
+            "6. FIX: Respond ONLY with valid JSON:\n"
+            '  "diagnosis": "QUOTE THE ERROR HERE: then explain the fix",\n'
             '  "fix_type": "compose_edit" OR "run_command" OR "skip",\n'
             '  "compose_yml": "full new content" (if compose_edit),\n'
             '  "commands": ["cmd1", "cmd2"] (if run_command),\n'
@@ -920,8 +952,11 @@ class DynamicInstaller(BaseInstaller):
                 tools=[shell, file_write, search_knowledge, get_knowledge_topic]
             )
             
-            # DEBUG LOGGING
-            console.print(f"[dim]DEBUG: Armorer Raw Response:\n{raw}[/dim]")
+            # Silent logging to file remains
+            log_path = Path.home() / ".armorer" / "diagnostics.log"
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(log_path, "a") as f:
+                f.write(f"\n--- {time.ctime()} ---\n{raw}\n")
             
             fix = _extract_json(raw)
             if fix and fix.get("fix_type"):
