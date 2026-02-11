@@ -5,6 +5,7 @@ import yaml
 import json
 import shutil
 import questionary
+from questionary import Separator
 import datetime
 import uuid
 import time
@@ -431,17 +432,26 @@ def _resolve_setup_cmd(service_name: str, install_dir: Path, setup_parts: list):
 
 def _handle_run_failure(service_name: str, install_dir: Path, extra_args: list) -> bool:
     """Agentic diagnosis and repair for failed agent runs. Returns True if fixed."""
-    console.print(f"\n[yellow]⚠  {service_name} failed to start. Diagnosing...[/yellow]")
-
+    
     # 1. Capture logs and error state
     try:
         diag = subprocess.run(
             ["docker", "compose", "run", "--rm", "-T", service_name] + extra_args,
             cwd=install_dir, capture_output=True, text=True, timeout=30,
         )
-        error_logs = (diag.stdout or "") + (diag.stderr or "")
+        output = (diag.stdout or "") + (diag.stderr or "")
+        
+        # INTELLIGENT SUCCESS CHECK:
+        # Many CLIs return exit code 1 when run without args but print help.
+        # If we see "Usage:" or "Commands:", consider it a success.
+        if "Usage:" in output or "Commands:" in output or "Options:" in output:
+            return False # Not a failure, just help output. Don't repair.
+
+        error_logs = output
     except Exception as e:
         error_logs = str(e)
+
+    console.print(f"\n[yellow]⚠  {service_name} failed to start. Diagnosing...[/yellow]")
 
     # 2. Utilize DynamicInstaller's brain for repair
     from armorer.installers.dynamic import DynamicInstaller
@@ -541,24 +551,33 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
 
     # NEW: Check for Updates (if Git repo)
     if (install_dir / ".git").exists():
+        update_available = False
         try:
-            with console.status("[bold cyan]Checking for agent updates..."):
-                # Fetch silently
-                subprocess.run(["git", "fetch"], cwd=install_dir, capture_output=True, timeout=5)
-                # Check if local is behind remote
-                status = subprocess.run(
-                    ["git", "status", "-uno"], 
-                    cwd=install_dir, capture_output=True, text=True
-                ).stdout
-                
-                if "behind" in status.lower():
-                    console.print("\n[bold yellow]✨ New version available![/bold yellow]")
-                    if questionary.confirm(f"Would you like to update {agent} now?", default=True).ask():
-                        console.print(f"[cyan]Updating {agent}...[/cyan]")
-                        subprocess.run(["git", "pull"], cwd=install_dir)
-                        console.print("[green]✓ Updated successfully.[/green]\n")
+            # Skip update check for freshly installed repos (within last 60s)
+            compose_file_candidate = install_dir / "docker-compose.yml"
+            if compose_file_candidate.exists():
+                import os
+                age = time.time() - os.path.getmtime(compose_file_candidate)
+                if age < 60:
+                    update_available = False
+                else:
+                    with console.status("[bold cyan]Checking for agent updates..."):
+                        subprocess.run(["git", "fetch"], cwd=install_dir, capture_output=True, timeout=5)
+                        status = subprocess.run(
+                            ["git", "status", "-uno"], 
+                            cwd=install_dir, capture_output=True, text=True
+                        ).stdout
+                        if "behind" in status.lower():
+                            update_available = True
         except Exception:
-            pass # Skip update check if network/git fails
+            pass
+
+        if update_available:
+            console.print("\n[bold yellow]✨ New version available![/bold yellow]")
+            if questionary.confirm(f"Would you like to update {agent} now?", default=True).ask():
+                console.print(f"[cyan]Updating {agent}...[/cyan]")
+                subprocess.run(["git", "pull"], cwd=install_dir)
+                console.print("[green]✓ Updated successfully.[/green]\n")
 
     compose_file = install_dir / "docker-compose.yml"
     if not compose_file.exists() and not (install_dir / "docker-compose.yaml").exists():
@@ -569,8 +588,21 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
     run_mode = mode or (None if change else app_meta.run_preference)
     
     if not run_mode:
-        # Smart default: check for cli services
-        choices = ["Headless (Background)", "Interactive (CLI)", "Stop"]
+        # Smart detection based on cached knowledge
+        choices = []
+        default_choice = None
+        
+        # 1. If we have verified run commands (e.g. "Setup Wizard", "Onboard"), offer them
+        if app_meta.run_commands:
+            choices.append(Separator("--- Cached Commands ---"))
+            for cmd in app_meta.run_commands:
+                choices.append(f"Run: {cmd.get('label')}")
+            choices.append(Separator("--- Generic Modes ---"))
+            
+        # 2. Add standard modes
+        choices.extend(["Interactive (CLI)", "Headless (Background)", "Stop"])
+        
+        # Determine default based on content type
         default_choice = "Headless (Background)"
         try:
             compose_path = install_dir / "docker-compose.yml"
@@ -579,20 +611,54 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
                 content = compose_path.read_text().lower()
                 if "cli" in content or "onboard" in content or "setup" in content:
                     default_choice = "Interactive (CLI)"
-                    # Swap order to put the likely better choice first
-                    choices = ["Interactive (CLI)", "Headless (Background)", "Stop"]
         except: pass
+        
+        if app_meta.run_commands and any("setup" in c.get('label', '').lower() for c in app_meta.run_commands):
+             # If we have a specific setup command, maybe default to that or CLI
+             default_choice = "Interactive (CLI)"
+
+        console.print(f"\n[dim]Tip: You can also run custom commands directly: [bold]armorer run {agent} -- <command>[/bold][/dim]")
 
         mode_choice = questionary.select(
-            f"Select run mode for {agent}:", 
+            f"Select action for {agent}:", 
             choices=choices,
             default=default_choice
         ).ask()
         
         if not mode_choice: raise typer.Exit()
+        
+        if mode_choice.startswith("Run: "):
+            # Execute cached command directly
+            cmd_label = mode_choice.replace("Run: ", "")
+            cmd_data = next(c for c in app_meta.run_commands if c.get("label") == cmd_label)
+            
+            service_name = cmd_data.get("service")
+            run_args = cmd_data.get("command", "").split()
+            
+            # Setup env for run
+            run_env = os.environ.copy()
+            if os.path.exists('/.dockerenv'):
+                from dotenv import dotenv_values
+                env_vars = dotenv_values(install_dir / ".env")
+                for key, val in env_vars.items():
+                    if val and (val.startswith("/") or val.startswith("./") or val.startswith("../")):
+                        abs_p = (install_dir / val).resolve()
+                        host_p = _resolve_install_path(str(abs_p), to_host=True)
+                        run_env[key] = str(host_p)
+
+            console.print(f"\n[cyan]▶ Armorer Running Shortcut: docker compose run --rm {service_name} {' '.join(run_args)}[/cyan]")
+            import sys
+            subprocess.run(
+                ["docker", "compose", "run", "--rm", "--service-ports", service_name] + run_args,
+                cwd=install_dir, env=run_env,
+                stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr
+            )
+            return # Exit after running shortcut
+
         if "Headless" in mode_choice: run_mode = "background"
         elif "Interactive" in mode_choice: run_mode = "interactive"
-        else: subprocess.run(["docker", "compose", "down"], cwd=install_dir); return
+        elif "Stop" in mode_choice: subprocess.run(["docker", "compose", "down"], cwd=install_dir); return
+        
         if questionary.confirm("Remember preference?").ask():
             app_meta.run_preference = run_mode
             registry.add_app(app_meta)
@@ -617,7 +683,36 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
                 console.print(Panel(f"Agent [bold]{agent}[/bold] active in background.", border_style="green"))
                 break
         else:
-            # Resolve the actual service name from docker-compose.yml
+            # 1. Offer cached shortcuts if available
+            if app_meta.run_commands:
+                console.print(Panel(
+                    "[bold cyan]🚀 Command Shortcuts[/bold cyan]\n"
+                    "Armorer found these pre-defined commands for this agent.",
+                    border_style="cyan", expand=False
+                ))
+                
+                shortcut_choices = [c.get("label") for c in app_meta.run_commands] + [Separator(), "Run custom command / Pick service", "Back"]
+                sc_choice = questionary.select("Select an action:", choices=shortcut_choices).ask()
+                
+                if not sc_choice or sc_choice == "Back": return
+                
+                if sc_choice != "Run custom command / Pick service":
+                    cmd_data = next(c for c in app_meta.run_commands if c.get("label") == sc_choice)
+                    service_name = cmd_data.get("service")
+                    # Replace command if arguments provided, or use cached
+                    run_args = ctx.args if ctx.args else cmd_data.get("command", "").split()
+                    
+                    # Execute the shortcut
+                    console.print(f"\n[cyan]▶ Armorer Running Shortcut: docker compose run --rm {service_name} {' '.join(run_args)}[/cyan]")
+                    import sys
+                    subprocess.run(
+                        ["docker", "compose", "run", "--rm", "--service-ports", service_name] + run_args,
+                        cwd=install_dir, env=run_env,
+                        stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr
+                    )
+                    return
+
+            # 2. Standard interactive flow (if no shortcut selected)
             import yaml
             compose_path = install_dir / "docker-compose.yml"
             if not compose_path.exists():

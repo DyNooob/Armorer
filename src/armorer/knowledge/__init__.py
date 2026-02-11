@@ -17,22 +17,34 @@ Usage:
 """
 
 import re
+import datetime
 from pathlib import Path
 from typing import Optional
 
 _KB_DIR = Path(__file__).parent
+_USER_KB_DIR = Path.home() / ".armorer" / "knowledge"
 
 
 class KnowledgeBase:
-    """Load and query Armorer's built-in knowledge files."""
+    """Load and query Armorer's built-in and user-contributed knowledge files."""
 
     def __init__(self, extra_dirs: Optional[list[Path]] = None):
         """
+        Automatically loads knowledge from:
+          1. Built-in KB directory (this package)
+          2. User KB directory (~/.armorer/knowledge/)
+          3. Any extra_dirs passed explicitly
+
         Args:
             extra_dirs: Additional directories to scan for .md knowledge files.
                         Useful for project-level overrides or user-added knowledge.
         """
         self._dirs: list[Path] = [_KB_DIR]
+
+        # Auto-include user KB directory if it exists
+        if _USER_KB_DIR.is_dir():
+            self._dirs.append(_USER_KB_DIR)
+
         if extra_dirs:
             self._dirs.extend(extra_dirs)
 
@@ -99,6 +111,47 @@ class KnowledgeBase:
             chars += len(section)
 
         return "\n\n".join(result_parts)
+
+    def save_fix(self, error_pattern: str, diagnosis: str, fix: str,
+                 topic: str = "learned_fixes") -> bool:
+        """Persist a successful repair pattern as a new KB entry.
+
+        Writes to the user KB directory (~/.armorer/knowledge/) so that
+        future repair sessions can learn from past successes.
+
+        Args:
+            error_pattern: The error message or pattern that was fixed.
+            diagnosis:     What caused the problem.
+            fix:           What resolved it.
+            topic:         KB file name to append to (default: learned_fixes).
+        """
+        try:
+            _USER_KB_DIR.mkdir(parents=True, exist_ok=True)
+            filepath = _USER_KB_DIR / f"{topic}.md"
+
+            timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+            entry = (
+                f"\n\n### {error_pattern[:80]}\n"
+                f"- **When**: {timestamp}\n"
+                f"- **Cause**: {diagnosis}\n"
+                f"- **Fix**: {fix}\n"
+            )
+
+            # Create or append
+            if filepath.exists():
+                with open(filepath, "a") as f:
+                    f.write(entry)
+            else:
+                with open(filepath, "w") as f:
+                    f.write(f"# Learned Fixes\n\nAutomatically recorded by Armorer.\n{entry}")
+
+            # Ensure the user dir is in our search path
+            if _USER_KB_DIR not in self._dirs:
+                self._dirs.append(_USER_KB_DIR)
+
+            return True
+        except Exception:
+            return False
 
     # ── Internal ─────────────────────────────────────────────────────────────
 

@@ -4,10 +4,14 @@ from armorer.installers.dynamic import DynamicInstaller
 from armorer.profiles import RiskProfile, NetworkPolicy, FilesystemPolicy
 from armorer.registry import AppRegistry, AppMetadata
 
+@patch("armorer.knowledge.KnowledgeBase")
 @patch("armorer.installers.dynamic.SearchTool")
 @patch("armorer.installers.dynamic.ArmorerAgent")
 @patch("subprocess.run")
-def test_dynamic_install_flow(mock_subprocess, mock_llm_class, mock_search_class, tmp_path):
+def test_dynamic_install_flow(mock_subprocess, mock_llm_class, mock_search_class, mock_kb_class, tmp_path):
+    mock_kb = MagicMock()
+    mock_kb.get.return_value = ""
+    mock_kb_class.return_value = mock_kb
     # Setup Mocks
     mock_search = MagicMock()
     mock_search.search.return_value = "Run docker run redis"

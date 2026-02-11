@@ -3,7 +3,11 @@
 ## Volume Mounts
 - Use relative paths (`./config`, `./data`) for host-side mounts — Armorer pre-creates them.
 - NEVER use absolute host paths; the install dir varies per machine.
-- Use `${VAR:-./default}` syntax for configurable paths.
+- **NEVER** use bare `${VAR}` for the host side of a volume mount. If the variable is unset
+  the result is `:/container/path` which Docker rejects with `invalid spec: empty section
+  between colons`. Always use a literal fallback: `${VAR:-./default}:/container/path`, or
+  better yet, use a plain relative path like `./data:/container/path` and skip the variable
+  entirely. This is the **#1 cause of first-run failures**.
 - If the container runs as a non-root user (e.g. `node`, `postgres`), the host directory
   ownership must match the container user's UID/GID. Armorer pre-creates these directories
   with the current user's ownership.

@@ -95,17 +95,90 @@ def _extract_yaml(text: str) -> str:
     return text.replace("```yaml", "").replace("```yml", "").replace("```", "").strip()
 
 
+def _find_balanced_braces(text: str) -> Optional[str]:
+    """Find the outermost balanced { ... } in text, supporting nesting."""
+    start = text.find("{")
+    if start == -1:
+        return None
+    depth = 0
+    in_string = False
+    escape = False
+    for i in range(start, len(text)):
+        ch = text[i]
+        if escape:
+            escape = False
+            continue
+        if ch == "\\":
+            escape = True
+            continue
+        if ch == '"':
+            in_string = not in_string
+            continue
+        if in_string:
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start : i + 1]
+    return None
+
+
+def _repair_json_string(raw: str) -> str:
+    """Attempt to fix common LLM JSON quirks.
+
+    Many LLMs emit literal newlines inside JSON string values instead of
+    the escape sequence ``\\n``.  This causes ``json.loads`` to fail.
+    We walk the string and replace unescaped literal newlines (only those
+    that appear *inside* a JSON string value) with ``\\n``.
+    """
+    out: list[str] = []
+    in_string = False
+    escape = False
+    for ch in raw:
+        if escape:
+            out.append(ch)
+            escape = False
+            continue
+        if ch == "\\":
+            out.append(ch)
+            escape = True
+            continue
+        if ch == '"':
+            in_string = not in_string
+            out.append(ch)
+            continue
+        if in_string and ch == "\n":
+            out.append("\\n")
+            continue
+        out.append(ch)
+    return "".join(out)
+
+
 def _extract_json(text: str) -> Optional[dict]:
+    """Robustly extract JSON from LLM output.
+
+    Handles fenced code blocks, nested braces, and unescaped newlines.
+    """
+    # 1️⃣ Try fenced block first
     block = _extract_fenced_block(text, "json")
-    if block:
+    candidates = [block] if block else []
+
+    # 2️⃣ Balanced-brace extraction as fallback
+    balanced = _find_balanced_braces(text)
+    if balanced and balanced != block:
+        candidates.append(balanced)
+
+    for candidate in candidates:
+        # Try raw parse
         try:
-            return json.loads(block)
+            return json.loads(candidate)
         except json.JSONDecodeError:
             pass
-    m = re.search(r'\{[^{}]*\}', text, re.DOTALL)
-    if m:
+        # Try with newline repair
         try:
-            return json.loads(m.group(0))
+            return json.loads(_repair_json_string(candidate))
         except json.JSONDecodeError:
             pass
     return None
@@ -130,6 +203,10 @@ class DynamicInstaller(BaseInstaller):
         self.armorer = ArmorerAgent()
         self.registry = AppRegistry()
         self.install_dir = Path.cwd() / "installed" / self.app_name
+
+        # Knowledge base for saving learned fixes (A3)
+        from armorer.knowledge import KnowledgeBase
+        self._kb = KnowledgeBase()
 
     def install(self):
         _step_header(self.app_name)
@@ -196,6 +273,28 @@ class DynamicInstaller(BaseInstaller):
 
         # Analyse repo & generate plan
         label = "Analysing repository"
+        
+        # CACHE CHECK: Do we already have this app analyzed?
+        existing_meta = self.registry.get_app(repo_name)
+        if existing_meta and existing_meta.run_commands and not self.options.get("force_rescan"):
+            if not self.options.get("confirm", True) or Confirm.ask(
+                f"Armorer found cached analysis for [bold]{repo_name}[/bold]. Reuse it?", 
+                default=True
+            ):
+                # Load plan from existing docker-compose if possible
+                compose_file = self.install_dir / "docker-compose.yml"
+                if not compose_file.exists(): compose_file = self.install_dir / "docker-compose.yaml"
+                
+                if compose_file.exists():
+                    plan = {
+                        "docker-compose": compose_file.read_text(),
+                        "run_commands": existing_meta.run_commands,
+                        "use_existing": True
+                    }
+                    _step_done(label, "reusing cached analysis")
+                    self._run_post_plan(plan, is_git=True)
+                    return
+
         with _step_start(label):
             has_compose = (self.install_dir / "docker-compose.yml").exists() or (
                 self.install_dir / "docker-compose.yaml"
@@ -228,6 +327,7 @@ class DynamicInstaller(BaseInstaller):
             return
 
         self._run_post_plan(plan, is_git=True)
+
 
     # ── Dynamic (search-based) flow ──────────────────────────────────────────
 
@@ -280,7 +380,11 @@ class DynamicInstaller(BaseInstaller):
         console.print()
 
     def _verify_run_commands(self, found_commands: List[Dict[str, str]]) -> List[Dict[str, str]]:
-        """Verify that Armorer-identified commands actually exist in the container."""
+        """Verify that Armorer-identified commands actually exist in the container.
+        
+        If a command fails verification, asks the LLM to discover the correct
+        binary name instead of silently dropping it (A6).
+        """
         if not found_commands: return []
         
         verified = []
@@ -291,24 +395,64 @@ class DynamicInstaller(BaseInstaller):
             
             cmd_binary = command_str.split()[0]
             
-            # Check for the binary
+            # Check 1: Does the binary exist?
             check = subprocess.run(
                 ["docker", "compose", "run", "--rm", "-T", "--entrypoint", "which", service, cmd_binary],
                 cwd=self.install_dir, capture_output=True, text=True
             )
             
-            if check.returncode == 0:
+            # Check 2: Does it respond to --help? (Stronger check for some images)
+            check_help = subprocess.run(
+                ["docker", "compose", "run", "--rm", "-T", service, cmd_binary, "--help"],
+                cwd=self.install_dir, capture_output=True, text=True
+            )
+            
+            if check.returncode == 0 or check_help.returncode == 0 or "Usage:" in (check_help.stdout or ""):
                 verified.append(cmd_data)
             else:
-                # Try help check
-                check_help = subprocess.run(
-                    ["docker", "compose", "run", "--rm", "-T", service, cmd_binary, "--help"],
-                    cwd=self.install_dir, capture_output=True, text=True
-                )
-                if check_help.returncode == 0 or "Usage:" in (check_help.stdout or ""):
-                    verified.append(cmd_data)
+                # A6: Ask the LLM to discover the correct binary
+                discovered = self._discover_correct_binary(service, cmd_data)
+                if discovered:
+                    verified.append(discovered)
         
         return verified
+
+    def _discover_correct_binary(self, service: str, cmd_data: Dict[str, str]) -> Optional[Dict[str, str]]:
+        """Use the LLM to discover the correct binary when verification fails (A6)."""
+        try:
+            # List available binaries in the container
+            ls_bin = subprocess.run(
+                ["docker", "compose", "run", "--rm", "-T", "--entrypoint", "ls", service, "-F", "/usr/local/bin"],
+                cwd=self.install_dir, capture_output=True, text=True
+            ).stdout or "(empty)"
+            ls_usr = subprocess.run(
+                ["docker", "compose", "run", "--rm", "-T", "--entrypoint", "ls", service, "-F", "/usr/bin"],
+                cwd=self.install_dir, capture_output=True, text=True
+            ).stdout or "(empty)"
+
+            prompt = (
+                f"The command '{cmd_data.get('command')}' (label: '{cmd_data.get('label')}') "
+                f"for service '{service}' was NOT found in the container.\n\n"
+                f"Available binaries in /usr/local/bin:\n{ls_bin}\n\n"
+                f"Available binaries in /usr/bin:\n{ls_usr}\n\n"
+                "Find the correct binary and respond ONLY with JSON:\n"
+                '{"command": "correct-binary args", "label": "description", "service": "service"}\n'
+                'If no suitable binary exists, respond with: {"skip": true}'
+            )
+            raw = self.armorer(
+                user_input=prompt,
+                system_prompt=self._build_system_prompt("Expert troubleshooter"),
+                tools=[]
+            )
+            fix = _extract_json(raw)
+            if fix and not fix.get("skip") and fix.get("command"):
+                fix.setdefault("service", service)
+                fix.setdefault("label", cmd_data.get("label", "Discovered"))
+                console.print(f"  [cyan]↻  Armorer discovered: {fix['command']}[/cyan]")
+                return fix
+        except Exception:
+            pass
+        return None
 
     def _offer_run_menu(self, commands: List[Dict[str, str]]):
         if not commands: return
@@ -369,12 +513,19 @@ class DynamicInstaller(BaseInstaller):
                     console.print("\n[yellow]○ Command interrupted by user.[/yellow]")
                     break
                 
-                # Command failed - Instead of re-running (which hangs), 
-                # we tell Armorer the command failed and provide the context we have.
-                console.print(f"  [yellow]⚠  Command failed (Exit Code {res.returncode}). Armorer is diagnosing...[/yellow]")
+                # E1: Re-run with captured stderr to give the agent actual error text
+                console.print(f"  [yellow]⚠  Command failed (Exit Code {res.returncode}). Capturing error output...[/yellow]")
                 
-                # Provide the compose file and filesystem state as context since we can't easily capture the TTY failure logs
-                fix = self._get_auto_fix_for_command(service, cmd, f"Interactive command failed with exit code {res.returncode}. Likely a permission or config issue.", history)
+                capture_res = subprocess.run(
+                    ["docker", "compose", "run", "--rm", "-T", service] + cmd.split(),
+                    cwd=self.install_dir, capture_output=True, text=True, timeout=30
+                )
+                captured_error = (
+                    (capture_res.stderr or "") + "\n" + (capture_res.stdout or "")
+                ).strip() or f"Interactive command failed with exit code {res.returncode}. No captured output."
+                
+                console.print(f"  [yellow]⚠  Armorer is diagnosing...[/yellow]")
+                fix = self._get_auto_fix_for_command(service, cmd, captured_error, history)
                 
                 if fix and fix.get("fix_type") == "command_edit":
                     cmd = fix.get("new_command", cmd)
@@ -438,6 +589,20 @@ class DynamicInstaller(BaseInstaller):
         history = []
 
         for attempt in range(1, max_attempts + 1):
+            # 0. Pre-Flight Config Check (Catch syntax/variable errors early)
+            config_check = subprocess.run(
+                ["docker", "compose", "config"], 
+                cwd=self.install_dir, capture_output=True, text=True
+            )
+            if config_check.returncode != 0:
+                console.print(f"  [yellow]⚠  Configuration invalid. Armorer is fixing...[/yellow]")
+                # Force focus on the config error
+                self._diagnose_and_repair(
+                    f"CRITICAL: 'docker compose config' failed. You MUST fix the YAML syntax or variables.\n\nERROR:\n{config_check.stderr}\n{config_check.stdout}", 
+                    history
+                )
+                continue
+
             # 1. Attempt Deployment
             console.print(f"\n[bold cyan]  ⠿ {label} — Launching...[/bold cyan]")
             
@@ -456,13 +621,13 @@ class DynamicInstaller(BaseInstaller):
             process.wait()
             
             if process.returncode != 0:
-                # VISION FIX: If it failed, we run it one more time with full capture 
-                # to ensure we didn't miss early stderr/parser errors.
+                # VISION FIX: Capture everything, putting stderr FIRST
                 full_capture = subprocess.run(
                     ["docker", "compose", "up", "-d"], 
                     cwd=self.install_dir, capture_output=True, text=True
                 )
-                error_context = (full_capture.stdout or "") + (full_capture.stderr or "") + "\n" + "\n".join(output_buffer)
+                # Prepend stderr so it's the first thing the LLM sees
+                error_context = (full_capture.stderr or "") + "\n" + (full_capture.stdout or "") + "\n" + "\n".join(output_buffer)
                 
                 console.print(f"  [yellow]⚠  {label} — Deployment failed. Investigating...[/yellow]")
                 self._diagnose_and_repair(error_context, history)
@@ -479,7 +644,11 @@ class DynamicInstaller(BaseInstaller):
                     if failed:
                         status.update("[bold red]  ! Crash detected![/bold red]")
                         failed_name = failed[0].get("Name", "unknown")
-                        logs = subprocess.run(["docker", "logs", failed_name], capture_output=True, text=True).stdout
+                        lr = subprocess.run(
+                            ["docker", "logs", "--tail", "100", failed_name],
+                            capture_output=True, text=True
+                        )
+                        logs = (lr.stderr or "") + "\n" + (lr.stdout or "")
                         self._diagnose_and_repair(f"CONTAINER CRASH: {failed_name}\nLOGS:\n{logs}", history)
                         break # Go to next attempt
                     
@@ -495,27 +664,116 @@ class DynamicInstaller(BaseInstaller):
         raise typer.Exit(1)
 
     def _diagnose_and_repair(self, error_context: str, history: list) -> bool:
-        """Agentic debugger. Uses shell, write, and KB to fix errors."""
+        """Agentic debugger. Uses shell, write, KB, grounding search, and log reader."""
         compose_path = self.install_dir / "docker-compose.yml"
         compose_content = compose_path.read_text()
         repo_docs = self._gather_repo_docs(max_chars=3000)
         
-        # Get actual filesystem view, system status, AND config validation
+        # Get actual filesystem view and system status
         fs_view = subprocess.run(["ls", "-R"], cwd=self.install_dir, capture_output=True, text=True).stdout
         sys_context = subprocess.run(["docker", "ps", "-a"], capture_output=True, text=True).stdout
         config_check = subprocess.run(["docker", "compose", "config"], cwd=self.install_dir, capture_output=True, text=True).stderr
         
+        # VISION FIX: Fetch logs for any container that isn't running healthy
+        container_logs = ""
+        try:
+            ps_json = subprocess.run(
+                ["docker", "compose", "ps", "-a", "--format", "json"], 
+                cwd=self.install_dir, capture_output=True, text=True
+            ).stdout
+            for line in ps_json.splitlines():
+                try:
+                    c = json.loads(line)
+                    if c.get("State") != "running" or c.get("Health") == "unhealthy":
+                        name = c.get("Name")
+                        lr = subprocess.run(
+                            ["docker", "logs", "--tail", "80", name], 
+                            capture_output=True, text=True
+                        )
+                        logs = (lr.stderr or "") + "\n" + (lr.stdout or "")
+                        container_logs += f"\n--- LOGS FOR {name} (stderr+stdout) ---\n{logs}\n"
+                except: pass
+        except: pass
+
         full_error = (
             f"ERROR CONTEXT:\n{error_context}\n\n"
             f"DOCKER CONFIG ERROR (stderr):\n{config_check}\n\n"
+            f"CRASHED CONTAINER LOGS:\n{container_logs}\n\n"
             f"FILESYSTEM:\n{fs_view}\n\n"
             f"SYSTEM DOCKER STATUS:\n{sys_context}"
         )
 
         fix = self._get_auto_fix(compose_content, full_error, repo_docs, history)
+        
+        if fix and fix.get("fix_type") == "skip":
+            # Count consecutive skips to detect stuck loops
+            consecutive_skips = sum(1 for h in reversed(history) if h.get("fix_type") == "skip")
+            
+            if consecutive_skips >= 1:
+                # Force-gather docker logs for all services and retry with enriched context
+                console.print("  [yellow]⚠  Agent is stuck. Force-gathering container logs...[/yellow]")
+                forced_logs = ""
+                try:
+                    ps_out = subprocess.run(
+                        ["docker", "compose", "ps", "-a", "--format", "json"],
+                        cwd=self.install_dir, capture_output=True, text=True
+                    ).stdout
+                    for line in ps_out.splitlines():
+                        try:
+                            c = json.loads(line)
+                            name = c.get("Name", "")
+                            if name:
+                                lr = subprocess.run(
+                                    ["docker", "logs", "--tail", "100", name],
+                                    capture_output=True, text=True
+                                )
+                                forced_logs += f"\n--- FULL LOGS FOR {name} ---\n"
+                                forced_logs += (lr.stderr or "") + "\n" + (lr.stdout or "") + "\n"
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
+                
+                if forced_logs.strip():
+                    # Retry with the forced logs injected as extra context
+                    enriched_error = full_error + f"\n\nFORCE-GATHERED CONTAINER LOGS:\n{forced_logs}"
+                    fix = self._get_auto_fix(compose_content, enriched_error, repo_docs, history)
+            
+            # If still skip, record it and give up this attempt
+            if fix and fix.get("fix_type") == "skip":
+                history.append({"diagnosis": fix.get("diagnosis", "skip"), "fix_type": "skip"})
+                console.print(
+                    "  [dim]○  Armorer suggests no fix needed "
+                    "— may be expected behaviour.[/dim]"
+                )
+                return False
+        
         if fix and self._apply_fix(fix):
-            history.append({"diagnosis": fix.get("diagnosis")})
-            console.print(f"  [cyan]↻  Fix applied: {fix.get('diagnosis')}. Retrying...[/cyan]")
+            diagnosis = fix.get("diagnosis", "")
+            history.append({"diagnosis": diagnosis, "fix_type": fix.get("fix_type", "")})
+            console.print(f"  [cyan]↻  Fix applied: {diagnosis}. Retrying...[/cyan]")
+            
+            # A3: Feed the fix result back into the agent's conversation
+            try:
+                self.armorer(
+                    user_input=(
+                        f"I applied your fix: {diagnosis}\n"
+                        "The system is restarting now. If the next attempt fails, "
+                        "you will see the new error. Build on this context."
+                    ),
+                    system_prompt=self._build_system_prompt("Expert debugger", ["troubleshooting", "docker"]),
+                )
+            except Exception:
+                pass
+            
+            # A3: Save successful fix pattern to knowledge base
+            if hasattr(self, '_kb'):
+                self._kb.save_fix(
+                    error_pattern=full_error[:200],
+                    diagnosis=diagnosis,
+                    fix=fix.get("fix_type", "unknown")
+                )
+            
             return True
         
         return False
@@ -605,6 +863,10 @@ class DynamicInstaller(BaseInstaller):
     ) -> str:
         """Build a system prompt for the DevOps agent."""
         
+        # Always inject core Docker knowledge directly into the prompt
+        from armorer.knowledge import KnowledgeBase
+        docker_knowledge = self._kb.get("docker")
+        
         # Check if we have specific knowledge for this app
         from armorer.tools.knowledge import list_knowledge_topics
         available_topics = list_knowledge_topics()
@@ -622,6 +884,7 @@ class DynamicInstaller(BaseInstaller):
 
         return (
             f"You are a {role} specialising in Docker deployments.\n\n"
+            f"## DOCKER BEST PRACTICES (ALWAYS FOLLOW)\n{docker_knowledge}\n\n"
             "KNOWLEDGE ON-DEMAND: You have access to a Knowledge Base via tools. "
             "If you need information on Docker best practices, security, or specific platforms, "
             f"use `search_knowledge` or `get_knowledge_topic` to retrieve relevant guidance.{knowledge_hint}\n\n"
@@ -904,9 +1167,11 @@ class DynamicInstaller(BaseInstaller):
         # Format history for Armorer (explicit memory)
         history_text = ""
         if history:
-            history_text = "PREVIOUS FAILED FIXES (DO NOT REPEAT):\n"
-            for h in history:
-                history_text += f"- {h.get('diagnosis')}\n"
+            history_text = "PREVIOUS ATTEMPTS (DO NOT REPEAT THE SAME FIX):\n"
+            for i, h in enumerate(history, 1):
+                ftype = h.get('fix_type', 'unknown')
+                diag = h.get('diagnosis', '?')
+                history_text += f"  Attempt {i} [{ftype}]: {diag}\n"
 
         # Gather file structure context
         try:
@@ -916,41 +1181,66 @@ class DynamicInstaller(BaseInstaller):
         except:
             file_structure = "(Unable to list files)"
 
+        # E4: Store full logs and provide head+tail summary + read_logs tool
+        from armorer.tools.log_reader import store_log, get_log_summary, read_logs, clear_log
+        log_session_id = store_log(error_logs)
+        log_summary = get_log_summary(log_session_id, head=40, tail=40)
+
         prompt = (
             f"Deployment of '{self.app_name}' has DEFINITELY FAILED.\n"
             "Even if you think the logs look clean, the system reported a non-zero exit code. \n\n"
             f"--- docker-compose.yml ---\n```yaml\n{compose_yml}\n```\n\n"
             f"--- Actual File Structure ---\n```\n{file_structure}\n```\n\n"
-            f"--- RECENT LOGS/ERRORS (LOOK HERE FOR 'invalid spec' or 'decoding' errors!) ---\n```\n{error_logs[-4000:]}\n```\n\n"
+            f"--- LOGS SUMMARY (session: {log_session_id}) ---\n```\n{log_summary}\n```\n"
+            f"NOTE: Use the `read_logs` tool with session_id='{log_session_id}' to navigate the full log "
+            f"if the summary above is not enough. You can read any batch of lines.\n\n"
             f"{history_text}\n\n"
         )
         if repo_docs:
             prompt += f"--- Docs Context ---\n{repo_docs[:2000]}\n\n"
             
         prompt += (
-            "INSTRUCTIONS:\n"
-            "1. QUOTE THE ERROR: In your 'diagnosis', you MUST first quote the exact error message you found in the logs (e.g. '* error decoding...').\n"
-            "2. LITERAL ERROR FIRST: If you see 'invalid spec' or 'empty section between colons', it means a variable like ${VAR} is empty. YOU MUST change the docker-compose.yml to use a literal path like './data' instead.\n"
-            "3. NO RUN_COMMAND FOR PARSE ERRORS: If Docker failed to decode the YAML, do NOT suggest 'run_command'. You MUST fix the YAML first using 'compose_edit'.\n"
-            "4. MISSING FILES: If a file is missing, use `file_write` to create it.\n"
-            "5. PERSISTENCE: LEARN from the previous attempts listed above. Do NOT suggest the same fix twice.\n"
-            "6. FIX: Respond ONLY with valid JSON:\n"
-            '  "diagnosis": "QUOTE THE ERROR HERE: then explain the fix",\n'
-            '  "fix_type": "compose_edit" OR "run_command" OR "skip",\n'
-            '  "compose_yml": "full new content" (if compose_edit),\n'
-            '  "commands": ["cmd1", "cmd2"] (if run_command),\n'
-            '  "service": "service_name" (if run_command)\n'
+            "WORKFLOW (follow in order):\n"
+            "STEP 1 — INVESTIGATE: Before proposing any fix, you MUST use your tools to gather information.\n"
+            "  - Use `shell` to run `docker logs --tail 100 <container_name>` to see the actual error.\n"
+            "  - Use `read_logs` to navigate the log summary if it's incomplete.\n"
+            "  - Use `shell` to run `docker inspect <container_name>` if you need config details.\n"
+            "  - If unfamiliar with the error, use `google_search` to research it.\n"
+            "  DO NOT skip this step. DO NOT return 'skip' without investigating first.\n\n"
+            "STEP 2 — DIAGNOSE: Based on what you found:\n"
+            "  - QUOTE THE ERROR: Copy the exact error message from the logs.\n"
+            "  - If 'invalid spec' or 'empty section between colons': replace ${VAR} with literal paths like './data'.\n"
+            "  - If YAML parse error: fix the YAML (never use 'run_command' for parse errors).\n"
+            "  - If a file is missing: use `file_write` to create it.\n"
+            "  - PERSISTENCE: Do NOT suggest the same fix as a previous attempt.\n\n"
+            "STEP 3 — FIX: After investigating, respond with valid JSON:\n"
+            '{\n'
+            '  "diagnosis": "QUOTE THE ERROR: then explain the fix",\n'
+            '  "fix_type": "compose_edit" | "run_command" | "skip",\n'
+            '  "compose_yml": "full new content (if compose_edit)",\n'
+            '  "commands": ["cmd1"] , "service": "svc" (if run_command)\n'
+            '}\n'
+            'IMPORTANT: "skip" is ONLY acceptable if you investigated with tools and confirmed '
+            'there is genuinely no fix needed. Never skip without investigating first.\n'
         )
         try:
             from armorer.agent import shell, file_write
             from armorer.tools.knowledge import search_knowledge, get_knowledge_topic
+            from armorer.tools.grounding import google_search, is_available as grounding_available
             
-            # Use stateful __call__ to persist conversation
+            # A4: google_search only when a Gemini key is configured
+            repair_tools = [shell, file_write, search_knowledge, get_knowledge_topic, read_logs]
+            if grounding_available():
+                repair_tools.append(google_search)
+            
             raw = self.armorer(
                 user_input=prompt,
-                system_prompt=self._build_system_prompt("Expert debugger", ["troubleshooting", "docker"]),
-                tools=[shell, file_write, search_knowledge, get_knowledge_topic]
+                system_prompt=self._build_system_prompt("Expert debugger", ["troubleshooting", "docker", "error_patterns"]),
+                tools=repair_tools
             )
+            
+            # Quiet status — full response is logged to file below
+            console.print(f"  [dim]  ℹ  Armorer response received ({len(raw)} chars). Parsing fix...[/dim]")
             
             # Silent logging to file remains
             log_path = Path.home() / ".armorer" / "diagnostics.log"
@@ -960,13 +1250,21 @@ class DynamicInstaller(BaseInstaller):
             
             fix = _extract_json(raw)
             if fix and fix.get("fix_type"):
-                console.print(f"  [cyan]🔍 Diagnosis:[/cyan] {fix.get('diagnosis')}")
-                console.print(f"  [cyan]🛠️  Proposed Fix:[/cyan] {fix.get('fix_type')}")
                 return fix
             else:
                 console.print("[red]❌ Failed to parse valid JSON fix from Armorer response.[/red]")
         except Exception as e:
+            # E6: Log full stack trace instead of just the message
+            import traceback
+            tb = traceback.format_exc()
             console.print(f"[red]❌ Error in auto-fix generation: {e}[/red]")
+            log_path = Path.home() / ".armorer" / "diagnostics.log"
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(log_path, "a") as f:
+                f.write(f"\n--- EXCEPTION {time.ctime()} ---\n{tb}\n")
+        finally:
+            # Clean up the log store
+            clear_log(log_session_id)
         return None
 
 
@@ -1026,10 +1324,7 @@ class DynamicInstaller(BaseInstaller):
             return True
 
         if fix_type == "skip":
-            console.print(
-                "  [dim]○  Armorer suggests no fix needed "
-                "— may be expected behaviour.[/dim]"
-            )
+            # Skip is now handled in _diagnose_and_repair with loop-breaking logic
             return False
 
         return False

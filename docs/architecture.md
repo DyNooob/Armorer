@@ -63,3 +63,42 @@ sequenceDiagram
 
 ## Path Translation
 When running in Docker, Armorer intelligently translates paths between the container environment and the host system using the `HOST_PROJECT_ROOT` variable. This ensures that volume mounts always point to the correct physical location on your machine.
+
+## Agentic Repair Loop
+
+When a deployment fails, Armorer enters an autonomous repair cycle. The repair agent has access to multiple tools and maintains conversation state across attempts:
+
+```mermaid
+flowchart TD
+    A[Deploy Fails] --> B[Collect Error Context]
+    B --> C{read_logs: Navigate Full Log}
+    C --> D[_get_auto_fix: LLM Diagnosis]
+    D --> E{Tools Available}
+    E --> F[shell: Inspect containers]
+    E --> G[file_write: Fix configs]
+    E --> H[google_search: Research errors]
+    E --> I[search_knowledge: KB lookup]
+    E --> J[read_logs: Deep log dive]
+    D --> K[Apply Fix]
+    K --> L[Feed Result Back to Agent A3]
+    L --> M[Save Fix to KB]
+    M --> N{Stable?}
+    N -->|No| B
+    N -->|Yes| O[Done]
+```
+
+### Key Design Decisions
+- **Head+Tail + Paginated Logs**: The initial prompt shows the first 40 and last 40 lines. The agent can use `read_logs` to navigate any section of the full log.
+- **Google Grounding Search**: When KB knowledge is insufficient, the agent can search the web for cited, authoritative answers using Google's grounding API.
+- **Feedback Loop (A3)**: After each fix, the result is fed back into the agent's conversation so it can reason about whether the fix worked.
+- **Learned Fixes**: Successful repair patterns are persisted to `~/.armorer/knowledge/learned_fixes.md` for future sessions.
+
+## Knowledge System
+
+Armorer's knowledge base consists of Markdown files loaded from two locations:
+
+1. **Built-in KB** (`src/armorer/knowledge/`): Docker patterns, troubleshooting, security, networking, databases, Dockerfile patterns, ARM/multiarch, healthchecks, and error dictionaries.
+2. **User KB** (`~/.armorer/knowledge/`): Custom knowledge files dropped in by the user, plus automatically learned fixes.
+
+The `KnowledgeBase` class provides keyword search across all topics. Agents access it via three tools: `search_knowledge`, `get_knowledge_topic`, and `list_knowledge_topics`.
+

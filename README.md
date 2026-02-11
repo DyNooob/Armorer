@@ -58,3 +58,21 @@ armorer run openclaw
 
 - **Run Verification**: `python3 verify_armorer.py`
 - **Source Code**: `src/armorer/`
+
+## 🧠 Knowledge Base
+
+Armorer ships with built-in domain knowledge that informs its autonomous debugging and deployment decisions. Knowledge files cover Docker best practices, troubleshooting patterns, security, networking, databases, Dockerfile patterns, ARM/multi-architecture support, healthchecks, and a structured error-to-fix dictionary.
+
+### User-Contributed Knowledge
+Drop custom `.md` files into `~/.armorer/knowledge/` to extend the knowledge base. These files are automatically loaded alongside the built-in topics.
+
+### Learned Fixes
+When Armorer successfully repairs a deployment, it saves the error pattern and fix to `~/.armorer/knowledge/learned_fixes.md` for future reference.
+
+## 🔧 Agentic Debugging
+
+Armorer's repair agent uses multiple tools autonomously:
+-   **Shell & File I/O** — inspect containers, edit compose files, create missing configs
+-   **Knowledge Base** — search and retrieve Docker best practices and error patterns
+-   **Google Grounding Search** — research unfamiliar errors with cited web results
+-   **Paginated Log Reader** — navigate error logs in batches instead of truncated snippets
