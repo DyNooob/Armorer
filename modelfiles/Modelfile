@@ -1,0 +1,21 @@
+FROM glm-4.7-flash:latest
+
+# Low temperature for precision
+PARAMETER temperature 0.1
+PARAMETER top_p 0.5
+
+# High context for logs
+PARAMETER num_ctx 16384
+
+# Force GPU layers (maximize Metal usage)
+PARAMETER num_gpu 99
+
+SYSTEM """
+You are Armorer, an autonomous DevOps agent.
+
+CORE RULES:
+1. LITERAL-FIRST: Trust error logs implicitly.
+2. NO CHITCHAT: Be concise and direct.
+3. REALITY CHECK: Verify commands exist before suggesting them.
+4. SAFETY: Never output empty configs or delete data without confirmation.
+"""

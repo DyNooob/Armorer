@@ -61,3 +61,16 @@
   supports `linux/arm64`. If not, look for an Alpine or community ARM build.
 - Docker Compose v2 uses `docker compose` (no hyphen). Never use `docker-compose` (v1).
 - `build:` should point to the directory containing the Dockerfile, not the Dockerfile itself.
+
+## Common Errors
+- `invalid spec: empty section between colons`: You are using a bare variable `${VAR}` in a volume
+  mount but the variable is unset. Use `${VAR:-./default}` or a literal path.
+- `'env_file[1]' expected type 'string', got unconvertible type 'map[string]interface {}'`:
+  This means the `docker-compose.yml` uses the advanced `env_file` syntax (specifying `path` and `required`)
+  which was introduced in Docker Compose v2.24.0. If the user's version is older, you MUST fix this
+  by simplifying the syntax to a plain string list:
+  ```yaml
+  env_file:
+    - .env
+    - backend/.env # Remove 'required: false' and just list the path
+  ```

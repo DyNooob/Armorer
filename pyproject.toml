@@ -25,9 +25,21 @@ dependencies = [
 ]
 requires-python = ">=3.10"
 
+[project.optional-dependencies]
+langfuse = [
+    "strands-agents[otel]",
+    "langfuse>=2.0.0",
+]
+
 [project.scripts]
 armorer = "armorer.main:app"
 
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
+
+[tool.uv]
+dev-dependencies = [
+    "strands-agents[otel]",
+    "langfuse>=2.0.0",
+]

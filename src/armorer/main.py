@@ -17,6 +17,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.align import Align
 from rich.text import Text
+from rich.markdown import Markdown
 from dotenv import load_dotenv
 
 from armorer.profiles import RiskProfile, FilesystemPolicy, NetworkPolicy
@@ -208,16 +209,39 @@ def _ensure_armorer_core():
             "-e", f"OPENROUTER_API_KEY={config_manager.get_key('OPENROUTER_API_KEY') or ''}",
             "-e", f"ANTHROPIC_API_KEY={config_manager.get_key('ANTHROPIC_API_KEY') or ''}",
             "-e", f"GEMINI_API_KEY={config_manager.get_key('GEMINI_API_KEY') or ''}",
+            "-e", f"LANGFUSE_ENABLED={config_manager.get_key('LANGFUSE_ENABLED') or 'false'}",
+            "-e", f"LANGFUSE_BASE_URL={config_manager.get_key('LANGFUSE_BASE_URL') or 'https://cloud.langfuse.com'}",
+            "-e", f"LANGFUSE_PUBLIC_KEY={config_manager.find_vault_key('LANGFUSE_PUBLIC_KEY') or ''}",
+            "-e", f"LANGFUSE_SECRET_KEY={config_manager.find_vault_key('LANGFUSE_SECRET_KEY') or ''}",
+        ]
+
+        
+        # Pass OLLAMA_BASE_URL if it exists
+        ollama_url = config_manager.get_key("OLLAMA_BASE_URL")
+        if ollama_url:
+            # Translate localhost to host.docker.internal for Docker-to-Host communication
+            import platform
+            if "localhost" in ollama_url.lower() or "127.0.0.1" in ollama_url.lower():
+                if platform.system() in ["Darwin", "Windows"]:
+                    ollama_url = ollama_url.replace("localhost", "host.docker.internal").replace("127.0.0.1", "host.docker.internal")
+            cmd.extend(["-e", f"OLLAMA_BASE_URL={ollama_url}"])
+
+        # Entrypoint and Image
+        cmd += [
             "-e", "PYTHONPATH=/app/src",
-            "--entrypoint", "python", # Override the default entrypoint
+            "--entrypoint", "python",
             "armorer-cli", "src/armorer/core.py"
         ]
+
+
+
         run_result = subprocess.run(cmd, capture_output=True)
         if run_result.returncode != 0:
             console.print("[bold red]❌ Failed to start Core container:[/bold red]")
             console.print(run_result.stderr.decode() if run_result.stderr else "Unknown error")
             raise SystemExit(1)
         console.print("[dim]🛡️  Armorer Core Service is active.[/dim]")
+
 
 @app.command()
 def chat():
@@ -314,8 +338,15 @@ def chat():
 
                     os.remove(result_path)
                     
-                    console.print(f"\n[bold cyan]🛡️  Armorer Core:[/bold cyan]")
-                    console.print(f"{message}\n")
+                    console.print()
+                    console.print(Panel(
+                        Markdown(message),
+                        title="[bold cyan]🛡️  Armorer Core[/bold cyan]",
+                        border_style="cyan",
+                        padding=(1, 2)
+                    ))
+                    console.print()
+
                     
                     # Smart Client: Deterministic trigger
                     if requires_confirmation:
@@ -499,10 +530,20 @@ def _pick_interactive_service(
     2. If extra args are provided (e.g. `onboard`, `setup`), prefer a CLI
        service (one with an explicit entrypoint and no ports) since the args
        are subcommands.
-    3. Otherwise ask the user.
+    3. For platform repos (5+ services), suggest background mode.
+    4. Otherwise ask the user with descriptions of each service.
     """
     if len(services) == 1:
         return services[0]
+
+    # Platform detection: if there are many services, this is likely a platform
+    if len(services) >= 5 and not extra_args:
+        console.print(Panel(
+            f"[bold yellow]🏗️  Platform Detected ({len(services)} services)[/bold yellow]\n"
+            "This application has many services and is best run in background mode.\n"
+            "Use [bold]armorer run <agent> --mode background[/bold] for full platform startup.",
+            border_style="yellow", expand=False
+        ))
 
     # Classify services into CLI-like vs server-like
     cli_services = []
@@ -523,14 +564,32 @@ def _pick_interactive_service(
         console.print(f"[dim]Auto-selected [bold]{svc}[/bold] for subcommand '{' '.join(extra_args)}'[/dim]")
         return svc
 
-    # No extra args — ask the user, but put CLI services first
+    # Build descriptive choices
     ordered = cli_services + server_services
+    choice_labels = []
+    for svc_name in ordered:
+        svc_cfg = services_data.get(svc_name, {})
+        # Build a short description from image/ports
+        parts = []
+        image = svc_cfg.get("image", "")
+        if image:
+            parts.append(f"image: {image.split('/')[-1]}")
+        ports = svc_cfg.get("ports", [])
+        if ports:
+            port_strs = [str(p).split(":")[-1] if ":" in str(p) else str(p) for p in ports[:3]]
+            parts.append(f"ports: {', '.join(port_strs)}")
+        if svc_cfg.get("entrypoint"):
+            parts.append("CLI")
+        desc = f"  ({', '.join(parts)})" if parts else ""
+        choice_labels.append(f"{svc_name}{desc}")
+
     choice = questionary.select(
-        "Which service to run interactively?", choices=ordered
+        "Which service to run interactively?", choices=choice_labels
     ).ask()
     if not choice:
         raise typer.Exit()
-    return choice
+    # Extract service name from choice label
+    return choice.split("  (")[0].strip()
 
 
 @app.command(context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
@@ -948,44 +1007,195 @@ def stop(agent: str):
     subprocess.run(["docker", "compose", "stop"], cwd=install_dir)
 
 @app.command()
-def uninstall(agent: str):
+def uninstall(
+    agent: str,
+    force: bool = typer.Option(False, "--force", "-f", help="Force removal even if docker compose down fails or files are missing"),
+):
     registry = AppRegistry()
     app = registry.get_app(agent)
     if not app:
         console.print(f"[red]Error: Agent '{agent}' not found.[/red]  Run [bold]armorer list[/bold] to see installed agents.")
         raise typer.Exit(1)
-    if not questionary.confirm(f"Delete {agent}?").ask():
+
+    if not force and not questionary.confirm(f"Delete {agent} and all its data?").ask():
         return
+
     install_dir = _resolve_install_path(app.install_path)
+    
+    # 1. Attempt Graceful Shutdown
     if install_dir.exists():
-        subprocess.run(["docker", "compose", "down", "-v"], cwd=install_dir, capture_output=True)
+        console.print(f"[dim]Stopping containers in {install_dir}...[/dim]")
+        # Run visible 'down' so errors are seen
+        res = subprocess.run(["docker", "compose", "down", "-v"], cwd=install_dir)
+        
+        if res.returncode != 0:
+            console.print("[bold red]❌ 'docker compose down' failed.[/bold red]")
+            if not force:
+                console.print("[yellow]Aborting uninstall to prevent orphaned containers.[/yellow]")
+                console.print("Run with [bold]--force[/bold] to delete files anyway and attempt forced cleanup.")
+                raise typer.Exit(1)
+            else:
+                console.print("[yellow]⚠ Forcing uninstall despite errors...[/yellow]")
+
+    # 2. Backup Cleanup: Find orphaned containers by label
+    # Even if 'down' succeeded, we double-check to be sure nothing is left behind
+    # Label key: com.docker.compose.project.working_dir or com.docker.compose.project
+    # We look for containers where the working_dir label matches our install_dir
+    try:
+        orphans = []
+        # Get all containers with labels
+        ps_res = subprocess.run(
+            ["docker", "ps", "-a", "--format", "{{.ID}}\t{{.Names}}\t{{.Label \"com.docker.compose.project.working_dir\"}}\t{{.Label \"com.docker.compose.project\"}}"],
+            capture_output=True, text=True
+        )
+        
+        if ps_res.returncode == 0:
+            for line in ps_res.stdout.splitlines():
+                parts = line.split("\t")
+                if len(parts) >= 4:
+                    cid, cname, working_dir, project = parts
+                    # Check if it matches our install
+                    # Logic 1: Exact working directory match
+                    if str(install_dir) in working_dir:
+                        orphans.append((cid, cname))
+                    # Logic 2: Project name matches app name (fallback, clearer for known projects like 'autogpt_platform')
+                    elif project == agent or (agent == "AutoGPT" and project == "autogpt_platform"):
+                        orphans.append((cid, cname))
+
+        if orphans:
+            console.print(f"[yellow]Found {len(orphans)} orphaned containers:[/yellow]")
+            for cid, cname in orphans:
+                console.print(f"  - {cname} ({cid})")
+            
+            if force or questionary.confirm("Remove these orphaned containers?").ask():
+                ids = [o[0] for o in orphans]
+                subprocess.run(["docker", "rm", "-f"] + ids, check=False)
+                console.print("[green]✓ Orphaned containers removed.[/green]")
+
+    except Exception as e:
+        console.print(f"[yellow]⚠ Warning: Backup cleanup failed: {e}[/yellow]")
+
+    # 3. Delete Files
+    if install_dir.exists():
         shutil.rmtree(install_dir, ignore_errors=True)
-        registry.remove_app(agent)
-    console.print(f"[green]✓ {agent} uninstalled.[/green]")
+        console.print(f"[dim]Removed {install_dir}[/dim]")
+
+    # 4. Remove from Registry
+    registry.remove_app(agent)
+    console.print(f"[green]✓ {agent} uninstalled successfully.[/green]")
+
+
+@app.command()
+def cleanup(
+    pattern: str = typer.Argument(..., help="Search term (container name, project label, or working directory)"),
+    force: bool = typer.Option(False, "--force", "-f", help="Force removal"),
+):
+    """Find and remove orphaned containers matching a pattern."""
+    console.print(f"[dim]Searching for containers matching '{pattern}'...[/dim]")
+    
+    try:
+        orphans = []
+        # Get all containers with labels
+        ps_res = subprocess.run(
+            ["docker", "ps", "-a", "--format", "{{.ID}}\t{{.Names}}\t{{.Label \"com.docker.compose.project.working_dir\"}}\t{{.Label \"com.docker.compose.project\"}}"],
+            capture_output=True, text=True
+        )
+        
+        if ps_res.returncode == 0:
+            for line in ps_res.stdout.splitlines():
+                parts = line.split("\t")
+                if len(parts) >= 4:
+                    cid, cname, working_dir, project = parts
+                    
+                    # Check if it matches pattern
+                    if (pattern.lower() in cname.lower() or 
+                        pattern.lower() in project.lower() or 
+                        pattern.lower() in working_dir.lower()):
+                        orphans.append((cid, cname, project))
+
+        if not orphans:
+            console.print(f"[yellow]No containers found matching '{pattern}'[/yellow]")
+            return
+
+        console.print(f"[yellow]Found {len(orphans)} matching containers:[/yellow]")
+        for cid, cname, project in orphans:
+            p_label = f" [dim](project: {project})[/dim]" if project else ""
+            console.print(f"  - {cname} ({cid}){p_label}")
+        
+        if force or questionary.confirm("Remove these containers?").ask():
+            ids = [o[0] for o in orphans]
+            subprocess.run(["docker", "rm", "-f"] + ids, check=False)
+            console.print("[green]✓ Containers removed.[/green]")
+
+    except Exception as e:
+        console.print(f"[red]Error during cleanup: {e}[/red]")
+        raise typer.Exit(1)
+
 
 @app.command()
 def config():
+
     """Manage Armorer configuration and model settings."""
     _print_logo()
     config_manager = ConfigManager()
     
     choices = [
-        "Change Model Provider",
+        "Change Model",
         "Update API Keys",
-        "Change Default Model",
+        "Configure Langfuse",
         "View Current Config",
-        "Back"
+        "Back",
     ]
     
     while True:
         choice = questionary.select("Settings:", choices=choices).ask()
         if not choice or choice == "Back": break
         
-        if choice == "Change Model Provider":
-            provider = questionary.select("Select Provider:", choices=["openai", "anthropic", "gemini", "bedrock", "openrouter"]).ask()
-            if provider:
-                config_manager.set_key("MODEL_PROVIDER", provider)
-                console.print(f"[green]✓ Provider set to {provider}[/green]")
+        if choice == "Change Model":
+            provider = questionary.select("Select Provider:", choices=["openai", "anthropic", "gemini", "bedrock", "openrouter", "ollama"]).ask()
+            if not provider:
+                continue
+            config_manager.set_key("MODEL_PROVIDER", provider)
+
+            defaults = {
+                "openai": "gpt-4o",
+                "anthropic": "claude-sonnet-4-20250514",
+                "gemini": "gemini-2.0-flash",
+                "bedrock": "us.anthropic.claude-3-7-sonnet-20250219-v1:0",
+                "openrouter": "qwen/qwen-2.5-coder-32b-instruct",
+                "ollama": "llama3",
+            }
+            default_model = defaults.get(provider, "gpt-4o")
+            model = questionary.text(
+                f"Enter Model ID (default: {default_model}):",
+            ).ask()
+            model = model.strip() if model else ""
+            if not model:
+                model = default_model
+            config_manager.set_key("Armorer_MODEL", model)
+            
+            if provider == "ollama":
+                base_url = questionary.text("Enter Ollama Base URL (default: http://localhost:11434/v1/):").ask()
+                if not base_url:
+                    base_url = "http://localhost:11434/v1/"
+                
+                # Check connectivity
+                with console.status(f"[bold cyan]Testing connectivity to {base_url}..."):
+                    try:
+                        import httpx
+                        # Try to list models (OpenAI compatible endpoint)
+                        resp = httpx.get(f"{base_url.rstrip('/')}/models", timeout=5.0)
+                        if resp.status_code == 200:
+                            console.print(f"[green]✓ Ollama is reachable![/green]")
+                        else:
+                            console.print(f"[yellow]⚠ Ollama endpoint returned {resp.status_code}. Proceeding anyway.[/yellow]")
+                    except Exception:
+                        console.print(f"[yellow]⚠ Could not reach Ollama at {base_url}. Make sure it is running (`ollama serve`). Proceeding anyway.[/yellow]")
+                
+                config_manager.set_key("OLLAMA_BASE_URL", base_url)
+
+
+            console.print(f"[green]✓ Provider set to [bold]{provider}[/bold], model: [bold]{model}[/bold][/green]")
         
         elif choice == "Update API Keys":
             provider = questionary.select("Which provider?", choices=["openai", "anthropic", "gemini", "bedrock", "openrouter"]).ask()
@@ -996,11 +1206,92 @@ def config():
                     config_manager.save_to_vault(key_name, key_val, description=f"{provider.capitalize()} API Key")
                     console.print(f"[green]✓ {key_name} updated in vault.[/green]")
 
-        elif choice == "Change Default Model":
-            model = questionary.text("Enter Model Name (e.g. gpt-4o, qwen/qwen-2.5-coder-32b-instruct):").ask()
-            if model:
-                config_manager.set_key("Armorer_MODEL", model)
-                console.print(f"[green]✓ Default model set to {model}[/green]")
+        elif choice == "Configure Langfuse":
+            current_lf = (config_manager.get_key("LANGFUSE_ENABLED") or "false").lower() == "true"
+            toggle_label = "Disable (currently on)" if current_lf else "Enable (currently off)"
+            lf_action = questionary.select(
+                "Langfuse Observability:",
+                choices=[toggle_label, "Set API Keys", "Set Base URL", "Back"]
+            ).ask()
+            if not lf_action or lf_action == "Back":
+                continue
+
+            if lf_action == toggle_label:
+                if current_lf:
+                    # Disabling — no validation needed
+                    config_manager.set_key("LANGFUSE_ENABLED", "false")
+                    console.print("[green]✗ Disabled[/green] Langfuse tracing")
+                else:
+                    # Enabling — ensure credentials are present
+                    pub = config_manager.find_vault_key("LANGFUSE_PUBLIC_KEY")
+                    sec = config_manager.find_vault_key("LANGFUSE_SECRET_KEY")
+                    base = config_manager.get_key("LANGFUSE_BASE_URL")
+
+                    if not pub:
+                        pub = questionary.password("LANGFUSE_PUBLIC_KEY is required:").ask()
+                        if pub:
+                            config_manager.save_to_vault("LANGFUSE_PUBLIC_KEY", pub, description="Langfuse Public Key")
+                    if not sec:
+                        sec = questionary.password("LANGFUSE_SECRET_KEY is required:").ask()
+                        if sec:
+                            config_manager.save_to_vault("LANGFUSE_SECRET_KEY", sec, description="Langfuse Secret Key")
+                    if not base:
+                        region = questionary.select(
+                            "Langfuse Region:",
+                            choices=[
+                                "EU (cloud.langfuse.com)",
+                                "US (us.cloud.langfuse.com)",
+                                "Custom / Self-hosted",
+                            ]
+                        ).ask()
+                        if region and "EU" in region:
+                            base = "https://cloud.langfuse.com"
+                        elif region and "US" in region:
+                            base = "https://us.cloud.langfuse.com"
+                        elif region:
+                            base = questionary.text("Enter Langfuse base URL:").ask()
+                        if base:
+                            config_manager.set_key("LANGFUSE_BASE_URL", base)
+
+                    if pub and sec:
+                        config_manager.set_key("LANGFUSE_ENABLED", "true")
+                        console.print("[green]✓ Enabled[/green] Langfuse tracing")
+                    else:
+                        console.print("[red]✗ Cannot enable — missing API keys.[/red]")
+
+            elif lf_action == "Set API Keys":
+                pub = questionary.password("Enter LANGFUSE_PUBLIC_KEY:").ask()
+                if pub:
+                    config_manager.save_to_vault(
+                        "LANGFUSE_PUBLIC_KEY", pub, description="Langfuse Public Key"
+                    )
+                    console.print("[green]✓ LANGFUSE_PUBLIC_KEY saved[/green]")
+                sec = questionary.password("Enter LANGFUSE_SECRET_KEY:").ask()
+                if sec:
+                    config_manager.save_to_vault(
+                        "LANGFUSE_SECRET_KEY", sec, description="Langfuse Secret Key"
+                    )
+                    console.print("[green]✓ LANGFUSE_SECRET_KEY saved[/green]")
+
+            elif lf_action == "Set Base URL":
+                region = questionary.select(
+                    "Langfuse Region:",
+                    choices=[
+                        "EU (cloud.langfuse.com)",
+                        "US (us.cloud.langfuse.com)",
+                        "Custom / Self-hosted",
+                    ]
+                ).ask()
+                if region and "EU" in region:
+                    config_manager.set_key("LANGFUSE_BASE_URL", "https://cloud.langfuse.com")
+                elif region and "US" in region:
+                    config_manager.set_key("LANGFUSE_BASE_URL", "https://us.cloud.langfuse.com")
+                elif region:
+                    url = questionary.text("Enter Langfuse base URL:").ask()
+                    if url:
+                        config_manager.set_key("LANGFUSE_BASE_URL", url)
+                if region:
+                    console.print(f"[green]✓ Langfuse base URL updated[/green]")
 
         elif choice == "View Current Config":
             table = Table(title="Current Configuration", border_style="cyan")
@@ -1012,10 +1303,27 @@ def config():
             table.add_row("Armorer_MODEL", env.get("Armorer_MODEL", os.getenv("Armorer_MODEL", "gpt-4o")))
             
             # Check vault for keys (mask them)
-            for p in ["OPENAI", "ANTHROPIC", "GEMINI", "BEDROCK", "OPENROUTER"]:
+            for p in ["OPENAI", "ANTHROPIC", "GEMINI", "BEDROCK", "OPENROUTER", "OLLAMA"]:
                 k = f"{p}_API_KEY"
-                val = config_manager.find_vault_key(k)
-                table.add_row(k, "********" if val else "[red]Missing[/red]")
+                if p == "OLLAMA":
+                     val = "ollama (internal default)"
+                else:
+                     val = config_manager.find_vault_key(k)
+                     val = "********" if val else "[red]Missing[/red]"
+                table.add_row(k, val)
+            
+            if env.get("MODEL_PROVIDER") == "ollama":
+                table.add_row("OLLAMA_BASE_URL", env.get("OLLAMA_BASE_URL", "http://localhost:11434/v1/"))
+
+            # Langfuse status
+            table.add_section()
+            lf_enabled = (env.get("LANGFUSE_ENABLED", "false")).lower() == "true"
+            table.add_row("LANGFUSE_ENABLED", "[green]true[/green]" if lf_enabled else "false")
+            lf_pub = config_manager.find_vault_key("LANGFUSE_PUBLIC_KEY")
+            table.add_row("LANGFUSE_PUBLIC_KEY", "********" if lf_pub else "[red]Not set[/red]")
+            lf_sec = config_manager.find_vault_key("LANGFUSE_SECRET_KEY")
+            table.add_row("LANGFUSE_SECRET_KEY", "********" if lf_sec else "[red]Not set[/red]")
+            table.add_row("LANGFUSE_BASE_URL", env.get("LANGFUSE_BASE_URL", "https://cloud.langfuse.com"))
                 
             console.print(table)
 

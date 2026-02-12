@@ -40,3 +40,25 @@ If you are contributing to Armorer, you can run it from the source directory.
     ```bash
     uv run armorer --help
     ```
+## Configuration
+
+Armorer supports multiple LLM providers. After installation, run:
+
+```bash
+armorer config
+```
+
+### Supported Providers
+- **OpenAI** (default)
+- **Anthropic**
+- **Google Gemini**
+- **AWS Bedrock**
+- **OpenRouter**
+- **Ollama** (Local Models)
+
+### Ollama Setup
+To use a local model via Ollama:
+1. Ensure Ollama is running (`ollama serve`).
+2. Run `armorer config` -> **Change Model** -> **ollama**.
+3. Specify your model (e.g., `llama3.2`).
+4. (Optional) Customize the Base URL (default: `http://localhost:11434/v1/`).

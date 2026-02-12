@@ -18,10 +18,11 @@ class ArmorerCoreHandler(FileSystemEventHandler):
     
     def __init__(self, config_dir: Path):
         self.registry = AppRegistry()
-        self.agent = BaseAgent()
         
+        # Tools we might want to pre-load or check availability
         try:
-            self.agent.get_agent("init").tool_registry.process_tools([redact_secret, update_app_metadata])
+             # Just checking imports/availability
+             pass
         except:
             pass 
 
@@ -141,18 +142,27 @@ class ArmorerCoreHandler(FileSystemEventHandler):
             4. SECURITY: Always offer to redact secrets found in logs or chat history.
             """
 
-            # 3. Execute via Agent (maintain state by using the same self.agent)
+            # 3. Create agent and Execute
             from armorer.agent import shell, file_write, file_read
             from armorer.tools.knowledge import search_knowledge, get_knowledge_topic, list_knowledge_topics
+            from armorer.tools.workflow import workflow
+            from armorer.tools.think import think
             
-            response = self.agent.run(
+            agent = BaseAgent()
+            agent.init_agent(
                 system_prompt=system_prompt,
-                user_input=prompt,
-                status_file=status_file,
+                session_id=f"armorer-core-{task_id}",
+                agent_name="armorer:core:task",
                 tools=[
                     redact_secret, update_app_metadata, file_read, file_write, shell,
-                    search_knowledge, get_knowledge_topic, list_knowledge_topics
+                    search_knowledge, get_knowledge_topic, list_knowledge_topics,
+                    workflow, think
                 ]
+            )
+            
+            response = agent.run(
+                user_input=prompt,
+                status_file=status_file
             )
 
             # 4. Write response to outbox
@@ -207,10 +217,15 @@ class ArmorerCoreHandler(FileSystemEventHandler):
             logger.info(f"🛡️  CORE: Oversighting {app.name} -> {Path(file_path).name}")
             
             prompt = f"Sanitize this log from '{app.name}'. Redact secrets. Content:\n{content}"
-            result = self.agent.run(
-                system_prompt="Security Supervisor.", 
-                user_input=prompt,
+            
+            supervisor = BaseAgent()
+            supervisor.init_agent(
+                system_prompt="Security Supervisor.",
+                agent_name="armorer:core:oversight",
                 tools=[redact_secret]
+            )
+            result = supervisor.run(
+                user_input=prompt
             )
 
             if "REDACTED" in str(result) or (result.strip().upper() != "SAFE" and result.strip() != content):
@@ -260,5 +275,7 @@ def start_core(installed_root: str, config_dir: str):
 
 if __name__ == "__main__":
     installed_dir = os.getenv("INSTALLED_DIR", "/app/installed")
-    config_dir = os.getenv("CONFIG_DIR", "/root/.armorer")
+    # Default to global ~/.armorer for consistency with Agents and Registry
+    default_config = str(Path.home() / ".armorer")
+    config_dir = os.getenv("CONFIG_DIR", default_config)
     start_core(installed_dir, config_dir)
