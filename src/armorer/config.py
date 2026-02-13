@@ -114,7 +114,8 @@ class ConfigManager:
                 pass # Fallback to env if keyring fails
         
         config = self.load_env()
-        return config.get(key) or os.getenv(key)
+        val = config.get(key) or os.getenv(key)
+        return val.strip() if val else None
 
     def set_key(self, key: str, value: str):
         """Set value in keyring (if secret and available) and ALWAYS in .env file."""

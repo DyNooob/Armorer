@@ -1196,12 +1196,13 @@ def config():
                         console.print(f"[yellow]⚠ Could not reach Ollama at {base_url}. Make sure it is running (`ollama serve`). Proceeding anyway.[/yellow]")
                 
                 config_manager.set_key("OLLAMA_BASE_URL", base_url)
+                
 
 
             console.print(f"[green]✓ Provider set to [bold]{provider}[/bold], model: [bold]{model}[/bold][/green]")
         
         elif choice == "Update API Keys":
-            provider = questionary.select("Which provider?", choices=["openai", "anthropic", "gemini", "bedrock", "openrouter"]).ask()
+            provider = questionary.select("Which provider?", choices=["openai", "anthropic", "gemini", "bedrock", "openrouter", "ollama"]).ask()
             if provider:
                 key_name = f"{provider.upper()}_API_KEY"
                 key_val = questionary.password(f"Enter {key_name}:").ask()

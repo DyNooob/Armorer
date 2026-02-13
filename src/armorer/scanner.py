@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from typing import List, Optional
 from rich.console import Console
 from rich.panel import Panel
+from pathlib import Path
 from rich.table import Table
 from rich.text import Text
 from rich.rule import Rule
@@ -17,6 +18,47 @@ class ScanResult:
     issues: List[str] = field(default_factory=list)
     critical_found: bool = False
     agent_risks_found: bool = False # New flag for Agent specific risks
+
+class RepoScanner:
+    """Scans a repository for configuration and documentation files."""
+    
+    def __init__(self, root_dir: Path):
+        self.root_dir = root_dir
+
+    def scan_for_config_files(self) -> List[str]:
+        """
+        Scans for docker-compose, Dockerfile, and READMEs up to depth 3.
+        Returns a sorted list of relative paths.
+        """
+        patterns = [
+            "docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml",
+            "Dockerfile", "Containerfile",
+            "README.md", "README.txt", "Makefile"
+        ]
+        found_files = []
+        
+        try:
+            # Depth 0 (Root)
+            for p in patterns:
+                found_files.extend(self.root_dir.glob(p))
+            
+            # Depth 1 
+            for p in patterns:
+                found_files.extend(self.root_dir.glob(f"*/{p}"))
+                
+            # Depth 2
+            for p in patterns:
+                found_files.extend(self.root_dir.glob(f"*/*/{p}"))
+
+            # Depth 3
+            for p in patterns:
+                found_files.extend(self.root_dir.glob(f"*/*/*/{p}"))
+
+            # Dedup and sort
+            unique_files = sorted(list(set([str(f.relative_to(self.root_dir)) for f in found_files if f.is_file()])))
+            return unique_files
+        except Exception:
+            return []
 
 class VulnerabilityScanner:
     def __init__(self, target_dir: str = "."):

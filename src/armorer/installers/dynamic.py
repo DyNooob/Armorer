@@ -583,12 +583,12 @@ class DynamicInstaller(BaseInstaller):
     # ── Dynamic (search-based) flow ──────────────────────────────────────────
 
     def _install_dynamic(self):
-        """Install using Unified Graph Architecture."""
+        """Install using Universal Swarm Architecture."""
         
         # Gather initial context
         proactive = self._get_proactive_knowledge()
         
-        status = console.status(f"[bold cyan]🛡️  Executing Installation Graph for {self.app_name}...[/bold cyan]")
+        status = console.status(f"[bold cyan]🛡️  Executing Universal Swarm for {self.app_name}...[/bold cyan]")
         status.start()
         
         try:
@@ -597,121 +597,52 @@ class DynamicInstaller(BaseInstaller):
                 app_name=self.app_name,
                 system_prompt=self.ARMORER_SYSTEM_PROMPT,
                 proactive_knowledge=proactive,
-                status_obj=status
+                status_obj=status,
+                provider=self.options.get("provider"),
+                model_name=self.options.get("model")
             )
-            graph = builder.build()
+            swarm = builder.build()
 
-            # Execute Graph: Starting with the Researcher
-            result = graph(f"Perform a deep research and planning for the installation of {self.app_name}")
+            # Execute Swarm: Starting with the Researcher
+            result = swarm(f"Perform a deep research and planning for the installation of {self.app_name}")
             
-            if result.status == Status.FAILED:
-
-                # NodeResult might contain more info
-                failure_msg = "Graph execution failed."
-                for node_name, node_res in result.results.items():
-                     if node_res.result and hasattr(node_res.result, "message"):
-                         failure_msg = f"Node '{node_name}' failed: {node_res.result.message.content[0].text}"
-                
+            if result.status == Status.FAILED and not result.results:
+                failure_msg = "Swarm execution failed before any agents could complete."
                 console.print(f"[red]{failure_msg}[/red]")
                 raise typer.Exit(1)
                 
-            # Check Provision Node Status (Warning Only - Let Stabilize fix if possible)
-            provision_failed = False
-            provision_failure_msg = ""
-            
-            for node_name, node_res in result.results.items():
-                if node_name == "provision":
-                    # ProvisionNode returns a MultiAgentResult
-                    p_res = node_res.result
-                    
-                    # Check if it's a MultiAgentResult
-                    if hasattr(p_res, "status") and p_res.status == Status.FAILED:
-                        provision_failed = True
-                    
-                    # Extract message from AgentResult inside MultiAgentResult or direct AgentResult
-                    agent_res = None
-                    if hasattr(p_res, "results") and isinstance(p_res.results, dict):
-                        # Drilling down into MultiAgentResult.results
-                        for inner_res in p_res.results.values():
-                            if hasattr(inner_res, "result"):
-                                agent_res = inner_res.result
-                                break
-                    elif hasattr(p_res, "stop_reason"):
-                        # Direct AgentResult
-                        agent_res = p_res
-
-                    if agent_res:
-                        if hasattr(agent_res, "stop_reason") and agent_res.stop_reason == "error":
-                            provision_failed = True
-                        
-                        if hasattr(agent_res, "message") and agent_res.message:
-                            msg_text = ""
-                            message = agent_res.message
-                            
-                            # Handle Message as object or dict
-                            content = None
-                            if hasattr(message, "content"):
-                                content = message.content
-                            elif isinstance(message, dict):
-                                content = message.get("content")
-                            
-                            if content:
-                                # content is often a list of blocks
-                                first_block = content[0] if isinstance(content, list) else content
-                                if hasattr(first_block, "text"):
-                                    msg_text = first_block.text
-                                elif isinstance(first_block, dict):
-                                    msg_text = first_block.get("text", "")
-                            
-                            if msg_text:
-                                if "Provisioning failed" in msg_text or "No valid DeploymentPlan" in msg_text or "returned non-zero exit status" in msg_text:
-                                    provision_failed = True
-                                    provision_failure_msg = msg_text
-
-
-
-
-
-
-
-            if provision_failed:
-                console.print(f"[yellow]⚠ Provisioning encountered issues: {provision_failure_msg or 'Unknown Error'}[/yellow]")
-                console.print("[dim]Attempting to rely on SRE/Stabilizer to fix...[/dim]")
-
-            # Extract result from the 'stabilize' node
-            stabilize_node_res = result.results.get("stabilize")
-            if not stabilize_node_res:
-                console.print(f"[red]Error: 'stabilize' node result missing from successful graph execution.[/red]")
-                raise ValueError("Stabilizer node results missing")
-
-
-
-
-
-
+            # Search for the final ExecutionResult from the 'triage' node
             from armorer.installers.schemas import ExecutionResult
-            exec_result = getattr(stabilize_node_res.result, "structured_output", None)
+            exec_result = None
             
-            # Fallback if structured output wasn't captured
+            # The structure is now a Classic Graph: Graph Result -> stabilizer node -> Node Result
+            stabilizer_res = result.results.get("stabilizer")
+            if stabilizer_res and hasattr(stabilizer_res.result, "structured_output"):
+                exec_result = stabilizer_res.result.structured_output
+            
+            # Fallback hunt: Iterate through all nodes for an ExecutionResult
             if not exec_result:
-                try:
-                    text = stabilize_node_res.result.message.content[0].text
-                    data = _extract_json(text)
-                    if data:
-                        exec_result = ExecutionResult(**data)
-                except Exception:
-                    pass
+                def find_exec_result(res_obj):
+                    if hasattr(res_obj, "structured_output") and isinstance(res_obj.structured_output, ExecutionResult):
+                        return res_obj.structured_output
+                    if hasattr(res_obj, "results") and isinstance(res_obj.results, dict):
+                        for sub_res in res_obj.results.values():
+                             found = find_exec_result(sub_res.result)
+                             if found: return found
+                    return None
+                
+                exec_result = find_exec_result(result)
 
             if not exec_result:
                 # If we successfully completed but can't find a structured result
-                if provision_failed:
-                    console.print(f"[red]❌ Provisioning failed and SRE Agent did not confirm stability.[/red]")
-                    console.print(f"[red]Reason: {provision_failure_msg or 'Unknown Provision Error'}[/red]")
-                    raise typer.Exit(1)
+                console.print("[yellow]⚠ Swarm finished but did not return a structured ExecutionResult.[/yellow]")
                 
-                # Otherwise, assume success if provision didn't fail (and SRE didn't provide structured output)
-                exec_result = ExecutionResult(success=True, message="Installation finished and stabilized", access_urls=[])
-
+                # Assume success if Status is COMPLETED, otherwise failure
+                if result.status == Status.COMPLETED:
+                     exec_result = ExecutionResult(success=True, message="Installation finished (manual verification required)", access_urls=[])
+                else:
+                     console.print(f"[red]❌ Installation failed: Swarm did not stabilize the system.[/red]")
+                     raise typer.Exit(1)
 
             if exec_result.success:
                  console.print(f"[bold green]✅ {exec_result.message}[/bold green]")
@@ -721,7 +652,10 @@ class DynamicInstaller(BaseInstaller):
 
             
         except Exception as e:
-            console.print(f"[red]Error during graph execution: {e}[/red]")
+            if "timed out" in str(e):
+                 console.print(f"[red]❌ Swarm execution timed out. This usually happens if the agent gets stuck in a loop or the model is unresponsive.[/red]")
+            else:
+                 console.print(f"[red]❌ Error during graph execution: {e}[/red]")
             raise typer.Exit(1)
         finally:
             status.stop()

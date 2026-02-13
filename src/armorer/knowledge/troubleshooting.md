@@ -58,3 +58,12 @@
 - Inside containers, Docker provides DNS. Check that the Docker daemon is running properly.
 - Fix: restart Docker daemon: `sudo systemctl restart docker`
 - If using custom DNS, set it in Docker daemon config or per-container with `dns:`.
+
+## Agent Hallucinations & Loops
+- **Symptom:** Agent reads `Dockerfile` or `docker-compose.yml` from the *root* directory and gets confused, or gets stuck rewriting the same plan file over and over.
+- **Cause:** The agent has lost track of its scope. The root directory contains *Armorer's* own source code, not the target application.
+- **Fix:**
+  1. **STOP.** Do not read root files.
+  2. **REDIRECT:** Force focus to `installed/<app_name>/`.
+  3. **VERIFY:** If the app already has a `docker-compose.yml` (most do), do NOT plan a new one. Your job is to verify/fix the existing one, not reinvent it.
+  4. **ONE-SHOT:** Write your plan/recommendation file *once*. If you feel the need to write it again, you are looping. Stop and submit your findings.
