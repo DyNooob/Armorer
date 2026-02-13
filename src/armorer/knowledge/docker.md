@@ -62,15 +62,30 @@
 - Docker Compose v2 uses `docker compose` (no hyphen). Never use `docker-compose` (v1).
 - `build:` should point to the directory containing the Dockerfile, not the Dockerfile itself.
 
+## Docker Compose Version Compatibility
+
+### `env_file` Syntax (Map vs String)
+Modern Docker Compose (v2.24.0+) supports defining `env_file` as a list of objects with a `required` attribute:
+```yaml
+env_file:
+  - path: ./.env
+    required: false  # Allows the file to be missing
+```
+Older versions (e.g., v2.15.x) will fail with:
+`'env_file[x]' expected type 'string', got unconvertible type 'map[string]interface {}'`
+
+**Fix:** Downgrade to a simple list of strings. If the file was optional (`required: false`), you MUST ensure the file exists (even if empty) to prevent Docker from crashing.
+```yaml
+env_file:
+  - ./.env
+```
+
+### `develop` / Compose Watch
+Modern Docker Compose (v2.22.0+) supports a `develop` top-level key for "Compose Watch" (hot reloading).
+Older versions will fail with: `services.app Additional property develop is not allowed`.
+
+**Fix:** Remove the entire `develop` block from the service definition. The application will still run, but you lose the hot-reloading capability.
+
 ## Common Errors
 - `invalid spec: empty section between colons`: You are using a bare variable `${VAR}` in a volume
   mount but the variable is unset. Use `${VAR:-./default}` or a literal path.
-- `'env_file[1]' expected type 'string', got unconvertible type 'map[string]interface {}'`:
-  This means the `docker-compose.yml` uses the advanced `env_file` syntax (specifying `path` and `required`)
-  which was introduced in Docker Compose v2.24.0. If the user's version is older, you MUST fix this
-  by simplifying the syntax to a plain string list:
-  ```yaml
-  env_file:
-    - .env
-    - backend/.env # Remove 'required: false' and just list the path
-  ```

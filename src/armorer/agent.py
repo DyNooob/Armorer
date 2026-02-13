@@ -18,6 +18,7 @@ from strands.handlers import PrintingCallbackHandler
 from strands_tools import handoff_to_user, http_request
 from armorer.tools.interaction import ask_selection
 from armorer.tools.knowledge import search_knowledge, get_knowledge_topic, list_knowledge_topics
+from armorer.tools.search import google_search, is_available as is_search_available
 
 MAX_CHARS = 20000
 
@@ -31,6 +32,15 @@ def shell(command: str, work_dir: str = None, timeout: int = 30) -> str:
         work_dir: Optional working directory.
         timeout: Timeout in seconds (default 30).
     """
+    # Heuristic: Block repetitive temp directory operations that cause loops
+    if "/tmp/autogpt-deployment" in command:
+        return (
+            "Error: You are attempting to operate in a temporary directory outside the project. "
+            "Armorer MUST operate within the 'installed/' directory. "
+            "Please fix the files IN PLACE instead of copying them. "
+            "DO NOT create temporary workspaces."
+        )
+
     import subprocess
     try:
         result = subprocess.run(
@@ -60,7 +70,17 @@ def file_write(path: str, content: str) -> str:
     """
     from pathlib import Path
     try:
-        p = Path(path)
+        p = Path(path).resolve()
+        cwd = Path.cwd().resolve()
+        
+        # Security: Prevent writing outside project root unless it's a known config
+        # Allow writes to CWD and its subdirs
+        if not str(p).startswith(str(cwd)):
+            # Allow writing to ~/.armorer (config)
+            armorer_config = Path.home() / ".armorer"
+            if not str(p).startswith(str(armorer_config)):
+                 return f"Error: Security Policy Violation. You can only write files within the project root ({cwd}) or Armorer config ({armorer_config}). Attempted to write to: {p}"
+
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(content)
         return f"Successfully wrote to {path}"
@@ -305,10 +325,16 @@ class BaseAgent:
         else:
             callback_handler = PrintingCallbackHandler()
 
-        agent_tools = tools if tools is not None else [
-            file_read, file_write, handoff_to_user, ask_selection, shell, http_request,
-            search_knowledge, get_knowledge_topic, list_knowledge_topics
-        ]
+        if tools is None:
+            agent_tools = [
+                file_read, file_write, handoff_to_user, ask_selection, shell, http_request,
+                search_knowledge, get_knowledge_topic, list_knowledge_topics
+            ]
+            if is_search_available():
+                agent_tools.append(google_search)
+        else:
+            agent_tools = tools
+
 
         # Build trace attributes for Langfuse (only when telemetry active)
         agent_kwargs: Dict[str, Any] = dict(
@@ -360,26 +386,17 @@ class BaseAgent:
         if agent_name:
             agent_kwargs["name"] = agent_name
 
-        # DEBUG: Print tools count and names
-        tools_list = agent_kwargs.get("tools", [])
-        tool_names = [getattr(t, "name", str(t)) for t in tools_list]
-        print(f"DEBUG [get_agent]: Creating Agent '{agent_name}' with {len(tools_list)} tools: {tool_names}")
-
         agent = Agent(**agent_kwargs)
-        
-        # DEBUG: Check registered tools via tool_names property
-        registered = agent.tool_names
-        print(f"DEBUG [get_agent]: Agent '{agent_name}' registry has {len(registered)} tools: {registered}")
-        
         return agent
+
 
 
     def init_agent(self, system_prompt: str, tools: Optional[List] = None, 
                   status_obj: Any = None, session_id: Optional[str] = None, 
                   agent_name: Optional[str] = None) -> None:
         """Initialize the persistent agent. Must be called before run()."""
-        print(f"DEBUG [init_agent]: Initializing agent '{agent_name}' with tools: {[getattr(t, 'name', str(t)) for t in tools] if tools else 'None'}")
         self._persistent_agent = self.get_agent(
+
 
             system_prompt, 
             tools=tools, 

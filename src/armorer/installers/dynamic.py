@@ -604,10 +604,8 @@ class DynamicInstaller(BaseInstaller):
             # Execute Graph: Starting with the Researcher
             result = graph(f"Perform a deep research and planning for the installation of {self.app_name}")
             
-            console.print(f"[dim]DEBUG: Graph Result Status: {result.status}[/dim]")
-            console.print(f"[dim]DEBUG: Graph Result Keys: {list(result.results.keys()) if result.results else 'None'}[/dim]")
-
             if result.status == Status.FAILED:
+
                 # NodeResult might contain more info
                 failure_msg = "Graph execution failed."
                 for node_name, node_res in result.results.items():
@@ -2128,12 +2126,14 @@ class DynamicInstaller(BaseInstaller):
             "Identify the application's configuration structure.\n"
         )
         try:
+            from armorer.agent import file_read, shell
             self.armorer.init_agent(
                 system_prompt=prompt + "\n\n" + self._get_phase_instructions("System Analyst"),
-                tools=[],
+                tools=[file_read, shell],
                 session_id=self.session_id,
                 agent_name=f"armorer:{self.app_name}"
             )
+
             struct: AppStructure = self.armorer.run(
                 user_input="Identify the application structure.",
                 silent=True,

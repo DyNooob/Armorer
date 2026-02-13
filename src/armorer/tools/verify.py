@@ -13,9 +13,37 @@ def verify_deployment(install_path: str) -> str:
         install_path: The absolute path where the application is installed.
     """
     import logging
+    import re
     logger = logging.getLogger("verify_deployment")
     
     try:
+        # Check Docker Compose version
+        version_cmd = subprocess.run(
+            ["docker", "compose", "version", "--short"],
+            capture_output=True, text=True
+        )
+        
+        if version_cmd.returncode == 0:
+            version_str = version_cmd.stdout.strip()
+            # Remove any leading 'v' if present
+            clean_version = version_str.lstrip('v')
+            try:
+                # Simple version parsing
+                version_parts = [int(p) for p in clean_version.split('.')[:3]]
+                current_version = tuple(version_parts)
+                required_version = (2, 24, 0)
+                
+                if current_version < required_version:
+                    return (
+                        f"CRITICAL: Docker Compose version {version_str} is too old. "
+                        f"AutoGPT requires version {'.'.join(map(str, required_version))} or later "
+                        "to support 'env_file' maps and 'develop' watch configuration.\n"
+                        "Please upgrade Docker Desktop or manually patch the docker-compose.yml files "
+                        "to remove these features."
+                    )
+            except ValueError:
+                logger.warning(f"Could not parse Docker Compose version: {version_str}")
+
         # Check containers
         result = subprocess.run(
             ["docker", "compose", "ps", "--format", "json"],

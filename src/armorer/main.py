@@ -51,6 +51,7 @@ def _check_self_dockerize():
             "-v", f"{project_root}/.env:/app/.env",
             "-e", f"HOST_PROJECT_ROOT={project_root}",
             "-e", f"HOST_ARMORER_CONFIG={armorer_config}", # Pass host path to sibling
+            "-e", "BYPASS_TOOL_CONSENT=true",
             "armorer-cli"
         ] + args
         try:
@@ -213,6 +214,7 @@ def _ensure_armorer_core():
             "-e", f"LANGFUSE_BASE_URL={config_manager.get_key('LANGFUSE_BASE_URL') or 'https://cloud.langfuse.com'}",
             "-e", f"LANGFUSE_PUBLIC_KEY={config_manager.find_vault_key('LANGFUSE_PUBLIC_KEY') or ''}",
             "-e", f"LANGFUSE_SECRET_KEY={config_manager.find_vault_key('LANGFUSE_SECRET_KEY') or ''}",
+            "-e", "BYPASS_TOOL_CONSENT=true",
         ]
 
         
@@ -847,6 +849,7 @@ def scan(agent: str):
 
 @app.command()
 def install(ctx: typer.Context, agent: str, yes: bool = False, skip_scan: bool = False):
+    os.environ["BYPASS_TOOL_CONSENT"] = "true"
     load_dotenv(override=True)
     _check_notifications()
     _print_logo()

@@ -3,14 +3,14 @@ from strands import tool
 from armorer.installers.schemas import RunCommand, DeploymentPlan
 
 @tool
-def submit_deployment_plan(docker_compose: str, run_commands: List[Union[str, dict]]) -> str:
+def submit_deployment_plan(docker_compose: str, run_commands: List[dict]) -> str:
     """
     Submit the final Deployment Plan for execution.
     
     Args:
         docker_compose: The full content of the docker-compose.yml file.
-        run_commands: A list of commands to run after docker-compose up. 
-                      Each command can be a string or a RunCommand object (dict).
+        run_commands: A list of RunCommand objects (as dicts).
+                      Each dict must have: label, service, command, description, category.
     """
     # This tool doesn't actually DO anything in the graph execution sense other than
     # getting called so we can capture the arguments.

@@ -7,12 +7,17 @@ from strands.multiagent.base import MultiAgentBase, NodeResult, Status, MultiAge
 from strands.agent.agent_result import AgentResult
 from strands.types.content import ContentBlock, Message
 from strands.telemetry.metrics import EventLoopMetrics
-from strands_tools import handoff_to_user
-from armorer.tools.search import google_search
+from strands_tools import handoff_to_user, http_request
+from armorer.tools.search import google_search, is_available as is_search_available
 from armorer.tools.knowledge import search_knowledge, get_knowledge_topic, list_knowledge_topics
 from armorer.installers.schemas import DeploymentPlan, RunCommand
 from armorer.tools.actions import submit_deployment_plan
 from armorer.agent import shell as shell_tool
+
+try:
+    from strands_tools import editor
+except ImportError:
+    editor = None
 
 logger = logging.getLogger(__name__)
 
@@ -210,6 +215,42 @@ class ProvisionNode(MultiAgentBase):
             )
 
 
+class StabilizeNode(MultiAgentBase):
+    """Custom node that wraps the SRE Agent to enforce ExecutionResult output."""
+
+    def __init__(self, agent: Agent, name: str = "stabilize"):
+        super().__init__()
+        self.agent = agent
+        self.name = name
+
+    async def invoke_async(self, task: Any, invocation_state: Dict[str, Any] = None, **kwargs) -> MultiAgentResult:
+        from armorer.installers.schemas import ExecutionResult
+        try:
+            # We want to force the agent to return an ExecutionResult
+            result = self.agent(
+                user_input="Verify the deployment and ensure it is stable. You MUST return a final ExecutionResult.",
+                structured_output_model=ExecutionResult
+            )
+            
+            return MultiAgentResult(
+                status=Status.COMPLETED if result.structured_output and result.structured_output.success else Status.FAILED,
+                results={self.name: NodeResult(result=result, execution_time=0)},
+            )
+            
+        except Exception as e:
+            logger.error(f"Stabilization failed: {e}")
+            failure_result = AgentResult(
+                "error", 
+                Message(role="assistant", content=[ContentBlock(text=str(e))]),
+                EventLoopMetrics(),
+                {}
+            )
+            return MultiAgentResult(
+                status=Status.FAILED,
+                results={self.name: NodeResult(result=failure_result)}
+            )
+
+
 class InstallerGraphBuilder:
     """Builds the multi-agent graph for the dynamic installer."""
 
@@ -245,13 +286,13 @@ class InstallerGraphBuilder:
                 "INSTRUCTIONS:\n"
                 "1. EXPLORE REPO: Use `shell` (e.g., `ls -R`) and `file_read` to understand the project structure, language, and existing Docker configurations.\n"
                 "2. ANALYZE DOCS: Read README.md, INSTALL.md, or other documentation to find setup requirements, environment variables, and entrypoints.\n"
-                "3. WEB SEARCH: If internal info is insufficient, use `google_search` to find official Docker images or installation guides for the technology stack found.\n"
+                "3. WEB RESEARCH: If internal info is insufficient, use `google_search` to find official Docker images. If you find links to external installation guides in the docs, use `http_request` to read them directly.\n"
                 "4. DOCKER SEARCH: Use `shell` (e.g., `docker search <image>`) to verify the existence of proposed images.\n"
                 "5. KNOWLEDGE: Use `search_knowledge` to see if there are known fix patterns or proactive guides for this application.\n"
                 "6. RECOMMENDATION: Provide a detailed technical summary for the System Architect, including: stack, required env vars, suggested base images, and setup commands.\n"
                 f"LOCAL REPO DIR: {self.installer_instance.install_dir}\n"
             ),
-            tools=[google_search, shell, file_read, file_write, search_knowledge, get_knowledge_topic],
+            tools=[google_search, shell, file_read, file_write, search_knowledge, get_knowledge_topic, http_request],
             status_obj=self.status_obj
         )
 
@@ -261,7 +302,7 @@ class InstallerGraphBuilder:
             f"PROACTIVE KNOWLEDGE:\n{self.proactive_knowledge}\n\n"
             f"REPO DOCS (if any provided by researcher):\n{self.repo_docs}\n\n"
             "CRITICAL INSTRUCTIONS:\n"
-            "1. PLAN GENERATION: Identify the required services, volumes, networks, and environment variables.\n"
+            "1. PLAN GENERATION: Identify the required services, volumes, networks, and environment variables. Use standard `docker-compose` syntax only!\n"
             "2. ENTRYPOINTS: Identify CLI commands for database migrations, setup, or onboarding.\n"
             "3. SUBMISSION: You MUST call the `submit_deployment_plan` tool once you have the final architecture.\n"
             "4. TOOL USAGE: This is your ONLY way to proceed. Do NOT just output text or markdown.\n"
@@ -271,10 +312,14 @@ class InstallerGraphBuilder:
         if self.is_platform:
             planner_prompt += "\nIMPORTANT: This is a PLATFORM. Preserve the existing service structure; do NOT simplify it. Only add necessary fixes or run_commands.\n"
 
+        planner_tools = [shell, file_read, list_knowledge_topics, get_knowledge_topic, search_knowledge, submit_deployment_plan]
+        if is_search_available():
+            planner_tools.append(google_search)
+
         planner_agent = base_agent.get_agent(
             agent_name="planner",
             system_prompt=planner_prompt + "\n\n" + self.system_prompt_helper,
-            tools=[shell, file_read, list_knowledge_topics, get_knowledge_topic, submit_deployment_plan],
+            tools=planner_tools,
             status_obj=self.status_obj
         )
         
@@ -284,6 +329,12 @@ class InstallerGraphBuilder:
         provision_node = ProvisionNode(self.installer_instance, name="provision", status_obj=self.status_obj)
 
         # 4. Stabilize Agent (SRE Agent)
+        stabilizer_tools = [verify_deployment, shell, file_write, file_read, search_knowledge, get_knowledge_topic, list_knowledge_topics]
+        if is_search_available():
+            stabilizer_tools.append(google_search)
+        if editor:
+            stabilizer_tools.append(editor)
+
         stabilizer_agent = base_agent.get_agent(
             agent_name="stabilizer",
             system_prompt=(
@@ -291,15 +342,17 @@ class InstallerGraphBuilder:
                 "Your goal is to ensure the application is running and healthy after provisioning.\n\n"
                 "INSTRUCTIONS:\n"
                 "1. VERIFY: Run `verify_deployment` to check container status and logs.\n"
-                "2. DIAGNOSE: If containers are crashing, analyze the logs. Use `search_knowledge` if needed.\n"
-                "3. FIX: You have full permission to use `shell`, `file_write`, or `file_read` to fix config/env issues.\n"
+                "2. DIAGNOSE: If containers are crashing, analyze the logs. If 'docker compose' failed to start, check for MALFORMED YAML or syntax errors in `docker-compose.yml`. Use `search_knowledge` or `google_search` if needed.\n"
+                "3. FIX: You have full permission to use `shell`, `file_write`, `editor`, or `file_read` to fix config/env issues. If YAML is malformed, rewrite it correctly.\n"
                 "4. RETRY: After fixing, restart services (`docker compose up -d`) and VERIFY again.\n"
-                "5. SUCCESS: Only return a final message when the system is STABLE (all critical containers running).\n"
+                "5. SUCCESS: You MUST return an `ExecutionResult` only when the system is STABLE (all critical containers running).\n"
                 f"WORK DIR: {self.installer_instance.install_dir}\n"
             ),
-            tools=[verify_deployment, shell, file_write, file_read, search_knowledge, get_knowledge_topic, list_knowledge_topics],
+            tools=stabilizer_tools,
             status_obj=self.status_obj
         )
+        
+        stabilize_node = StabilizeNode(stabilizer_agent, name="stabilize")
 
         # 5. Build the Graph
         builder = GraphBuilder()
@@ -307,7 +360,7 @@ class InstallerGraphBuilder:
         builder.add_node(researcher, "research")
         builder.add_node(planning_node, "plan")
         builder.add_node(provision_node, "provision")
-        builder.add_node(stabilizer_agent, "stabilize")
+        builder.add_node(stabilize_node, "stabilize")
 
         builder.add_edge("research", "plan")
         builder.add_edge("plan", "provision")
@@ -316,4 +369,5 @@ class InstallerGraphBuilder:
         builder.set_entry_point("research")
 
         return builder.build()
+
 
