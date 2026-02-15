@@ -1,4 +1,6 @@
 import json
+import shlex
+import subprocess
 import time
 import uuid
 from pathlib import Path
@@ -115,6 +117,7 @@ class ArmorerChatApp(App):
         self.outbox.mkdir(exist_ok=True)
         self.status_dir.mkdir(exist_ok=True)
         self.busy = False
+        self.pending_ui_action: dict | None = None
         log = self.query_one("#chatlog", RichLog)
         log.write("[bold #8fd3ff]Welcome to Armorer Chat[/bold #8fd3ff]")
         log.write("[dim]Connected to Armorer Core. Ask for install, run, repair, or hardening tasks.[/dim]\n")
@@ -165,9 +168,122 @@ class ArmorerChatApp(App):
         if text.lower() in {"exit", "quit", "bye"}:
             self.exit()
             return
+        if self.pending_ui_action:
+            self._handle_ui_action_input(text)
+            return
         self._append("user", text)
         self._set_busy(True, "Armorer is thinking...")
         Thread(target=self._process_prompt, args=(text,), daemon=True).start()
+
+    def _submit_followup(self, prompt: str) -> None:
+        self._append("user", prompt)
+        self._set_busy(True, "Armorer is thinking...")
+        Thread(target=self._process_prompt, args=(prompt,), daemon=True).start()
+
+    def _set_pending_action(self, action: dict) -> None:
+        self.pending_ui_action = action
+        atype = str(action.get("type", "")).strip().lower()
+        msg = str(action.get("message", "Input required")).strip()
+
+        if atype == "select":
+            opts = action.get("options", [])
+            if isinstance(opts, list) and opts:
+                lines = [f"{i+1}. {str(opt)}" for i, opt in enumerate(opts)]
+                self._append("system", f"{msg}\n\n" + "\n".join(lines) + "\n\nType option number or exact value.")
+                self._set_busy(False, "Select an option")
+                return
+        if atype == "confirm":
+            self._append("system", f"{msg}\n\nType `yes` or `no`.")
+            self._set_busy(False, "Confirmation required")
+            return
+        if atype == "text":
+            default = action.get("default")
+            if default:
+                self._append("system", f"{msg}\n[dim]Default: {default}[/dim]")
+            else:
+                self._append("system", msg)
+            self._set_busy(False, "Input required")
+            return
+        if atype == "interactive_command":
+            cmd = str(action.get("command", "")).strip()
+            reason = str(action.get("reason", "")).strip()
+            hint = f"\n[dim]{reason}[/dim]" if reason else ""
+            self._append(
+                "system",
+                f"This step requires a real terminal session.{hint}\n\nRun now?\nType `yes` to run:\n[bold]{cmd}[/bold]\nType `no` to cancel.",
+            )
+            self._set_busy(False, "Interactive command pending")
+            return
+
+        # Unknown action: clear and continue safely.
+        self.pending_ui_action = None
+        self._append("system", f"Unsupported ui_action: {atype}. Please continue with plain text input.")
+        self._set_busy(False)
+
+    def _handle_ui_action_input(self, text: str) -> None:
+        action = self.pending_ui_action or {}
+        self.pending_ui_action = None
+        atype = str(action.get("type", "")).strip().lower()
+        value = text.strip()
+
+        if atype == "select":
+            opts = action.get("options", [])
+            selected = value
+            if isinstance(opts, list):
+                if value.isdigit():
+                    idx = int(value) - 1
+                    if 0 <= idx < len(opts):
+                        selected = str(opts[idx])
+                elif value in [str(o) for o in opts]:
+                    selected = value
+            self._submit_followup(f"UI selection: {selected}")
+            return
+
+        if atype == "confirm":
+            yes = value.lower() in {"y", "yes", "true", "1", "ok", "confirm"}
+            self._submit_followup("UI confirmation: yes" if yes else "UI confirmation: no")
+            return
+
+        if atype == "text":
+            if not value:
+                default = str(action.get("default", "") or "").strip()
+                value = default or value
+            self._submit_followup(f"UI input: {value}")
+            return
+
+        if atype == "interactive_command":
+            if value.lower() not in {"y", "yes", "run", "ok"}:
+                self._submit_followup("User canceled interactive command.")
+                return
+            cmd = str(action.get("command", "")).strip()
+            if not cmd:
+                self._submit_followup("Interactive command was empty and could not be run.")
+                return
+            self._run_interactive_command_and_resume(cmd)
+            return
+
+        self._submit_followup(value)
+
+    def _run_interactive_command_and_resume(self, command: str) -> None:
+        self._append("system", f"Launching interactive command in terminal: {command}")
+        self._set_busy(True, "Running interactive command...")
+
+        def worker():
+            rc = 1
+            summary = ""
+            try:
+                args = shlex.split(command)
+                # Temporarily suspend Textual UI and hand over terminal control.
+                with self.suspend():
+                    rc = subprocess.run(args).returncode
+                summary = f"Interactive command finished with exit code {rc}."
+            except Exception as e:
+                summary = f"Interactive command failed: {e}"
+
+            self.call_from_thread(self._set_busy, False)
+            self.call_from_thread(self._submit_followup, summary)
+
+        Thread(target=worker, daemon=True).start()
 
     def _process_prompt(self, prompt: str) -> None:
         task_id = str(uuid.uuid4())
@@ -204,10 +320,15 @@ class ArmorerChatApp(App):
                 parsed = json.loads(raw)
                 message = parsed.get("message", raw)
                 requires_confirmation = bool(parsed.get("requires_confirmation"))
+                ui_action = parsed.get("ui_action") if isinstance(parsed.get("ui_action"), dict) else None
             except Exception:
                 message = str(raw)
                 requires_confirmation = False
+                ui_action = None
             self.call_from_thread(self._append, "assistant", message)
+            if ui_action:
+                self.call_from_thread(self._set_pending_action, ui_action)
+                return
             if requires_confirmation:
                 self.call_from_thread(
                     self._append,

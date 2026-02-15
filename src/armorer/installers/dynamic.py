@@ -4,6 +4,7 @@ import sys
 import time
 import yaml
 import atexit
+import threading
 import subprocess
 import typer
 import json
@@ -101,14 +102,31 @@ class _LiveLogPanel:
         self._lines = deque(maxlen=max_lines)
         self._live: Optional[Live] = None
         self._header = "Starting..."
+        self._running = False
+        self._frame = 0
+        self._start_ts = 0.0
+        self._tick_stop = threading.Event()
+        self._tick_thread: Optional[threading.Thread] = None
+        self._frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
 
     def start(self):
         if not self.enabled:
             return
+        self._running = True
+        self._start_ts = time.time()
+        self._frame = 0
+        self._tick_stop.clear()
         self._live = Live(self._render(), console=console, refresh_per_second=8, transient=False)
         self._live.start()
+        self._tick_thread = threading.Thread(target=self._tick_loop, daemon=True)
+        self._tick_thread.start()
 
     def stop(self):
+        self._running = False
+        self._tick_stop.set()
+        if self._tick_thread and self._tick_thread.is_alive():
+            self._tick_thread.join(timeout=0.3)
+        self._tick_thread = None
         if self._live:
             self._live.stop()
             self._live = None
@@ -126,13 +144,25 @@ class _LiveLogPanel:
         if self._live:
             self._live.update(self._render())
 
+    def _tick_loop(self):
+        while not self._tick_stop.wait(0.12):
+            self._frame = (self._frame + 1) % len(self._frames)
+            self._refresh()
+
     def _render(self) -> Panel:
-        body_lines = [f"[bold]{self._header}[/bold]"]
+        if self._running:
+            elapsed = int(max(0, time.time() - self._start_ts))
+            anim = self._frames[self._frame]
+            header = f"{anim} {self._header}  [dim]({elapsed}s)[/dim]"
+        else:
+            header = self._header
+
+        body_lines = [f"[bold]{header}[/bold]"]
         if self._lines:
             body_lines.append("")
             body_lines.extend(f"[dim]{ln}[/dim]" for ln in self._lines)
         body = "\n".join(body_lines)
-        return Panel(body, title=f"[bold cyan]{self.title}[/bold cyan]", border_style="cyan", expand=False)
+        return Panel(body, title=f"[bold cyan]{self.title}[/bold cyan]", border_style="cyan", expand=True)
 
 
 # ── Content Extraction Helpers ───────────────────────────────────────────────
@@ -312,6 +342,7 @@ class DynamicInstaller(BaseInstaller):
             network_policy=self.profile.network_policy,
             extra_paths=[Path(p) for p in self.mount_paths],
             allow_docker_socket=self._allow_docker_socket,
+            instance_name=self.instance_name,
         )
         self.armorer.set_policy_guard(self.policy_guard)
 
@@ -1064,7 +1095,7 @@ class DynamicInstaller(BaseInstaller):
         console.print(Panel(
             "[bold yellow]🔧 Pre-Deployment Setup[/bold yellow]\n"
             "Armorer detected setup steps that should run before deployment.",
-            border_style="yellow", expand=False
+            border_style="yellow", expand=True
         ))
 
         for step in steps:
@@ -1119,6 +1150,12 @@ class DynamicInstaller(BaseInstaller):
             if not command_str: continue
 
             cmd_binary = command_str.split()[0]
+            label_l = str(cmd_data.get("label", "")).lower()
+            cmd_l = str(command_str).lower()
+            is_interactive_setup = any(
+                k in label_l or k in cmd_l
+                for k in ("onboard", "configure", "setup", "wizard", "init")
+            )
 
             # If service is None, this is a host command (e.g. make)
             if not service:
@@ -1130,38 +1167,27 @@ class DynamicInstaller(BaseInstaller):
                     console.print(f"  [yellow]Note: Host command '{cmd_binary}' not found in PATH[/yellow]")
                 continue
 
-            # Check 1: Does the binary exist?
-            # Guard with timeout: some stacks block or pull large images during compose run.
-            try:
-                check = subprocess.run(
-                    ["docker", "compose", "run", "--rm", "-T", "--entrypoint", "which", service, cmd_binary],
-                    cwd=self._docker_compose_cwd,
-                    capture_output=True,
-                    text=True,
-                    timeout=25,
-                )
-            except subprocess.TimeoutExpired:
-                console.print(
-                    f"  [yellow]⚠ Warning: Timed out verifying '{cmd_binary}' in service '{service}' (which). Keeping command.[/yellow]"
-                )
+            # Check 1: Does the binary exist? (with service dependencies)
+            check = subprocess.run(
+                ["docker", "compose", "run", "--rm", "-T", "--entrypoint", "which", service, cmd_binary],
+                cwd=self._docker_compose_cwd,
+                capture_output=True,
+                text=True,
+            )
+
+            # Setup/onboard/configure commands are often interactive and may block on --help.
+            # If binary resolution succeeded, trust and keep without forcing --help.
+            if is_interactive_setup and check.returncode == 0:
                 verified.append(cmd_data)
                 continue
 
             # Check 2: Does it respond to --help? (Stronger check for some images)
-            try:
-                check_help = subprocess.run(
-                    ["docker", "compose", "run", "--rm", "-T", service, cmd_binary, "--help"],
-                    cwd=self._docker_compose_cwd,
-                    capture_output=True,
-                    text=True,
-                    timeout=25,
-                )
-            except subprocess.TimeoutExpired:
-                console.print(
-                    f"  [yellow]⚠ Warning: Timed out verifying '{cmd_binary}' in service '{service}' (--help). Keeping command.[/yellow]"
-                )
-                verified.append(cmd_data)
-                continue
+            check_help = subprocess.run(
+                ["docker", "compose", "run", "--rm", "-T", service, cmd_binary, "--help"],
+                cwd=self._docker_compose_cwd,
+                capture_output=True,
+                text=True,
+            )
 
             if check.returncode == 0 or check_help.returncode == 0 or "Usage:" in (check_help.stdout or ""):
                 verified.append(cmd_data)
@@ -3004,12 +3030,12 @@ class DynamicInstaller(BaseInstaller):
                 "• [bold cyan]Save & Proceed[/bold cyan]: Writes currently SET values to .env and continues.\n"
                 "• [bold cyan]Skip All[/bold cyan]: Continues without writing these missing variables.",
                 border_style="yellow",
-                expand=False
+                expand=True
             ))
 
             while True:
                 console.print()
-                table = Table(title=f"Environment Variables: {self.app_name}", border_style="yellow", expand=False)
+                table = Table(title=f"Environment Variables: {self.app_name}", border_style="yellow", expand=True)
                 table.add_column("Variable", style="bold cyan")
                 table.add_column("Status", justify="center")
                 table.add_column("Value (Masked)", style="dim")

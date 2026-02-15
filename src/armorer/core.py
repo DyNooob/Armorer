@@ -13,6 +13,33 @@ from armorer.tools.interaction import redact_secret, update_app_metadata
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger("ArmorerCore")
 
+
+def _normalize_core_response(raw: object) -> dict:
+    """Normalize agent output to a stable chat payload shape."""
+    if isinstance(raw, dict):
+        msg = str(raw.get("message", "")).strip()
+        ui_action = raw.get("ui_action")
+        out = {"message": msg or str(raw)}
+        if isinstance(ui_action, dict) and ui_action.get("type"):
+            out["ui_action"] = ui_action
+        if "requires_confirmation" in raw:
+            out["requires_confirmation"] = bool(raw.get("requires_confirmation"))
+        return out
+
+    text = str(raw or "").strip()
+    if not text:
+        return {"message": ""}
+
+    # If model already returned JSON payload, pass through allowed fields.
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            return _normalize_core_response(parsed)
+    except Exception:
+        pass
+
+    return {"message": text}
+
 class ArmorerCoreHandler(FileSystemEventHandler):
     """Handles both security oversight and incoming command tasks."""
     
@@ -143,6 +170,21 @@ class ArmorerCoreHandler(FileSystemEventHandler):
                - If you see "client version is too new", RETRY the command with `DOCKER_API_VERSION=1.41` prepended (e.g., `DOCKER_API_VERSION=1.41 docker ps`).
                - If you see "path not found", verify you are using the container path (`/app/installed/...`).
             4. SECURITY: Always offer to redact secrets found in logs or chat history.
+
+            RESPONSE CONTRACT:
+            Return JSON whenever possible with:
+            {{
+              "message": "human-readable response",
+              "ui_action": {{
+                "type": "select|confirm|text|interactive_command",
+                ...payload...
+              }}
+            }}
+            Use `ui_action` when the UI must collect input.
+            - select: {{"type":"select","message":"...","options":["a","b"]}}
+            - confirm: {{"type":"confirm","message":"...","default":true}}
+            - text: {{"type":"text","message":"...","default":"..."}}
+            - interactive_command: {{"type":"interactive_command","command":"armorer run openclaw -- configure","reason":"wizard requires TTY"}}
             """
 
             # 3. Create agent and Execute
@@ -169,13 +211,14 @@ class ArmorerCoreHandler(FileSystemEventHandler):
                 user_input=prompt,
                 status_file=status_file
             )
+            payload = _normalize_core_response(response)
 
             # 4. Write response to outbox
             result_path = self.outbox / f"{task_id}.json"
             with open(result_path, "w") as f:
                 json.dump({
                     "id": task_id,
-                    "response": response,
+                    "response": json.dumps(payload),
                     "timestamp": time.time()
                 }, f, indent=4)
             

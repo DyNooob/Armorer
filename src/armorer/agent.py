@@ -50,12 +50,12 @@ def shell(command: str, work_dir: str = None, timeout: int = 30) -> str:
             "Use relative paths inside the project root."
         )
 
-    cmd_decision = guard.check_command(command)
-    if not cmd_decision.allowed:
-        return f"Error: Security Policy Violation. {cmd_decision.reason}"
-
     try:
         run_dir = work_dir or str(cwd)
+        cmd_decision = guard.check_command(command, cwd=Path(run_dir))
+        if not cmd_decision.allowed:
+            return f"Error: Security Policy Violation. {cmd_decision.reason}"
+
         path_decision = guard.check_path(Path(run_dir), op="exec")
         if not path_decision.allowed:
             return f"Error: Security Policy Violation. {path_decision.reason}"

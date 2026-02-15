@@ -76,6 +76,8 @@ The `OPENCLAW_GATEWAY_TOKEN` is critical for securing the connection between the
    - *Fix*: Use literal relative paths like `./openclaw_data`.
 2. **Permission Denied**: The container needs to write to the volume.
    - *Fix*: Armorer will automatically pre-create these directories.
+3. **Gateway Port Collision (`18789` / `18790` already allocated)**: Happens when another OpenClaw stack is already running on default ports.
+   - *Fix*: Stop the conflicting instance first (`armorer stop <alias>`), then deploy again.
 
 ## How Armorer Helps
 Armorer provides several specialized features to make OpenClaw deployments more secure and manageable:

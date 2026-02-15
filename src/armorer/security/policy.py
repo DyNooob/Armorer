@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Tuple
 import os
 import re
+import shlex
 
 from armorer.profiles import NetworkPolicy
 
@@ -59,6 +60,8 @@ class PolicyGuard:
     command_allowlist: List[re.Pattern[str]] = field(default_factory=list)
     command_denylist: List[re.Pattern[str]] = field(default_factory=lambda: list(_DENY_COMMAND_PATTERNS))
     allow_docker_socket: bool = False
+    install_scope: Optional[Path] = None
+    instance_name: Optional[str] = None
 
     @classmethod
     def default(cls) -> "PolicyGuard":
@@ -77,6 +80,7 @@ class PolicyGuard:
         network_policy: NetworkPolicy,
         extra_paths: Optional[Iterable[Path]] = None,
         allow_docker_socket: bool = False,
+        instance_name: Optional[str] = None,
     ) -> "PolicyGuard":
         allowed = [project_root.resolve(), install_dir.resolve(), Path.home() / ".armorer"]
         if extra_paths:
@@ -95,6 +99,8 @@ class PolicyGuard:
             network_policy=network_policy,
             command_allowlist=allow_cmds,
             allow_docker_socket=allow_docker_socket,
+            install_scope=install_dir.resolve(),
+            instance_name=(instance_name or "").strip() or None,
         )
 
     def sanitize_text(self, text: str) -> str:
@@ -122,7 +128,49 @@ class PolicyGuard:
                 continue
         return PolicyDecision(False, f"{op} denied for path: {p}")
 
-    def check_command(self, command: str) -> PolicyDecision:
+    def _is_within(self, base: Path, p: Path) -> bool:
+        try:
+            p.resolve().relative_to(base.resolve())
+            return True
+        except Exception:
+            return False
+
+    def _check_docker_scope(self, command: str, cwd: Optional[Path]) -> PolicyDecision:
+        """Prevent cross-instance destructive docker actions during install-time repair."""
+        if not self.instance_name:
+            return PolicyDecision(True)
+        cmd = command.strip()
+        if not cmd.lower().startswith("docker"):
+            return PolicyDecision(True)
+
+        try:
+            tokens = shlex.split(cmd)
+        except Exception:
+            return PolicyDecision(False, "invalid docker command syntax")
+
+        # Block direct destructive container control; require compose-scoped flows.
+        if len(tokens) >= 2 and tokens[1] in {"rm", "stop", "kill", "restart"}:
+            return PolicyDecision(False, "direct docker container control is blocked during scoped installation")
+
+        # For docker compose commands, enforce project/path scope.
+        if len(tokens) >= 3 and tokens[1] == "compose":
+            project_name = None
+            for i, tok in enumerate(tokens):
+                if tok in {"-p", "--project-name"} and i + 1 < len(tokens):
+                    project_name = tokens[i + 1]
+                    break
+            if project_name and project_name != self.instance_name:
+                return PolicyDecision(False, f"compose project '{project_name}' is outside current instance scope")
+
+            if not project_name:
+                if self.install_scope is None:
+                    return PolicyDecision(False, "compose command missing scoped project context")
+                if cwd is None or not self._is_within(self.install_scope, cwd):
+                    return PolicyDecision(False, "compose command must run within current instance install directory")
+
+        return PolicyDecision(True)
+
+    def check_command(self, command: str, cwd: Optional[Path] = None) -> PolicyDecision:
         cmd = command.strip()
         normalized = re.sub(r"^([A-Za-z_][A-Za-z0-9_]*=[^\\s]+\\s+)+", "", cmd)
         for pat in self.command_denylist:
@@ -140,6 +188,10 @@ class PolicyGuard:
         if self.network_policy == NetworkPolicy.WHITELIST:
             if re.search(r"\b(curl|wget|httpie|nc|nmap|telnet)\b", cmd):
                 return PolicyDecision(False, "direct network utility blocked under scoped network policy")
+
+        docker_scope = self._check_docker_scope(cmd, cwd=cwd)
+        if not docker_scope.allowed:
+            return docker_scope
 
         return PolicyDecision(True)
 

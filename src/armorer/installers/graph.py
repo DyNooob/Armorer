@@ -30,7 +30,7 @@ def _activity_box(title: str, body: str):
             body,
             title=f"[bold cyan]{title}[/bold cyan]",
             border_style="cyan",
-            expand=False,
+            expand=True,
         )
     )
 

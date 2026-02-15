@@ -35,6 +35,13 @@ setup:
     - from: .env.example
       to: .env
   commands:
+    - label: "Preflight: Check gateway ports"
+      command: >-
+        bash -lc 'for p in 18789 18790; do
+        if docker ps --format "{{.Names}} {{.Ports}}" | grep -q "0.0.0.0:${p}->"; then
+        echo "[Armorer] Port ${p} is already in use. Stop the conflicting stack (for example: armorer stop <alias>) before deploying this OpenClaw instance.";
+        fi; done'
+      cwd: .
     - label: Build local image
       command: docker build -t openclaw:local .
       cwd: .

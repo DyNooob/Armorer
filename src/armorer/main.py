@@ -1809,17 +1809,26 @@ def list_apps():
     table.add_column("Alias", style="bold white", no_wrap=True)
     table.add_column("Agent", style="cyan", no_wrap=True)
     table.add_column("Status", no_wrap=True)
+    table.add_column("Health", no_wrap=True)
     table.add_column("Path", style="dim")
 
     for app_meta in apps:
         # Determine container status by checking compose project containers
         agent_statuses = []
+        agent_health = []
         for cname, cstatus in container_statuses.items():
             # docker compose names containers as <project>-<service>-<n>
             if cname.startswith(f"{app_meta.name}-") or cname == app_meta.name:
                 if _is_ignorable_cli_exit(cname, cstatus):
                     continue
                 agent_statuses.append(cstatus)
+                lower = cstatus.lower()
+                if "unhealthy" in lower:
+                    agent_health.append("unhealthy")
+                elif "healthy" in lower:
+                    agent_health.append("healthy")
+                elif "health: starting" in lower or "starting" in lower:
+                    agent_health.append("starting")
 
         install_path = _resolve_install_path(app_meta.install_path)
         if not agent_statuses:
@@ -1853,8 +1862,11 @@ def list_apps():
 
                     for info in parsed_entries:
                         state = info.get("State", info.get("status", ""))
+                        health = info.get("Health", "")
                         if state:
                             agent_statuses.append(state)
+                        if isinstance(health, str) and health:
+                            agent_health.append(health.lower())
             except Exception:
                 pass
 
@@ -1868,10 +1880,27 @@ def list_apps():
         else:
             status_str = f"[red]○ Stopped[/red]  [dim]({len(agent_statuses)} container{'s' if len(agent_statuses) > 1 else ''})[/dim]"
 
+        running_count = sum(1 for s in agent_statuses if "running" in s.lower() or "up" in s.lower())
+        if not agent_statuses:
+            health_str = "[dim]-[/dim]"
+        elif any("unhealthy" in h for h in agent_health):
+            health_str = "[red]Unhealthy[/red]"
+        elif any("starting" in h for h in agent_health):
+            health_str = "[yellow]Starting[/yellow]"
+        elif running_count == 0:
+            health_str = "[red]Down[/red]"
+        elif running_count < len(agent_statuses):
+            health_str = "[yellow]Degraded[/yellow]"
+        elif any("healthy" in h for h in agent_health):
+            health_str = "[green]Healthy[/green]"
+        else:
+            health_str = "[green]Running[/green]"
+
         table.add_row(
             app_meta.name,
             (app_meta.agent_id or app_meta.name),
             status_str,
+            health_str,
             str(install_path),
         )
 
