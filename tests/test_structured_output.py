@@ -2,7 +2,7 @@ import pytest
 from unittest.mock import MagicMock, patch
 from pydantic import BaseModel
 from armorer.agent import BaseAgent as ArmorerAgent
-from armorer.installers.dynamic import DeploymentPlan, AutoFix, RunCommand
+from armorer.installers.schemas import DeploymentPlan, ExecutionResult
 
 class MockModel(BaseModel):
     test_field: str
@@ -25,30 +25,21 @@ def test_deployment_plan_model():
     """Verify DeploymentPlan Pydantic model validation."""
     data = {
         "docker_compose": "version: '3'\nservices:\n  web: image: nginx",
-        "run_commands": [
-            {
-                "label": "Test",
-                "service": "web",
-                "command": "echo hello",
-                "description": "desc",
-                "category": "setup"
-            }
-        ]
+        "intent_checklist": ["Install dependencies", "Start web server"]
     }
     plan = DeploymentPlan(**data)
     assert plan.docker_compose == data["docker_compose"]
-    assert len(plan.run_commands) == 1
-    assert plan.run_commands[0].label == "Test"
+    assert len(plan.intent_checklist) == 2
+    assert plan.intent_checklist[0] == "Install dependencies"
 
-def test_autofix_model():
-    """Verify AutoFix Pydantic model validation."""
+def test_execution_result_model():
+    """Verify ExecutionResult Pydantic model validation."""
     data = {
-        "diagnosis": "error found",
-        "fix_type": "compose_edit",
-        "compose_yml": "new yaml"
+        "success": True,
+        "message": "deployment stable",
+        "access_urls": ["http://localhost:8080"]
     }
-    fix = AutoFix(**data)
-    assert fix.diagnosis == "error found"
-    assert fix.fix_type == "compose_edit"
-    assert fix.compose_yml == "new yaml"
-    assert fix.commands is None
+    res = ExecutionResult(**data)
+    assert res.success is True
+    assert res.message == "deployment stable"
+    assert "http://localhost:8080" in res.access_urls

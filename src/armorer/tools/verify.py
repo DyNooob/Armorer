@@ -1,5 +1,5 @@
 from typing import Dict, Any, List
-from strands import tool
+from armorer.agent_sdk import tool
 import subprocess
 import json
 

@@ -5,8 +5,10 @@ Replaces DuckDuckGo with Google's official grounding API.
 
 import os
 from typing import Optional
-from strands import tool
+from armorer.agent_sdk import tool
 from armorer.config import ConfigManager
+from armorer.profiles import NetworkPolicy
+from armorer.security.policy import get_policy_guard
 
 # ── Lazy-initialised client ──────────────────────────────────────────────────
 
@@ -47,6 +49,12 @@ def google_search(query: str) -> str:
         query: The search query or question to research.
     """
     try:
+        guard = get_policy_guard()
+        if guard.network_policy == NetworkPolicy.NONE:
+            return "Google Search blocked by offline network policy."
+        if guard.network_policy == NetworkPolicy.WHITELIST:
+            return "Google Search blocked by scoped network policy (direct external search disabled)."
+
         from google.genai import types
 
         client = _get_client()

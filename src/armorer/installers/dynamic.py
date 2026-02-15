@@ -3,16 +3,19 @@ import re
 import sys
 import time
 import yaml
+import atexit
 import subprocess
 import typer
 import json
+from collections import deque
 from typing import List, Dict, Any, Optional
 from pydantic import BaseModel, Field, field_validator
 from pathlib import Path
 from rich.console import Console
 from rich.prompt import Confirm
-from strands import tool
+from armorer.agent_sdk import tool
 from rich.panel import Panel
+from rich.live import Live
 from rich.syntax import Syntax
 from rich.text import Text
 from rich.rule import Rule
@@ -21,17 +24,25 @@ from questionary import Separator
 
 from armorer.installers.base import BaseInstaller
 from armorer.installers.graph import InstallerGraphBuilder
-from strands.multiagent import Status
-from armorer.installers.schemas import RunCommand, DeploymentPlan, CommandDiscovery, AppStructure
+from armorer.agent_sdk import Status
+from armorer.installers.schemas import DeploymentPlan, CommandDiscovery, AppStructure
 
 from armorer.profiles import RiskProfile
 from armorer.registry import AppRegistry, AppMetadata
+from armorer.security.policy import PolicyGuard
 from armorer.tools.search import google_search
 from armorer.agent import BaseAgent as ArmorerAgent
-try:
-    from strands_tools import editor
-except ImportError:
-    editor = None # Graceful degradation if not installed, though it should be.
+from armorer.knowledge.hints import load_agent_hints
+from armorer.catalog import resolve_playbook
+
+editor = None
+
+
+class SearchTool:
+    """Backward-compatible shim for legacy tests/mocks."""
+
+    def search(self, query: str) -> str:
+        return google_search(query)
 
 console = Console()
 
@@ -60,6 +71,50 @@ def _step_done(label: str, detail: str = ""):
 def _step_fail(label: str, detail: str = ""):
     suffix = f"  [dim]{detail}[/dim]" if detail else ""
     console.print(f"{_STEP_FAIL} [red]{label}[/red]{suffix}")
+
+
+class _LiveLogPanel:
+    """Small live console panel for long-running operations."""
+
+    def __init__(self, title: str, enabled: bool = True, max_lines: int = 16):
+        self.title = title
+        self.enabled = enabled and console.is_terminal and sys.stdout.isatty()
+        self.max_lines = max_lines
+        self._lines = deque(maxlen=max_lines)
+        self._live: Optional[Live] = None
+        self._header = "Starting..."
+
+    def start(self):
+        if not self.enabled:
+            return
+        self._live = Live(self._render(), console=console, refresh_per_second=8, transient=False)
+        self._live.start()
+
+    def stop(self):
+        if self._live:
+            self._live.stop()
+            self._live = None
+
+    def set_header(self, text: str):
+        self._header = text
+        self._refresh()
+
+    def add_line(self, text: str):
+        if text:
+            self._lines.append(text)
+            self._refresh()
+
+    def _refresh(self):
+        if self._live:
+            self._live.update(self._render())
+
+    def _render(self) -> Panel:
+        body_lines = [f"[bold]{self._header}[/bold]"]
+        if self._lines:
+            body_lines.append("")
+            body_lines.extend(f"[dim]{ln}[/dim]" for ln in self._lines)
+        body = "\n".join(body_lines)
+        return Panel(body, title=f"[bold cyan]{self.title}[/bold cyan]", border_style="cyan", expand=False)
 
 
 # ── Content Extraction Helpers ───────────────────────────────────────────────
@@ -226,11 +281,21 @@ class DynamicInstaller(BaseInstaller):
         super().__init__(profile, mount_paths)
         self.app_name = app_name
         self.options = options or {}
-        self.search_tool = google_search
+        self.instance_name = str(self.options.get("instance_name", app_name)).strip() or app_name
+        self.search_tool = SearchTool().search
         self.armorer = ArmorerAgent()
         self.registry = AppRegistry()
-        self.install_dir = Path.cwd() / "installed" / self.app_name
+        self.install_dir = Path.cwd() / "installed" / self.instance_name
         self._compose_dir: Optional[Path] = None  # Set when compose lives in a subdir
+        self._allow_docker_socket = bool(self.options.get("allow_docker_socket", False))
+        self.policy_guard = PolicyGuard.for_installation(
+            project_root=Path.cwd(),
+            install_dir=self.install_dir,
+            network_policy=self.profile.network_policy,
+            extra_paths=[Path(p) for p in self.mount_paths],
+            allow_docker_socket=self._allow_docker_socket,
+        )
+        self.armorer.set_policy_guard(self.policy_guard)
 
         # Knowledge base for saving learned fixes (A3)
         from armorer.knowledge import KnowledgeBase
@@ -239,7 +304,8 @@ class DynamicInstaller(BaseInstaller):
         # Session ID for consistent tracing and context management
         import uuid
         # Sanitize app_name (remove path separators if it's a URL/path)
-        safe_app_name = self.app_name.replace("/", "_").replace("\\", "_").replace(":", "_")
+        safe_app_name = self.instance_name.replace("/", "_").replace("\\", "_").replace(":", "_")
+        self._safe_app_name = safe_app_name
         self.session_id = f"armorer-{safe_app_name}-{uuid.uuid4()}"
         
         # Initialize the persistent agent explicitly requirements
@@ -248,6 +314,72 @@ class DynamicInstaller(BaseInstaller):
             session_id=self.session_id,
             agent_name=f"armorer:{safe_app_name}"
         )
+        self._lock_dir = Path.cwd() / ".armorer" / "locks"
+        self._install_lock_path = self._lock_dir / f"{self._safe_app_name}.lock"
+        self._install_lock_fd = None
+        self._image_policy_failures: list[str] = []
+        self._image_digest_cache: dict[str, Optional[str]] = {}
+
+    def _run_with_live_logs(
+        self,
+        cmd: Any,
+        *,
+        label: str,
+        cwd: Optional[Path] = None,
+        shell: bool = False,
+        env: Optional[Dict[str, str]] = None,
+        check: bool = False,
+    ) -> subprocess.CompletedProcess:
+        """Run subprocess and stream output in a live panel when available."""
+        panel = _LiveLogPanel("Armorer Live", enabled=bool(self.options.get("live_ui", True)))
+        if not panel.enabled:
+            return subprocess.run(
+                cmd,
+                cwd=cwd,
+                shell=shell,
+                env=env,
+                check=check,
+                capture_output=True,
+                text=True,
+            )
+
+        panel.start()
+        panel.set_header(label)
+        out_lines: list[str] = []
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=cwd,
+                shell=shell,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            assert proc.stdout is not None
+            for raw_line in proc.stdout:
+                line = raw_line.rstrip("\n")
+                out_lines.append(line)
+                panel.add_line(line)
+            proc.wait()
+            ok = proc.returncode == 0
+            panel.set_header(f"{label} {'completed' if ok else 'failed'}")
+            result = subprocess.CompletedProcess(
+                args=cmd,
+                returncode=proc.returncode,
+                stdout="\n".join(out_lines),
+                stderr="",
+            )
+            if check and not ok:
+                raise subprocess.CalledProcessError(
+                    proc.returncode,
+                    cmd,
+                    output=result.stdout,
+                    stderr=result.stderr,
+                )
+            return result
+        finally:
+            panel.stop()
 
     def _normalize_compose_yaml(self, content: str) -> str:
         """
@@ -273,19 +405,59 @@ class DynamicInstaller(BaseInstaller):
                         new_val = []
                         for item in val:
                             if isinstance(item, dict) and "path" in item:
-                                new_val.append(item["path"])
+                                p = str(item["path"])
+                                required = bool(item.get("required", True))
+                                base = self._compose_dir or self.install_dir
+                                target = (base / p) if not Path(p).is_absolute() else Path(p)
+                                exists_with_content = target.exists() and (not target.is_file() or target.stat().st_size > 0)
+                                if required or exists_with_content:
+                                    new_val.append(p)
+                                # Drop optional missing env files instead of forcing empty placeholders.
                                 modified = True
                             else:
                                 new_val.append(item)
                         obj["env_file"] = new_val
                     elif isinstance(val, dict) and "path" in val:
-                        obj["env_file"] = [val["path"]]
+                        p = str(val["path"])
+                        required = bool(val.get("required", True))
+                        base = self._compose_dir or self.install_dir
+                        target = (base / p) if not Path(p).is_absolute() else Path(p)
+                        exists_with_content = target.exists() and (not target.is_file() or target.stat().st_size > 0)
+                        obj["env_file"] = [p] if (required or exists_with_content) else []
                         modified = True
 
             # Normalize services
-            for svc in data.get("services", {}).values():
+            for svc_name, svc in data.get("services", {}).items():
                 if isinstance(svc, dict):
                     normalize_env_file(svc)
+                    # macOS Docker Desktop compatibility: strip SELinux relabel options (:z/:Z)
+                    # from bind mounts, which are Linux-specific and can break Desktop mounts.
+                    vols = svc.get("volumes")
+                    if isinstance(vols, list):
+                        rewritten = []
+                        changed = False
+                        for v in vols:
+                            if not isinstance(v, str):
+                                rewritten.append(v)
+                                continue
+                            parts = v.split(":")
+                            if len(parts) < 3:
+                                rewritten.append(v)
+                                continue
+                            src = parts[0].strip()
+                            opts = [opt for opt in parts[2:] if opt]
+                            cleaned = [o for o in opts if o.lower() not in {"z"}]
+                            if cleaned != opts and (src.startswith("./") or src.startswith("../") or src.startswith("/")):
+                                rebuilt = f"{parts[0]}:{parts[1]}"
+                                if cleaned:
+                                    rebuilt += ":" + ":".join(cleaned)
+                                rewritten.append(rebuilt)
+                                changed = True
+                            else:
+                                rewritten.append(v)
+                        if changed:
+                            svc["volumes"] = rewritten
+                            modified = True
             
             # Normalize extension fields (common in AutoGPT)
             for key, val in data.items():
@@ -299,9 +471,10 @@ class DynamicInstaller(BaseInstaller):
             
         return content
 
-    def _ensure_env_files_exist(self, content: str):
+    def _ensure_env_files_exist(self, content: str, base_dir: Optional[Path] = None):
         """Proactively touch referenced .env files to avoid 'no such file' errors."""
         import yaml
+        import shutil
         try:
             data = yaml.safe_load(content)
             if not data or not isinstance(data, dict):
@@ -328,10 +501,22 @@ class DynamicInstaller(BaseInstaller):
                 # Ensure path is relative to the compose file or absolute
                 # For simplicity, we touch relative to cwd if it's a simple path
                 try:
-                    full_p = self._docker_compose_cwd / p
+                    full_p = (base_dir or self._docker_compose_cwd) / p
                     if not full_p.exists():
                         full_p.parent.mkdir(parents=True, exist_ok=True)
-                        full_p.touch()
+                        # Prefer a local default/sample over an empty file to avoid invalid runtime env.
+                        candidates = [
+                            full_p.parent / ".env.default",
+                            full_p.parent / ".env.example",
+                            full_p.parent / ".env.sample",
+                            full_p.with_suffix(full_p.suffix + ".default"),
+                            full_p.with_suffix(full_p.suffix + ".example"),
+                        ]
+                        template = next((c for c in candidates if c.exists()), None)
+                        if template:
+                            shutil.copy2(template, full_p)
+                        else:
+                            full_p.touch()
                         console.print(f"  [dim]Created missing env file: {p}[/dim]")
                 except Exception:
                     pass
@@ -340,15 +525,21 @@ class DynamicInstaller(BaseInstaller):
 
     def _normalize_all_compose_files(self):
         """Scan project for all compose files and normalize them."""
-        for ext in ["*.yml", "*.yaml"]:
-            for p in self.install_dir.rglob(f"*docker-compose*{ext}"):
-                if p.is_file():
+        patterns = [
+            "*docker-compose*.yml",
+            "*docker-compose*.yaml",
+            "compose*.yml",
+            "compose*.yaml",
+        ]
+        seen = set()
+        for pattern in patterns:
+            for p in self.install_dir.rglob(pattern):
+                if p.is_file() and p not in seen:
+                    seen.add(p)
                     try:
                         content = p.read_text()
                         fixed = self._normalize_compose_yaml(content)
-                        # We don't call _ensure_env_files_exist here because paths might be relative
-                        # and we don't know the exact CWD for every nested file easily.
-                        # But we can try to touch them next to the file.
+                        self._ensure_env_files_exist(fixed, base_dir=p.parent)
                         if fixed != content:
                             p.write_text(fixed)
                     except Exception:
@@ -383,11 +574,55 @@ class DynamicInstaller(BaseInstaller):
 
     def install(self):
         _step_header(self.app_name)
-        self._ensure_docker_running()
-        if self._is_git_url(self.app_name):
-            self._install_from_git()
+        self._acquire_install_lock()
+        try:
+            self._ensure_docker_running()
+            if self._is_git_url(self.app_name):
+                self._install_from_git()
+            else:
+                self._install_dynamic()
+        finally:
+            self._release_install_lock()
+
+    def _acquire_install_lock(self):
+        """Prevent concurrent installers from racing on the same app directory."""
+        import fcntl
+
+        self._lock_dir.mkdir(parents=True, exist_ok=True)
+        # Use r+ / w+ without truncating existing content before lock acquisition.
+        # Opening with plain "w+" would erase the owner PID even on lock contention.
+        if self._install_lock_path.exists():
+            lock_fd = open(self._install_lock_path, "r+")
         else:
-            self._install_dynamic()
+            lock_fd = open(self._install_lock_path, "w+")
+        try:
+            fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            existing_pid = lock_fd.read().strip()
+            _step_fail("Install lock", f"Another install is running (pid={existing_pid or 'unknown'})")
+            raise typer.Exit(code=1)
+
+        lock_fd.seek(0)
+        lock_fd.truncate(0)
+        lock_fd.write(str(os.getpid()))
+        lock_fd.flush()
+
+        self._install_lock_fd = lock_fd
+        atexit.register(self._release_install_lock)
+
+    def _release_install_lock(self):
+        if not self._install_lock_fd:
+            return
+        try:
+            import fcntl
+            fcntl.flock(self._install_lock_fd.fileno(), fcntl.LOCK_UN)
+        except Exception:
+            pass
+        try:
+            self._install_lock_fd.close()
+        except Exception:
+            pass
+        self._install_lock_fd = None
 
     # ── Docker ───────────────────────────────────────────────────────────────
 
@@ -483,6 +718,34 @@ class DynamicInstaller(BaseInstaller):
         steps: list[Dict[str, Any]] = []
         compose_dir = self._compose_dir or self.install_dir
 
+        # Deterministic playbook steps for known agents.
+        playbook = resolve_playbook(self.app_name)
+        if playbook:
+            for pair in playbook.env_copies:
+                src_rel = pair.get("from", "")
+                dst_rel = pair.get("to", "")
+                if not src_rel or not dst_rel:
+                    continue
+                src = compose_dir / src_rel
+                dst = compose_dir / dst_rel
+                if src.exists() and not dst.exists():
+                    steps.append({
+                        "type": "env_copy",
+                        "label": f"Copy {src_rel} → {dst_rel}",
+                        "source": str(src),
+                        "target": str(dst),
+                    })
+            for cmd in playbook.commands:
+                cmd_cwd = compose_dir if cmd.cwd == "." else (self.install_dir / cmd.cwd)
+                if not cmd_cwd.exists():
+                    continue
+                steps.append({
+                    "type": "command",
+                    "label": cmd.label,
+                    "command": cmd.command,
+                    "cwd": str(cmd_cwd.resolve()),
+                })
+
         # 1. Find .env.default / .env.example files that need copying
         for pattern in (".env.default", ".env.example", ".env.sample"):
             for env_default in compose_dir.rglob(pattern):
@@ -546,31 +809,60 @@ class DynamicInstaller(BaseInstaller):
 
         return steps
 
+    def _playbook_run_commands(self) -> List[Dict[str, str]]:
+        """Deterministic run shortcuts declared in agent playbook."""
+        playbook = resolve_playbook(self.app_name)
+        if not playbook:
+            return []
+        out: List[Dict[str, str]] = []
+        for cmd in getattr(playbook, "run_commands", []) or []:
+            if not cmd.command or not cmd.service:
+                continue
+            out.append(
+                {
+                    "label": cmd.label,
+                    "service": cmd.service,
+                    "command": cmd.command,
+                    "category": cmd.category or "run",
+                    "description": cmd.description or "",
+                }
+            )
+        return out
+
     # ── Git flow ─────────────────────────────────────────────────────────────
 
     def _install_from_git(self):
         repo_name = self.app_name.split("/")[-1].replace(".git", "")
-        self.install_dir = Path.cwd() / "installed" / repo_name
+        if self.options.get("instance_name"):
+            target_name = str(self.options.get("instance_name")).strip()
+        else:
+            target_name = repo_name
+        self.instance_name = target_name or repo_name
+        self.install_dir = Path.cwd() / "installed" / self.instance_name
 
         # Clone / update
-        label = f"Cloning {repo_name}"
+        label = f"Cloning {self.instance_name}"
         if self.install_dir.exists():
-            label = f"Updating {repo_name}"
-            with _step_start(label):
-                subprocess.run(
-                    ["git", "pull"],
-                    cwd=self.install_dir,
-                    check=False,
-                    capture_output=True,
-                )
-            _step_done(label)
+            label = f"Updating {self.instance_name}"
+            res = self._run_with_live_logs(
+                ["git", "pull"],
+                cwd=self.install_dir,
+                label=label,
+                check=False,
+            )
+            if res.returncode == 0:
+                _step_done(label)
+            else:
+                _step_fail(label, "git pull failed")
         else:
-            with _step_start(label):
-                subprocess.run(
-                    ["git", "clone", self.app_name, str(self.install_dir)],
-                    check=True,
-                    capture_output=True,
-                )
+            res = self._run_with_live_logs(
+                ["git", "clone", self.app_name, str(self.install_dir)],
+                label=label,
+                check=False,
+            )
+            if res.returncode != 0:
+                _step_fail(label, "git clone failed")
+                raise typer.Exit(1)
             _step_done(label)
 
         self.app_name = repo_name
@@ -584,22 +876,23 @@ class DynamicInstaller(BaseInstaller):
 
     def _install_dynamic(self):
         """Install using Universal Swarm Architecture."""
-        
+        # Bootstrap known repositories when app name is a catalog alias
+        # (e.g. "AutoGPT"), so fallback planning has concrete repo context.
+        self._bootstrap_known_repo()
+
         # Gather initial context
         proactive = self._get_proactive_knowledge()
-        
-        status = console.status(f"[bold cyan]🛡️  Executing Universal Swarm for {self.app_name}...[/bold cyan]")
-        status.start()
-        
+
         try:
             builder = InstallerGraphBuilder(
                 installer_instance=self,
                 app_name=self.app_name,
                 system_prompt=self.ARMORER_SYSTEM_PROMPT,
                 proactive_knowledge=proactive,
-                status_obj=status,
+                status_obj=None,
                 provider=self.options.get("provider"),
-                model_name=self.options.get("model")
+                model_name=self.options.get("model"),
+                policy_guard=self.policy_guard,
             )
             swarm = builder.build()
 
@@ -657,8 +950,54 @@ class DynamicInstaller(BaseInstaller):
             else:
                  console.print(f"[red]❌ Error during graph execution: {e}[/red]")
             raise typer.Exit(1)
-        finally:
-            status.stop()
+
+    def _bootstrap_known_repo(self):
+        """Clone/update well-known agent repos for deterministic install paths."""
+        playbook = resolve_playbook(self.app_name)
+        if not playbook:
+            return
+        repo_url = playbook.repo_url
+
+        self.install_dir.parent.mkdir(parents=True, exist_ok=True)
+        if self.install_dir.exists() and any(self.install_dir.iterdir()):
+            # Best-effort update for existing clones.
+            if (self.install_dir / ".git").exists():
+                self._run_with_live_logs(
+                    ["git", "pull", "--ff-only"],
+                    cwd=self.install_dir,
+                    label=f"Updating known repo for {self.app_name}",
+                    check=False,
+                )
+            # Honor known compose subdir if present.
+            compose_dir = (self.install_dir / playbook.compose_subdir).resolve()
+            if compose_dir.exists():
+                self._compose_dir = compose_dir
+            else:
+                best = self._find_best_compose()
+                if best:
+                    self._compose_dir = best.parent
+            return
+
+        if self.install_dir.exists() and not any(self.install_dir.iterdir()):
+            self.install_dir.rmdir()
+
+        label = f"Cloning known repo for {self.app_name}"
+        res = self._run_with_live_logs(
+            ["git", "clone", repo_url, str(self.install_dir)],
+            label=label,
+            check=False,
+        )
+        if res.returncode == 0:
+            _step_done(label)
+            compose_dir = (self.install_dir / playbook.compose_subdir).resolve()
+            if compose_dir.exists():
+                self._compose_dir = compose_dir
+            else:
+                best = self._find_best_compose()
+                if best:
+                    self._compose_dir = best.parent
+        else:
+            _step_fail(label, "clone failed; falling back to generic planner")
 
 
     # ── Shared post-plan steps ───────────────────────────────────────────────
@@ -676,8 +1015,9 @@ class DynamicInstaller(BaseInstaller):
 
         self._maybe_configure_env()
 
-        # REALITY CHECK: Verify identified commands actually exist in the container
-        run_commands = self._verify_run_commands(plan.get("run_commands", []))
+        # REALITY CHECK: verify both planner and deterministic playbook shortcuts
+        all_run_cmds = (plan.get("run_commands", []) or []) + self._playbook_run_commands()
+        run_commands = self._verify_run_commands(all_run_cmds)
 
         label = "Registering with Armorer"
         with _step_start(label):
@@ -685,10 +1025,13 @@ class DynamicInstaller(BaseInstaller):
         _step_done(label)
 
         if self.options.get("run_after_install", True):
-            self._start_and_stabilize()
+            if self._is_profile_only_compose():
+                console.print("  [dim]Profile-only compose detected; skipping background stabilization.[/dim]")
+            else:
+                self._start_and_stabilize()
 
         # Post-install menu
-        if run_commands:
+        if run_commands and self.options.get("confirm", True):
             self._offer_run_menu(run_commands)
 
         console.print()
@@ -725,6 +1068,21 @@ class DynamicInstaller(BaseInstaller):
 
             elif step_type == "script":
                 console.print(f"  [dim]Found: {step_label}[/dim]")
+            elif step_type == "command":
+                cmd = step.get("command", "")
+                cwd = Path(step.get("cwd", str(self.install_dir)))
+                if cmd:
+                    res = self._run_with_live_logs(
+                        cmd,
+                        cwd=cwd,
+                        shell=True,
+                        label=step_label,
+                        check=False,
+                    )
+                    if res.returncode == 0:
+                        _step_done(step_label)
+                    else:
+                        _step_fail(step_label, "failed")
 
         console.print()
 
@@ -755,16 +1113,37 @@ class DynamicInstaller(BaseInstaller):
                 continue
 
             # Check 1: Does the binary exist?
-            check = subprocess.run(
-                ["docker", "compose", "run", "--rm", "-T", "--entrypoint", "which", service, cmd_binary],
-                cwd=self._docker_compose_cwd, capture_output=True, text=True
-            )
+            # Guard with timeout: some stacks block or pull large images during compose run.
+            try:
+                check = subprocess.run(
+                    ["docker", "compose", "run", "--rm", "-T", "--entrypoint", "which", service, cmd_binary],
+                    cwd=self._docker_compose_cwd,
+                    capture_output=True,
+                    text=True,
+                    timeout=25,
+                )
+            except subprocess.TimeoutExpired:
+                console.print(
+                    f"  [yellow]⚠ Warning: Timed out verifying '{cmd_binary}' in service '{service}' (which). Keeping command.[/yellow]"
+                )
+                verified.append(cmd_data)
+                continue
 
             # Check 2: Does it respond to --help? (Stronger check for some images)
-            check_help = subprocess.run(
-                ["docker", "compose", "run", "--rm", "-T", service, cmd_binary, "--help"],
-                cwd=self._docker_compose_cwd, capture_output=True, text=True
-            )
+            try:
+                check_help = subprocess.run(
+                    ["docker", "compose", "run", "--rm", "-T", service, cmd_binary, "--help"],
+                    cwd=self._docker_compose_cwd,
+                    capture_output=True,
+                    text=True,
+                    timeout=25,
+                )
+            except subprocess.TimeoutExpired:
+                console.print(
+                    f"  [yellow]⚠ Warning: Timed out verifying '{cmd_binary}' in service '{service}' (--help). Keeping command.[/yellow]"
+                )
+                verified.append(cmd_data)
+                continue
 
             if check.returncode == 0 or check_help.returncode == 0 or "Usage:" in (check_help.stdout or ""):
                 verified.append(cmd_data)
@@ -1051,80 +1430,262 @@ class DynamicInstaller(BaseInstaller):
         label = f"Deploying {self.app_name}"
         history = []
 
-        for attempt in range(1, max_attempts + 1):
-            # 0. Pre-Flight Config Check (Catch syntax/variable errors early)
-            config_check = subprocess.run(
-                ["docker", "compose", "config"],
-                cwd=self._docker_compose_cwd, capture_output=True, text=True
+        if self._is_profile_only_compose():
+            console.print("  [dim]Profile-only compose detected; skipping background stabilization.[/dim]")
+            return
+
+        def ignorable_exit(container: dict) -> bool:
+            service = str(container.get("Service", "")).lower()
+            name = str(container.get("Name", "")).lower()
+            return "cli" in service or "cli" in name
+
+        live_panel = _LiveLogPanel("Armorer Live", enabled=bool(self.options.get("live_ui", True)))
+        live_panel.start()
+        try:
+            for attempt in range(1, max_attempts + 1):
+                self._image_policy_failures = []
+                self._harden_all_compose_files()
+                self._assert_image_policy()
+                self._ensure_local_compose_images()
+                live_panel.set_header("Validating compose")
+                # 0. Pre-Flight Config Check (Catch syntax/variable errors early)
+                config_check = subprocess.run(
+                    ["docker", "compose", "config"],
+                    cwd=self._docker_compose_cwd,
+                    capture_output=True,
+                    text=True,
+                )
+                if config_check.returncode != 0:
+                    console.print("  [yellow]⚠  Configuration invalid. Armorer is fixing...[/yellow]")
+                    live_panel.add_line("Configuration invalid, running auto-repair.")
+                    self._diagnose_and_repair(
+                        f"CRITICAL: 'docker compose config' failed. You MUST fix the YAML syntax or variables.\n\nERROR:\n{config_check.stderr}\n{config_check.stdout}",
+                        history,
+                    )
+                    continue
+
+                # 1. Attempt Deployment
+                console.print(f"\n[bold cyan]  ⠿ {label} — Launching...[/bold cyan]")
+                live_panel.set_header("Launching containers")
+
+                launch_cmd = ["docker", "compose", "up", "-d", "--remove-orphans"]
+                process = subprocess.Popen(
+                    launch_cmd,
+                    cwd=self._docker_compose_cwd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                )
+
+                output_buffer = []
+                for line in process.stdout:
+                    line_text = line.strip()
+                    output_buffer.append(line_text)
+                    if live_panel.enabled:
+                        live_panel.add_line(line_text)
+                    else:
+                        console.print(f"    [dim]{line_text}[/dim]")
+
+                process.wait()
+
+                if process.returncode != 0:
+                    combined_output = "\n".join(output_buffer).lower()
+                    if "no service selected" in combined_output:
+                        profiles = self._collect_compose_profiles()
+                        if profiles:
+                            console.print(f"  [dim]No default services. Retrying with profiles: {', '.join(profiles)}[/dim]")
+                            profile_cmd = ["docker", "compose"]
+                            for prof in profiles:
+                                profile_cmd.extend(["--profile", prof])
+                            profile_cmd.extend(["up", "-d", "--remove-orphans"])
+                            prof_res = subprocess.run(
+                                profile_cmd,
+                                cwd=self._docker_compose_cwd,
+                                capture_output=True,
+                                text=True,
+                            )
+                            if prof_res.returncode == 0:
+                                console.print("  [green]✓ Started stack using compose profiles.[/green]")
+                                continue
+
+                    full_capture = subprocess.run(
+                        ["docker", "compose", "up", "-d"],
+                        cwd=self._docker_compose_cwd,
+                        capture_output=True,
+                        text=True,
+                    )
+                    error_context = (full_capture.stderr or "") + "\n" + (full_capture.stdout or "") + "\n" + "\n".join(output_buffer)
+
+                    console.print(f"  [yellow]⚠  {label} — Deployment failed. Investigating...[/yellow]")
+                    live_panel.add_line("Deployment failed, invoking repair agent.")
+                    self._diagnose_and_repair(error_context, history)
+                    continue
+
+                # 2. Stabilization Check
+                stable = False
+                start_time = time.time()
+                live_panel.set_header("Verifying stability")
+
+                if live_panel.enabled:
+                    while time.time() - start_time < 30:
+                        containers = self._get_containers()
+                        failed = [c for c in containers if c.get("ExitCode", 0) != 0 and not ignorable_exit(c)]
+                        if failed:
+                            failed_name = failed[0].get("Name", "unknown")
+                            live_panel.add_line(f"Crash detected in {failed_name}.")
+                            lr = subprocess.run(
+                                ["docker", "logs", "--tail", "100", failed_name],
+                                capture_output=True,
+                                text=True,
+                            )
+                            logs = (lr.stderr or "") + "\n" + (lr.stdout or "")
+                            self._diagnose_and_repair(f"CONTAINER CRASH: {failed_name}\nLOGS:\n{logs}", history)
+                            break
+                        time.sleep(2)
+                    else:
+                        stable = True
+                else:
+                    with console.status(f"[bold cyan]  ⠿ {label} — Verifying stability...[/bold cyan]") as status:
+                        while time.time() - start_time < 30:
+                            containers = self._get_containers()
+                            failed = [c for c in containers if c.get("ExitCode", 0) != 0 and not ignorable_exit(c)]
+                            if failed:
+                                status.update("[bold red]  ! Crash detected![/bold red]")
+                                failed_name = failed[0].get("Name", "unknown")
+                                lr = subprocess.run(
+                                    ["docker", "logs", "--tail", "100", failed_name],
+                                    capture_output=True,
+                                    text=True,
+                                )
+                                logs = (lr.stderr or "") + "\n" + (lr.stdout or "")
+                                self._diagnose_and_repair(f"CONTAINER CRASH: {failed_name}\nLOGS:\n{logs}", history)
+                                break
+                            time.sleep(2)
+                        else:
+                            stable = True
+
+                if stable:
+                    _step_done(label, "System is stable")
+                    live_panel.set_header("System is stable")
+                    return
+
+            _step_fail(label, f"Could not stabilize {self.app_name}.")
+            live_panel.set_header("Failed to stabilize")
+            raise typer.Exit(1)
+        finally:
+            live_panel.stop()
+
+    def _ensure_local_compose_images(self):
+        """Build missing local-tag images (e.g. openclaw:local) when needed."""
+        hints = load_agent_hints(self.app_name)
+        hinted_local_images = set(hints.get("local_images", [])) if isinstance(hints, dict) else set()
+        compose_path = self._docker_compose_cwd / "docker-compose.yml"
+        if not compose_path.exists():
+            compose_path = self._docker_compose_cwd / "docker-compose.yaml"
+        if not compose_path.exists():
+            return
+        try:
+            data = yaml.safe_load(compose_path.read_text()) or {}
+        except Exception:
+            return
+        services = data.get("services", {})
+        if not isinstance(services, dict):
+            return
+
+        for svc_name, svc in services.items():
+            if not isinstance(svc, dict):
+                continue
+            image = svc.get("image")
+            if not image or not isinstance(image, str):
+                continue
+            if "${" in image:
+                # Resolve docker compose default syntax: ${VAR:-repo:tag}
+                m = re.search(r":-\s*([^}]+)\}", image)
+                if m:
+                    image = m.group(1).strip()
+                else:
+                    continue
+            if not image.endswith(":local") and image not in hinted_local_images:
+                continue
+
+            img_check = subprocess.run(
+                ["docker", "image", "inspect", image],
+                capture_output=True,
+                text=True,
             )
-            if config_check.returncode != 0:
-                console.print(f"  [yellow]⚠  Configuration invalid. Armorer is fixing...[/yellow]")
-                # Force focus on the config error
-                self._diagnose_and_repair(
-                    f"CRITICAL: 'docker compose config' failed. You MUST fix the YAML syntax or variables.\n\nERROR:\n{config_check.stderr}\n{config_check.stdout}",
-                    history
+            if img_check.returncode == 0:
+                continue
+
+            if svc.get("build"):
+                console.print(f"  [dim]Building missing local image via compose: {svc_name} -> {image}[/dim]")
+                self._run_with_live_logs(
+                    ["docker", "compose", "build", svc_name],
+                    cwd=self._docker_compose_cwd,
+                    label=f"Building image for {svc_name}",
+                    check=False,
                 )
                 continue
 
-            # 1. Attempt Deployment
-            console.print(f"\n[bold cyan]  ⠿ {label} — Launching...[/bold cyan]")
-
-            # Use Popen to stream output line-by-line for transparency
-            process = subprocess.Popen(
-                ["docker", "compose", "up", "-d", "--build", "--remove-orphans"],
-                cwd=self._docker_compose_cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
-            )
-
-            output_buffer = []
-            for line in process.stdout:
-                line_text = line.strip()
-                output_buffer.append(line_text)
-                console.print(f"    [dim]{line_text}[/dim]")
-
-            process.wait()
-
-            if process.returncode != 0:
-                # VISION FIX: Capture everything, putting stderr FIRST
-                full_capture = subprocess.run(
-                    ["docker", "compose", "up", "-d"],
-                    cwd=self._docker_compose_cwd, capture_output=True, text=True
+            dockerfile = self._docker_compose_cwd / "Dockerfile"
+            if dockerfile.exists():
+                console.print(f"  [dim]Building missing local image: {image}[/dim]")
+                self._run_with_live_logs(
+                    ["docker", "build", "-t", image, "."],
+                    cwd=self._docker_compose_cwd,
+                    label=f"Building image {image}",
+                    check=False,
                 )
-                # Prepend stderr so it's the first thing the LLM sees
-                error_context = (full_capture.stderr or "") + "\n" + (full_capture.stdout or "") + "\n" + "\n".join(output_buffer)
-                
-                console.print(f"  [yellow]⚠  {label} — Deployment failed. Investigating...[/yellow]")
-                self._diagnose_and_repair(error_context, history)
-                continue # Try next attempt
 
-            # 2. Stabilization Check
-            stable = False
-            start_time = time.time()
-            with console.status(f"[bold cyan]  ⠿ {label} — Verifying stability...[/bold cyan]") as status:
-                while time.time() - start_time < 30:
-                    containers = self._get_containers()
-                    failed = [c for c in containers if c.get("ExitCode", 0) != 0]
+    def _collect_compose_profiles(self) -> list[str]:
+        """Extract unique compose profile names from the current compose manifest."""
+        compose_path = self._docker_compose_cwd / "docker-compose.yml"
+        if not compose_path.exists():
+            compose_path = self._docker_compose_cwd / "docker-compose.yaml"
+        if not compose_path.exists():
+            return []
+        try:
+            data = yaml.safe_load(compose_path.read_text()) or {}
+            services = data.get("services", {})
+            profiles: list[str] = []
+            for svc in services.values():
+                if not isinstance(svc, dict):
+                    continue
+                prof = svc.get("profiles")
+                if isinstance(prof, str):
+                    profiles.append(prof)
+                elif isinstance(prof, list):
+                    profiles.extend([p for p in prof if isinstance(p, str)])
+            deduped = []
+            seen = set()
+            for p in profiles:
+                if p not in seen:
+                    seen.add(p)
+                    deduped.append(p)
+            return deduped
+        except Exception:
+            return []
 
-                    if failed:
-                        status.update("[bold red]  ! Crash detected![/bold red]")
-                        failed_name = failed[0].get("Name", "unknown")
-                        lr = subprocess.run(
-                            ["docker", "logs", "--tail", "100", failed_name],
-                            capture_output=True, text=True
-                        )
-                        logs = (lr.stderr or "") + "\n" + (lr.stdout or "")
-                        self._diagnose_and_repair(f"CONTAINER CRASH: {failed_name}\nLOGS:\n{logs}", history)
-                        break # Go to next attempt
-
-                    time.sleep(2)
-                else:
-                    stable = True
-
-            if stable:
-                _step_done(label, "System is stable")
-                return
-
-        _step_fail(label, f"Could not stabilize {self.app_name}.")
-        raise typer.Exit(1)
+    def _is_profile_only_compose(self) -> bool:
+        """True when every service is behind a compose profile (no default 'up' service)."""
+        compose_path = self._docker_compose_cwd / "docker-compose.yml"
+        if not compose_path.exists():
+            compose_path = self._docker_compose_cwd / "docker-compose.yaml"
+        if not compose_path.exists():
+            return False
+        try:
+            data = yaml.safe_load(compose_path.read_text()) or {}
+            services = data.get("services", {})
+            if not isinstance(services, dict) or not services:
+                return False
+            for svc in services.values():
+                if not isinstance(svc, dict):
+                    return False
+                profiles = svc.get("profiles")
+                if not profiles:
+                    return False
+            return True
+        except Exception:
+            return False
 
     def _diagnose_and_repair(self, error_context: str, history: list) -> bool:
         """Agentic debugger. Uses shell, write, KB, grounding search, and log reader."""
@@ -1229,14 +1790,394 @@ class DynamicInstaller(BaseInstaller):
 
     # ── Internal helpers ─────────────────────────────────────────────────────
 
+    def _harden_all_compose_files(self):
+        patterns = ["docker-compose*.yml", "docker-compose*.yaml", "compose*.yml", "compose*.yaml"]
+        seen: set[Path] = set()
+        for pattern in patterns:
+            for compose_path in self.install_dir.rglob(pattern):
+                if not compose_path.is_file() or compose_path in seen:
+                    continue
+                seen.add(compose_path)
+                try:
+                    original = compose_path.read_text()
+                    hardened = self._harden_compose_yaml(original)
+                    if hardened != original:
+                        compose_path.write_text(hardened)
+                except Exception:
+                    continue
+
+    def _assert_image_policy(self):
+        if not self._image_policy_failures:
+            return
+        _step_fail("Image policy", "Found insecure/unpinned mutable image references.")
+        for failure in self._image_policy_failures:
+            console.print(f"  [red]- {failure}[/red]")
+        console.print("  [dim]Use digest-pinned images (repo@sha256:...) or local :local images.[/dim]")
+        raise typer.Exit(code=1)
+
     def _prepare_files(self, plan: Dict[str, Any]):
+        self._image_policy_failures = []
         self.install_dir.mkdir(parents=True, exist_ok=True)
         if not plan.get("use_existing"):
             # Write compose to the correct directory (subdirectory for platforms)
             target_dir = self._compose_dir or self.install_dir
             target_dir.mkdir(parents=True, exist_ok=True)
-            (target_dir / "docker-compose.yml").write_text(plan["docker-compose"])
+            hardened = self._harden_compose_yaml(plan["docker-compose"])
+            (target_dir / "docker-compose.yml").write_text(hardened)
+        # Harden all compose manifests (including existing repos) to enforce security baselines.
+        self._harden_all_compose_files()
+        self._assert_image_policy()
+        # Normalize all compose manifests in repo (including referenced files)
+        self._normalize_all_compose_files()
+        self._apply_postgres_mount_workarounds()
         self._precreate_volume_dirs()
+        self._precreate_volume_dirs_all_compose()
+
+    def _apply_postgres_mount_workarounds(self):
+        """
+        Replace problematic local bind mounts for postgres data with named volumes.
+        This avoids host_mnt permission issues on Docker Desktop while keeping persistence.
+        """
+        volume_name = "armorer_pg_data"
+        patterns = ["docker-compose*.yml", "docker-compose*.yaml", "compose*.yml", "compose*.yaml"]
+        compose_files: list[Path] = []
+        for pattern in patterns:
+            compose_files.extend([p for p in self.install_dir.rglob(pattern) if p.is_file()])
+
+        rewrote_any = False
+        for compose_path in compose_files:
+            try:
+                data = yaml.safe_load(compose_path.read_text()) or {}
+                if not isinstance(data, dict):
+                    continue
+                services = data.get("services") or {}
+                changed = False
+
+                for svc in services.values():
+                    if not isinstance(svc, dict):
+                        continue
+                    vols = svc.get("volumes")
+                    if not isinstance(vols, list):
+                        continue
+
+                    new_vols = []
+                    for v in vols:
+                        if not isinstance(v, str):
+                            new_vols.append(v)
+                            continue
+                        parts = v.split(":")
+                        if len(parts) < 2:
+                            new_vols.append(v)
+                            continue
+                        src = parts[0].strip().replace("\\", "/")
+                        dst = parts[1].strip()
+                        if src.endswith("/volumes/db/data") and dst == "/var/lib/postgresql/data":
+                            suffix = ":" + ":".join(parts[2:]) if len(parts) > 2 else ""
+                            new_vols.append(f"{volume_name}:{dst}{suffix}")
+                            changed = True
+                        else:
+                            new_vols.append(v)
+
+                    if changed:
+                        svc["volumes"] = new_vols
+
+                if changed:
+                    data.setdefault("volumes", {})[volume_name] = None
+                    compose_path.write_text(yaml.dump(data, sort_keys=False))
+                    rewrote_any = True
+            except Exception:
+                continue
+
+        # If extends are used from root compose, ensure root also defines the named volume.
+        if rewrote_any:
+            root_compose_candidates = [
+                self.install_dir / "docker-compose.yml",
+                self.install_dir / "docker-compose.yaml",
+                self._docker_compose_cwd / "docker-compose.yml",
+                self._docker_compose_cwd / "docker-compose.yaml",
+            ]
+            for root_compose in root_compose_candidates:
+                if not root_compose.exists() or not root_compose.is_file():
+                    continue
+                try:
+                    data = yaml.safe_load(root_compose.read_text()) or {}
+                    if not isinstance(data, dict):
+                        continue
+                    data.setdefault("volumes", {})[volume_name] = None
+                    root_compose.write_text(yaml.dump(data, sort_keys=False))
+                except Exception:
+                    continue
+
+    def _remove_container_name_conflicts(self):
+        """Remove pre-existing containers that collide with fixed container_name entries."""
+        compose_dir = self._docker_compose_cwd
+        patterns = ["docker-compose*.yml", "docker-compose*.yaml", "compose*.yml", "compose*.yaml"]
+        names = set()
+        for pat in patterns:
+            for p in compose_dir.rglob(pat):
+                try:
+                    data = yaml.safe_load(p.read_text()) or {}
+                    for svc in (data.get("services") or {}).values():
+                        if isinstance(svc, dict) and svc.get("container_name"):
+                            names.add(str(svc["container_name"]))
+                except Exception:
+                    continue
+
+        for name in sorted(names):
+            try:
+                exists = subprocess.run(
+                    ["docker", "ps", "-a", "--filter", f"name=^/{name}$", "--format", "{{.ID}}"],
+                    capture_output=True,
+                    text=True,
+                )
+                ids = [x.strip() for x in exists.stdout.splitlines() if x.strip()]
+                if ids:
+                    subprocess.run(["docker", "rm", "-f"] + ids, check=False, capture_output=True)
+            except Exception:
+                pass
+
+    _MUTABLE_IMAGE_TAGS = {"latest", "edge", "nightly", "dev", "main", "master", "management"}
+    _PINNED_IMAGE_MAP = {
+        "redis:latest": "redis@sha256:7b6fb55d8b0adcd77269dc52b3cfffe5f59ca5d43dec3c90dbe18aacce7942e1",
+        "rabbitmq:management": "rabbitmq@sha256:5deee3f817cb61eef73b2a934c9fe303be347a23db4e45123ec1698f25118e8c",
+        "clamav/clamav-debian:latest": "clamav/clamav-debian@sha256:8668886760afe0334ec3f8f154e2aaecb6839799a6703fdd66a6a98faa9c9fc0",
+        "busybox": "busybox@sha256:b3255e7dfbcd10cb367af0d409747d511aeb66dfac98cf30e97e87e4207dd76f",
+        "busybox:latest": "busybox@sha256:b3255e7dfbcd10cb367af0d409747d511aeb66dfac98cf30e97e87e4207dd76f",
+        "minio/minio": "minio/minio@sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e",
+        "minio/minio:latest": "minio/minio@sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e",
+        "minio/mc": "minio/mc@sha256:a7fe349ef4bd8521fb8497f55c6042871b2ae640607cf99d9bede5e9bdf11727",
+        "minio/mc:latest": "minio/mc@sha256:a7fe349ef4bd8521fb8497f55c6042871b2ae640607cf99d9bede5e9bdf11727",
+    }
+
+    def _is_local_image_ref(self, ref: str) -> bool:
+        r = (ref or "").strip().lower()
+        return r.endswith(":local") or r.startswith("localhost/")
+
+    def _is_mutable_ref(self, ref: str) -> bool:
+        r = (ref or "").strip()
+        if not r or "@" in r:
+            return False
+        tail = r.rsplit("/", 1)[-1]
+        if ":" not in tail:
+            return True
+        tag = tail.rsplit(":", 1)[1].lower()
+        return tag in self._MUTABLE_IMAGE_TAGS
+
+    def _lookup_local_repo_digest(self, ref: str) -> Optional[str]:
+        key = (ref or "").strip()
+        if not key:
+            return None
+        if key in self._image_digest_cache:
+            return self._image_digest_cache[key]
+        try:
+            res = subprocess.run(
+                ["docker", "image", "inspect", key, "--format", "{{json .RepoDigests}}"],
+                capture_output=True,
+                text=True,
+                timeout=8,
+            )
+            if res.returncode != 0 or not res.stdout.strip():
+                self._image_digest_cache[key] = None
+                return None
+            digs = json.loads(res.stdout.strip())
+            digest = digs[0] if isinstance(digs, list) and digs else None
+            self._image_digest_cache[key] = digest
+            return digest
+        except Exception:
+            self._image_digest_cache[key] = None
+            return None
+
+    def _secure_image_ref(self, image_expr: str) -> tuple[str, Optional[str]]:
+        raw = (image_expr or "").strip()
+        if not raw:
+            return raw, None
+
+        # Support compose variable-default syntax (${VAR:-image:tag}).
+        m = re.match(r"^\$\{([A-Z_][A-Z0-9_]*):?-([^}]+)\}$", raw)
+        if m:
+            var_name = m.group(1)
+            default_ref = m.group(2).strip()
+            secured_default, issue = self._secure_image_ref(default_ref)
+            return f"${{{var_name}:-{secured_default}}}", issue
+
+        # If image is an unresolved env variable with no default, reject for strict security.
+        if raw.startswith("${") and raw.endswith("}") and ":-" not in raw:
+            return raw, f"image '{raw}' unresolved (no default) and cannot be security-pinned"
+
+        if self._is_local_image_ref(raw) or "@" in raw:
+            return raw, None
+
+        pinned = self._PINNED_IMAGE_MAP.get(raw)
+        if pinned:
+            return pinned, None
+
+        local_digest = self._lookup_local_repo_digest(raw)
+        if local_digest:
+            return local_digest, None
+
+        if self._is_mutable_ref(raw):
+            return raw, f"mutable image '{raw}' is not pinned to digest"
+        return raw, None
+
+    def _harden_compose_yaml(self, content: str) -> str:
+        """
+        Enforce secure defaults:
+        - read_only filesystem
+        - no-new-privileges
+        - cap_drop: ALL
+        - non-root user
+        - remove privileged mode
+        - disallow docker.sock mount unless explicit
+        - enforce network policy
+        """
+        try:
+            data = yaml.safe_load(content) or {}
+            services = data.get("services", {})
+            if not isinstance(services, dict):
+                return content
+
+            for svc_name, svc in services.items():
+                if not isinstance(svc, dict):
+                    continue
+                # Compose service schema does not support a root-level
+                # "capabilities" key; some auto-fixes may inject it.
+                bad_caps = svc.pop("capabilities", None)
+                if isinstance(bad_caps, dict):
+                    drop_caps = bad_caps.get("drop")
+                    if isinstance(drop_caps, list):
+                        cap_drop = svc.get("cap_drop") or []
+                        for cap in drop_caps:
+                            if isinstance(cap, str) and cap.upper() not in [str(c).upper() for c in cap_drop]:
+                                cap_drop.append(cap)
+                        if cap_drop:
+                            svc["cap_drop"] = cap_drop
+                has_extends = "extends" in svc
+                has_runtime_def = bool(svc.get("image") or svc.get("build"))
+                is_extends_wrapper = has_extends and not has_runtime_def
+
+                image_expr = str(svc.get("image", "")).strip()
+                if image_expr:
+                    secured_image, issue = self._secure_image_ref(image_expr)
+                    if secured_image and secured_image != image_expr:
+                        svc["image"] = secured_image
+                        image_expr = secured_image
+                    if issue:
+                        self._image_policy_failures.append(f"{svc_name}: {issue}")
+
+                image = image_expr.lower()
+                is_stateful = any(x in image for x in ["postgres", "mysql", "mariadb", "redis", "mongo", "rabbitmq", "qdrant", "weaviate"])
+
+                # Always enforce these non-invasive defaults.
+                sec_opt = svc.get("security_opt") or []
+                if "no-new-privileges:true" not in sec_opt:
+                    sec_opt.append("no-new-privileges:true")
+                svc["security_opt"] = sec_opt
+                cap_drop = svc.get("cap_drop") or []
+                if "ALL" not in [str(c).upper() for c in cap_drop]:
+                    cap_drop.append("ALL")
+                svc["cap_drop"] = cap_drop
+                svc["privileged"] = False
+
+                # Avoid destructive overrides on extends wrappers; they inherit from child compose files.
+                if is_extends_wrapper:
+                    if self.profile.network_policy.name == "NONE":
+                        svc["network_mode"] = "none"
+                    elif self.profile.network_policy.name == "WHITELIST":
+                        svc.setdefault("networks", ["armorer_scoped"])
+                    continue
+
+                has_named_or_bind_volume = bool(svc.get("volumes"))
+                if svc.get("read_only") is None:
+                    svc["read_only"] = self._should_force_read_only(svc_name, svc, image, is_stateful, has_named_or_bind_volume)
+
+                if "user" not in svc and not is_stateful:
+                    svc["user"] = "1000:1000"
+                if "tmpfs" not in svc:
+                    svc["tmpfs"] = ["/tmp"]
+
+                if "volumes" in svc:
+                    vols = svc.get("volumes") or []
+                    sanitized_vols = []
+                    for vol in vols:
+                        if self._is_disallowed_docker_socket_mount(vol):
+                            continue
+                        if self._is_unsafe_mount(vol):
+                            continue
+                        sanitized_vols.append(vol)
+                    svc["volumes"] = sanitized_vols
+
+                if self.profile.network_policy.name == "NONE":
+                    svc["network_mode"] = "none"
+                elif self.profile.network_policy.name == "WHITELIST":
+                    # Scoped policy: keep compose networking but disable direct raw network tools via PolicyGuard.
+                    svc.setdefault("networks", ["armorer_scoped"])
+
+            if self.profile.network_policy.name == "WHITELIST":
+                networks = data.get("networks") or {}
+                networks.setdefault("armorer_scoped", {})
+                data["networks"] = networks
+
+            return yaml.dump(data, sort_keys=False)
+        except Exception:
+            return content
+
+    def _should_force_read_only(
+        self,
+        svc_name: str,
+        svc: Dict[str, Any],
+        image: str,
+        is_stateful: bool,
+        has_named_or_bind_volume: bool,
+    ) -> bool:
+        # Keep strict defaults, but avoid breaking services that generate configs/runtime files.
+        if is_stateful:
+            return False
+
+        name = (svc_name or "").lower()
+        write_sensitive = ("kong", "clamav", "supabase", "rabbitmq", "postgres", "redis")
+        if any(token in name for token in write_sensitive) or any(token in image for token in write_sensitive):
+            return False
+
+        entry_cmd = " ".join(str(x) for x in (svc.get("entrypoint") or [])) if isinstance(svc.get("entrypoint"), list) else str(svc.get("entrypoint") or "")
+        run_cmd = " ".join(str(x) for x in (svc.get("command") or [])) if isinstance(svc.get("command"), list) else str(svc.get("command") or "")
+        full_cmd = f"{entry_cmd} {run_cmd}".lower()
+        if any(tok in full_cmd for tok in [">", "tee ", "cat ", "sed -i", "chmod ", "chown ", "mkdir "]):
+            return False
+
+        # If a service mounts writable paths, default to writable rootfs for compatibility.
+        if has_named_or_bind_volume:
+            return False
+
+        return True
+
+    def _is_disallowed_docker_socket_mount(self, volume: Any) -> bool:
+        v = str(volume).lower()
+        return "/var/run/docker.sock" in v and not self._allow_docker_socket
+
+    def _is_unsafe_mount(self, volume: Any) -> bool:
+        """Check only host source path; do not inspect container target paths."""
+        source = ""
+        if isinstance(volume, str):
+            parts = volume.split(":")
+            source = (parts[0] or "").strip() if len(parts) >= 2 else ""
+        elif isinstance(volume, dict):
+            if str(volume.get("type", "volume")) != "bind":
+                return False
+            source = str(volume.get("source", "")).strip()
+        else:
+            return False
+
+        if not source:
+            return False
+
+        low = source.lower()
+        if low.startswith("/:") or low == "/":
+            return True
+        if low in {"/root", "/etc", "/var/lib", "/var/lib/docker"}:
+            return True
+        if low.startswith("~/") or low.startswith("$home") or low.startswith("${home"):
+            return True
+        return False
 
     def _precreate_volume_dirs(self):
         """Ensure host directories for volumes exist and have correct permissions."""
@@ -1264,13 +2205,53 @@ class DynamicInstaller(BaseInstaller):
                             dir_path = (self.install_dir / resolved).resolve()
                             if not dir_path.exists():
                                 dir_path.mkdir(parents=True, exist_ok=True)
-
-                            # CRITICAL: Ensure the directory is writable by the container user
+                            # Ensure writable for Docker Desktop mount bridge.
                             try:
                                 os.chmod(dir_path, 0o777)
-                            except: pass
+                            except Exception:
+                                pass
         except Exception:
             pass
+
+    def _precreate_volume_dirs_all_compose(self):
+        """Precreate bind-mount host directories for every compose file in repo."""
+        patterns = ["docker-compose*.yml", "docker-compose*.yaml", "compose*.yml", "compose*.yaml"]
+        for pattern in patterns:
+            for compose_path in self.install_dir.rglob(pattern):
+                if not compose_path.is_file():
+                    continue
+                try:
+                    compose_data = yaml.safe_load(compose_path.read_text()) or {}
+                    for svc in (compose_data.get("services") or {}).values():
+                        for vol in svc.get("volumes", []) if isinstance(svc, dict) else []:
+                            host_part = None
+                            if isinstance(vol, str):
+                                parts = vol.split(":")
+                                if len(parts) >= 2:
+                                    host_part = parts[0].strip()
+                            elif isinstance(vol, dict):
+                                host_part = vol.get("source")
+                                typ = vol.get("type", "volume")
+                                if typ != "bind":
+                                    host_part = None
+
+                            if host_part and host_part not in [".", ".."] and not host_part.startswith("/var/run/docker.sock"):
+                                resolved = re.sub(r'\$\{[^:}]+:-([^}]+)\}', r'\1', host_part)
+                                if resolved.startswith("./") or resolved.startswith("../"):
+                                    dir_path = (compose_path.parent / resolved).resolve()
+                                    dir_path.mkdir(parents=True, exist_ok=True)
+                                    try:
+                                        os.chmod(dir_path, 0o777)
+                                    except Exception:
+                                        pass
+                                    try:
+                                        for parent in [dir_path.parent, dir_path.parent.parent]:
+                                            if parent.exists():
+                                                os.chmod(parent, 0o777)
+                                    except Exception:
+                                        pass
+                except Exception:
+                    continue
 
     def _gather_repo_docs(self, max_chars: int = 1500) -> str:
         """Read README and AGENTS.md from the cloned repo (highly pruned)."""
@@ -1430,11 +2411,12 @@ class DynamicInstaller(BaseInstaller):
                 # Store plan in dict format for internal use
                 return {
                     "docker-compose": plan.docker_compose,
-                    "run_commands": [cmd.model_dump() for cmd in plan.run_commands]
+                    "intent_checklist": plan.intent_checklist
                 }
             except Exception as e:
                 last_error = e
                 console.print(f"  [dim]Planning attempt failed: {str(e)}[/dim]")
+                self.armorer.clear_history() # Break the loop
                 time.sleep(1)
 
         raise ValueError(f"Armorer failed to generate a valid plan: {last_error}")
@@ -1523,12 +2505,13 @@ class DynamicInstaller(BaseInstaller):
                 # Convert Pydantic model to dict for internal use
                 return {
                     "docker-compose": plan.docker_compose,
-                    "run_commands": [cmd.model_dump() for cmd in plan.run_commands],
+                    "intent_checklist": plan.intent_checklist,
                     "use_existing": is_platform
                 }
             except Exception as e:
                 last_error = e
                 console.print(f"  [dim]Refining attempt failed: {str(e)}[/dim]")
+                self.armorer.clear_history() # Break the loop
                 time.sleep(1)
 
         raise ValueError(f"Armorer failed to refine the plan: {last_error}")
@@ -1871,6 +2854,13 @@ class DynamicInstaller(BaseInstaller):
             if not clean or not clean.strip():
                 console.print("[red]❌ Failed to extract valid YAML from proposal. Ignoring fix.[/red]")
                 return False
+            self._image_policy_failures = []
+            clean = self._harden_compose_yaml(clean)
+            if self._image_policy_failures:
+                console.print("[red]❌ Proposed fix rejected by image security policy.[/red]")
+                for failure in self._image_policy_failures:
+                    console.print(f"  [red]- {failure}[/red]")
+                return False
             
             compose_path = self._docker_compose_cwd / "docker-compose.yml"
             if not compose_path.exists():
@@ -1932,6 +2922,7 @@ class DynamicInstaller(BaseInstaller):
 
     def _maybe_configure_env(self):
         compose_dir = self._compose_dir or self.install_dir
+        self._ensure_path_env_defaults(compose_dir)
         compose_path = compose_dir / "docker-compose.yml"
         if not compose_path.exists():
             compose_path = compose_dir / "docker-compose.yaml"
@@ -2043,9 +3034,95 @@ class DynamicInstaller(BaseInstaller):
         env_path.write_text("\n".join(env_content) + "\n")
         _step_done("Configuring environment", "configuration finalized")
 
+    def _ensure_path_env_defaults(self, compose_dir: Path):
+        """Auto-fill common path variables used in volume mappings when missing."""
+        hints = load_agent_hints(self.app_name)
+        defaults = hints.get("env_defaults", {}) if isinstance(hints, dict) else {}
+        if not isinstance(defaults, dict):
+            defaults = {}
+
+        env_path = compose_dir / ".env"
+        if not env_path.exists():
+            env_path.write_text("")
+
+        try:
+            lines = env_path.read_text().splitlines()
+        except Exception:
+            lines = []
+
+        existing = {}
+        for ln in lines:
+            if not ln or ln.strip().startswith("#") or "=" not in ln:
+                continue
+            k, v = ln.split("=", 1)
+            existing[k.strip()] = v.strip()
+
+        # Apply knowledge-driven bootstrap files even when compose file does not exist yet.
+        create_files = hints.get("create_files", []) if isinstance(hints, dict) else []
+        if isinstance(create_files, list):
+            for item in create_files:
+                if not isinstance(item, dict):
+                    continue
+                rel_path = item.get("path")
+                content = item.get("content")
+                if not isinstance(rel_path, str) or content is None:
+                    continue
+                rendered = rel_path
+                for key, value in {**defaults, **existing}.items():
+                    if isinstance(value, str):
+                        rendered = rendered.replace(f"${{{key}}}", value)
+                try:
+                    target = (compose_dir / rendered).resolve() if rendered.startswith(".") else Path(rendered).expanduser()
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    if not target.exists():
+                        if isinstance(content, (dict, list)):
+                            target.write_text(json.dumps(content, indent=2) + "\n")
+                        else:
+                            target.write_text(str(content))
+                        _step_done("Configuring environment", f"created {target.name}")
+                except Exception:
+                    continue
+
+        compose_path = compose_dir / "docker-compose.yml"
+        if not compose_path.exists():
+            compose_path = compose_dir / "docker-compose.yaml"
+        if not compose_path.exists():
+            return
+
+        try:
+            compose_text = compose_path.read_text()
+        except Exception:
+            return
+
+        needed = {k: v for k, v in defaults.items() if isinstance(v, str) and f"${{{k}" in compose_text}
+        if not needed:
+            return
+
+        to_add = []
+        for key, val in needed.items():
+            if existing.get(key):
+                continue
+            to_add.append(f"{key}={val}")
+            try:
+                target = (compose_dir / val).resolve() if val.startswith(".") else Path(val).expanduser()
+                target.mkdir(parents=True, exist_ok=True)
+            except Exception:
+                pass
+
+        if to_add:
+            with open(env_path, "a") as f:
+                if lines and lines[-1].strip():
+                    f.write("\n")
+                f.write("\n".join(to_add) + "\n")
+            _step_done("Configuring environment", "applied path defaults for compose volumes")
+
     # ── Registration ─────────────────────────────────────────────────────────
 
     def _discover_config_structure(self) -> Dict[str, Any]:
+        # Known agents should avoid LLM-only discovery to keep installs deterministic.
+        if resolve_playbook(self.app_name):
+            return {"env": ".env", "main": None, "monitor_targets": []}
+
         files = [
             str(f.relative_to(self.install_dir))
             for f in self.install_dir.rglob("*")
@@ -2081,9 +3158,11 @@ class DynamicInstaller(BaseInstaller):
 
     def _register(self, is_git: bool = False, run_commands: List[Dict[str, str]] = None):
         discovery = self._discover_config_structure()
+        register_path = self._docker_compose_cwd
         metadata = AppMetadata(
-            name=self.app_name,
-            install_path=str(self.install_dir),
+            name=self.instance_name,
+            install_path=str(register_path),
+            agent_id=self.app_name,
             description=f"Installed {self.app_name}",
             config_files={
                 k: v for k, v in discovery.items() if k in ["env", "main"]
@@ -2092,6 +3171,7 @@ class DynamicInstaller(BaseInstaller):
             run_commands=run_commands or [],
         )
         self.registry.add_app(metadata)
-        (self.install_dir / ".armorer_monitor.json").write_text(
+        register_path.mkdir(parents=True, exist_ok=True)
+        (register_path / ".armorer_monitor.json").write_text(
             json.dumps({"targets": metadata.monitor_targets})
         )

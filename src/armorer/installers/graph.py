@@ -1,230 +1,256 @@
-from typing import Dict, Any, List, Optional
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional
 import logging
-import json
-import asyncio
-from pathlib import Path
-from strands import Agent, tool
-from strands.multiagent import GraphBuilder
-from strands.multiagent.base import MultiAgentBase
-from strands.agent.agent_result import AgentResult
-from strands.types.content import ContentBlock, Message
-from strands.telemetry.metrics import EventLoopMetrics
-from strands.types.streaming import StopReason
-from strands_tools import http_request
-from armorer.tools.search import google_search, is_available as is_search_available
-from armorer.tools.knowledge import search_knowledge, get_knowledge_topic
+import subprocess
+
+from rich.console import Console
+from rich.panel import Panel
+from armorer.agent_sdk import Status
 from armorer.installers.schemas import DeploymentPlan, ExecutionResult
 from armorer.scanner import RepoScanner
+from armorer.agent import BaseAgent
 from armorer.agent import shell as shell_tool, file_read, file_write
+from armorer.security.policy import PolicyGuard
+from armorer.tools.knowledge import search_knowledge, get_knowledge_topic
+from armorer.tools.search import google_search, is_available as is_search_available
 from armorer.tools.verify import verify_deployment
 
-try:
-    from strands_tools import editor
-except ImportError:
-    editor = None
+editor = None
 
 logger = logging.getLogger(__name__)
+console = Console()
 
 
-class ProvisionNode(MultiAgentBase):
-    """
-    Deterministic Provisioning Node.
-    Executes the deployment plan directly without LLM inference.
-    """
-    def __init__(self, installer_instance: Any, name: str = "provisioner"):
-        super().__init__()
-        self.name = name
-        self.id = name
-        self.installer_instance = installer_instance
-        self.output_schema = ExecutionResult
+def _activity_box(title: str, body: str):
+    console.print()
+    console.print(
+        Panel(
+            body,
+            title=f"[bold cyan]{title}[/bold cyan]",
+            border_style="cyan",
+            expand=False,
+        )
+    )
 
-    async def stream_async(self, input_data: Any, invocation_state: Dict[str, Any] = None):
-        # Retrieve the plan from the 'architect' node's result
-        graph_results = invocation_state.get("results", {})
-        architect_res = graph_results.get("architect")
-        
-        plan: DeploymentPlan = None
-        if architect_res and hasattr(architect_res.result, "structured_output"):
-            plan = architect_res.result.structured_output
-        
-        if not plan:
-            yield AgentResult(
-                message=Message(role="assistant", content=[{"type": "text", "text": "Provisioning failed: No DeploymentPlan found from architect."}]),
-                structured_output=ExecutionResult(success=False, message="No DeploymentPlan found"),
-                stop_reason="end_turn",
-                metrics=EventLoopMetrics(),
-                state={}
-            )
-            return
+
+@dataclass
+class NodeResult:
+    result: Any
+
+
+@dataclass
+class GraphExecutionResult:
+    status: Status
+    results: Dict[str, NodeResult] = field(default_factory=dict)
+
+
+class InstallerGraph:
+    """Deterministic installer orchestration with OpenAI Agents calls."""
+
+    def __init__(self, builder: "InstallerGraphBuilder"):
+        self.builder = builder
+
+    def __call__(self, task: str) -> GraphExecutionResult:
+        del task
+
+        out: Dict[str, NodeResult] = {}
+        base_agent = self.builder.base_agent
 
         try:
-            # Convert structured plan to dict for compatibility
-            # Convert structured plan to dict for compatibility
-            run_commands = []
-            for c in plan.run_commands:
-                if hasattr(c, "model_dump"):
-                    run_commands.append(c.model_dump())
-                elif hasattr(c, "dict"):
-                    run_commands.append(c.dict())
-                else:
-                    run_commands.append(c)
+            if self.builder._should_use_repo_plan_directly():
+                _activity_box("Armorer Activity", f"Using repository compose plan for [bold]{self.builder.app_name}[/bold].")
+                plan = self.builder._fallback_plan_from_repo()
+                out["repo_mapper"] = NodeResult(result=type("RepoMapResult", (), {"text": "deterministic-repo-plan"})())
+                out["compose_planner"] = NodeResult(result=type("ArchitectResult", (), {"structured_output": plan})())
+                out["hardening_reviewer"] = NodeResult(result=type("HardeningResult", (), {"structured_output": plan})())
+                plan_dict = {
+                    "docker-compose": plan.docker_compose,
+                    "intent_checklist": plan.intent_checklist,
+                    "run_commands": [],
+                    "use_existing": True,
+                }
+                self.builder.installer_instance._prepare_files(plan_dict)
+                setup_steps = self.builder.installer_instance._detect_setup_sequence()
+                if setup_steps:
+                    self.builder.installer_instance._execute_setup_sequence(setup_steps)
+                self.builder.installer_instance._maybe_configure_env()
+                deterministic_cmds = self.builder.installer_instance._verify_run_commands(
+                    self.builder.installer_instance._playbook_run_commands()
+                )
+                self.builder.installer_instance._register(is_git=False, run_commands=deterministic_cmds)
+                subprocess.run(
+                    ["docker", "compose", "down", "--remove-orphans"],
+                    cwd=self.builder.installer_instance._docker_compose_cwd,
+                    check=False,
+                    capture_output=True,
+                )
+                self.builder.installer_instance._remove_container_name_conflicts()
+                console.print(f"  [dim]Using compose cwd: {self.builder.installer_instance._docker_compose_cwd}[/dim]")
+                _activity_box("Armorer Activity", "Applying secure defaults and starting services.")
+                self.builder.installer_instance._start_and_stabilize(max_attempts=3)
+                final_exec = ExecutionResult(success=True, message="Provisioning complete from repository compose")
+                out["stabilizer"] = NodeResult(result=type("StabilizerResult", (), {"structured_output": final_exec})())
+                return GraphExecutionResult(status=Status.COMPLETED, results=out)
 
+            # 1) Repo mapper
+            _activity_box("Armorer Activity", "Analyzing repository structure and startup surfaces.")
+            repo_map = base_agent.execute(
+                self.builder.repo_mapper_agent,
+                user_input=f"Map repository structure and startup surfaces for {self.builder.app_name}. Keep output concise.",
+            )
+            out["repo_mapper"] = NodeResult(result=type("RepoMapResult", (), {"text": str(repo_map)})())
+
+            # 2) Compose planner
+            _activity_box("Armorer Activity", "Planning Docker Compose deployment.")
+            plan = None
+            planner_prompt = (
+                f"Perform deep research and planning for installation of {self.builder.app_name}. "
+                f"Repository map:\n{repo_map}\n"
+                "Return only the DeploymentPlan schema."
+            )
+            for _ in range(3):
+                candidate = base_agent.execute(
+                    self.builder.compose_planner_agent,
+                    user_input=planner_prompt,
+                    structured_output_model=DeploymentPlan,
+                )
+                if isinstance(candidate, dict):
+                    candidate = DeploymentPlan(**candidate)
+                if isinstance(candidate, DeploymentPlan) and self.builder._is_valid_plan(candidate):
+                    plan = candidate
+                    break
+
+            if plan is None:
+                plan = self.builder._fallback_plan_from_repo()
+            if not isinstance(plan, DeploymentPlan):
+                if isinstance(plan, dict):
+                    plan = DeploymentPlan(**plan)
+                else:
+                    raise ValueError(f"Architect did not return DeploymentPlan: {plan}")
+
+            out["compose_planner"] = NodeResult(
+                result=type("ArchitectResult", (), {"structured_output": plan})()
+            )
+
+            # 3) Hardening reviewer
+            _activity_box("Armorer Activity", "Reviewing and hardening deployment configuration.")
+            reviewed_plan = base_agent.execute(
+                self.builder.hardening_reviewer_agent,
+                user_input=(
+                    "Review this DeploymentPlan for security and output a corrected DeploymentPlan.\n"
+                    f"docker_compose:\n{plan.docker_compose}\n"
+                    f"intent_checklist:{plan.intent_checklist}\n"
+                ),
+                structured_output_model=DeploymentPlan,
+            )
+            if isinstance(reviewed_plan, dict):
+                reviewed_plan = DeploymentPlan(**reviewed_plan)
+            if isinstance(reviewed_plan, DeploymentPlan):
+                plan = reviewed_plan
+            out["hardening_reviewer"] = NodeResult(
+                result=type("HardeningResult", (), {"structured_output": plan})()
+            )
+
+            # 4) Provision (deterministic)
+            _activity_box("Armorer Activity", "Preparing files, env, and provisioning services.")
             plan_dict = {
                 "docker-compose": plan.docker_compose,
-                "run_commands": run_commands,
-                "use_existing": False 
+                "intent_checklist": plan.intent_checklist,
+                "run_commands": [],
+                "use_existing": bool(self.builder.installer_instance._compose_dir),
             }
-            
-            yield AgentResult(
-                message=Message(role="assistant", content=[{"type": "text", "text": "Provisioning with plan..."}]),
-                stop_reason="end_turn",
-                metrics=EventLoopMetrics(),
-                state={}
-            )
-            
-            # --- Deterministic Execution Logic ---
-            self.installer_instance._prepare_files(plan_dict)
-            setup_steps = self.installer_instance._detect_setup_sequence()
+            self.builder.installer_instance._prepare_files(plan_dict)
+            setup_steps = self.builder.installer_instance._detect_setup_sequence()
             if setup_steps:
-                 self.installer_instance._execute_setup_sequence(setup_steps)
-            
-            self.installer_instance._maybe_configure_env()
-            verified_cmds = self.installer_instance._verify_run_commands(plan_dict["run_commands"])
-            self.installer_instance._register(is_git=False, run_commands=verified_cmds)
-            
-            # Initial Start
-            import subprocess
-            subprocess.run(["docker", "compose", "up", "-d"], cwd=self.installer_instance.install_dir, check=True)
-            # -------------------------------------
-
-            yield AgentResult(
-                message=Message(role="assistant", content=[{"type": "text", "text": "Provisioning complete. Services started."}]),
-                structured_output=ExecutionResult(success=True, message="Provisioning complete"),
-                stop_reason="end_turn",
-                metrics=EventLoopMetrics(),
-                state={}
+                self.builder.installer_instance._execute_setup_sequence(setup_steps)
+            self.builder.installer_instance._maybe_configure_env()
+            deterministic_cmds = self.builder.installer_instance._verify_run_commands(
+                self.builder.installer_instance._playbook_run_commands()
             )
+            self.builder.installer_instance._register(is_git=False, run_commands=deterministic_cmds)
+            subprocess.run(
+                ["docker", "compose", "down", "--remove-orphans"],
+                cwd=self.builder.installer_instance._docker_compose_cwd,
+                check=False,
+                capture_output=True,
+            )
+            self.builder.installer_instance._remove_container_name_conflicts()
+            console.print(f"  [dim]Using compose cwd: {self.builder.installer_instance._docker_compose_cwd}[/dim]")
+            self.builder.installer_instance._start_and_stabilize(max_attempts=3)
+
+            provision_result = type(
+                "ProvisionResult",
+                (),
+                {
+                    "structured_output": ExecutionResult(success=True, message="Provisioning complete"),
+                    "state": {"intent_checklist": plan.intent_checklist},
+                },
+            )()
+            out["provisioner"] = NodeResult(result=provision_result)
+
+            # 5) Stabilize loop
+            _activity_box("Armorer Activity", "Validating runtime health and repairing if needed.")
+            checklist = "\n".join(f"- {x}" for x in plan.intent_checklist)
+            checklist_ctx = f"\n<intent_checklist>\n{checklist}\n</intent_checklist>\n" if checklist else ""
+
+            final_exec: Optional[ExecutionResult] = None
+            for _ in range(3):
+                triage_res = base_agent.execute(
+                    self.builder.triage_agent,
+                    user_input=f"Verify deployment and completion of these goals:\n{checklist_ctx}",
+                    structured_output_model=ExecutionResult,
+                )
+                if isinstance(triage_res, dict):
+                    triage_res = ExecutionResult(**triage_res)
+                if triage_res.success:
+                    final_exec = triage_res
+                    break
+
+                diagnosis = base_agent.execute(
+                    self.builder.log_agent,
+                    user_input=f"Diagnose why system/checklist is failing:\n{checklist_ctx}",
+                )
+                base_agent.execute(
+                    self.builder.repair_agent,
+                    user_input=(
+                        "Execute checklist and apply repairs based on diagnosis.\n"
+                        f"Checklist:\n{checklist_ctx}\nDiagnosis:\n{diagnosis}"
+                    ),
+                )
+
+            if final_exec is None:
+                final_exec = ExecutionResult(success=False, message="Stabilization failed after retries")
+
+            out["stabilizer"] = NodeResult(result=type("StabilizerResult", (), {"structured_output": final_exec})())
+            return GraphExecutionResult(status=Status.COMPLETED if final_exec.success else Status.FAILED, results=out)
 
         except Exception as e:
-            logger.error(f"Provisioning exception: {e}")
-            yield AgentResult(
-                message=Message(role="assistant", content=[{"type": "text", "text": f"Provisioning exception: {e}"}]),
-                structured_output=ExecutionResult(success=False, message=str(e)),
-                stop_reason="end_turn",
-                metrics=EventLoopMetrics(),
-                state={}
-            )
-
-    async def invoke_async(self, input_data: Any, invocation_state: Dict[str, Any] = None) -> AgentResult:
-        last_result = None
-        async for result in self.stream_async(input_data, invocation_state):
-            last_result = result
-        return last_result
-
-class StabilizeNode(MultiAgentBase):
-    """
-    Deterministic Stabilization Loop.
-    Orchestrates Triage -> LogAnalyst -> ConfigSage loop in Python code.
-    """
-    def __init__(self, triage: Agent, log_analyst: Agent, config_sage: Agent, max_retries: int = 3, name: str = "stabilizer"):
-        super().__init__()
-        self.name = name
-        self.id = name
-        self.triage = triage
-        self.log_analyst = log_analyst
-        self.config_sage = config_sage
-        self.max_retries = max_retries
-        self.output_schema = ExecutionResult
-
-    async def stream_async(self, input_data: Any, invocation_state: Dict[str, Any] = None):
-        
-        for attempt in range(self.max_retries):
-            yield AgentResult(
-                message=Message(role="assistant", content=[{"type": "text", "text": f"Stabilization attempt {attempt + 1}/{self.max_retries}..."}]),
-                stop_reason="end_turn",
-                metrics=EventLoopMetrics(),
-                state={}
-            )
-            
-            # 1. Verify (Triage)
-            triage_result = await self.triage.run("Verify the system health.")
-            
-            success = False
-            if triage_result and triage_result.structured_output:
-                success = triage_result.structured_output.success
-                # Bubble up message
-                yield AgentResult(
-                    message=Message(role="assistant", content=[{"type": "text", "text": f"Triage: {triage_result.structured_output.message}"}]),
-                    stop_reason="end_turn",
-                    metrics=EventLoopMetrics(),
-                    state={}
+            logger.error("Installer graph failed: %s", e)
+            if "stabilizer" not in out:
+                out["stabilizer"] = NodeResult(
+                    result=type("StabilizerResult", (), {"structured_output": ExecutionResult(success=False, message=str(e))})()
                 )
-            
-            if success:
-                yield AgentResult(
-                    message=Message(role="assistant", content=[{"type": "text", "text": "System stabilized successfully."}]),
-                    structured_output=triage_result.structured_output,
-                    stop_reason="end_turn",
-                    metrics=EventLoopMetrics(),
-                    state={}
-                )
-                return
-            
-            # 2. Diagnose (Log Analyst)
-            if attempt < self.max_retries - 1:
-                yield AgentResult(
-                    message=Message(role="assistant", content=[{"type": "text", "text": "System failing. Diagnosing logs..."}]),
-                    stop_reason="end_turn",
-                    metrics=EventLoopMetrics(),
-                    state={}
-                )
-                log_res = await self.log_analyst.run("Diagnose the failure using docker logs.")
-                yield AgentResult(
-                    message=Message(role="assistant", content=[{"type": "text", "text": f"Diagnosis: {log_res.message.get('content', [{}])[0].get('text', '')}"}]),
-                    stop_reason="end_turn",
-                    metrics=EventLoopMetrics(),
-                    state={}
-                )
-                
-                # 3. Heal (Config Sage)
-                yield AgentResult(
-                    message=Message(role="assistant", content=[{"type": "text", "text": "Applying fixes..."}]),
-                    stop_reason="end_turn",
-                    metrics=EventLoopMetrics(),
-                    state={}
-                )
-                fix_res = await self.config_sage.run(f"Apply fixes based on diagnosis: {log_res.message.get('content', [{}])[0].get('text', '')}")
-                yield AgentResult(
-                    message=Message(role="assistant", content=[{"type": "text", "text": f"Fix Result: {fix_res.message.get('content', [{}])[0].get('text', '')}"}]),
-                    stop_reason="end_turn",
-                    metrics=EventLoopMetrics(),
-                    state={}
-                )
-        
-        # If loop exhausts
-        yield AgentResult(
-            message=Message(role="assistant", content=[{"type": "text", "text": "Stabilization failed after max retries."}]),
-            structured_output=ExecutionResult(success=False, message="Stabilization failed after retries"),
-            stop_reason="end_turn",
-            metrics=EventLoopMetrics(),
-            state={}
-        )
-
-    async def invoke_async(self, input_data: Any, invocation_state: Dict[str, Any] = None) -> AgentResult:
-        last_result = None
-        async for result in self.stream_async(input_data, invocation_state):
-            last_result = result
-        return last_result
+            return GraphExecutionResult(status=Status.FAILED, results=out)
 
 
 class InstallerGraphBuilder:
-    """
-    Factory to create the Classic Graph for application installation.
-    """
+    """Factory that creates a deterministic installer graph."""
 
-    def __init__(self, installer_instance: Any, app_name: str, system_prompt: str,
-                 repo_docs: str = "", proactive_knowledge: str = "", status_obj: Any = None,
-                 provider: str = None, model_name: str = None, is_platform: bool = False):
+    def __init__(
+        self,
+        installer_instance: Any,
+        app_name: str,
+        system_prompt: str,
+        repo_docs: str = "",
+        proactive_knowledge: str = "",
+        status_obj: Any = None,
+        provider: str = None,
+        model_name: str = None,
+        is_platform: bool = False,
+        policy_guard: Optional[PolicyGuard] = None,
+    ):
         self.installer_instance = installer_instance
         self.app_name = app_name
         self.system_prompt_helper = system_prompt
@@ -234,141 +260,239 @@ class InstallerGraphBuilder:
         self.provider = provider
         self.model_name = model_name
         self.is_platform = is_platform
+        self.policy_guard = policy_guard or PolicyGuard.default()
 
-    def build(self, session_manager: Any = None) -> Any:
-        from armorer.agent import BaseAgent
-        
+        self.base_agent: Optional[BaseAgent] = None
+        self.repo_mapper_agent = None
+        self.compose_planner_agent = None
+        self.hardening_reviewer_agent = None
+        self.triage_agent = None
+        self.log_agent = None
+        self.repair_agent = None
+
+    def build(self, session_manager: Any = None) -> InstallerGraph:
+        del session_manager
+
         base_agent = BaseAgent(self.provider, self.model_name)
-        shared_model = self.model_name
-        
-        # Tools
-        shell = shell_tool
-        
-        # Common protocol helper
+        base_agent.set_policy_guard(self.policy_guard)
+        self.base_agent = base_agent
+
         agent_protocol = (
             f"You are Armorer, an autonomous DevOps engineer. Project: {self.app_name}.\n"
             "OPERATIONAL RULES:\n"
-            "1. NO GUESSING: Use `file_read` or `shell` to verify paths and file content.\n"
-            "2. TOOL CALLS: Always provide all required arguments.\n"
+            "1. NO GUESSING: use file_read/shell before concluding.\n"
+            "2. OUTPUT STRICTNESS: follow schema exactly when requested.\n"
         )
 
-        # 1. Discovery Agent (The Architect)
-        researcher_instructions_base = (
-            "ROLE: Discovery Architect\n"
-            "GOAL: analyze the repository and create a deployment plan.\n"
-        )
-        
         pre_scan_msg = ""
         try:
-            repo_path = Path(self.installer_instance.install_dir)
+            repo_path = self.installer_instance.install_dir
             scanner = RepoScanner(repo_path)
             unique_files = scanner.scan_for_config_files()
             if unique_files:
                 pre_scan_msg += "\n<pre_scanned_files>\n" + "\n".join([f"  - {f}" for f in unique_files]) + "\n</pre_scanned_files>\n"
-        except: pass
+        except Exception:
+            unique_files = []
 
         repo_docs_section = f"\n<repository_documentation>\n{self.repo_docs}\n</repository_documentation>\n" if self.repo_docs else ""
 
-        # Always allow shell, but guide the agent
-        discovery_tools = [file_read, shell, google_search, search_knowledge]
+        discovery_tools = [file_read, shell_tool, search_knowledge]
+        if is_search_available():
+            discovery_tools.append(google_search)
 
-        if unique_files:
-            researcher_instructions = researcher_instructions_base + (
-                "1. DISCOVER: You have pre-identified config files. Use `file_read` to analyze them first. Use `shell` only if needed for further exploration.\n"
-                "2. PLAN: Identify services, ports, and environment variables.\n"
-                "3. OUTPUT: Provide the final DeploymentPlan."
-            )
-        else:
-            researcher_instructions = researcher_instructions_base + (
-                "1. DISCOVER: Use `file_read` or `shell` to investigate the repo.\n"
-                "2. PLAN: Identify services, ports, and environment variables.\n"
-                "3. OUTPUT: Provide the final DeploymentPlan."
-            )
-
-        discovery_agent = base_agent.get_agent(
-            agent_name="discovery",
-            system_prompt=f"{agent_protocol}\n{researcher_instructions}\n{pre_scan_msg}\n{repo_docs_section}\n\n{self.system_prompt_helper}",
+        self.repo_mapper_agent = base_agent.get_agent(
+            agent_name="repo-mapper",
+            system_prompt=(
+                f"{agent_protocol}\n"
+                "ROLE: Repo Mapper\n"
+                "GOAL: map files, compose locations, env files, startup scripts.\n"
+                "Keep output terse and factual."
+            ),
             tools=discovery_tools,
             status_obj=self.status_obj,
-            model=shared_model,
-            structured_output_model=DeploymentPlan
+            model=self.model_name,
         )
-        
-        # 2. Provisioning Node (Code)
-        provision_node = ProvisionNode(self.installer_instance)
-        
-        # 3. Stabilization Agents (Managed by StabilizeNode)
-        
-        # Triage
-        common_tools = [shell, file_read, file_write, search_knowledge, get_knowledge_topic]
-        if is_search_available(): common_tools.append(google_search)
 
-        triage_agent = base_agent.get_agent(
+        planner_instructions = (
+            "ROLE: Compose Planner\n"
+            "GOAL: produce a minimal DeploymentPlan schema suitable for small models.\n"
+            "Use intent_checklist (not run_commands). Return strict schema only."
+        )
+
+        self.compose_planner_agent = base_agent.get_agent(
+            agent_name="compose-planner",
+            system_prompt=f"{agent_protocol}\n{planner_instructions}\n{pre_scan_msg}\n{repo_docs_section}\n{self.system_prompt_helper}",
+            tools=discovery_tools,
+            status_obj=self.status_obj,
+            model=self.model_name,
+            structured_output_model=DeploymentPlan,
+        )
+
+        self.hardening_reviewer_agent = base_agent.get_agent(
+            agent_name="hardening-reviewer",
+            system_prompt=(
+                f"{agent_protocol}\n"
+                "ROLE: Hardening Reviewer\n"
+                "GOAL: enforce secure docker defaults and return corrected DeploymentPlan.\n"
+                "Do not add unnecessary services."
+            ),
+            tools=[file_read, search_knowledge, get_knowledge_topic],
+            status_obj=self.status_obj,
+            model=self.model_name,
+            structured_output_model=DeploymentPlan,
+        )
+
+        common_tools = [shell_tool, file_read, file_write, search_knowledge, get_knowledge_topic]
+        if is_search_available():
+            common_tools.append(google_search)
+
+        self.triage_agent = base_agent.get_agent(
             agent_name="triage",
             system_prompt=(
                 f"{agent_protocol}\n"
                 "ROLE: Triage Commander\n"
-                "GOAL: Verify system health.\n"
-                "1. CHECK: Use `verify_deployment` to check container status.\n"
-                "2. VERDICT: If healthy, return ExecutionResult(success=True). Otherwise success=False.\n\n"
-                f"{self.system_prompt_helper}"
+                "GOAL: verify system health and checklist completion.\n"
+                "Use verify_deployment first."
             ),
             tools=[verify_deployment] + common_tools,
             status_obj=self.status_obj,
-            model=shared_model,
-            structured_output_model=ExecutionResult
+            model=self.model_name,
+            structured_output_model=ExecutionResult,
         )
 
-        # Log Analyst
-        log_agent = base_agent.get_agent(
+        self.log_agent = base_agent.get_agent(
             agent_name="log_analyst",
             system_prompt=(
                 f"{agent_protocol}\n"
                 "ROLE: Log Detective\n"
-                "GOAL: Diagnose failures.\n"
-                "1. INVESTIGATE: Use `shell` to check `docker logs` and find the root cause.\n"
-                "2. REPORT: Explain succinctly why it failed.\n\n"
-                f"{self.system_prompt_helper}"
+                "GOAL: diagnose deployment failures precisely."
             ),
             tools=common_tools,
             status_obj=self.status_obj,
-            model=shared_model
+            model=self.model_name,
         )
 
-        # Config Sage
         sage_tools = common_tools + ([editor] if editor else [])
-        config_agent = base_agent.get_agent(
-            agent_name="config_sage",
+        self.repair_agent = base_agent.get_agent(
+            agent_name="repair-agent",
             system_prompt=(
                 f"{agent_protocol}\n"
-                "ROLE: Configuration Sage\n"
-                "GOAL: Apply repairs.\n"
-                "1. REPAIR: Modify files or restart services based on the diagnosis.\n"
-                "2. DONE: Signal that repair is complete.\n\n"
-                f"{self.system_prompt_helper}"
+                "ROLE: Repair Agent\n"
+                "GOAL: execute checklist and apply bounded, deterministic repairs."
             ),
             tools=sage_tools,
             status_obj=self.status_obj,
-            model=shared_model
+            model=self.model_name,
         )
-        
-        stabilize_node = StabilizeNode(triage_agent, log_agent, config_agent)
 
-        # Build the Graph
-        builder = GraphBuilder()
-        builder.add_node(discovery_agent, "architect")
-        builder.add_node(provision_node, "provisioner")
-        builder.add_node(stabilize_node, "stabilizer")
-        
-        # Static Edges only
-        builder.add_edge("architect", "provisioner")
-        builder.add_edge("provisioner", "stabilizer")
-        
-        builder.set_entry_point("architect")
-        builder.set_max_node_executions(40)
-        
-        graph = builder.build()
-        if session_manager:
-            graph.session_manager = session_manager
-            
-        return graph
+        return InstallerGraph(self)
+
+    def _is_valid_plan(self, plan: DeploymentPlan) -> bool:
+        try:
+            import yaml
+
+            data = yaml.safe_load(plan.docker_compose)
+            if not isinstance(data, dict):
+                return False
+            services = data.get("services")
+            if not isinstance(services, dict) or not services:
+                return False
+            return True
+        except Exception:
+            return False
+
+    def _fallback_plan_from_repo(self) -> DeploymentPlan:
+        """Deterministic fallback when small model produces invalid schema content."""
+        compose_candidates = []
+        seen = set()
+
+        def add_candidate(p):
+            try:
+                rp = p.resolve()
+            except Exception:
+                rp = p
+            key = str(rp)
+            if key not in seen:
+                seen.add(key)
+                compose_candidates.append(p)
+
+        if "autogpt" in self.app_name.lower():
+            add_candidate(self.installer_instance.install_dir / "autogpt_platform" / "docker-compose.yml")
+            add_candidate(self.installer_instance.install_dir / "autogpt_platform" / "docker-compose.platform.yml")
+            add_candidate(self.installer_instance.install_dir / "classic" / "original_autogpt" / "docker-compose.yml")
+            add_candidate(self.installer_instance.install_dir / "classic" / "docker-compose.yml")
+
+        add_candidate(self.installer_instance.install_dir / "docker-compose.yml")
+        add_candidate(self.installer_instance.install_dir / "docker-compose.yaml")
+        add_candidate(self.installer_instance.install_dir / "autogpt_platform" / "docker-compose.yml")
+        add_candidate(self.installer_instance.install_dir / "autogpt_platform" / "docker-compose.platform.yml")
+
+        # Generic fallback: discover compose files recursively in repo.
+        # Prefer shallower paths first to avoid selecting deeply nested examples.
+        try:
+            discovered = []
+            for p in self.installer_instance.install_dir.rglob("docker-compose*.yml"):
+                if p.is_file():
+                    discovered.append(p)
+            for p in self.installer_instance.install_dir.rglob("docker-compose*.yaml"):
+                if p.is_file():
+                    discovered.append(p)
+            discovered.sort(key=lambda x: (len(x.relative_to(self.installer_instance.install_dir).parts), str(x)))
+            for p in discovered:
+                add_candidate(p)
+        except Exception:
+            pass
+
+        for candidate in compose_candidates:
+            if candidate.exists():
+                raw = candidate.read_text()
+                try:
+                    content = self.installer_instance._normalize_compose_yaml(raw)
+                except Exception:
+                    content = raw
+                plan = DeploymentPlan(
+                    docker_compose=content,
+                    intent_checklist=[
+                        "Ensure required .env files are present",
+                        "Bring up stack with docker compose",
+                    ],
+                )
+                if self._is_valid_plan(plan) and not self._has_missing_extends(content, candidate.parent):
+                    self.installer_instance._compose_dir = candidate.parent
+                    return plan
+        raise ValueError("Unable to create valid fallback DeploymentPlan from repository.")
+
+    def _has_missing_extends(self, content: str, base_dir: Any) -> bool:
+        try:
+            import yaml
+
+            data = yaml.safe_load(content) or {}
+            services = data.get("services", {})
+            for svc in services.values():
+                ext = svc.get("extends") if isinstance(svc, dict) else None
+                if isinstance(ext, dict) and ext.get("file"):
+                    path = (base_dir / ext["file"]).resolve()
+                    if not path.exists():
+                        return True
+            return False
+        except Exception:
+            return True
+
+    def _should_use_repo_plan_directly(self) -> bool:
+        # Deterministic fast path for repositories that already ship compose stacks.
+        markers = [
+            self.installer_instance.install_dir / "docker-compose.yml",
+            self.installer_instance.install_dir / "docker-compose.yaml",
+            self.installer_instance.install_dir / "autogpt_platform" / "docker-compose.yml",
+            self.installer_instance.install_dir / "classic" / "original_autogpt" / "docker-compose.yml",
+        ]
+        if any(p.exists() for p in markers):
+            return True
+        try:
+            for _ in self.installer_instance.install_dir.rglob("docker-compose*.yml"):
+                return True
+            for _ in self.installer_instance.install_dir.rglob("docker-compose*.yaml"):
+                return True
+        except Exception:
+            pass
+        return False

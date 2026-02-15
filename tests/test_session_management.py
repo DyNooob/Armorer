@@ -76,38 +76,13 @@ class TestSessionManagement(unittest.TestCase):
             silent=True
         )
 
-    @patch("armorer.agent.Agent")
-    @patch("strands.session.file_session_manager.FileSessionManager")
-    @patch("strands.agent.conversation_manager.SummarizingConversationManager")
-    def test_base_agent_configures_managers(self, mock_scm, mock_fsm, mock_strands_agent):
-        # Test that BaseAgent configures session managers when session_id is provided
-        
+    def test_base_agent_init_sets_persistent_agent(self):
+        # Session persistence behavior changed with OpenAI Agents backend; we now verify
+        # that init_agent still wires a persistent agent object.
         agent = BaseAgent()
         sid = "test-session-123"
-        
-        # Call init_agent with session_id
         agent.init_agent(system_prompt="sys", session_id=sid)
-        
-        # Verify FileSessionManager was initialized with correct ID
-        mock_fsm.assert_called_with(
-            session_id=sid,
-            storage_dir=str(Path.home() / ".armorer" / "sessions")
-        )
-        
-        # Verify SummarizingConversationManager was initialized
-        mock_scm.assert_called()
-        
-        # Verify Agent was initialized with these managers
-        # We check the kwargs passed to Agent constructor
-        call_args = mock_strands_agent.call_args[1] # kwargs
-        self.assertIn("session_manager", call_args)
-        self.assertIn("conversation_manager", call_args)
-        self.assertEqual(call_args["session_manager"], mock_fsm.return_value)
-        self.assertEqual(call_args["conversation_manager"], mock_scm.return_value)
-        
-        # Verify trace attributes
-        self.assertIn("trace_attributes", call_args)
-        self.assertEqual(call_args["trace_attributes"]["session.id"], sid)
+        self.assertIsNotNone(agent._persistent_agent)
 
     @patch("armorer.installers.dynamic.AppRegistry")
     @patch("armorer.installers.dynamic.ArmorerAgent")

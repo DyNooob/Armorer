@@ -2,6 +2,18 @@
 
 AutoGPT (specifically the platform version) has a complex Docker setup involving multiple networks, nested `extends`, and dependencies on Supabase.
 
+## Armorer Hints (Machine Readable)
+```json
+{
+  "create_files": [
+    {
+      "path": "docker-compose.yml",
+      "content": "version: \"3.9\"\nservices:\n  auto-gpt:\n    image: significantgravitas/auto-gpt:latest\n    env_file:\n      - .env\n    command: [\"serve\"]\n    ports:\n      - \"8000:8000\"\n    volumes:\n      - ./data:/app/data\n      - ./logs:/app/logs\n"
+    }
+  ]
+}
+```
+
 ## Prerequisites
 - Node.js & NPM
 - Docker & Docker Compose

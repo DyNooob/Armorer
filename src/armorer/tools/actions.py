@@ -1,16 +1,15 @@
 from typing import List, Union
-from strands import tool
-from armorer.installers.schemas import RunCommand, DeploymentPlan
+from armorer.agent_sdk import tool
+from armorer.installers.schemas import DeploymentPlan
 
 @tool
-def submit_deployment_plan(docker_compose: str, run_commands: List[dict]) -> str:
+def submit_deployment_plan(docker_compose: str, intent_checklist: List[str]) -> str:
     """
     Submit the final Deployment Plan for execution.
     
     Args:
         docker_compose: The full content of the docker-compose.yml file.
-        run_commands: A list of RunCommand objects (as dicts).
-                      Each dict must have: label, service, command, description, category.
+        intent_checklist: A list of high-level goals for setup (e.g. 'Migrate database').
     """
     # This tool doesn't actually DO anything in the graph execution sense other than
     # getting called so we can capture the arguments.

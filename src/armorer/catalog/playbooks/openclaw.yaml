@@ -1,0 +1,40 @@
+id: openclaw
+repo_url: https://github.com/openclaw/openclaw.git
+compose_subdir: .
+run:
+  startup_services:
+    - openclaw-gateway
+  commands:
+    - label: Setup (configure)
+      service: openclaw-cli
+      command: configure
+      category: setup
+      description: Run interactive setup wizard.
+    - label: Onboard
+      service: openclaw-cli
+      command: onboard
+      category: setup
+      description: Run onboarding helpers.
+    - label: Gateway status
+      service: openclaw-cli
+      command: status
+      category: run
+      description: Check gateway status quickly.
+    - label: Health check
+      service: openclaw-cli
+      command: doctor
+      category: run
+      description: Run OpenClaw health checks.
+    - label: Open TUI
+      service: openclaw-cli
+      command: tui
+      category: run
+      description: Launch terminal UI.
+setup:
+  env_copies:
+    - from: .env.example
+      to: .env
+  commands:
+    - label: Build local image
+      command: docker build -t openclaw:local .
+      cwd: .

@@ -7,6 +7,7 @@ from pathlib import Path
 class AppMetadata:
     name: str
     install_path: str
+    agent_id: str = ""
     install_type: str = "docker-compose"
     version: str = "latest"
     description: str = ""

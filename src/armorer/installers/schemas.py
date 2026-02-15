@@ -1,40 +1,40 @@
 from typing import List, Optional, Dict, Any, Union
-from pydantic import BaseModel, Field, field_validator
-
-class RunCommand(BaseModel):
-    # ... (RunCommand definition unchanged, but imports changed)
-    label: str = Field(description="Friendly name for the command (e.g. Setup Database)")
-    service: str = Field(description="The service name as defined in docker-compose.yml")
-    command: str = Field(description="The full shell command to run (e.g. poetry run prisma migrate)")
-    description: str = Field(description="Short explanation of what this command does")
-    category: str = Field(description="Category (setup, run, debug, maintenance)")
-
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 class DeploymentPlan(BaseModel):
     """Model for the generated deployment configuration."""
     docker_compose: str = Field(description="The full, valid docker-compose.yml content")
-    run_commands: List[Union[str, RunCommand]] = Field(default_factory=list, description="List of CLI commands for setup/onboarding")
+    intent_checklist: List[str] = Field(
+        default_factory=list, 
+        description="A list of high-level goals for setup (e.g. 'Migrate database', 'Install node modules')."
+    )
 
-    @field_validator("run_commands", mode="before")
+    @model_validator(mode="before")
     @classmethod
-    def coerce_list(cls, v):
-        if isinstance(v, dict):
-            return [v]
-        if isinstance(v, list):
-            new_list = []
-            for item in v:
-                if isinstance(item, str):
-                    new_list.append(RunCommand(
-                        label="Run Command",
-                        service="app", 
-                        command=item,
-                        description="Auto-generated command",
-                        category="run"
-                    ))
-                else:
-                    new_list.append(item)
-            return new_list
-        return v
+    def migrate_run_commands(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            # If agent used 'run_commands' instead of 'intent_checklist'
+            if "run_commands" in data and not data.get("intent_checklist"):
+                old_cmds = data.pop("run_commands")
+                new_list = []
+                if isinstance(old_cmds, list):
+                    for item in old_cmds:
+                        if isinstance(item, str):
+                            new_list.append(item)
+                        elif isinstance(item, dict):
+                            # Extract command or label
+                            val = item.get("command") or item.get("label") or str(item)
+                            new_list.append(val)
+                data["intent_checklist"] = new_list
+            
+            # Ensure intent_checklist is a list
+            ic = data.get("intent_checklist")
+            if isinstance(ic, str):
+                data["intent_checklist"] = [ic]
+            elif ic is None:
+                data["intent_checklist"] = []
+                
+        return data
 
 
 class CommandDiscovery(BaseModel):

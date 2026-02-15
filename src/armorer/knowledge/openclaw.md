@@ -1,5 +1,28 @@
 # OpenClaw Knowledge Base
 
+## Armorer Hints (Machine Readable)
+```json
+{
+  "env_defaults": {
+    "OPENCLAW_CONFIG_DIR": "./.openclaw",
+    "OPENCLAW_WORKSPACE_DIR": "./workspace"
+  },
+  "local_images": [
+    "openclaw:local"
+  ],
+  "create_files": [
+    {
+      "path": "${OPENCLAW_CONFIG_DIR}/openclaw.json",
+      "content": {
+        "gateway": {
+          "mode": "local"
+        }
+      }
+    }
+  ]
+}
+```
+
 ## What is OpenClaw?
 OpenClaw is a self-hosted, personal AI agent platform. It is designed to be a private alternative to centralized AI services, allowing users to run powerful agents locally or on their own servers. It typically includes a web-based dashboard, a gateway for secure communication, and a CLI for management.
 
