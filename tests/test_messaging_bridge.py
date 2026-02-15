@@ -1,0 +1,88 @@
+import json
+from pathlib import Path
+from unittest.mock import MagicMock
+
+from armorer.messaging.bridge import InboxOutboxRelay, TelegramCoreBridge, _extract_core_message
+
+
+def test_extract_core_message_json_payload():
+    raw = '{"message": "operation complete", "ui_action": {"type": "confirm"}}'
+    assert _extract_core_message(raw) == "operation complete"
+
+
+def test_relay_submit_and_wait_for_response(tmp_path: Path):
+    relay = InboxOutboxRelay(config_dir=tmp_path)
+    task_id = relay.submit_task("install agent", source="telegram", metadata={"channel_id": "7"})
+
+    task_file = tmp_path / "inbox" / f"{task_id}.json"
+    assert task_file.exists()
+    task_data = json.loads(task_file.read_text())
+    assert task_data["prompt"] == "install agent"
+    assert task_data["source"] == "telegram"
+    assert task_data["metadata"]["channel_id"] == "7"
+
+    outbox_file = tmp_path / "outbox" / f"{task_id}.json"
+    outbox_file.write_text(json.dumps({"id": task_id, "response": '{"message":"done"}'}))
+
+    result = relay.wait_for_response(task_id, timeout=2, poll_interval=0.01)
+    assert result["message"] == "done"
+    assert not outbox_file.exists()
+
+
+def test_telegram_core_bridge_process_update():
+    gateway = MagicMock()
+    relay = MagicMock()
+    bridge = TelegramCoreBridge(gateway=gateway, relay=relay, response_timeout=30)
+
+    event = MagicMock()
+    event.text = "check status"
+    event.event_id = "1001"
+    event.channel_id = "777"
+    event.user_id = "9911"
+    event.message_id = "42"
+    gateway.normalize_event.return_value = event
+
+    relay.submit_task.return_value = "task-1"
+    relay.wait_for_response.return_value = {"id": "task-1", "message": "all green", "raw": {}}
+    gateway.send_message.return_value = {"ok": True}
+
+    out = bridge.process_update({"update_id": 1001})
+    assert out == {"ok": True}
+    relay.submit_task.assert_called_once()
+    gateway.send_message.assert_called_once_with("777", "all green", reply_to="42")
+
+
+def test_telegram_core_bridge_run_once_advances_offset():
+    gateway = MagicMock()
+    relay = MagicMock()
+    bridge = TelegramCoreBridge(gateway=gateway, relay=relay, response_timeout=30)
+
+    gateway.get_updates.return_value = [{"update_id": 1001}, {"update_id": 1002}]
+    bridge.process_update = MagicMock(return_value={"ok": True})  # type: ignore[method-assign]
+
+    processed = bridge.run_once(poll_timeout=5)
+    assert processed == 2
+    assert bridge.next_offset == 1003
+    gateway.get_updates.assert_called_once()
+
+
+def test_telegram_core_bridge_persists_offset_and_dedup(tmp_path: Path):
+    gateway = MagicMock()
+    relay = MagicMock()
+    relay.config_dir = tmp_path
+    bridge = TelegramCoreBridge(gateway=gateway, relay=relay, response_timeout=30)
+    bridge.process_update = MagicMock(return_value={"ok": True})  # type: ignore[method-assign]
+
+    gateway.get_updates.return_value = [{"update_id": 2001}, {"update_id": 2001}]
+    processed = bridge.run_once(poll_timeout=5)
+    assert processed == 1
+    assert bridge.next_offset == 2002
+
+    state_file = tmp_path / "telegram_gateway_state.json"
+    assert state_file.exists()
+
+    gateway2 = MagicMock()
+    relay2 = MagicMock()
+    relay2.config_dir = tmp_path
+    bridge2 = TelegramCoreBridge(gateway=gateway2, relay=relay2, response_timeout=30)
+    assert bridge2.next_offset == 2002

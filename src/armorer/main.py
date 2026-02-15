@@ -28,6 +28,7 @@ from armorer.config import ConfigManager
 from armorer.agent import BaseAgent
 from armorer.knowledge.hints import load_agent_hints
 from armorer.catalog import resolve_playbook
+from armorer.messaging import InboxOutboxRelay, TelegramCoreBridge, create_messaging_gateway
 
 app = typer.Typer(help="🛡️ Armorer: Secure AI Agent Orchestrator", no_args_is_help=True)
 console = Console()
@@ -174,6 +175,66 @@ def _check_notifications():
         console.print()
     except: pass
 
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except Exception:
+        return False
+
+def _ensure_telegram_gateway_autostart():
+    """Start Telegram gateway in the background when configured."""
+    if os.path.exists("/.dockerenv"):
+        return
+    if os.getenv("ARMORER_DISABLE_GATEWAY_AUTOSTART") == "1":
+        return
+
+    cm = ConfigManager()
+    enabled = (cm.get_key("ARMORER_GATEWAY_TELEGRAM_ENABLED") or "true").strip().lower()
+    if enabled in {"0", "false", "off", "no"}:
+        return
+
+    token = cm.get_key("TELEGRAM_BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
+    if not token:
+        return
+
+    config_dir = Path.home() / ".armorer"
+    config_dir.mkdir(parents=True, exist_ok=True)
+    pid_file = config_dir / "gateway-telegram.pid"
+    log_file = config_dir / "gateway-telegram.log"
+
+    if pid_file.exists():
+        try:
+            pid = int(pid_file.read_text().strip() or "0")
+        except Exception:
+            pid = 0
+        if _is_pid_alive(pid):
+            return
+        try:
+            pid_file.unlink()
+        except Exception:
+            pass
+
+    env = os.environ.copy()
+    env["ARMORER_DISABLE_GATEWAY_AUTOSTART"] = "1"
+    env["TELEGRAM_BOT_TOKEN"] = token
+    env.setdefault("PYTHONPATH", str(Path.cwd() / "src"))
+
+    with open(log_file, "a") as logh:
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "armorer.main", "gateway", "telegram"],
+            stdout=logh,
+            stderr=logh,
+            stdin=subprocess.DEVNULL,
+            env=env,
+            start_new_session=True,
+            cwd=str(Path.cwd()),
+        )
+    pid_file.write_text(str(proc.pid))
+    console.print("[dim]📡 Telegram gateway auto-started.[/dim]")
+
 def _ensure_armorer_core():
     """Ensure the Armorer Core background service is running and healthy."""
     # If we are already in Docker, we don't manage the core (to avoid suicide)
@@ -189,6 +250,7 @@ def _ensure_armorer_core():
     if not is_dev:
         result = subprocess.run(["docker", "ps", "--filter", f"name={core_name}", "--format", "{{.Status}}"], capture_output=True, text=True)
         if core_name in result.stdout and "Up" in result.stdout:
+            _ensure_telegram_gateway_autostart()
             return
 
     # 2. Recreate or Start
@@ -288,6 +350,7 @@ def _ensure_armorer_core():
             console.print(run_result.stderr.decode() if run_result.stderr else "Unknown error")
             raise SystemExit(1)
         console.print("[dim]🛡️  Armorer Core Service is active.[/dim]")
+    _ensure_telegram_gateway_autostart()
 
 
 @app.command()
@@ -1664,6 +1727,7 @@ def install(
 ):
     os.environ["BYPASS_TOOL_CONSENT"] = "true"
     load_dotenv(override=True)
+    _ensure_telegram_gateway_autostart()
     _check_notifications()
     _print_logo()
 
@@ -2268,6 +2332,39 @@ def config():
 # --- Core Management ---
 core_app = typer.Typer(help="Manage the Armorer Core Service")
 app.add_typer(core_app, name="core")
+
+# --- Messaging Gateways ---
+gateway_app = typer.Typer(help="Run messaging gateways")
+app.add_typer(gateway_app, name="gateway")
+
+@gateway_app.command("telegram")
+def gateway_telegram(
+    poll_timeout: int = typer.Option(30, help="Telegram long-poll timeout in seconds."),
+    response_timeout: int = typer.Option(300, help="Max wait time for Armorer Core response."),
+):
+    """
+    Run Telegram long-polling gateway and route messages through Armorer Core.
+    """
+    load_dotenv(override=True)
+    _ensure_armorer_core()
+    config_dir = Path.home() / ".armorer"
+
+    gateway = create_messaging_gateway("telegram")
+    relay = InboxOutboxRelay(config_dir=config_dir)
+    bridge = TelegramCoreBridge(gateway=gateway, relay=relay, response_timeout=response_timeout)
+
+    console.print("[dim]Telegram gateway active. Press Ctrl+C to stop.[/dim]")
+    try:
+        bridge.run_forever(poll_timeout=poll_timeout)
+    except KeyboardInterrupt:
+        console.print("[dim]Telegram gateway stopped.[/dim]")
+
+@gateway_app.command("signal")
+def gateway_signal():
+    """
+    Signal gateway placeholder.
+    """
+    console.print("[yellow]Signal gateway scaffold is ready, but transport wiring is not implemented yet.[/yellow]")
 
 @core_app.command("status")
 def core_status():
