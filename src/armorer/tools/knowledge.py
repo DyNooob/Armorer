@@ -1,5 +1,5 @@
 from typing import List, Optional
-from strands import tool
+from armorer.agent_sdk import tool
 from armorer.knowledge import KnowledgeBase
 
 _kb = KnowledgeBase()

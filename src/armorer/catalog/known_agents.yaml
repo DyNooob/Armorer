@@ -1,0 +1,40 @@
+agents:
+  - id: autogpt
+    aliases:
+      - autogpt
+      - AutoGPT
+      - significant-gravitas/autogpt
+      - https://github.com/Significant-Gravitas/AutoGPT.git
+      - https://github.com/Significant-Gravitas/AutoGPT
+    playbook: autogpt
+
+  - id: openclaw
+    aliases:
+      - openclaw
+      - OpenClaw
+      - openclaw/openclaw
+      - https://github.com/openclaw/openclaw.git
+      - https://github.com/openclaw/openclaw
+    playbook: openclaw
+
+  - id: flowise
+    aliases:
+      - flowise
+      - Flowise
+      - flowiseai/flowise
+      - https://github.com/FlowiseAI/Flowise.git
+      - https://github.com/FlowiseAI/Flowise
+    repo_url: https://github.com/FlowiseAI/Flowise.git
+    compose_subdir: docker
+    startup_services: []
+
+  - id: langflow
+    aliases:
+      - langflow
+      - Langflow
+      - langflow-ai/langflow
+      - https://github.com/langflow-ai/langflow.git
+      - https://github.com/langflow-ai/langflow
+    repo_url: https://github.com/langflow-ai/langflow.git
+    compose_subdir: docker_example
+    startup_services: []

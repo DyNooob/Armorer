@@ -9,6 +9,13 @@ When diagnosing a deployment failure, check this reference first.
 - **Cause**: A volume mapping like `${VAR}:/data` where `$VAR` is empty or unset
 - **Fix**: Replace with a literal path: `./data:/data`. Never rely on unset env vars in volume specs
 
+### "env_file[x] expected type 'string', got unconvertible type 'map[string]interface {}'"
+- **Cause**: Using modern `env_file` syntax (with `path` and `required` keys) on Docker Compose < v2.24.0.
+- **Fix**: Convert the map entries to simple string list items.
+  - *Bad:* `- path: .env, required: false`
+  - *Good:* `- .env`
+  - *Note:* You must also ensure the file exists since you removed `required: false`.
+
 ### "yaml: line N: did not find expected key"
 - **Cause**: YAML indentation error — tabs instead of spaces, or misaligned keys
 - **Fix**: Validate the YAML. Use 2-space indentation consistently. Never use tabs

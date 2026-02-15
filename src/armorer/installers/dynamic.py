@@ -3,26 +3,59 @@ import re
 import sys
 import time
 import yaml
+import atexit
+import threading
 import subprocess
 import typer
 import json
+from collections import deque
 from typing import List, Dict, Any, Optional
+from pydantic import BaseModel, Field, field_validator
 from pathlib import Path
 from rich.console import Console
 from rich.prompt import Confirm
-from strands import tool
+from armorer.agent_sdk import tool
 from rich.panel import Panel
+from rich.live import Live
 from rich.syntax import Syntax
 from rich.text import Text
 from rich.rule import Rule
 from rich.table import Table
-from questionary import Separator
+import questionary
+from questionary import Separator as QuestionarySeparator
+
+try:
+    from InquirerPy import inquirer
+    from InquirerPy.separator import Separator as InquirerSeparator
+    _HAS_INQUIRERPY = True
+except Exception:
+    inquirer = None
+    InquirerSeparator = None
+    _HAS_INQUIRERPY = False
+
+Separator = InquirerSeparator if _HAS_INQUIRERPY else QuestionarySeparator
 
 from armorer.installers.base import BaseInstaller
+from armorer.installers.graph import InstallerGraphBuilder
+from armorer.agent_sdk import Status
+from armorer.installers.schemas import DeploymentPlan, CommandDiscovery, AppStructure
+
 from armorer.profiles import RiskProfile
 from armorer.registry import AppRegistry, AppMetadata
-from armorer.tools.search import SearchTool
+from armorer.security.policy import PolicyGuard
+from armorer.tools.search import google_search
 from armorer.agent import BaseAgent as ArmorerAgent
+from armorer.knowledge.hints import load_agent_hints
+from armorer.catalog import resolve_playbook
+
+editor = None
+
+
+class SearchTool:
+    """Backward-compatible shim for legacy tests/mocks."""
+
+    def search(self, query: str) -> str:
+        return google_search(query)
 
 console = Console()
 
@@ -51,6 +84,85 @@ def _step_done(label: str, detail: str = ""):
 def _step_fail(label: str, detail: str = ""):
     suffix = f"  [dim]{detail}[/dim]" if detail else ""
     console.print(f"{_STEP_FAIL} [red]{label}[/red]{suffix}")
+
+
+def _ui_select(message: str, choices: List[Any]):
+    if _HAS_INQUIRERPY:
+        return inquirer.select(message=message, choices=choices, cycle=False).execute()
+    return questionary.select(message, choices=choices).ask()
+
+
+class _LiveLogPanel:
+    """Small live console panel for long-running operations."""
+
+    def __init__(self, title: str, enabled: bool = True, max_lines: int = 16):
+        self.title = title
+        self.enabled = enabled and console.is_terminal and sys.stdout.isatty()
+        self.max_lines = max_lines
+        self._lines = deque(maxlen=max_lines)
+        self._live: Optional[Live] = None
+        self._header = "Starting..."
+        self._running = False
+        self._frame = 0
+        self._start_ts = 0.0
+        self._tick_stop = threading.Event()
+        self._tick_thread: Optional[threading.Thread] = None
+        self._frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+
+    def start(self):
+        if not self.enabled:
+            return
+        self._running = True
+        self._start_ts = time.time()
+        self._frame = 0
+        self._tick_stop.clear()
+        self._live = Live(self._render(), console=console, refresh_per_second=8, transient=False)
+        self._live.start()
+        self._tick_thread = threading.Thread(target=self._tick_loop, daemon=True)
+        self._tick_thread.start()
+
+    def stop(self):
+        self._running = False
+        self._tick_stop.set()
+        if self._tick_thread and self._tick_thread.is_alive():
+            self._tick_thread.join(timeout=0.3)
+        self._tick_thread = None
+        if self._live:
+            self._live.stop()
+            self._live = None
+
+    def set_header(self, text: str):
+        self._header = text
+        self._refresh()
+
+    def add_line(self, text: str):
+        if text:
+            self._lines.append(text)
+            self._refresh()
+
+    def _refresh(self):
+        if self._live:
+            self._live.update(self._render())
+
+    def _tick_loop(self):
+        while not self._tick_stop.wait(0.12):
+            self._frame = (self._frame + 1) % len(self._frames)
+            self._refresh()
+
+    def _render(self) -> Panel:
+        if self._running:
+            elapsed = int(max(0, time.time() - self._start_ts))
+            anim = self._frames[self._frame]
+            header = f"{anim} {self._header}  [dim]({elapsed}s)[/dim]"
+        else:
+            header = self._header
+
+        body_lines = [f"[bold]{header}[/bold]"]
+        if self._lines:
+            body_lines.append("")
+            body_lines.extend(f"[dim]{ln}[/dim]" for ln in self._lines)
+        body = "\n".join(body_lines)
+        return Panel(body, title=f"[bold cyan]{self.title}[/bold cyan]", border_style="cyan", expand=True)
 
 
 # ── Content Extraction Helpers ───────────────────────────────────────────────
@@ -176,12 +288,30 @@ def _extract_json(text: str) -> Optional[dict]:
             return json.loads(candidate)
         except json.JSONDecodeError:
             pass
-        # Try with newline repair
         try:
             return json.loads(_repair_json_string(candidate))
         except json.JSONDecodeError:
             pass
+            
+    # 3️⃣ NEW: Outermost brace fallback (for messy or truncated responses)
+    try:
+        start = text.find("{")
+        end = text.rfind("}")
+        if start != -1 and end != -1 and end > start:
+            candidate = text[start:end+1]
+            try:
+                return json.loads(candidate)
+            except json.JSONDecodeError:
+                return json.loads(_repair_json_string(candidate))
+    except Exception:
+        pass
+
     return None
+
+
+# ── Structured Output Models ────────────────────────────────────────────────
+
+# Models imported from armorer.installers.schemas
 
 
 # ── Installer ────────────────────────────────────────────────────────────────
@@ -199,22 +329,349 @@ class DynamicInstaller(BaseInstaller):
         super().__init__(profile, mount_paths)
         self.app_name = app_name
         self.options = options or {}
-        self.search_tool = SearchTool()
+        self.instance_name = str(self.options.get("instance_name", app_name)).strip() or app_name
+        self.search_tool = SearchTool().search
         self.armorer = ArmorerAgent()
         self.registry = AppRegistry()
-        self.install_dir = Path.cwd() / "installed" / self.app_name
+        self.install_dir = Path.cwd() / "installed" / self.instance_name
+        self._compose_dir: Optional[Path] = None  # Set when compose lives in a subdir
+        self._allow_docker_socket = bool(self.options.get("allow_docker_socket", False))
+        self.policy_guard = PolicyGuard.for_installation(
+            project_root=Path.cwd(),
+            install_dir=self.install_dir,
+            network_policy=self.profile.network_policy,
+            extra_paths=[Path(p) for p in self.mount_paths],
+            allow_docker_socket=self._allow_docker_socket,
+            instance_name=self.instance_name,
+        )
+        self.armorer.set_policy_guard(self.policy_guard)
 
         # Knowledge base for saving learned fixes (A3)
         from armorer.knowledge import KnowledgeBase
         self._kb = KnowledgeBase()
+        
+        # Session ID for consistent tracing and context management
+        import uuid
+        # Sanitize app_name (remove path separators if it's a URL/path)
+        safe_app_name = self.instance_name.replace("/", "_").replace("\\", "_").replace(":", "_")
+        self._safe_app_name = safe_app_name
+        self.session_id = f"armorer-{safe_app_name}-{uuid.uuid4()}"
+        
+        # Initialize the persistent agent explicitly requirements
+        self.armorer.init_agent(
+            system_prompt=self.ARMORER_SYSTEM_PROMPT,
+            session_id=self.session_id,
+            agent_name=f"armorer:{safe_app_name}"
+        )
+        self._lock_dir = Path.cwd() / ".armorer" / "locks"
+        self._install_lock_path = self._lock_dir / f"{self._safe_app_name}.lock"
+        self._install_lock_fd = None
+        self._image_policy_failures: list[str] = []
+        self._image_digest_cache: dict[str, Optional[str]] = {}
+
+    def _run_with_live_logs(
+        self,
+        cmd: Any,
+        *,
+        label: str,
+        cwd: Optional[Path] = None,
+        shell: bool = False,
+        env: Optional[Dict[str, str]] = None,
+        check: bool = False,
+    ) -> subprocess.CompletedProcess:
+        """Run subprocess and stream output in a live panel when available."""
+        panel = _LiveLogPanel("Armorer Live", enabled=bool(self.options.get("live_ui", True)))
+        if not panel.enabled:
+            return subprocess.run(
+                cmd,
+                cwd=cwd,
+                shell=shell,
+                env=env,
+                check=check,
+                capture_output=True,
+                text=True,
+            )
+
+        panel.start()
+        panel.set_header(label)
+        out_lines: list[str] = []
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=cwd,
+                shell=shell,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            assert proc.stdout is not None
+            for raw_line in proc.stdout:
+                line = raw_line.rstrip("\n")
+                out_lines.append(line)
+                panel.add_line(line)
+            proc.wait()
+            ok = proc.returncode == 0
+            panel.set_header(f"{label} {'completed' if ok else 'failed'}")
+            result = subprocess.CompletedProcess(
+                args=cmd,
+                returncode=proc.returncode,
+                stdout="\n".join(out_lines),
+                stderr="",
+            )
+            if check and not ok:
+                raise subprocess.CalledProcessError(
+                    proc.returncode,
+                    cmd,
+                    output=result.stdout,
+                    stderr=result.stderr,
+                )
+            return result
+        finally:
+            panel.stop()
+
+    def _normalize_compose_yaml(self, content: str) -> str:
+        """
+        Normalize docker-compose.yml to ensure compatibility with older versions.
+        Specifically handles:
+        - Converting map-style env_file (path:, required:) to simple string lists (v2.24+ -> legacy).
+        """
+        import yaml
+        
+        try:
+            data = yaml.safe_load(content)
+            if not data or not isinstance(data, dict):
+                return content
+            
+            modified = False
+            
+            # Helper to normalize env_file in a service or extension
+            def normalize_env_file(obj):
+                nonlocal modified
+                if "env_file" in obj:
+                    val = obj["env_file"]
+                    if isinstance(val, list):
+                        new_val = []
+                        for item in val:
+                            if isinstance(item, dict) and "path" in item:
+                                p = str(item["path"])
+                                required = bool(item.get("required", True))
+                                base = self._compose_dir or self.install_dir
+                                target = (base / p) if not Path(p).is_absolute() else Path(p)
+                                exists_with_content = target.exists() and (not target.is_file() or target.stat().st_size > 0)
+                                if required or exists_with_content:
+                                    new_val.append(p)
+                                # Drop optional missing env files instead of forcing empty placeholders.
+                                modified = True
+                            else:
+                                new_val.append(item)
+                        obj["env_file"] = new_val
+                    elif isinstance(val, dict) and "path" in val:
+                        p = str(val["path"])
+                        required = bool(val.get("required", True))
+                        base = self._compose_dir or self.install_dir
+                        target = (base / p) if not Path(p).is_absolute() else Path(p)
+                        exists_with_content = target.exists() and (not target.is_file() or target.stat().st_size > 0)
+                        obj["env_file"] = [p] if (required or exists_with_content) else []
+                        modified = True
+
+            # Normalize services
+            for svc_name, svc in data.get("services", {}).items():
+                if isinstance(svc, dict):
+                    normalize_env_file(svc)
+                    # macOS Docker Desktop compatibility: strip SELinux relabel options (:z/:Z)
+                    # from bind mounts, which are Linux-specific and can break Desktop mounts.
+                    vols = svc.get("volumes")
+                    if isinstance(vols, list):
+                        rewritten = []
+                        changed = False
+                        for v in vols:
+                            if not isinstance(v, str):
+                                rewritten.append(v)
+                                continue
+                            parts = v.split(":")
+                            if len(parts) < 3:
+                                rewritten.append(v)
+                                continue
+                            src = parts[0].strip()
+                            opts = [opt for opt in parts[2:] if opt]
+                            cleaned = [o for o in opts if o.lower() not in {"z"}]
+                            if cleaned != opts and (src.startswith("./") or src.startswith("../") or src.startswith("/")):
+                                rebuilt = f"{parts[0]}:{parts[1]}"
+                                if cleaned:
+                                    rebuilt += ":" + ":".join(cleaned)
+                                rewritten.append(rebuilt)
+                                changed = True
+                            else:
+                                rewritten.append(v)
+                        if changed:
+                            svc["volumes"] = rewritten
+                            modified = True
+            
+            # Normalize extension fields (common in AutoGPT)
+            for key, val in data.items():
+                if key.startswith("x-") and isinstance(val, dict):
+                    normalize_env_file(val)
+
+            if modified:
+                return yaml.dump(data, sort_keys=False)
+        except Exception:
+            pass # Fallback to original if YAML is truly mangled
+            
+        return content
+
+    def _ensure_env_files_exist(self, content: str, base_dir: Optional[Path] = None):
+        """Proactively touch referenced .env files to avoid 'no such file' errors."""
+        import yaml
+        import shutil
+        try:
+            data = yaml.safe_load(content)
+            if not data or not isinstance(data, dict):
+                return
+            
+            paths = set()
+            def collect_paths(obj):
+                if "env_file" in obj:
+                    ef = obj["env_file"]
+                    if isinstance(ef, list):
+                        for item in ef:
+                            if isinstance(item, str): paths.add(item)
+                    elif isinstance(ef, str):
+                        paths.add(ef)
+
+            for svc in data.get("services", {}).values():
+                if isinstance(svc, dict):
+                    collect_paths(svc)
+            for key, val in data.items():
+                if key.startswith("x-") and isinstance(val, dict):
+                    collect_paths(val)
+
+            for p in paths:
+                # Ensure path is relative to the compose file or absolute
+                # For simplicity, we touch relative to cwd if it's a simple path
+                try:
+                    full_p = (base_dir or self._docker_compose_cwd) / p
+                    if not full_p.exists():
+                        full_p.parent.mkdir(parents=True, exist_ok=True)
+                        # Prefer a local default/sample over an empty file to avoid invalid runtime env.
+                        candidates = [
+                            full_p.parent / ".env.default",
+                            full_p.parent / ".env.example",
+                            full_p.parent / ".env.sample",
+                            full_p.with_suffix(full_p.suffix + ".default"),
+                            full_p.with_suffix(full_p.suffix + ".example"),
+                        ]
+                        template = next((c for c in candidates if c.exists()), None)
+                        if template:
+                            shutil.copy2(template, full_p)
+                        else:
+                            full_p.touch()
+                        console.print(f"  [dim]Created missing env file: {p}[/dim]")
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    def _normalize_all_compose_files(self):
+        """Scan project for all compose files and normalize them."""
+        patterns = [
+            "*docker-compose*.yml",
+            "*docker-compose*.yaml",
+            "compose*.yml",
+            "compose*.yaml",
+        ]
+        seen = set()
+        for pattern in patterns:
+            for p in self.install_dir.rglob(pattern):
+                if p.is_file() and p not in seen:
+                    seen.add(p)
+                    try:
+                        content = p.read_text()
+                        fixed = self._normalize_compose_yaml(content)
+                        self._ensure_env_files_exist(fixed, base_dir=p.parent)
+                        if fixed != content:
+                            p.write_text(fixed)
+                    except Exception:
+                        pass
+
+    def _get_proactive_knowledge(self) -> str:
+        """Fetch proactive knowledge for the current app (e.g. autogpt.md)."""
+        try:
+            k_dir = Path(__file__).parent.parent / "knowledge"
+            # Check for specific app knowledge
+            app_k = k_dir / f"{self.app_name.lower()}.md"
+            if app_k.exists():
+                return f"\nPROACTIVE KNOWLEDGE FOR {self.app_name}:\n{app_k.read_text()}\n"
+
+            # Fallback to fuzzy match
+            if "autogpt" in self.app_name.lower():
+                app_k = k_dir / "autogpt.md"
+                if app_k.exists():
+                    return f"\nPROACTIVE KNOWLEDGE FOR {self.app_name}:\n{app_k.read_text()}\n"
+        except Exception:
+            pass
+        return ""
+
+    @property
+    def _docker_compose_cwd(self) -> Path:
+        """Directory where ``docker compose`` commands should run.
+
+        Returns ``_compose_dir`` for platform repos whose compose lives
+        in a subdirectory, otherwise falls back to ``install_dir``.
+        """
+        return self._compose_dir or self.install_dir
 
     def install(self):
         _step_header(self.app_name)
-        self._ensure_docker_running()
-        if self._is_git_url(self.app_name):
-            self._install_from_git()
+        self._acquire_install_lock()
+        try:
+            self._ensure_docker_running()
+            if self._is_git_url(self.app_name):
+                self._install_from_git()
+            else:
+                self._install_dynamic()
+        finally:
+            self._release_install_lock()
+
+    def _acquire_install_lock(self):
+        """Prevent concurrent installers from racing on the same app directory."""
+        import fcntl
+
+        self._lock_dir.mkdir(parents=True, exist_ok=True)
+        # Use r+ / w+ without truncating existing content before lock acquisition.
+        # Opening with plain "w+" would erase the owner PID even on lock contention.
+        if self._install_lock_path.exists():
+            lock_fd = open(self._install_lock_path, "r+")
         else:
-            self._install_dynamic()
+            lock_fd = open(self._install_lock_path, "w+")
+        try:
+            fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            existing_pid = lock_fd.read().strip()
+            _step_fail("Install lock", f"Another install is running (pid={existing_pid or 'unknown'})")
+            raise typer.Exit(code=1)
+
+        lock_fd.seek(0)
+        lock_fd.truncate(0)
+        lock_fd.write(str(os.getpid()))
+        lock_fd.flush()
+
+        self._install_lock_fd = lock_fd
+        atexit.register(self._release_install_lock)
+
+    def _release_install_lock(self):
+        if not self._install_lock_fd:
+            return
+        try:
+            import fcntl
+            fcntl.flock(self._install_lock_fd.fileno(), fcntl.LOCK_UN)
+        except Exception:
+            pass
+        try:
+            self._install_lock_fd.close()
+        except Exception:
+            pass
+        self._install_lock_fd = None
 
     # ── Docker ───────────────────────────────────────────────────────────────
 
@@ -242,111 +699,355 @@ class DynamicInstaller(BaseInstaller):
             "github.com" in source or "gitlab.com" in source
         )
 
+    # ── Monorepo / Platform Detection ────────────────────────────────────────
+
+    def _find_best_compose(self) -> Optional[Path]:
+        """Scan the repo for docker-compose files and pick the richest one.
+
+        Platform repos (e.g. AutoGPT) often keep the real compose in a
+        subdirectory such as ``autogpt_platform/``.  This method finds all
+        compose files, scores them by number of declared services, and
+        returns the one with the highest count.
+        """
+        candidates: list[tuple[int, Path]] = []
+        skip_dirs = {".git", "node_modules", ".venv", "__pycache__", "test", "tests"}
+
+        for pattern in ("docker-compose.yml", "docker-compose.yaml"):
+            for path in self.install_dir.rglob(pattern):
+                # Skip nested test / vendor dirs
+                if any(part in skip_dirs for part in path.parts):
+                    continue
+                # Skip compose files that only extend others (no real services)
+                try:
+                    data = yaml.safe_load(path.read_text())
+                    services = (data or {}).get("services", {})
+                    # Count services that have a real definition (build/image)
+                    real_svc_count = sum(
+                        1 for s in services.values()
+                        if isinstance(s, dict) and (s.get("image") or s.get("build") or s.get("extends"))
+                    )
+                    candidates.append((real_svc_count, path))
+                except Exception:
+                    candidates.append((0, path))
+
+        if not candidates:
+            return None
+
+        # Sort by service count descending; prefer deeper paths on tie
+        # (deeper = more likely a platform subdirectory, not a stub)
+        candidates.sort(key=lambda t: (t[0], len(t[1].parts)), reverse=True)
+        best_score, best_path = candidates[0]
+
+        # Only prefer a subdir compose if it's meaningfully richer
+        root_compose = self.install_dir / "docker-compose.yml"
+        if not root_compose.exists():
+            root_compose = self.install_dir / "docker-compose.yaml"
+
+        if root_compose.exists() and best_path != root_compose:
+            try:
+                root_data = yaml.safe_load(root_compose.read_text())
+                root_count = len((root_data or {}).get("services", {}))
+            except Exception:
+                root_count = 0
+            # Prefer subdir compose if it has 2x+ more services
+            if best_score > root_count * 2:
+                return best_path
+            # If root has a reasonable set of services, use it
+            if root_count >= 3:
+                return root_compose
+
+        return best_path
+
+    def _detect_setup_sequence(self) -> list[Dict[str, Any]]:
+        """Detect setup steps needed before deployment.
+
+        Scans for Makefiles, ``.env.default`` files, and setup scripts
+        to build an ordered list of recommended pre-deployment actions.
+        """
+        steps: list[Dict[str, Any]] = []
+        compose_dir = self._compose_dir or self.install_dir
+
+        # Deterministic playbook steps for known agents.
+        playbook = resolve_playbook(self.app_name)
+        if playbook:
+            for pair in playbook.env_copies:
+                src_rel = pair.get("from", "")
+                dst_rel = pair.get("to", "")
+                if not src_rel or not dst_rel:
+                    continue
+                src = compose_dir / src_rel
+                dst = compose_dir / dst_rel
+                if src.exists() and not dst.exists():
+                    steps.append({
+                        "type": "env_copy",
+                        "label": f"Copy {src_rel} → {dst_rel}",
+                        "source": str(src),
+                        "target": str(dst),
+                    })
+            for cmd in playbook.commands:
+                cmd_cwd = compose_dir if cmd.cwd == "." else (self.install_dir / cmd.cwd)
+                if not cmd_cwd.exists():
+                    continue
+                steps.append({
+                    "type": "command",
+                    "label": cmd.label,
+                    "command": cmd.command,
+                    "cwd": str(cmd_cwd.resolve()),
+                })
+
+        # 1. Find .env.default / .env.example files that need copying
+        for pattern in (".env.default", ".env.example", ".env.sample"):
+            for env_default in compose_dir.rglob(pattern):
+                env_target = env_default.parent / ".env"
+                if not env_target.exists():
+                    steps.append({
+                        "type": "env_copy",
+                        "label": f"Copy {env_default.relative_to(self.install_dir)} → .env",
+                        "source": str(env_default),
+                        "target": str(env_target),
+                    })
+
+        # 2. Find Makefile targets
+        makefile = compose_dir / "Makefile"
+        if not makefile.exists():
+            makefile = self.install_dir / "Makefile"
+        if makefile.exists():
+            try:
+                content = makefile.read_text()
+                # Parse common setup targets
+                setup_targets = []
+                for line in content.splitlines():
+                    m = re.match(r'^([a-zA-Z_-]+):', line)
+                    if m:
+                        target = m.group(1)
+                        if any(k in target.lower() for k in [
+                            "init", "setup", "migrate", "start-core", "install",
+                            "env", "seed", "bootstrap"
+                        ]):
+                            # Try to find the comment above or inline
+                            desc = ""
+                            idx = content.splitlines().index(line)
+                            if idx > 0:
+                                prev = content.splitlines()[idx - 1].strip()
+                                if prev.startswith("#"):
+                                    desc = prev.lstrip("# ").strip()
+                            setup_targets.append((target, desc))
+
+                for target, desc in setup_targets:
+                    steps.append({
+                        "type": "makefile",
+                        "label": f"make {target}" + (f" — {desc}" if desc else ""),
+                        "command": f"make {target}",
+                        "cwd": str(makefile.parent),
+                    })
+            except Exception:
+                pass
+
+        # 3. Find setup scripts
+        for script_name in ("setup.sh", "docker-setup.sh", "install.sh", "bootstrap.sh"):
+            script = compose_dir / script_name
+            if not script.exists():
+                script = self.install_dir / script_name
+            if script.exists():
+                steps.append({
+                    "type": "script",
+                    "label": f"Run {script_name}",
+                    "command": f"bash {script}",
+                    "cwd": str(script.parent),
+                })
+
+        return steps
+
+    def _playbook_run_commands(self) -> List[Dict[str, str]]:
+        """Deterministic run shortcuts declared in agent playbook."""
+        playbook = resolve_playbook(self.app_name)
+        if not playbook:
+            return []
+        out: List[Dict[str, str]] = []
+        for cmd in getattr(playbook, "run_commands", []) or []:
+            if not cmd.command or not cmd.service:
+                continue
+            out.append(
+                {
+                    "label": cmd.label,
+                    "service": cmd.service,
+                    "command": cmd.command,
+                    "category": cmd.category or "run",
+                    "description": cmd.description or "",
+                }
+            )
+        return out
+
     # ── Git flow ─────────────────────────────────────────────────────────────
 
     def _install_from_git(self):
         repo_name = self.app_name.split("/")[-1].replace(".git", "")
-        self.install_dir = Path.cwd() / "installed" / repo_name
+        if self.options.get("instance_name"):
+            target_name = str(self.options.get("instance_name")).strip()
+        else:
+            target_name = repo_name
+        self.instance_name = target_name or repo_name
+        self.install_dir = Path.cwd() / "installed" / self.instance_name
 
         # Clone / update
-        label = f"Cloning {repo_name}"
+        label = f"Cloning {self.instance_name}"
         if self.install_dir.exists():
-            label = f"Updating {repo_name}"
-            with _step_start(label):
-                subprocess.run(
-                    ["git", "pull"],
-                    cwd=self.install_dir,
-                    check=False,
-                    capture_output=True,
-                )
-            _step_done(label)
+            label = f"Updating {self.instance_name}"
+            res = self._run_with_live_logs(
+                ["git", "pull"],
+                cwd=self.install_dir,
+                label=label,
+                check=False,
+            )
+            if res.returncode == 0:
+                _step_done(label)
+            else:
+                _step_fail(label, "git pull failed")
         else:
-            with _step_start(label):
-                subprocess.run(
-                    ["git", "clone", self.app_name, str(self.install_dir)],
-                    check=True,
-                    capture_output=True,
-                )
+            res = self._run_with_live_logs(
+                ["git", "clone", self.app_name, str(self.install_dir)],
+                label=label,
+                check=False,
+            )
+            if res.returncode != 0:
+                _step_fail(label, "git clone failed")
+                raise typer.Exit(1)
             _step_done(label)
 
         self.app_name = repo_name
 
-        # Analyse repo & generate plan
-        label = "Analysing repository"
-        
-        # CACHE CHECK: Do we already have this app analyzed?
-        existing_meta = self.registry.get_app(repo_name)
-        if existing_meta and existing_meta.run_commands and not self.options.get("force_rescan"):
-            if not self.options.get("confirm", True) or Confirm.ask(
-                f"Armorer found cached analysis for [bold]{repo_name}[/bold]. Reuse it?", 
-                default=True
-            ):
-                # Load plan from existing docker-compose if possible
-                compose_file = self.install_dir / "docker-compose.yml"
-                if not compose_file.exists(): compose_file = self.install_dir / "docker-compose.yaml"
-                
-                if compose_file.exists():
-                    plan = {
-                        "docker-compose": compose_file.read_text(),
-                        "run_commands": existing_meta.run_commands,
-                        "use_existing": True
-                    }
-                    _step_done(label, "reusing cached analysis")
-                    self._run_post_plan(plan, is_git=True)
-                    return
+        # Delegate to graph for analysis and planning
+        self._install_dynamic()
 
-        with _step_start(label):
-            has_compose = (self.install_dir / "docker-compose.yml").exists() or (
-                self.install_dir / "docker-compose.yaml"
-            ).exists()
-            if has_compose:
-                compose_file = (
-                    (self.install_dir / "docker-compose.yml")
-                    if (self.install_dir / "docker-compose.yml").exists()
-                    else (self.install_dir / "docker-compose.yaml")
-                )
-                plan = self._refine_existing_plan(compose_file.read_text())
-                detail = "existing docker-compose found"
-            elif (self.install_dir / "Dockerfile").exists():
-                plan = self._plan_from_dockerfile()
-                detail = "Dockerfile found"
-            else:
-                files = [f.name for f in self.install_dir.iterdir() if f.is_file()]
-                readme = ""
-                if (self.install_dir / "README.md").exists():
-                    readme = (self.install_dir / "README.md").read_text()[:2000]
-                plan = self._plan(
-                    f"Files: {files}\n\nREADME: {readme}",
-                    context="git_repo",
-                )
-                detail = "plan generated from README"
-        _step_done(label, detail)
-
-        if not self._confirm_execution(plan):
-            console.print("[yellow]Installation cancelled.[/yellow]")
-            return
-
-        self._run_post_plan(plan, is_git=True)
 
 
     # ── Dynamic (search-based) flow ──────────────────────────────────────────
 
     def _install_dynamic(self):
-        label = f"Researching {self.app_name}"
-        with _step_start(label):
-            research_summary = self._research()
-        _step_done(label)
+        """Install using Universal Swarm Architecture."""
+        # Bootstrap known repositories when app name is a catalog alias
+        # (e.g. "AutoGPT"), so fallback planning has concrete repo context.
+        self._bootstrap_known_repo()
 
-        label = "Generating deployment plan"
-        with _step_start(label):
-            plan = self._plan(research_summary)
-        _step_done(label)
+        # Gather initial context
+        proactive = self._get_proactive_knowledge()
 
-        if not self._confirm_execution(plan):
-            console.print("[yellow]Installation cancelled.[/yellow]")
+        try:
+            builder = InstallerGraphBuilder(
+                installer_instance=self,
+                app_name=self.app_name,
+                system_prompt=self.ARMORER_SYSTEM_PROMPT,
+                proactive_knowledge=proactive,
+                status_obj=None,
+                provider=self.options.get("provider"),
+                model_name=self.options.get("model"),
+                policy_guard=self.policy_guard,
+            )
+            swarm = builder.build()
+
+            # Execute Swarm: Starting with the Researcher
+            result = swarm(f"Perform a deep research and planning for the installation of {self.app_name}")
+            
+            if result.status == Status.FAILED and not result.results:
+                failure_msg = "Swarm execution failed before any agents could complete."
+                console.print(f"[red]{failure_msg}[/red]")
+                raise typer.Exit(1)
+                
+            # Search for the final ExecutionResult from the 'triage' node
+            from armorer.installers.schemas import ExecutionResult
+            exec_result = None
+            
+            # The structure is now a Classic Graph: Graph Result -> stabilizer node -> Node Result
+            stabilizer_res = result.results.get("stabilizer")
+            if stabilizer_res and hasattr(stabilizer_res.result, "structured_output"):
+                exec_result = stabilizer_res.result.structured_output
+            
+            # Fallback hunt: Iterate through all nodes for an ExecutionResult
+            if not exec_result:
+                def find_exec_result(res_obj):
+                    if hasattr(res_obj, "structured_output") and isinstance(res_obj.structured_output, ExecutionResult):
+                        return res_obj.structured_output
+                    if hasattr(res_obj, "results") and isinstance(res_obj.results, dict):
+                        for sub_res in res_obj.results.values():
+                             found = find_exec_result(sub_res.result)
+                             if found: return found
+                    return None
+                
+                exec_result = find_exec_result(result)
+
+            if not exec_result:
+                # If we successfully completed but can't find a structured result
+                console.print("[yellow]⚠ Swarm finished but did not return a structured ExecutionResult.[/yellow]")
+                
+                # Assume success if Status is COMPLETED, otherwise failure
+                if result.status == Status.COMPLETED:
+                     exec_result = ExecutionResult(success=True, message="Installation finished (manual verification required)", access_urls=[])
+                else:
+                     console.print(f"[red]❌ Installation failed: Swarm did not stabilize the system.[/red]")
+                     raise typer.Exit(1)
+
+            if exec_result.success:
+                 console.print(f"[bold green]✅ {exec_result.message}[/bold green]")
+            else:
+                 console.print(f"[bold red]❌ Installation failed: {exec_result.message}[/bold red]")
+                 raise typer.Exit(1)
+
+            
+        except Exception as e:
+            if "timed out" in str(e):
+                 console.print(f"[red]❌ Swarm execution timed out. This usually happens if the agent gets stuck in a loop or the model is unresponsive.[/red]")
+            else:
+                 console.print(f"[red]❌ Error during graph execution: {e}[/red]")
+            raise typer.Exit(1)
+
+    def _bootstrap_known_repo(self):
+        """Clone/update well-known agent repos for deterministic install paths."""
+        playbook = resolve_playbook(self.app_name)
+        if not playbook:
+            return
+        repo_url = playbook.repo_url
+
+        self.install_dir.parent.mkdir(parents=True, exist_ok=True)
+        if self.install_dir.exists() and any(self.install_dir.iterdir()):
+            # Best-effort update for existing clones.
+            if (self.install_dir / ".git").exists():
+                self._run_with_live_logs(
+                    ["git", "pull", "--ff-only"],
+                    cwd=self.install_dir,
+                    label=f"Updating known repo for {self.app_name}",
+                    check=False,
+                )
+            # Honor known compose subdir if present.
+            compose_dir = (self.install_dir / playbook.compose_subdir).resolve()
+            if compose_dir.exists():
+                self._compose_dir = compose_dir
+            else:
+                best = self._find_best_compose()
+                if best:
+                    self._compose_dir = best.parent
             return
 
-        self._run_post_plan(plan, is_git=False)
+        if self.install_dir.exists() and not any(self.install_dir.iterdir()):
+            self.install_dir.rmdir()
+
+        label = f"Cloning known repo for {self.app_name}"
+        res = self._run_with_live_logs(
+            ["git", "clone", repo_url, str(self.install_dir)],
+            label=label,
+            check=False,
+        )
+        if res.returncode == 0:
+            _step_done(label)
+            compose_dir = (self.install_dir / playbook.compose_subdir).resolve()
+            if compose_dir.exists():
+                self._compose_dir = compose_dir
+            else:
+                best = self._find_best_compose()
+                if best:
+                    self._compose_dir = best.parent
+        else:
+            _step_fail(label, "clone failed; falling back to generic planner")
+
 
     # ── Shared post-plan steps ───────────────────────────────────────────────
 
@@ -356,10 +1057,16 @@ class DynamicInstaller(BaseInstaller):
             self._prepare_files(plan)
         _step_done(label)
 
+        # Run detected setup steps (env copies, Makefile targets, etc.)
+        setup_steps = self._detect_setup_sequence()
+        if setup_steps:
+            self._execute_setup_sequence(setup_steps)
+
         self._maybe_configure_env()
 
-        # REALITY CHECK: Verify identified commands actually exist in the container
-        run_commands = self._verify_run_commands(plan.get("run_commands", []))
+        # REALITY CHECK: verify both planner and deterministic playbook shortcuts
+        all_run_cmds = (plan.get("run_commands", []) or []) + self._playbook_run_commands()
+        run_commands = self._verify_run_commands(all_run_cmds)
 
         label = "Registering with Armorer"
         with _step_start(label):
@@ -367,10 +1074,13 @@ class DynamicInstaller(BaseInstaller):
         _step_done(label)
 
         if self.options.get("run_after_install", True):
-            self._start_and_stabilize()
-        
+            if self._is_profile_only_compose():
+                console.print("  [dim]Profile-only compose detected; skipping background stabilization.[/dim]")
+            else:
+                self._start_and_stabilize()
+
         # Post-install menu
-        if run_commands:
+        if run_commands and self.options.get("confirm", True):
             self._offer_run_menu(run_commands)
 
         console.print()
@@ -379,43 +1089,116 @@ class DynamicInstaller(BaseInstaller):
         )
         console.print()
 
+    def _execute_setup_sequence(self, steps: list[Dict[str, Any]]):
+        """Run pre-deployment setup steps with user visibility."""
+        console.print()
+        console.print(Panel(
+            "[bold yellow]🔧 Pre-Deployment Setup[/bold yellow]\n"
+            "Armorer detected setup steps that should run before deployment.",
+            border_style="yellow", expand=True
+        ))
+
+        for step in steps:
+            step_type = step.get("type")
+            step_label = step.get("label", "Unknown step")
+
+            if step_type == "env_copy":
+                # Auto-execute: copy .env.default → .env
+                import shutil
+                src, dst = step["source"], step["target"]
+                label = f"Copying {Path(src).name} → .env"
+                with _step_start(label):
+                    shutil.copy2(src, dst)
+                _step_done(label, str(Path(dst).parent.relative_to(self.install_dir)))
+
+            elif step_type == "makefile":
+                # Show but ask before running (could be heavyweight)
+                console.print(f"  [dim]Found: {step_label}[/dim]")
+
+            elif step_type == "script":
+                console.print(f"  [dim]Found: {step_label}[/dim]")
+            elif step_type == "command":
+                cmd = step.get("command", "")
+                cwd = Path(step.get("cwd", str(self.install_dir)))
+                if cmd:
+                    res = self._run_with_live_logs(
+                        cmd,
+                        cwd=cwd,
+                        shell=True,
+                        label=step_label,
+                        check=False,
+                    )
+                    if res.returncode == 0:
+                        _step_done(step_label)
+                    else:
+                        _step_fail(step_label, "failed")
+
+        console.print()
+
     def _verify_run_commands(self, found_commands: List[Dict[str, str]]) -> List[Dict[str, str]]:
         """Verify that Armorer-identified commands actually exist in the container.
-        
+
         If a command fails verification, asks the LLM to discover the correct
         binary name instead of silently dropping it (A6).
         """
         if not found_commands: return []
-        
+
         verified = []
         for cmd_data in found_commands:
             service = cmd_data.get("service")
             command_str = cmd_data.get("command", "")
             if not command_str: continue
-            
+
             cmd_binary = command_str.split()[0]
-            
-            # Check 1: Does the binary exist?
+            label_l = str(cmd_data.get("label", "")).lower()
+            cmd_l = str(command_str).lower()
+            is_interactive_setup = any(
+                k in label_l or k in cmd_l
+                for k in ("onboard", "configure", "setup", "wizard", "init")
+            )
+
+            # If service is None, this is a host command (e.g. make)
+            if not service:
+                import shutil
+                if shutil.which(cmd_binary):
+                    verified.append(cmd_data)
+                else:
+                    # Warn but don't crash
+                    console.print(f"  [yellow]Note: Host command '{cmd_binary}' not found in PATH[/yellow]")
+                continue
+
+            # Check 1: Does the binary exist? (with service dependencies)
             check = subprocess.run(
                 ["docker", "compose", "run", "--rm", "-T", "--entrypoint", "which", service, cmd_binary],
-                cwd=self.install_dir, capture_output=True, text=True
+                cwd=self._docker_compose_cwd,
+                capture_output=True,
+                text=True,
             )
-            
+
+            # Setup/onboard/configure commands are often interactive and may block on --help.
+            # If binary resolution succeeded, trust and keep without forcing --help.
+            if is_interactive_setup and check.returncode == 0:
+                verified.append(cmd_data)
+                continue
+
             # Check 2: Does it respond to --help? (Stronger check for some images)
             check_help = subprocess.run(
                 ["docker", "compose", "run", "--rm", "-T", service, cmd_binary, "--help"],
-                cwd=self.install_dir, capture_output=True, text=True
+                cwd=self._docker_compose_cwd,
+                capture_output=True,
+                text=True,
             )
-            
+
             if check.returncode == 0 or check_help.returncode == 0 or "Usage:" in (check_help.stdout or ""):
                 verified.append(cmd_data)
             else:
-                # A6: Ask the LLM to discover the correct binary
-                discovered = self._discover_correct_binary(service, cmd_data)
-                if discovered:
-                    verified.append(discovered)
-        
+                # Log but don't call a standalone agent. 
+                # The Stabilizer Node in the graph will fix this if needed.
+                console.print(f"  [yellow]⚠ Warning: Command '{cmd_binary}' verification failed in service '{service}'[/yellow]")
+                verified.append(cmd_data) # Keep it, but Stabilizer will debug if it fails to run.
+
         return verified
+
 
     def _discover_correct_binary(self, service: str, cmd_data: Dict[str, str]) -> Optional[Dict[str, str]]:
         """Use the LLM to discover the correct binary when verification fails (A6)."""
@@ -423,11 +1206,11 @@ class DynamicInstaller(BaseInstaller):
             # List available binaries in the container
             ls_bin = subprocess.run(
                 ["docker", "compose", "run", "--rm", "-T", "--entrypoint", "ls", service, "-F", "/usr/local/bin"],
-                cwd=self.install_dir, capture_output=True, text=True
+                cwd=self._docker_compose_cwd, capture_output=True, text=True
             ).stdout or "(empty)"
             ls_usr = subprocess.run(
                 ["docker", "compose", "run", "--rm", "-T", "--entrypoint", "ls", service, "-F", "/usr/bin"],
-                cwd=self.install_dir, capture_output=True, text=True
+                cwd=self._docker_compose_cwd, capture_output=True, text=True
             ).stdout or "(empty)"
 
             prompt = (
@@ -435,17 +1218,21 @@ class DynamicInstaller(BaseInstaller):
                 f"for service '{service}' was NOT found in the container.\n\n"
                 f"Available binaries in /usr/local/bin:\n{ls_bin}\n\n"
                 f"Available binaries in /usr/bin:\n{ls_usr}\n\n"
-                "Find the correct binary and respond ONLY with JSON:\n"
-                '{"command": "correct-binary args", "label": "description", "service": "service"}\n'
-                'If no suitable binary exists, respond with: {"skip": true}'
+                "Find the correct binary and provide the details.\n"
+                f"{self._get_phase_instructions('Pre-flight debugger')}"
             )
-            raw = self.armorer(
-                user_input=prompt,
-                system_prompt=self._build_system_prompt("Expert troubleshooter"),
-                tools=[]
+            self.armorer.init_agent(
+                system_prompt=prompt,
+                tools=[],
+                session_id=self.session_id,
+                agent_name=f"armorer:{self.app_name}"
             )
-            fix = _extract_json(raw)
-            if fix and not fix.get("skip") and fix.get("command"):
+            disc: CommandDiscovery = self.armorer.run(
+                user_input="Discover the correct command.",
+                structured_output_model=CommandDiscovery
+            )
+            if disc and not disc.skip and disc.command:
+                fix = disc.model_dump()
                 fix.setdefault("service", service)
                 fix.setdefault("label", cmd_data.get("label", "Discovered"))
                 console.print(f"  [cyan]↻  Armorer discovered: {fix['command']}[/cyan]")
@@ -456,85 +1243,132 @@ class DynamicInstaller(BaseInstaller):
 
     def _offer_run_menu(self, commands: List[Dict[str, str]]):
         if not commands: return
-        
+
         console.print()
-        
-        # Identify critical setup commands
-        setup_cmds = [
-            c for c in commands 
-            if any(k in c.get("label", "").lower() for k in ["setup", "onboard", "init", "wizard"])
-        ]
-        
+
+        # Categorize commands
+        setup_cmds = []
+        run_cmds = []
+        other_cmds = []
+        for c in commands:
+            label = c.get("label", "").lower()
+            category = c.get("category", "").lower()
+            if category == "setup" or any(k in label for k in ["setup", "onboard", "init", "wizard", "migrate"]):
+                setup_cmds.append(c)
+            elif category == "run" or any(k in label for k in ["start", "run", "serve", "launch"]):
+                run_cmds.append(c)
+            else:
+                other_cmds.append(c)
+
+        def describe(cmd: Dict[str, str]) -> str:
+            explicit = str(cmd.get("description", "") or "").strip()
+            if explicit:
+                return explicit
+            label = str(cmd.get("label", "")).lower()
+            command = str(cmd.get("command", "")).lower()
+            text = f"{label} {command}"
+            if "onboard" in text:
+                return "First-time onboarding and account/channel initialization."
+            if "configure" in text or "setup" in text:
+                return "Configure local runtime and provider settings."
+            if "status" in text:
+                return "Show service status."
+            if "doctor" in text or "health" in text:
+                return "Run diagnostics and suggest fixes."
+            return "Run this command inside the CLI container."
+
+        # Build ordered menu: setup first, then run, then other
+        ordered = setup_cmds + run_cmds + other_cmds
+        menu_options: list[Any] = []
+        value_to_cmd: Dict[str, Dict[str, str]] = {}
+
+        recommended = next((c for c in ordered if "onboard" in str(c.get("label", "")).lower()), None)
+        if recommended:
+            console.print(f"[dim]Recommended first step: [bold]{recommended.get('label')}[/bold] - {describe(recommended)}[/dim]")
+
         if setup_cmds:
-            console.print(Panel(
-                f"[bold yellow]💡 Recommended Next Step[/bold yellow]\n"
-                f"Armorer identified that this agent requires a setup process.\n"
-                f"It is highly recommended to run: [bold cyan]{setup_cmds[0].get('label')}[/bold cyan]",
-                border_style="yellow", expand=False
-            ))
-        else:
-            console.print(Panel(
-                "[bold cyan]🚀 Available Commands[/bold cyan]\n"
-                "Armorer found some commands that might be useful for setting up or running this agent.",
-                border_style="cyan", expand=False
-            ))
-        
-        # Build display labels
-        menu_options = [c.get("label", "Unknown") for c in commands] + ["Skip"]
-        import questionary
-        
+            menu_options.append(Separator("━━ Setup ━━"))
+            for c in setup_cmds:
+                label = c.get("label", "Unknown")
+                value = f"cmd::{label}"
+                title = f"{label}  ·  {describe(c)}"
+                menu_options.append({"name": title, "value": value})
+                value_to_cmd[value] = c
+        if run_cmds:
+            menu_options.append(Separator("━━ Run ━━"))
+            for c in run_cmds:
+                label = c.get("label", "Unknown")
+                value = f"cmd::{label}"
+                title = f"{label}  ·  {describe(c)}"
+                menu_options.append({"name": title, "value": value})
+                value_to_cmd[value] = c
+        if other_cmds:
+            menu_options.append(Separator("━━ Other ━━"))
+            for c in other_cmds:
+                label = c.get("label", "Unknown")
+                value = f"cmd::{label}"
+                title = f"{label}  ·  {describe(c)}"
+                menu_options.append({"name": title, "value": value})
+                value_to_cmd[value] = c
+        menu_options.append(Separator("━━ Control ━━"))
+        menu_options.append({"name": "Skip  ·  Continue without running additional commands", "value": "skip"})
+
         while True:
-            choice = questionary.select("Run a command?", choices=menu_options).ask()
-            if not choice or choice == "Skip": break
-            
+            choice = _ui_select("Choose next action:", choices=menu_options)
+            if not choice or choice == "skip":
+                break
+
             # Find the command data
-            cmd_data = next((c for c in commands if c.get("label") == choice), None)
-            if not cmd_data: continue
+            cmd_data = value_to_cmd.get(str(choice))
+            if not cmd_data:
+                continue
 
             service = cmd_data.get("service")
             cmd = cmd_data.get("command")
-            
+            compose_cwd = self._compose_dir or self.install_dir
+
             history = []
             for attempt in range(10):
                 console.print(f"\n[cyan]▶ Armorer Running: docker compose run --rm {service} {cmd}[/cyan]")
-                
+
                 # IMPORTANT: We MUST run this with stdin/stdout connected for interactive wizards
                 # to work correctly.
                 res = subprocess.run(
                     ["docker", "compose", "run", "--rm", service] + cmd.split(),
-                    cwd=self.install_dir, stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr
+                    cwd=compose_cwd, stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr
                 )
-                
+
                 if res.returncode == 0:
                     break
-                
+
                 # Check for user interrupt (Ctrl+C) or SIGKILL
                 if res.returncode in (130, 137):
                     console.print("\n[yellow]○ Command interrupted by user.[/yellow]")
                     break
-                
+
                 # E1: Re-run with captured stderr to give the agent actual error text
                 console.print(f"  [yellow]⚠  Command failed (Exit Code {res.returncode}). Capturing error output...[/yellow]")
-                
+
                 capture_res = subprocess.run(
                     ["docker", "compose", "run", "--rm", "-T", service] + cmd.split(),
-                    cwd=self.install_dir, capture_output=True, text=True, timeout=30
+                    cwd=compose_cwd, capture_output=True, text=True, timeout=30
                 )
                 captured_error = (
                     (capture_res.stderr or "") + "\n" + (capture_res.stdout or "")
                 ).strip() or f"Interactive command failed with exit code {res.returncode}. No captured output."
-                
+
                 console.print(f"  [yellow]⚠  Armorer is diagnosing...[/yellow]")
                 fix = self._get_auto_fix_for_command(service, cmd, captured_error, history)
-                
+
                 if fix and fix.get("fix_type") == "command_edit":
                     cmd = fix.get("new_command", cmd)
                     console.print(f"  [cyan]↻  Armorer adjusted the command. Retrying...[/cyan]")
                     history.append({"diagnosis": fix.get("diagnosis"), "attempt": attempt+1})
                     continue
-                elif fix and fix.get("fix_type") == "skip":
-                    console.print(f"  [dim]○  Armorer suggests no fix needed — may be expected behaviour.[/dim]")
-                    break # Stop retrying, but don't show failure
+                elif fix and ((fix.get("fix_type") == "tool_action") or (fix.get("fix_type") == "skip" and fix.get("diagnosis", "").startswith("Fixed"))):
+                    console.print(f"  [cyan]↻  Armorer applied a fix via tools. Retrying command...[/cyan]")
+                    history.append({"diagnosis": fix.get("diagnosis"), "attempt": attempt+1})
+                    continue
                 elif fix and self._apply_fix(fix):
                     console.print(f"  [cyan]↻  Armorer fixed the environment. Retrying command...[/cyan]")
                     history.append({"diagnosis": fix.get("diagnosis"), "attempt": attempt+1})
@@ -545,40 +1379,102 @@ class DynamicInstaller(BaseInstaller):
 
             console.print()
 
-    def _get_auto_fix_for_command(self, service: str, command: str, error: str, history: list) -> Optional[dict]:
-        """Specific brain for fixing failed run-menu commands."""
-        # Add exploration context: what's inside this container?
-        ls_context = subprocess.run(
-            ["docker", "compose", "run", "--rm", "-T", "--entrypoint", "ls", service, "-F", "/usr/local/bin"],
-            cwd=self.install_dir, capture_output=True, text=True
-        ).stdout or "(ls failed)"
+    def _get_auto_fix(self, compose_yml: str, error: str, context: str, history: list) -> Optional[dict]:
+        """Repair brain for stabilization loop via direct tool action."""
+        
+        # History text for context
+        history_text = ""
+        if history:
+            history_text = "PREVIOUS ATTEMPTS:\n" + "\n".join([f"- {h.get('diagnosis')}" for h in history])
 
         prompt = (
-            f"The command '{command}' failed for service '{service}' in app '{self.app_name}'.\n"
-            f"ERROR: {error}\n\n"
-            f"BINARY DISCOVERY (/usr/local/bin):\n{ls_context}\n\n"
-            "INSTRUCTIONS:\n"
-            "1. LITERAL ERROR: If the error says 'MODULE_NOT_FOUND', it means the image's default entrypoint (e.g. node) is trying to run your command as a script. You likely need to change the 'entrypoint' in docker-compose.yml to the actual binary.\n"
-            "2. KNOWLEDGE CHECK: Use `get_knowledge_topic` to see the MANDATORY configuration for this app.\n"
-            "3. EXPLORE: If binaries aren't where you expect, use the `shell` tool to run `docker run --rm <image_name> ls -F /` to find them.\n"
-            "4. PERSISTENCE: You have your previous attempts in history. LEARN from them. Do NOT suggest the same fix twice.\n"
-            "5. FIX: Respond ONLY with JSON:\n"
-            '  "diagnosis": "why it failed",\n'
-            '  "fix_type": "command_edit" OR "compose_edit" OR "skip",\n'
-            '  "new_command": "the corrected command string" (if command_edit),\n'
-            '  "compose_yml": "full content" (if compose_edit)\n'
+            f"The deployment of '{self.app_name}' failed to stabilize.\n\n"
+            f"ERROR CONTEXT:\n{error}\n\n"
+            f"DOCKER COMPOSE:\n```yaml\n{compose_yml}\n```\n\n"
+            "INVESTIGATE and FIX: Use tools (`shell`, `think`) to fix the issues directly.\n"
+            "If you change a config file or run a command, do it now via tools.\n"
+            f"{history_text}\n"
+            f"{self._get_phase_instructions('Expert troubleshooter')}"
         )
         try:
             from armorer.agent import shell
             from armorer.tools.knowledge import get_knowledge_topic
-            
-            raw = self.armorer(
-                user_input=prompt,
-                system_prompt=self._build_system_prompt("Expert troubleshooter"),
-                tools=[shell, get_knowledge_topic]
-            )
-            return _extract_json(raw)
-        except:
+            from armorer.tools.think import think
+
+            tools = [shell, get_knowledge_topic, think]
+            if editor: tools.append(editor)
+
+            prev_consent = os.environ.get("BYPASS_TOOL_CONSENT")
+            os.environ["BYPASS_TOOL_CONSENT"] = "true"
+            try:
+                self.armorer.init_agent(
+                    system_prompt=prompt,
+                    tools=tools,
+                    session_id=self.session_id,
+                    agent_name=f"armorer:{self.app_name}"
+                )
+                res = self.armorer.run(
+                    user_input="Fix the deployment stability error."
+                )
+                return {
+                    "fix_type": "tool_action", 
+                    "diagnosis": str(res)
+                }
+            finally:
+                if prev_consent is None:
+                    os.environ.pop("BYPASS_TOOL_CONSENT", None)
+                else:
+                    os.environ["BYPASS_TOOL_CONSENT"] = prev_consent
+        except Exception:
+            return None
+
+    def _get_auto_fix_for_command(self, service: str, command: str, error: str, history: list) -> Optional[dict]:
+        """Specific brain for fixing failed run-menu commands via direct tool action."""
+        
+        # History text for context
+        history_text = ""
+        if history:
+            history_text = "PREVIOUS ATTEMPTS:\n" + "\n".join([f"- {h.get('diagnosis')}" for h in history])
+
+        prompt = (
+            f"The command '{command}' failed for service '{service}' in app '{self.app_name}'.\n"
+            f"ERROR:\n{error}\n\n"
+            "INVESTIGATE and FIX: Use tools (`shell`, `editor`) to find and fix the issue directly in the environment.\n"
+            "If you change a config file or run a command, do it now via tools.\n"
+            f"{history_text}\n"
+            f"{self._get_phase_instructions('Expert troubleshooter')}"
+        )
+        try:
+            from armorer.agent import shell
+            from armorer.tools.knowledge import get_knowledge_topic
+            from armorer.tools.think import think
+
+            tools = [shell, get_knowledge_topic, think]
+            if editor: tools.append(editor)
+
+            # Auto-approve tool actions
+            prev_consent = os.environ.get("BYPASS_TOOL_CONSENT")
+            os.environ["BYPASS_TOOL_CONSENT"] = "true"
+            try:
+                self.armorer.init_agent(
+                    system_prompt=prompt,
+                    tools=tools,
+                    session_id=self.session_id,
+                    agent_name=f"armorer:{self.app_name}"
+                )
+                res = self.armorer.run(
+                    user_input=f"Fix the command failure for '{command}'."
+                )
+                return {
+                    "fix_type": "tool_action", 
+                    "diagnosis": str(res)
+                }
+            finally:
+                if prev_consent is None:
+                    os.environ.pop("BYPASS_TOOL_CONSENT", None)
+                else:
+                    os.environ["BYPASS_TOOL_CONSENT"] = prev_consent
+        except Exception:
             return None
 
     def _start_and_stabilize(self, max_attempts: int = 10):
@@ -588,98 +1484,282 @@ class DynamicInstaller(BaseInstaller):
         label = f"Deploying {self.app_name}"
         history = []
 
-        for attempt in range(1, max_attempts + 1):
-            # 0. Pre-Flight Config Check (Catch syntax/variable errors early)
-            config_check = subprocess.run(
-                ["docker", "compose", "config"], 
-                cwd=self.install_dir, capture_output=True, text=True
+        if self._is_profile_only_compose():
+            console.print("  [dim]Profile-only compose detected; skipping background stabilization.[/dim]")
+            return
+
+        def ignorable_exit(container: dict) -> bool:
+            service = str(container.get("Service", "")).lower()
+            name = str(container.get("Name", "")).lower()
+            return "cli" in service or "cli" in name
+
+        live_panel = _LiveLogPanel("Armorer Live", enabled=bool(self.options.get("live_ui", True)))
+        live_panel.start()
+        try:
+            for attempt in range(1, max_attempts + 1):
+                self._image_policy_failures = []
+                self._harden_all_compose_files()
+                self._assert_image_policy()
+                self._ensure_local_compose_images()
+                live_panel.set_header("Validating compose")
+                # 0. Pre-Flight Config Check (Catch syntax/variable errors early)
+                config_check = subprocess.run(
+                    ["docker", "compose", "config"],
+                    cwd=self._docker_compose_cwd,
+                    capture_output=True,
+                    text=True,
+                )
+                if config_check.returncode != 0:
+                    console.print("  [yellow]⚠  Configuration invalid. Armorer is fixing...[/yellow]")
+                    live_panel.add_line("Configuration invalid, running auto-repair.")
+                    self._diagnose_and_repair(
+                        f"CRITICAL: 'docker compose config' failed. You MUST fix the YAML syntax or variables.\n\nERROR:\n{config_check.stderr}\n{config_check.stdout}",
+                        history,
+                    )
+                    continue
+
+                # 1. Attempt Deployment
+                console.print(f"\n[bold cyan]  ⠿ {label} — Launching...[/bold cyan]")
+                live_panel.set_header("Launching containers")
+
+                launch_cmd = ["docker", "compose", "up", "-d", "--remove-orphans"]
+                process = subprocess.Popen(
+                    launch_cmd,
+                    cwd=self._docker_compose_cwd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                )
+
+                output_buffer = []
+                for line in process.stdout:
+                    line_text = line.strip()
+                    output_buffer.append(line_text)
+                    if live_panel.enabled:
+                        live_panel.add_line(line_text)
+                    else:
+                        console.print(f"    [dim]{line_text}[/dim]")
+
+                process.wait()
+
+                if process.returncode != 0:
+                    combined_output = "\n".join(output_buffer).lower()
+                    if "no service selected" in combined_output:
+                        profiles = self._collect_compose_profiles()
+                        if profiles:
+                            console.print(f"  [dim]No default services. Retrying with profiles: {', '.join(profiles)}[/dim]")
+                            profile_cmd = ["docker", "compose"]
+                            for prof in profiles:
+                                profile_cmd.extend(["--profile", prof])
+                            profile_cmd.extend(["up", "-d", "--remove-orphans"])
+                            prof_res = subprocess.run(
+                                profile_cmd,
+                                cwd=self._docker_compose_cwd,
+                                capture_output=True,
+                                text=True,
+                            )
+                            if prof_res.returncode == 0:
+                                console.print("  [green]✓ Started stack using compose profiles.[/green]")
+                                continue
+
+                    full_capture = subprocess.run(
+                        ["docker", "compose", "up", "-d"],
+                        cwd=self._docker_compose_cwd,
+                        capture_output=True,
+                        text=True,
+                    )
+                    error_context = (full_capture.stderr or "") + "\n" + (full_capture.stdout or "") + "\n" + "\n".join(output_buffer)
+
+                    console.print(f"  [yellow]⚠  {label} — Deployment failed. Investigating...[/yellow]")
+                    live_panel.add_line("Deployment failed, invoking repair agent.")
+                    self._diagnose_and_repair(error_context, history)
+                    continue
+
+                # 2. Stabilization Check
+                stable = False
+                start_time = time.time()
+                live_panel.set_header("Verifying stability")
+
+                if live_panel.enabled:
+                    while time.time() - start_time < 30:
+                        containers = self._get_containers()
+                        failed = [c for c in containers if c.get("ExitCode", 0) != 0 and not ignorable_exit(c)]
+                        if failed:
+                            failed_name = failed[0].get("Name", "unknown")
+                            live_panel.add_line(f"Crash detected in {failed_name}.")
+                            lr = subprocess.run(
+                                ["docker", "logs", "--tail", "100", failed_name],
+                                capture_output=True,
+                                text=True,
+                            )
+                            logs = (lr.stderr or "") + "\n" + (lr.stdout or "")
+                            self._diagnose_and_repair(f"CONTAINER CRASH: {failed_name}\nLOGS:\n{logs}", history)
+                            break
+                        time.sleep(2)
+                    else:
+                        stable = True
+                else:
+                    with console.status(f"[bold cyan]  ⠿ {label} — Verifying stability...[/bold cyan]") as status:
+                        while time.time() - start_time < 30:
+                            containers = self._get_containers()
+                            failed = [c for c in containers if c.get("ExitCode", 0) != 0 and not ignorable_exit(c)]
+                            if failed:
+                                status.update("[bold red]  ! Crash detected![/bold red]")
+                                failed_name = failed[0].get("Name", "unknown")
+                                lr = subprocess.run(
+                                    ["docker", "logs", "--tail", "100", failed_name],
+                                    capture_output=True,
+                                    text=True,
+                                )
+                                logs = (lr.stderr or "") + "\n" + (lr.stdout or "")
+                                self._diagnose_and_repair(f"CONTAINER CRASH: {failed_name}\nLOGS:\n{logs}", history)
+                                break
+                            time.sleep(2)
+                        else:
+                            stable = True
+
+                if stable:
+                    _step_done(label, "System is stable")
+                    live_panel.set_header("System is stable")
+                    return
+
+            _step_fail(label, f"Could not stabilize {self.app_name}.")
+            live_panel.set_header("Failed to stabilize")
+            raise typer.Exit(1)
+        finally:
+            live_panel.stop()
+
+    def _ensure_local_compose_images(self):
+        """Build missing local-tag images (e.g. openclaw:local) when needed."""
+        hints = load_agent_hints(self.app_name)
+        hinted_local_images = set(hints.get("local_images", [])) if isinstance(hints, dict) else set()
+        compose_path = self._docker_compose_cwd / "docker-compose.yml"
+        if not compose_path.exists():
+            compose_path = self._docker_compose_cwd / "docker-compose.yaml"
+        if not compose_path.exists():
+            return
+        try:
+            data = yaml.safe_load(compose_path.read_text()) or {}
+        except Exception:
+            return
+        services = data.get("services", {})
+        if not isinstance(services, dict):
+            return
+
+        for svc_name, svc in services.items():
+            if not isinstance(svc, dict):
+                continue
+            image = svc.get("image")
+            if not image or not isinstance(image, str):
+                continue
+            if "${" in image:
+                # Resolve docker compose default syntax: ${VAR:-repo:tag}
+                m = re.search(r":-\s*([^}]+)\}", image)
+                if m:
+                    image = m.group(1).strip()
+                else:
+                    continue
+            if not image.endswith(":local") and image not in hinted_local_images:
+                continue
+
+            img_check = subprocess.run(
+                ["docker", "image", "inspect", image],
+                capture_output=True,
+                text=True,
             )
-            if config_check.returncode != 0:
-                console.print(f"  [yellow]⚠  Configuration invalid. Armorer is fixing...[/yellow]")
-                # Force focus on the config error
-                self._diagnose_and_repair(
-                    f"CRITICAL: 'docker compose config' failed. You MUST fix the YAML syntax or variables.\n\nERROR:\n{config_check.stderr}\n{config_check.stdout}", 
-                    history
+            if img_check.returncode == 0:
+                continue
+
+            if svc.get("build"):
+                console.print(f"  [dim]Building missing local image via compose: {svc_name} -> {image}[/dim]")
+                self._run_with_live_logs(
+                    ["docker", "compose", "build", svc_name],
+                    cwd=self._docker_compose_cwd,
+                    label=f"Building image for {svc_name}",
+                    check=False,
                 )
                 continue
 
-            # 1. Attempt Deployment
-            console.print(f"\n[bold cyan]  ⠿ {label} — Launching...[/bold cyan]")
-            
-            # Use Popen to stream output line-by-line for transparency
-            process = subprocess.Popen(
-                ["docker", "compose", "up", "-d", "--build", "--remove-orphans"],
-                cwd=self.install_dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
-            )
-            
-            output_buffer = []
-            for line in process.stdout:
-                line_text = line.strip()
-                output_buffer.append(line_text)
-                console.print(f"    [dim]{line_text}[/dim]")
-            
-            process.wait()
-            
-            if process.returncode != 0:
-                # VISION FIX: Capture everything, putting stderr FIRST
-                full_capture = subprocess.run(
-                    ["docker", "compose", "up", "-d"], 
-                    cwd=self.install_dir, capture_output=True, text=True
+            dockerfile = self._docker_compose_cwd / "Dockerfile"
+            if dockerfile.exists():
+                console.print(f"  [dim]Building missing local image: {image}[/dim]")
+                self._run_with_live_logs(
+                    ["docker", "build", "-t", image, "."],
+                    cwd=self._docker_compose_cwd,
+                    label=f"Building image {image}",
+                    check=False,
                 )
-                # Prepend stderr so it's the first thing the LLM sees
-                error_context = (full_capture.stderr or "") + "\n" + (full_capture.stdout or "") + "\n" + "\n".join(output_buffer)
-                
-                console.print(f"  [yellow]⚠  {label} — Deployment failed. Investigating...[/yellow]")
-                self._diagnose_and_repair(error_context, history)
-                continue # Try next attempt
 
-            # 2. Stabilization Check
-            stable = False
-            start_time = time.time()
-            with console.status(f"[bold cyan]  ⠿ {label} — Verifying stability...[/bold cyan]") as status:
-                while time.time() - start_time < 30:
-                    containers = self._get_containers()
-                    failed = [c for c in containers if c.get("ExitCode", 0) != 0]
-                    
-                    if failed:
-                        status.update("[bold red]  ! Crash detected![/bold red]")
-                        failed_name = failed[0].get("Name", "unknown")
-                        lr = subprocess.run(
-                            ["docker", "logs", "--tail", "100", failed_name],
-                            capture_output=True, text=True
-                        )
-                        logs = (lr.stderr or "") + "\n" + (lr.stdout or "")
-                        self._diagnose_and_repair(f"CONTAINER CRASH: {failed_name}\nLOGS:\n{logs}", history)
-                        break # Go to next attempt
-                    
-                    time.sleep(2)
-                else:
-                    stable = True
+    def _collect_compose_profiles(self) -> list[str]:
+        """Extract unique compose profile names from the current compose manifest."""
+        compose_path = self._docker_compose_cwd / "docker-compose.yml"
+        if not compose_path.exists():
+            compose_path = self._docker_compose_cwd / "docker-compose.yaml"
+        if not compose_path.exists():
+            return []
+        try:
+            data = yaml.safe_load(compose_path.read_text()) or {}
+            services = data.get("services", {})
+            profiles: list[str] = []
+            for svc in services.values():
+                if not isinstance(svc, dict):
+                    continue
+                prof = svc.get("profiles")
+                if isinstance(prof, str):
+                    profiles.append(prof)
+                elif isinstance(prof, list):
+                    profiles.extend([p for p in prof if isinstance(p, str)])
+            deduped = []
+            seen = set()
+            for p in profiles:
+                if p not in seen:
+                    seen.add(p)
+                    deduped.append(p)
+            return deduped
+        except Exception:
+            return []
 
-            if stable:
-                _step_done(label, "System is stable")
-                return
-
-        _step_fail(label, f"Could not stabilize {self.app_name}.")
-        raise typer.Exit(1)
+    def _is_profile_only_compose(self) -> bool:
+        """True when every service is behind a compose profile (no default 'up' service)."""
+        compose_path = self._docker_compose_cwd / "docker-compose.yml"
+        if not compose_path.exists():
+            compose_path = self._docker_compose_cwd / "docker-compose.yaml"
+        if not compose_path.exists():
+            return False
+        try:
+            data = yaml.safe_load(compose_path.read_text()) or {}
+            services = data.get("services", {})
+            if not isinstance(services, dict) or not services:
+                return False
+            for svc in services.values():
+                if not isinstance(svc, dict):
+                    return False
+                profiles = svc.get("profiles")
+                if not profiles:
+                    return False
+            return True
+        except Exception:
+            return False
 
     def _diagnose_and_repair(self, error_context: str, history: list) -> bool:
         """Agentic debugger. Uses shell, write, KB, grounding search, and log reader."""
-        compose_path = self.install_dir / "docker-compose.yml"
-        compose_content = compose_path.read_text()
+        compose_path = self._docker_compose_cwd / "docker-compose.yml"
+        if not compose_path.exists():
+            compose_path = self._docker_compose_cwd / "docker-compose.yaml"
+        compose_content = compose_path.read_text() if compose_path.exists() else ""
         repo_docs = self._gather_repo_docs(max_chars=3000)
-        
+
         # Get actual filesystem view and system status
-        fs_view = subprocess.run(["ls", "-R"], cwd=self.install_dir, capture_output=True, text=True).stdout
+        fs_view = self._safe_fs_view(self.install_dir)
         sys_context = subprocess.run(["docker", "ps", "-a"], capture_output=True, text=True).stdout
-        config_check = subprocess.run(["docker", "compose", "config"], cwd=self.install_dir, capture_output=True, text=True).stderr
-        
+        config_check = subprocess.run(["docker", "compose", "config"], cwd=self._docker_compose_cwd, capture_output=True, text=True).stderr
+
         # VISION FIX: Fetch logs for any container that isn't running healthy
         container_logs = ""
         try:
             ps_json = subprocess.run(
-                ["docker", "compose", "ps", "-a", "--format", "json"], 
-                cwd=self.install_dir, capture_output=True, text=True
+                ["docker", "compose", "ps", "-a", "--format", "json"],
+                cwd=self._docker_compose_cwd, capture_output=True, text=True
             ).stdout
             for line in ps_json.splitlines():
                 try:
@@ -687,13 +1767,19 @@ class DynamicInstaller(BaseInstaller):
                     if c.get("State") != "running" or c.get("Health") == "unhealthy":
                         name = c.get("Name")
                         lr = subprocess.run(
-                            ["docker", "logs", "--tail", "80", name], 
+                            ["docker", "logs", "--tail", "80", name],
                             capture_output=True, text=True
                         )
                         logs = (lr.stderr or "") + "\n" + (lr.stdout or "")
                         container_logs += f"\n--- LOGS FOR {name} (stderr+stdout) ---\n{logs}\n"
                 except: pass
         except: pass
+
+        # Gather file structure context
+        fs_view = self._safe_fs_view(self.install_dir)
+        if len(fs_view) > 20000:
+            fs_view = fs_view[:20000] + "\n... (truncated)"
+
 
         full_error = (
             f"ERROR CONTEXT:\n{error_context}\n\n"
@@ -703,69 +1789,22 @@ class DynamicInstaller(BaseInstaller):
             f"SYSTEM DOCKER STATUS:\n{sys_context}"
         )
 
-        fix = self._get_auto_fix(compose_content, full_error, repo_docs, history)
-        
-        if fix and fix.get("fix_type") == "skip":
-            # Count consecutive skips to detect stuck loops
-            consecutive_skips = sum(1 for h in reversed(history) if h.get("fix_type") == "skip")
-            
-            if consecutive_skips >= 1:
-                # Force-gather docker logs for all services and retry with enriched context
-                console.print("  [yellow]⚠  Agent is stuck. Force-gathering container logs...[/yellow]")
-                forced_logs = ""
-                try:
-                    ps_out = subprocess.run(
-                        ["docker", "compose", "ps", "-a", "--format", "json"],
-                        cwd=self.install_dir, capture_output=True, text=True
-                    ).stdout
-                    for line in ps_out.splitlines():
-                        try:
-                            c = json.loads(line)
-                            name = c.get("Name", "")
-                            if name:
-                                lr = subprocess.run(
-                                    ["docker", "logs", "--tail", "100", name],
-                                    capture_output=True, text=True
-                                )
-                                forced_logs += f"\n--- FULL LOGS FOR {name} ---\n"
-                                forced_logs += (lr.stderr or "") + "\n" + (lr.stdout or "") + "\n"
-                        except Exception:
-                            pass
-                except Exception:
-                    pass
-                
-                if forced_logs.strip():
-                    # Retry with the forced logs injected as extra context
-                    enriched_error = full_error + f"\n\nFORCE-GATHERED CONTAINER LOGS:\n{forced_logs}"
-                    fix = self._get_auto_fix(compose_content, enriched_error, repo_docs, history)
-            
-            # If still skip, record it and give up this attempt
-            if fix and fix.get("fix_type") == "skip":
-                history.append({"diagnosis": fix.get("diagnosis", "skip"), "fix_type": "skip"})
-                console.print(
-                    "  [dim]○  Armorer suggests no fix needed "
-                    "— may be expected behaviour.[/dim]"
-                )
-                return False
-        
+        proactive = self._get_proactive_knowledge()
+        repair_prompt = f"{proactive}\n{repo_docs}" if proactive else repo_docs
+
+        fix = self._get_auto_fix(compose_content, full_error, repair_prompt, history)
+
+        if fix and fix.get("fix_type") == "tool_action":
+            diagnosis = fix.get("diagnosis", "Applied fixes via tools")
+            history.append({"diagnosis": diagnosis, "fix_type": "tool_action"})
+            console.print(f"  [cyan]↻  Fix applied via tools. Retrying...[/cyan]")
+            return True
+
         if fix and self._apply_fix(fix):
             diagnosis = fix.get("diagnosis", "")
             history.append({"diagnosis": diagnosis, "fix_type": fix.get("fix_type", "")})
             console.print(f"  [cyan]↻  Fix applied: {diagnosis}. Retrying...[/cyan]")
-            
-            # A3: Feed the fix result back into the agent's conversation
-            try:
-                self.armorer(
-                    user_input=(
-                        f"I applied your fix: {diagnosis}\n"
-                        "The system is restarting now. If the next attempt fails, "
-                        "you will see the new error. Build on this context."
-                    ),
-                    system_prompt=self._build_system_prompt("Expert debugger", ["troubleshooting", "docker"]),
-                )
-            except Exception:
-                pass
-            
+
             # A3: Save successful fix pattern to knowledge base
             if hasattr(self, '_kb'):
                 self._kb.save_fix(
@@ -773,22 +1812,432 @@ class DynamicInstaller(BaseInstaller):
                     diagnosis=diagnosis,
                     fix=fix.get("fix_type", "unknown")
                 )
-            
+
             return True
-        
+
         return False
+
+    def _safe_fs_view(self, root: Path, max_depth: int = 3) -> str:
+        """Create a tree-like view of the filesystem, excluding noise."""
+        lines = []
+        root = Path(root)
+        skip_dirs = {".git", "node_modules", "__pycache__", ".venv", "venv", ".idea", ".vscode"}
+
+        for dirpath, dirnames, filenames in os.walk(root):
+            # Depth check
+            rel_path = Path(dirpath).relative_to(root)
+            depth = len(rel_path.parts)
+            if depth > max_depth:
+                dirnames.clear() # Stop recurring
+                continue
+
+            # Exclusion check
+            dirnames[:] = [d for d in dirnames if d not in skip_dirs]
+
+            indent = "  " * depth
+            lines.append(f"{indent}{Path(dirpath).name}/")
+            for f in filenames:
+                if not f.startswith("."):
+                    lines.append(f"{indent}  {f}")
+
+        return "\n".join(lines)
 
     # ── Internal helpers ─────────────────────────────────────────────────────
 
+    def _harden_all_compose_files(self):
+        patterns = ["docker-compose*.yml", "docker-compose*.yaml", "compose*.yml", "compose*.yaml"]
+        seen: set[Path] = set()
+        for pattern in patterns:
+            for compose_path in self.install_dir.rglob(pattern):
+                if not compose_path.is_file() or compose_path in seen:
+                    continue
+                seen.add(compose_path)
+                try:
+                    original = compose_path.read_text()
+                    hardened = self._harden_compose_yaml(original)
+                    if hardened != original:
+                        compose_path.write_text(hardened)
+                except Exception:
+                    continue
+
+    def _assert_image_policy(self):
+        if not self._image_policy_failures:
+            return
+        _step_fail("Image policy", "Found insecure/unpinned mutable image references.")
+        for failure in self._image_policy_failures:
+            console.print(f"  [red]- {failure}[/red]")
+        console.print("  [dim]Use digest-pinned images (repo@sha256:...) or local :local images.[/dim]")
+        raise typer.Exit(code=1)
+
     def _prepare_files(self, plan: Dict[str, Any]):
+        self._image_policy_failures = []
         self.install_dir.mkdir(parents=True, exist_ok=True)
         if not plan.get("use_existing"):
-            (self.install_dir / "docker-compose.yml").write_text(plan["docker-compose"])
+            # Write compose to the correct directory (subdirectory for platforms)
+            target_dir = self._compose_dir or self.install_dir
+            target_dir.mkdir(parents=True, exist_ok=True)
+            hardened = self._harden_compose_yaml(plan["docker-compose"])
+            (target_dir / "docker-compose.yml").write_text(hardened)
+        # Harden all compose manifests (including existing repos) to enforce security baselines.
+        self._harden_all_compose_files()
+        self._assert_image_policy()
+        # Normalize all compose manifests in repo (including referenced files)
+        self._normalize_all_compose_files()
+        self._apply_postgres_mount_workarounds()
         self._precreate_volume_dirs()
+        self._precreate_volume_dirs_all_compose()
+
+    def _apply_postgres_mount_workarounds(self):
+        """
+        Replace problematic local bind mounts for postgres data with named volumes.
+        This avoids host_mnt permission issues on Docker Desktop while keeping persistence.
+        """
+        volume_name = "armorer_pg_data"
+        patterns = ["docker-compose*.yml", "docker-compose*.yaml", "compose*.yml", "compose*.yaml"]
+        compose_files: list[Path] = []
+        for pattern in patterns:
+            compose_files.extend([p for p in self.install_dir.rglob(pattern) if p.is_file()])
+
+        rewrote_any = False
+        for compose_path in compose_files:
+            try:
+                data = yaml.safe_load(compose_path.read_text()) or {}
+                if not isinstance(data, dict):
+                    continue
+                services = data.get("services") or {}
+                changed = False
+
+                for svc in services.values():
+                    if not isinstance(svc, dict):
+                        continue
+                    vols = svc.get("volumes")
+                    if not isinstance(vols, list):
+                        continue
+
+                    new_vols = []
+                    for v in vols:
+                        if not isinstance(v, str):
+                            new_vols.append(v)
+                            continue
+                        parts = v.split(":")
+                        if len(parts) < 2:
+                            new_vols.append(v)
+                            continue
+                        src = parts[0].strip().replace("\\", "/")
+                        dst = parts[1].strip()
+                        if src.endswith("/volumes/db/data") and dst == "/var/lib/postgresql/data":
+                            suffix = ":" + ":".join(parts[2:]) if len(parts) > 2 else ""
+                            new_vols.append(f"{volume_name}:{dst}{suffix}")
+                            changed = True
+                        else:
+                            new_vols.append(v)
+
+                    if changed:
+                        svc["volumes"] = new_vols
+
+                if changed:
+                    data.setdefault("volumes", {})[volume_name] = None
+                    compose_path.write_text(yaml.dump(data, sort_keys=False))
+                    rewrote_any = True
+            except Exception:
+                continue
+
+        # If extends are used from root compose, ensure root also defines the named volume.
+        if rewrote_any:
+            root_compose_candidates = [
+                self.install_dir / "docker-compose.yml",
+                self.install_dir / "docker-compose.yaml",
+                self._docker_compose_cwd / "docker-compose.yml",
+                self._docker_compose_cwd / "docker-compose.yaml",
+            ]
+            for root_compose in root_compose_candidates:
+                if not root_compose.exists() or not root_compose.is_file():
+                    continue
+                try:
+                    data = yaml.safe_load(root_compose.read_text()) or {}
+                    if not isinstance(data, dict):
+                        continue
+                    data.setdefault("volumes", {})[volume_name] = None
+                    root_compose.write_text(yaml.dump(data, sort_keys=False))
+                except Exception:
+                    continue
+
+    def _remove_container_name_conflicts(self):
+        """Remove pre-existing containers that collide with fixed container_name entries."""
+        compose_dir = self._docker_compose_cwd
+        patterns = ["docker-compose*.yml", "docker-compose*.yaml", "compose*.yml", "compose*.yaml"]
+        names = set()
+        for pat in patterns:
+            for p in compose_dir.rglob(pat):
+                try:
+                    data = yaml.safe_load(p.read_text()) or {}
+                    for svc in (data.get("services") or {}).values():
+                        if isinstance(svc, dict) and svc.get("container_name"):
+                            names.add(str(svc["container_name"]))
+                except Exception:
+                    continue
+
+        for name in sorted(names):
+            try:
+                exists = subprocess.run(
+                    ["docker", "ps", "-a", "--filter", f"name=^/{name}$", "--format", "{{.ID}}"],
+                    capture_output=True,
+                    text=True,
+                )
+                ids = [x.strip() for x in exists.stdout.splitlines() if x.strip()]
+                if ids:
+                    subprocess.run(["docker", "rm", "-f"] + ids, check=False, capture_output=True)
+            except Exception:
+                pass
+
+    _MUTABLE_IMAGE_TAGS = {"latest", "edge", "nightly", "dev", "main", "master", "management"}
+    _PINNED_IMAGE_MAP = {
+        "redis:latest": "redis@sha256:7b6fb55d8b0adcd77269dc52b3cfffe5f59ca5d43dec3c90dbe18aacce7942e1",
+        "rabbitmq:management": "rabbitmq@sha256:5deee3f817cb61eef73b2a934c9fe303be347a23db4e45123ec1698f25118e8c",
+        "clamav/clamav-debian:latest": "clamav/clamav-debian@sha256:8668886760afe0334ec3f8f154e2aaecb6839799a6703fdd66a6a98faa9c9fc0",
+        "busybox": "busybox@sha256:b3255e7dfbcd10cb367af0d409747d511aeb66dfac98cf30e97e87e4207dd76f",
+        "busybox:latest": "busybox@sha256:b3255e7dfbcd10cb367af0d409747d511aeb66dfac98cf30e97e87e4207dd76f",
+        "minio/minio": "minio/minio@sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e",
+        "minio/minio:latest": "minio/minio@sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e",
+        "minio/mc": "minio/mc@sha256:a7fe349ef4bd8521fb8497f55c6042871b2ae640607cf99d9bede5e9bdf11727",
+        "minio/mc:latest": "minio/mc@sha256:a7fe349ef4bd8521fb8497f55c6042871b2ae640607cf99d9bede5e9bdf11727",
+    }
+
+    def _is_local_image_ref(self, ref: str) -> bool:
+        r = (ref or "").strip().lower()
+        return r.endswith(":local") or r.startswith("localhost/")
+
+    def _is_mutable_ref(self, ref: str) -> bool:
+        r = (ref or "").strip()
+        if not r or "@" in r:
+            return False
+        tail = r.rsplit("/", 1)[-1]
+        if ":" not in tail:
+            return True
+        tag = tail.rsplit(":", 1)[1].lower()
+        return tag in self._MUTABLE_IMAGE_TAGS
+
+    def _lookup_local_repo_digest(self, ref: str) -> Optional[str]:
+        key = (ref or "").strip()
+        if not key:
+            return None
+        if key in self._image_digest_cache:
+            return self._image_digest_cache[key]
+        try:
+            res = subprocess.run(
+                ["docker", "image", "inspect", key, "--format", "{{json .RepoDigests}}"],
+                capture_output=True,
+                text=True,
+                timeout=8,
+            )
+            if res.returncode != 0 or not res.stdout.strip():
+                self._image_digest_cache[key] = None
+                return None
+            digs = json.loads(res.stdout.strip())
+            digest = digs[0] if isinstance(digs, list) and digs else None
+            self._image_digest_cache[key] = digest
+            return digest
+        except Exception:
+            self._image_digest_cache[key] = None
+            return None
+
+    def _secure_image_ref(self, image_expr: str) -> tuple[str, Optional[str]]:
+        raw = (image_expr or "").strip()
+        if not raw:
+            return raw, None
+
+        # Support compose variable-default syntax (${VAR:-image:tag}).
+        m = re.match(r"^\$\{([A-Z_][A-Z0-9_]*):?-([^}]+)\}$", raw)
+        if m:
+            var_name = m.group(1)
+            default_ref = m.group(2).strip()
+            secured_default, issue = self._secure_image_ref(default_ref)
+            return f"${{{var_name}:-{secured_default}}}", issue
+
+        # If image is an unresolved env variable with no default, reject for strict security.
+        if raw.startswith("${") and raw.endswith("}") and ":-" not in raw:
+            return raw, f"image '{raw}' unresolved (no default) and cannot be security-pinned"
+
+        if self._is_local_image_ref(raw) or "@" in raw:
+            return raw, None
+
+        pinned = self._PINNED_IMAGE_MAP.get(raw)
+        if pinned:
+            return pinned, None
+
+        local_digest = self._lookup_local_repo_digest(raw)
+        if local_digest:
+            return local_digest, None
+
+        if self._is_mutable_ref(raw):
+            return raw, f"mutable image '{raw}' is not pinned to digest"
+        return raw, None
+
+    def _harden_compose_yaml(self, content: str) -> str:
+        """
+        Enforce secure defaults:
+        - read_only filesystem
+        - no-new-privileges
+        - cap_drop: ALL
+        - non-root user
+        - remove privileged mode
+        - disallow docker.sock mount unless explicit
+        - enforce network policy
+        """
+        try:
+            data = yaml.safe_load(content) or {}
+            services = data.get("services", {})
+            if not isinstance(services, dict):
+                return content
+
+            for svc_name, svc in services.items():
+                if not isinstance(svc, dict):
+                    continue
+                # Compose service schema does not support a root-level
+                # "capabilities" key; some auto-fixes may inject it.
+                bad_caps = svc.pop("capabilities", None)
+                if isinstance(bad_caps, dict):
+                    drop_caps = bad_caps.get("drop")
+                    if isinstance(drop_caps, list):
+                        cap_drop = svc.get("cap_drop") or []
+                        for cap in drop_caps:
+                            if isinstance(cap, str) and cap.upper() not in [str(c).upper() for c in cap_drop]:
+                                cap_drop.append(cap)
+                        if cap_drop:
+                            svc["cap_drop"] = cap_drop
+                has_extends = "extends" in svc
+                has_runtime_def = bool(svc.get("image") or svc.get("build"))
+                is_extends_wrapper = has_extends and not has_runtime_def
+
+                image_expr = str(svc.get("image", "")).strip()
+                if image_expr:
+                    secured_image, issue = self._secure_image_ref(image_expr)
+                    if secured_image and secured_image != image_expr:
+                        svc["image"] = secured_image
+                        image_expr = secured_image
+                    if issue:
+                        self._image_policy_failures.append(f"{svc_name}: {issue}")
+
+                image = image_expr.lower()
+                is_stateful = any(x in image for x in ["postgres", "mysql", "mariadb", "redis", "mongo", "rabbitmq", "qdrant", "weaviate"])
+
+                # Always enforce these non-invasive defaults.
+                sec_opt = svc.get("security_opt") or []
+                if "no-new-privileges:true" not in sec_opt:
+                    sec_opt.append("no-new-privileges:true")
+                svc["security_opt"] = sec_opt
+                cap_drop = svc.get("cap_drop") or []
+                if "ALL" not in [str(c).upper() for c in cap_drop]:
+                    cap_drop.append("ALL")
+                svc["cap_drop"] = cap_drop
+                svc["privileged"] = False
+
+                # Avoid destructive overrides on extends wrappers; they inherit from child compose files.
+                if is_extends_wrapper:
+                    if self.profile.network_policy.name == "NONE":
+                        svc["network_mode"] = "none"
+                    elif self.profile.network_policy.name == "WHITELIST":
+                        svc.setdefault("networks", ["armorer_scoped"])
+                    continue
+
+                has_named_or_bind_volume = bool(svc.get("volumes"))
+                if svc.get("read_only") is None:
+                    svc["read_only"] = self._should_force_read_only(svc_name, svc, image, is_stateful, has_named_or_bind_volume)
+
+                if "user" not in svc and not is_stateful:
+                    svc["user"] = "1000:1000"
+                if "tmpfs" not in svc:
+                    svc["tmpfs"] = ["/tmp"]
+
+                if "volumes" in svc:
+                    vols = svc.get("volumes") or []
+                    sanitized_vols = []
+                    for vol in vols:
+                        if self._is_disallowed_docker_socket_mount(vol):
+                            continue
+                        if self._is_unsafe_mount(vol):
+                            continue
+                        sanitized_vols.append(vol)
+                    svc["volumes"] = sanitized_vols
+
+                if self.profile.network_policy.name == "NONE":
+                    svc["network_mode"] = "none"
+                elif self.profile.network_policy.name == "WHITELIST":
+                    # Scoped policy: keep compose networking but disable direct raw network tools via PolicyGuard.
+                    svc.setdefault("networks", ["armorer_scoped"])
+
+            if self.profile.network_policy.name == "WHITELIST":
+                networks = data.get("networks") or {}
+                networks.setdefault("armorer_scoped", {})
+                data["networks"] = networks
+
+            return yaml.dump(data, sort_keys=False)
+        except Exception:
+            return content
+
+    def _should_force_read_only(
+        self,
+        svc_name: str,
+        svc: Dict[str, Any],
+        image: str,
+        is_stateful: bool,
+        has_named_or_bind_volume: bool,
+    ) -> bool:
+        # Keep strict defaults, but avoid breaking services that generate configs/runtime files.
+        if is_stateful:
+            return False
+
+        name = (svc_name or "").lower()
+        write_sensitive = ("kong", "clamav", "supabase", "rabbitmq", "postgres", "redis")
+        if any(token in name for token in write_sensitive) or any(token in image for token in write_sensitive):
+            return False
+
+        entry_cmd = " ".join(str(x) for x in (svc.get("entrypoint") or [])) if isinstance(svc.get("entrypoint"), list) else str(svc.get("entrypoint") or "")
+        run_cmd = " ".join(str(x) for x in (svc.get("command") or [])) if isinstance(svc.get("command"), list) else str(svc.get("command") or "")
+        full_cmd = f"{entry_cmd} {run_cmd}".lower()
+        if any(tok in full_cmd for tok in [">", "tee ", "cat ", "sed -i", "chmod ", "chown ", "mkdir "]):
+            return False
+
+        # If a service mounts writable paths, default to writable rootfs for compatibility.
+        if has_named_or_bind_volume:
+            return False
+
+        return True
+
+    def _is_disallowed_docker_socket_mount(self, volume: Any) -> bool:
+        v = str(volume).lower()
+        return "/var/run/docker.sock" in v and not self._allow_docker_socket
+
+    def _is_unsafe_mount(self, volume: Any) -> bool:
+        """Check only host source path; do not inspect container target paths."""
+        source = ""
+        if isinstance(volume, str):
+            parts = volume.split(":")
+            source = (parts[0] or "").strip() if len(parts) >= 2 else ""
+        elif isinstance(volume, dict):
+            if str(volume.get("type", "volume")) != "bind":
+                return False
+            source = str(volume.get("source", "")).strip()
+        else:
+            return False
+
+        if not source:
+            return False
+
+        low = source.lower()
+        if low.startswith("/:") or low == "/":
+            return True
+        if low in {"/root", "/etc", "/var/lib", "/var/lib/docker"}:
+            return True
+        if low.startswith("~/") or low.startswith("$home") or low.startswith("${home"):
+            return True
+        return False
 
     def _precreate_volume_dirs(self):
         """Ensure host directories for volumes exist and have correct permissions."""
-        compose_path = self.install_dir / "docker-compose.yml"
+        compose_path = self._docker_compose_cwd / "docker-compose.yml"
+        if not compose_path.exists():
+            compose_path = self._docker_compose_cwd / "docker-compose.yaml"
         if not compose_path.exists():
             return
         try:
@@ -810,35 +2259,67 @@ class DynamicInstaller(BaseInstaller):
                             dir_path = (self.install_dir / resolved).resolve()
                             if not dir_path.exists():
                                 dir_path.mkdir(parents=True, exist_ok=True)
-                            
-                            # CRITICAL: Ensure the directory is writable by the container user
+                            # Ensure writable for Docker Desktop mount bridge.
                             try:
                                 os.chmod(dir_path, 0o777)
-                            except: pass
+                            except Exception:
+                                pass
         except Exception:
             pass
 
-    def _gather_repo_docs(self, max_chars: int = 6000) -> str:
-        """Read README, AGENTS.md, setup docs, .env.example from the cloned repo."""
+    def _precreate_volume_dirs_all_compose(self):
+        """Precreate bind-mount host directories for every compose file in repo."""
+        patterns = ["docker-compose*.yml", "docker-compose*.yaml", "compose*.yml", "compose*.yaml"]
+        for pattern in patterns:
+            for compose_path in self.install_dir.rglob(pattern):
+                if not compose_path.is_file():
+                    continue
+                try:
+                    compose_data = yaml.safe_load(compose_path.read_text()) or {}
+                    for svc in (compose_data.get("services") or {}).values():
+                        for vol in svc.get("volumes", []) if isinstance(svc, dict) else []:
+                            host_part = None
+                            if isinstance(vol, str):
+                                parts = vol.split(":")
+                                if len(parts) >= 2:
+                                    host_part = parts[0].strip()
+                            elif isinstance(vol, dict):
+                                host_part = vol.get("source")
+                                typ = vol.get("type", "volume")
+                                if typ != "bind":
+                                    host_part = None
+
+                            if host_part and host_part not in [".", ".."] and not host_part.startswith("/var/run/docker.sock"):
+                                resolved = re.sub(r'\$\{[^:}]+:-([^}]+)\}', r'\1', host_part)
+                                if resolved.startswith("./") or resolved.startswith("../"):
+                                    dir_path = (compose_path.parent / resolved).resolve()
+                                    dir_path.mkdir(parents=True, exist_ok=True)
+                                    try:
+                                        os.chmod(dir_path, 0o777)
+                                    except Exception:
+                                        pass
+                                    try:
+                                        for parent in [dir_path.parent, dir_path.parent.parent]:
+                                            if parent.exists():
+                                                os.chmod(parent, 0o777)
+                                    except Exception:
+                                        pass
+                except Exception:
+                    continue
+
+    def _gather_repo_docs(self, max_chars: int = 1500) -> str:
+        """Read README and AGENTS.md from the cloned repo (highly pruned)."""
         docs_parts: list[str] = []
         budget = max_chars
 
+        # Drastically reduced list to prevent context explosion
         doc_files = [
-            ("README.md", 2500),
-            ("AGENTS.md", 1500),
-            ("CLAUDE.md", 1500),
-            (".env.example", 500),
-            (".env.sample", 500),
-            ("docker-compose.yml", 1000),
-            ("docker-compose.yaml", 1000),
-            ("Dockerfile", 1000),
-            ("docs/setup.md", 1000),
-            ("docs/install.md", 1000),
-            ("docs/docker.md", 1000),
-            ("INSTALL.md", 1000),
-            ("docker-setup.sh", 800),
+            ("AGENTS.md", 800),
+            ("README.md", 600),
+            ("docker-compose.yml", 500), # Just the structure
         ]
 
+        # Scan from repository root
         for filename, file_budget in doc_files:
             if budget <= 0:
                 break
@@ -846,8 +2327,9 @@ class DynamicInstaller(BaseInstaller):
             if filepath.exists() and filepath.is_file():
                 try:
                     content = filepath.read_text(errors="replace")
+                    # Take only the first N chars
                     trimmed = content[: min(file_budget, budget)]
-                    docs_parts.append(f"=== {filename} ===\n{trimmed}")
+                    docs_parts.append(f"=== {filename} (first {len(trimmed)} chars) ===\n{trimmed}")
                     budget -= len(trimmed)
                 except Exception:
                     pass
@@ -856,24 +2338,34 @@ class DynamicInstaller(BaseInstaller):
 
     # ── Armorer calls ────────────────────────────────────────────────────────────
 
-    def _build_system_prompt(
+    ARMORER_SYSTEM_PROMPT = (
+        "You are the Armorer, an autonomous DevOps agent specializing in Docker deployments.\n"
+        "Your goal is to successfully install and configure applications using Docker Compose.\n\n"
+        "## UNIVERSAL RULES\n"
+        "1. IMAGE VALIDATION: Verify images exist with `docker search` before using them.\n"
+        "2. NO EMPTY PROPOSALS: Never propose empty config files.\n"
+        "3. ACCURACY: Follow best practices and documentation.\n"
+        "4. CONTEXT EFFICIENCY: If tool output is truncated or very large, IMMEDIATELY summarize the key findings in your next step.\n"
+        "Output ONLY what is asked — no prose, no explanations."
+    )
+
+    def _get_phase_instructions(
         self,
-        role: str = "DevOps architect",
-        topics: Optional[list[str]] = None,
+        role: str,
     ) -> str:
-        """Build a system prompt for the DevOps agent."""
-        
+        """Build phase-specific instructions to append to user prompt."""
+
         # Always inject core Docker knowledge directly into the prompt
         from armorer.knowledge import KnowledgeBase
         docker_knowledge = self._kb.get("docker")
-        
+
         # Check if we have specific knowledge for this app
         from armorer.tools.knowledge import list_knowledge_topics
         available_topics = list_knowledge_topics()
-        
+
         # Simple fuzzy match (e.g. "openclaw" matches "openclaw")
         relevant_topic = next((t for t in available_topics if t in self.app_name.lower()), None)
-        
+
         knowledge_hint = ""
         if relevant_topic:
             knowledge_hint = (
@@ -883,30 +2375,26 @@ class DynamicInstaller(BaseInstaller):
             )
 
         return (
-            f"You are a {role} specialising in Docker deployments.\n\n"
+            f"ROLE: {role}\n\n"
             f"## DOCKER BEST PRACTICES (ALWAYS FOLLOW)\n{docker_knowledge}\n\n"
             "KNOWLEDGE ON-DEMAND: You have access to a Knowledge Base via tools. "
             "If you need information on Docker best practices, security, or specific platforms, "
-            f"use `search_knowledge` or `get_knowledge_topic` to retrieve relevant guidance.{knowledge_hint}\n\n"
-            "UNIVERSAL RULES:\n"
-            "1. IMAGE VALIDATION: If you decide to use an existing image (e.g. 'alpine/openclaw'), you MUST first use the `shell` tool to run `docker search <image_name>` to verify it exists and is reputable (check stars).\n"
-            "2. NO EMPTY PROPOSALS: You are strictly forbidden from proposing an empty docker-compose.yml. Every plan must contain at least one functional service.\n"
-            "3. ACCURACY: Follow established best practices. Read the app documentation carefully before generating YAML.\n"
-            "Output ONLY what is asked — no prose, no explanations."
+            f"use `search_knowledge` or `get_knowledge_topic` to retrieve relevant guidance.{knowledge_hint}\n"
         )
 
     def _research(self) -> str:
         """Agentically explore installation options using web and docker search."""
-        
+
         # Create a specific tool for the agent to use during research
         @tool
         def web_search(query: str) -> str:
             """Search the web for installation guides, docker-compose examples, or documentation."""
-            return self.search_tool.search(query)
+            if self.search_tool:
+                return self.search_tool(query)
 
         # We pass the shell tool so it can run 'docker search'
         from armorer.agent import shell
-        
+
         prompt = (
             f"You are a DevOps Researcher. Your goal is to find the BEST way to install '{self.app_name}' using Docker.\n\n"
             "INSTRUCTIONS:\n"
@@ -917,20 +2405,30 @@ class DynamicInstaller(BaseInstaller):
             "5. RECOMMEND: Conclude with a clear recommendation on which approach to use for the deployment plan.\n\n"
             "Start by listing the files in the repo to see if a Dockerfile exists, then search for the app on Docker Hub."
         )
-        
-        return self.armorer.run(
-            system_prompt=self._build_system_prompt("DevOps researcher"),
-            user_input=prompt,
+
+        from armorer.agent import shell
+        self.armorer.init_agent(
+            system_prompt=prompt + "\n\n" + self._get_phase_instructions("DevOps researcher"),
             tools=[web_search, shell],
-            silent=True,
+            session_id=self.session_id,
+            agent_name=f"armorer:{self.app_name}"
+        )
+
+        return self.armorer.run(
+            user_input="Research the application and its dependencies.",
+            silent=True
         )
 
     def _plan(self, research_summary: str, context: str = "search") -> Dict[str, Any]:
         repo_docs = self._gather_repo_docs() if self.install_dir.exists() else ""
+        proactive = self._get_proactive_knowledge()
         prompt = (
             f"Generate a secure deployment plan for '{self.app_name}'.\n"
             f"Research: {research_summary}\n\n"
         )
+        if proactive:
+            prompt += f"PROACTIVE KNOWLEDGE:\n{proactive}\n\n"
+        
         if repo_docs:
             prompt += (
                 "App documentation (READ CAREFULLY for entrypoints, CLI flags, "
@@ -942,73 +2440,136 @@ class DynamicInstaller(BaseInstaller):
             "- IMAGE VALIDATION: Before deciding on an image, use the `shell` tool to run `docker search <image_name>`.\n"
             "- ENTRYPOINTS: Identify all useful CLI commands (setup, onboard, migrate, etc) and which service they belong to.\n"
             "- MINIMAL INTERFERENCE: If using a public image, TRUST its default `entrypoint` and `command`.\n"
-            "- NO EMPTY OUTPUT: You must provide a full, valid YAML file.\n\n"
-            "Reply ONLY with a JSON object:\n"
-            '  "docker-compose": "the full YAML content",\n'
-            '  "run_commands": [ {"label": "Friendly Name", "service": "service_name", "command": "cmd_string"} ]\n'
+            "- NO EMPTY OUTPUT: You must provide a full, valid YAML file.\n"
         )
         from armorer.agent import shell
-        
+
         last_error = None
         for _ in range(10):
             try:
-                raw = self.armorer.run(
-                    system_prompt=self._build_system_prompt(),
-                    user_input=prompt,
+                self.armorer.init_agent(
+                    system_prompt=prompt + "\n\n" + self._get_phase_instructions("System Architect"),
                     tools=[shell],
-                    silent=True,
+                    session_id=self.session_id,
+                    agent_name=f"armorer:{self.app_name}"
                 )
-                data = _extract_json(raw)
-                if not data or not data.get("docker-compose"):
+                plan: DeploymentPlan = self.armorer.run(
+                    user_input="Generate the deployment plan.",
+                    silent=True,
+                    structured_output_model=DeploymentPlan
+                )
+
+                if not plan or not plan.docker_compose:
                     raise ValueError("Armorer failed to generate a valid deployment plan")
-                    
-                return data
+
+                # Store plan in dict format for internal use
+                return {
+                    "docker-compose": plan.docker_compose,
+                    "intent_checklist": plan.intent_checklist
+                }
             except Exception as e:
                 last_error = e
+                console.print(f"  [dim]Planning attempt failed: {str(e)}[/dim]")
+                self.armorer.clear_history() # Break the loop
                 time.sleep(1)
-                
+
         raise ValueError(f"Armorer failed to generate a valid plan: {last_error}")
 
-    def _refine_existing_plan(self, content: str) -> Dict[str, Any]:
+
+    def _refine_existing_plan(
+        self, content: str, compose_dir: Optional[Path] = None,
+    ) -> Dict[str, Any]:
         repo_docs = self._gather_repo_docs()
+        proactive = self._get_proactive_knowledge()
+
+        # Gather extra docs from the compose subdirectory if different from root
+        compose_dir_docs = ""
+        if compose_dir and compose_dir != self.install_dir:
+            extra_files = ["README.md", "Makefile", ".env.default", "backend/.env.default",
+                           "frontend/.env.default", "CLAUDE.md"]
+            for fname in extra_files:
+                fpath = compose_dir / fname
+                if fpath.exists() and fpath.is_file():
+                    try:
+                        compose_dir_docs += f"\n=== {fname} (in {compose_dir.name}/) ===\n"
+                        compose_dir_docs += fpath.read_text(errors="replace")[:1500]
+                    except Exception:
+                        pass
+
+        # Count services to detect platform-type repos
+        try:
+            parsed = yaml.safe_load(content)
+            svc_count = len((parsed or {}).get("services", {}))
+        except Exception:
+            svc_count = 0
+
+        is_platform = svc_count >= 5
+
         prompt = (
-            f"Review and improve this deployment for '{self.app_name}'.\n"
+            f"Review this deployment for '{self.app_name}'.\n"
             f"Current docker-compose.yml:\n```yaml\n{content}\n```\n\n"
         )
+        if proactive:
+            prompt += f"PROACTIVE KNOWLEDGE:\n{proactive}\n\n"
+        
         if repo_docs:
             prompt += (
-                "App documentation (READ CAREFULLY for entrypoints and setup steps):\n"
+                "Root documentation:\n"
                 f"{repo_docs}\n\n"
             )
+        if compose_dir_docs:
+            prompt += (
+                "Platform subdirectory documentation:\n"
+                f"{compose_dir_docs}\n\n"
+            )
+
+        if is_platform:
+            prompt += (
+                "IMPORTANT: This is a PLATFORM with many services. "
+                "Do NOT rewrite or simplify the docker-compose.yml. "
+                "Return it EXACTLY as-is (or with minimal fixes). "
+                "Focus on identifying the correct run_commands from the docs.\n\n"
+            )
+
         prompt += (
             "INSTRUCTIONS:\n"
-            "- Fix any issues in the YAML.\n"
-            "- Identify all useful CLI commands (setup, onboard, etc) from the docs.\n"
-            "Reply ONLY with a JSON object:\n"
-            '  "docker-compose": "the updated YAML content",\n'
-            '  "run_commands": [ {"label": "Friendly Name", "service": "service_name", "command": "cmd_string"} ]\n'
+            "- Fix any issues in the YAML (syntax only, do NOT remove services).\n"
+            "- Identify all useful CLI commands (setup, onboard, migrate, etc) from the docs.\n"
+            "- For each run_command, include a 'description' field explaining what it does.\n"
         )
-        
+
         last_error = None
         for _ in range(10):
             try:
-                raw = self.armorer.run(
-                    system_prompt=self._build_system_prompt(),
-                    user_input=prompt,
+                self.armorer.init_agent(
+                    system_prompt=prompt + "\n\n" + self._get_phase_instructions("System Architect"),
                     tools=[],
-                    silent=True,
+                    session_id=self.session_id,
+                    agent_name=f"armorer:{self.app_name}"
                 )
-                data = _extract_json(raw)
-                if not data or not data.get("docker-compose"):
+                plan: DeploymentPlan = self.armorer.run(
+                    user_input="Refine the deployment plan.",
+                    silent=True,
+                    structured_output_model=DeploymentPlan
+                )
+
+                if not plan or not plan.docker_compose:
                     raise ValueError("Armorer failed to refine the deployment plan")
-                    
-                data["use_existing"] = False
-                return data
+
+                # Convert Pydantic model to dict for internal use
+                return {
+                    "docker-compose": plan.docker_compose,
+                    "intent_checklist": plan.intent_checklist,
+                    "use_existing": is_platform
+                }
             except Exception as e:
                 last_error = e
+                console.print(f"  [dim]Refining attempt failed: {str(e)}[/dim]")
+                self.armorer.clear_history() # Break the loop
                 time.sleep(1)
-                
+
         raise ValueError(f"Armorer failed to refine the plan: {last_error}")
+
 
     def _confirm_execution(self, plan: Dict[str, Any]) -> bool:
         if not self.options.get("confirm", True):
@@ -1041,45 +2602,68 @@ class DynamicInstaller(BaseInstaller):
         - Maintains history of failed attempts to avoid loops.
         """
         history = []
-        
+
         for attempt in range(1, max_attempts + 1):
             label = "Health Check"
-            
+
             # 1. Stabilization Loop (Wait for up to 30s for containers to settle)
             #    We check every 2s. If they crash early, we catch it fast.
             stable = False
             start_time = time.time()
-            
+
             with console.status(f"[bold cyan]  ⠿ {label} — Monitoring stability...[/bold cyan]") as status:
                 while time.time() - start_time < 30:
                     containers = self._get_containers()
-                    
+
                     if not containers:
-                        # No containers found yet? Wait.
+                        # If no containers and 'up' failed, don't wait 30s
+                        # We use 'docker compose config' as a quick health check for the YML itself
+                        config_check = subprocess.run(["docker", "compose", "config"], cwd=self._docker_compose_cwd, capture_output=True, text=True)
+                        if config_check.returncode != 0:
+                            # Pre-emptive strike: Try normalization if we see the env_file error
+                            if "expected type 'string', got unconvertible type 'map" in config_check.stderr:
+                                status.update("[bold yellow]  ! Normalizing legacy env_file syntax...[/bold yellow]")
+                                compose_path = self._docker_compose_cwd / "docker-compose.yml"
+                                if not compose_path.exists():
+                                    compose_path = self._docker_compose_cwd / "docker-compose.yaml"
+
+                                if compose_path.exists():
+                                    orig = compose_path.read_text()
+                                    fixed = self._normalize_compose_yaml(orig)
+                                    self._ensure_env_files_exist(fixed)
+                                    if fixed != orig:
+                                        compose_path.write_text(fixed)
+                                        status.update("[bold cyan]  ↻ Retrying with normalized config...[/bold cyan]")
+                                        subprocess.run(["docker", "compose", "up", "-d"], cwd=self._docker_compose_cwd, capture_output=True)
+                                        continue
+
+                            status.update("[bold red]  ! Configuration error detected![/bold red]")
+                            break
+
                         time.sleep(2)
                         continue
-                    
+
                     # Check for explicit failures (ExitCode != 0)
                     failed = [c for c in containers if c.get("ExitCode", 0) != 0]
                     if failed:
                         status.update("[bold red]  ! Crash detected![/bold red]")
                         time.sleep(1) # Let logs flush
                         break
-                    
+
                     # Check if all critical services are running
                     # Ignore CLI/setup containers that are expected to exit cleanly
                     critical = [
-                        c for c in containers 
+                        c for c in containers
                         if not (c.get("ExitCode") == 0 and "cli" in (c.get("Service","").lower()))
                     ]
-                    
+
                     if all("running" in (c.get("State", "") or "").lower() for c in critical):
                         # Looks good so far...
                         pass
                     else:
                         # Still starting or restarting...
                         pass
-                    
+
                     time.sleep(2)
                 else:
                     # If we exited the loop without breaking, it means we survived 30s
@@ -1095,23 +2679,27 @@ class DynamicInstaller(BaseInstaller):
 
             # 2. Diagnosis & Repair
             console.print(f"  [yellow]⚠  {label} — Unstable. Gathering diagnostics...[/yellow]")
-            
+
             # Fetch deeper logs (100 lines)
             logs = subprocess.run(
                 ["docker", "compose", "logs", "--tail", "100"],
-                cwd=self.install_dir, capture_output=True, text=True,
+                cwd=self._docker_compose_cwd, capture_output=True, text=True,
             )
             error_logs = (logs.stdout or "") + (logs.stderr or "")
 
             compose_content = ""
-            compose_path = self.install_dir / "docker-compose.yml"
+            compose_path = self._docker_compose_cwd / "docker-compose.yml"
+            if not compose_path.exists():
+                compose_path = self._docker_compose_cwd / "docker-compose.yaml"
             if compose_path.exists(): compose_content = compose_path.read_text()
 
             repo_docs = self._gather_repo_docs(max_chars=3000)
+            proactive = self._get_proactive_knowledge()
+            repair_prompt = f"{proactive}\n{repo_docs}" if proactive else repo_docs
 
             # Get Agentic Fix
-            fix = self._get_auto_fix(compose_content, error_logs, repo_docs, history)
-            
+            fix = self._get_auto_fix(compose_content, error_logs, repair_prompt, history)
+
             if not fix:
                 _step_fail(label, "Auto-fixer ran out of ideas.")
                 break # Give up if Armorer gives up
@@ -1122,6 +2710,19 @@ class DynamicInstaller(BaseInstaller):
                 _step_fail(label, "Fix application failed.")
                 continue # Retry loop might trigger different logic?
 
+            # POST-FIX NORMALIZATION (Ensure the agent didn't re-introduce legacy syntax)
+            compose_path = self._docker_compose_cwd / "docker-compose.yml"
+            if not compose_path.exists(): compose_path = self._docker_compose_cwd / "docker-compose.yaml"
+            if compose_path.exists():
+                orig = compose_path.read_text()
+                fixed = self._normalize_compose_yaml(orig)
+                self._ensure_env_files_exist(fixed)
+                if fixed != orig:
+                    compose_path.write_text(fixed)
+                
+                # RECURSIVE NORMALIZATION FALLBACK
+                self._normalize_all_compose_files()
+
             # Record history
             history.append({
                 "diagnosis": fix.get("diagnosis"),
@@ -1129,8 +2730,11 @@ class DynamicInstaller(BaseInstaller):
             })
 
             console.print("  [cyan]↻  Restarting stack with new configuration...[/cyan]")
-            subprocess.run(["docker", "compose", "down"], cwd=self.install_dir, capture_output=True)
-            subprocess.run(["docker", "compose", "up", "-d"], cwd=self.install_dir, capture_output=True)
+            subprocess.run(["docker", "compose", "down"], cwd=self._docker_compose_cwd, capture_output=True)
+            up_res = subprocess.run(["docker", "compose", "up", "-d"], cwd=self._docker_compose_cwd, capture_output=True, text=True)
+            
+            if up_res.returncode != 0:
+                console.print(f"  [yellow]!  Restart failed immediately: {up_res.stderr.strip().splitlines()[0]}[/yellow]")
             # Loop continues to next attempt...
 
         # If we fall through here, we failed all attempts
@@ -1145,7 +2749,7 @@ class DynamicInstaller(BaseInstaller):
         try:
             result = subprocess.run(
                 ["docker", "compose", "ps", "--format", "json"],
-                cwd=self.install_dir, capture_output=True, text=True,
+                cwd=self._docker_compose_cwd, capture_output=True, text=True,
             )
             containers = []
             for line in (result.stdout or "").splitlines():
@@ -1174,12 +2778,9 @@ class DynamicInstaller(BaseInstaller):
                 history_text += f"  Attempt {i} [{ftype}]: {diag}\n"
 
         # Gather file structure context
-        try:
-            file_structure = subprocess.run(
-                ["ls", "-R"], cwd=self.install_dir, capture_output=True, text=True
-            ).stdout
-        except:
-            file_structure = "(Unable to list files)"
+        file_structure = self._safe_fs_view(self.install_dir)
+        if len(file_structure) > 20000:
+            file_structure = file_structure[:20000] + "\n... (truncated)"
 
         # E4: Store full logs and provide head+tail summary + read_logs tool
         from armorer.tools.log_reader import store_log, get_log_summary, read_logs, clear_log
@@ -1202,6 +2803,8 @@ class DynamicInstaller(BaseInstaller):
         prompt += (
             "WORKFLOW (follow in order):\n"
             "STEP 1 — INVESTIGATE: Before proposing any fix, you MUST use your tools to gather information.\n"
+            "  - RECURSIVE ANALYSIS: Use the `think` tool to analyze complex Docker Compose dependency trees (`extends`, `networks`, `volumes`).\n"
+            "    Simulate the Docker merger logic using `think` to identify hidden configuration conflicts.\n"
             "  - Use `shell` to run `docker logs --tail 100 <container_name>` to see the actual error.\n"
             "  - Use `read_logs` to navigate the log summary if it's incomplete.\n"
             "  - Use `shell` to run `docker inspect <container_name>` if you need config details.\n"
@@ -1213,46 +2816,71 @@ class DynamicInstaller(BaseInstaller):
             "  - If YAML parse error: fix the YAML (never use 'run_command' for parse errors).\n"
             "  - If a file is missing: use `file_write` to create it.\n"
             "  - PERSISTENCE: Do NOT suggest the same fix as a previous attempt.\n\n"
-            "STEP 3 — FIX: After investigating, respond with valid JSON:\n"
-            '{\n'
-            '  "diagnosis": "QUOTE THE ERROR: then explain the fix",\n'
-            '  "fix_type": "compose_edit" | "run_command" | "skip",\n'
-            '  "compose_yml": "full new content (if compose_edit)",\n'
-            '  "commands": ["cmd1"] , "service": "svc" (if run_command)\n'
-            '}\n'
-            'IMPORTANT: "skip" is ONLY acceptable if you investigated with tools and confirmed '
-            'there is genuinely no fix needed. Never skip without investigating first.\n'
+            "STEP 3 — FIX: After investigating, provide your diagnosis and fix details.\n"
+            'IMPORTANT: If you used the `editor` tool to fix the issue directly, set fix_type="tool_action". '
+            'Only use "skip" if you investigated with tools and confirmed NO FIX is needed.\n'
         )
         try:
             from armorer.agent import shell, file_write
             from armorer.tools.knowledge import search_knowledge, get_knowledge_topic
-            from armorer.tools.grounding import google_search, is_available as grounding_available
+            from armorer.tools.search import google_search, is_available as search_available
+            from armorer.tools.think import think
             
-            # A4: google_search only when a Gemini key is configured
-            repair_tools = [shell, file_write, search_knowledge, get_knowledge_topic, read_logs]
-            if grounding_available():
+            repair_tools = []
+            repair_tools.append(shell)
+            repair_tools.append(file_write)
+            
+            # Add Knowledge Base search
+            repair_tools.append(search_knowledge)
+            repair_tools.append(get_knowledge_topic)
+            repair_tools.append(read_logs)
+            repair_tools.append(think)
+            
+            # Add Google Search if available
+            if search_available():
                 repair_tools.append(google_search)
             
-            raw = self.armorer(
-                user_input=prompt,
-                system_prompt=self._build_system_prompt("Expert debugger", ["troubleshooting", "docker", "error_patterns"]),
-                tools=repair_tools
-            )
+            if editor: repair_tools.append(editor)
             
-            # Quiet status — full response is logged to file below
-            console.print(f"  [dim]  ℹ  Armorer response received ({len(raw)} chars). Parsing fix...[/dim]")
+            # Auto-approve tool actions in autonomous repair loop
+            prev_consent = os.environ.get("BYPASS_TOOL_CONSENT")
+            os.environ["BYPASS_TOOL_CONSENT"] = "true"
+            try:
+                self.armorer.init_agent(
+                    system_prompt=prompt + "\n\n" + self._get_phase_instructions("Expert debugger"),
+                    tools=repair_tools,
+                    session_id=self.session_id,
+                    agent_name=f"armorer:{self.app_name}"
+                )
+                res = self.armorer.run(
+                    user_input="Find a fix for the crash logs."
+                )
+                
+                # We return a dummy fix object to keep compatibility with the loop
+                # but the real work was done by the agent using tools.
+                return {
+                    "fix_type": "tool_action",
+                    "diagnosis": str(res)
+                }
+            finally:
+                if prev_consent is None:
+                    os.environ.pop("BYPASS_TOOL_CONSENT", None)
+                else:
+                    os.environ["BYPASS_TOOL_CONSENT"] = prev_consent
             
-            # Silent logging to file remains
-            log_path = Path.home() / ".armorer" / "diagnostics.log"
-            log_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(log_path, "a") as f:
-                f.write(f"\n--- {time.ctime()} ---\n{raw}\n")
+            # Quiet status
+            console.print(f"  [dim]  ℹ  Armorer fix received. Processing...[/dim]")
             
-            fix = _extract_json(raw)
-            if fix and fix.get("fix_type"):
-                return fix
+            if fix_obj and fix_obj.fix_type:
+                # Log the fix for debugging
+                log_path = Path.home() / ".armorer" / "diagnostics.log"
+                log_path.parent.mkdir(parents=True, exist_ok=True)
+                with open(log_path, "a") as f:
+                    f.write(f"\n--- {time.ctime()} ---\n{fix_obj.model_dump_json(indent=2)}\n")
+                
+                return fix_obj.model_dump()
             else:
-                console.print("[red]❌ Failed to parse valid JSON fix from Armorer response.[/red]")
+                console.print("[red]❌ Failed to obtain valid fix from Armorer response.[/red]")
         except Exception as e:
             # E6: Log full stack trace instead of just the message
             import traceback
@@ -1280,8 +2908,17 @@ class DynamicInstaller(BaseInstaller):
             if not clean or not clean.strip():
                 console.print("[red]❌ Failed to extract valid YAML from proposal. Ignoring fix.[/red]")
                 return False
+            self._image_policy_failures = []
+            clean = self._harden_compose_yaml(clean)
+            if self._image_policy_failures:
+                console.print("[red]❌ Proposed fix rejected by image security policy.[/red]")
+                for failure in self._image_policy_failures:
+                    console.print(f"  [red]- {failure}[/red]")
+                return False
             
-            compose_path = self.install_dir / "docker-compose.yml"
+            compose_path = self._docker_compose_cwd / "docker-compose.yml"
+            if not compose_path.exists():
+                compose_path = self._docker_compose_cwd / "docker-compose.yaml"
             compose_path.write_text(clean)
             self._precreate_volume_dirs()
             console.print("  [green]✎  Updated docker-compose.yml[/green]")
@@ -1293,7 +2930,9 @@ class DynamicInstaller(BaseInstaller):
             if not service or not commands:
                 return False
 
-            compose_path = self.install_dir / "docker-compose.yml"
+            compose_path = self._docker_compose_cwd / "docker-compose.yml"
+            if not compose_path.exists():
+                compose_path = self._docker_compose_cwd / "docker-compose.yaml"
             if compose_path.exists():
                 try:
                     data = yaml.safe_load(compose_path.read_text())
@@ -1318,9 +2957,13 @@ class DynamicInstaller(BaseInstaller):
                         "docker", "compose", "run", "--rm", "-T",
                         service, "sh", "-c", cmd_str,
                     ],
-                    cwd=self.install_dir,
+                    cwd=self._docker_compose_cwd,
                     capture_output=True,
                 )
+            return True
+        if fix_type == "tool_action":
+            # The agent already applied the fix using tools (e.g. editor)
+            console.print("  [cyan]✓ Fix applied directly by agent tools.[/cyan]")
             return True
 
         if fix_type == "skip":
@@ -1332,7 +2975,11 @@ class DynamicInstaller(BaseInstaller):
     # ── Environment Configuration ────────────────────────────────────────────
 
     def _maybe_configure_env(self):
-        compose_path = self.install_dir / "docker-compose.yml"
+        compose_dir = self._compose_dir or self.install_dir
+        self._ensure_path_env_defaults(compose_dir)
+        compose_path = compose_dir / "docker-compose.yml"
+        if not compose_path.exists():
+            compose_path = compose_dir / "docker-compose.yaml"
         if not compose_path.exists():
             return
 
@@ -1343,7 +2990,7 @@ class DynamicInstaller(BaseInstaller):
             _step_done("Configuring environment", "no env vars required")
             return
 
-        env_path = self.install_dir / ".env"
+        env_path = compose_dir / ".env"
         if env_path.exists():
             _step_done("Configuring environment", ".env already exists")
             return
@@ -1383,12 +3030,12 @@ class DynamicInstaller(BaseInstaller):
                 "• [bold cyan]Save & Proceed[/bold cyan]: Writes currently SET values to .env and continues.\n"
                 "• [bold cyan]Skip All[/bold cyan]: Continues without writing these missing variables.",
                 border_style="yellow",
-                expand=False
+                expand=True
             ))
 
             while True:
                 console.print()
-                table = Table(title=f"Environment Variables: {self.app_name}", border_style="yellow", expand=False)
+                table = Table(title=f"Environment Variables: {self.app_name}", border_style="yellow", expand=True)
                 table.add_column("Variable", style="bold cyan")
                 table.add_column("Status", justify="center")
                 table.add_column("Value (Masked)", style="dim")
@@ -1441,9 +3088,95 @@ class DynamicInstaller(BaseInstaller):
         env_path.write_text("\n".join(env_content) + "\n")
         _step_done("Configuring environment", "configuration finalized")
 
+    def _ensure_path_env_defaults(self, compose_dir: Path):
+        """Auto-fill common path variables used in volume mappings when missing."""
+        hints = load_agent_hints(self.app_name)
+        defaults = hints.get("env_defaults", {}) if isinstance(hints, dict) else {}
+        if not isinstance(defaults, dict):
+            defaults = {}
+
+        env_path = compose_dir / ".env"
+        if not env_path.exists():
+            env_path.write_text("")
+
+        try:
+            lines = env_path.read_text().splitlines()
+        except Exception:
+            lines = []
+
+        existing = {}
+        for ln in lines:
+            if not ln or ln.strip().startswith("#") or "=" not in ln:
+                continue
+            k, v = ln.split("=", 1)
+            existing[k.strip()] = v.strip()
+
+        # Apply knowledge-driven bootstrap files even when compose file does not exist yet.
+        create_files = hints.get("create_files", []) if isinstance(hints, dict) else []
+        if isinstance(create_files, list):
+            for item in create_files:
+                if not isinstance(item, dict):
+                    continue
+                rel_path = item.get("path")
+                content = item.get("content")
+                if not isinstance(rel_path, str) or content is None:
+                    continue
+                rendered = rel_path
+                for key, value in {**defaults, **existing}.items():
+                    if isinstance(value, str):
+                        rendered = rendered.replace(f"${{{key}}}", value)
+                try:
+                    target = (compose_dir / rendered).resolve() if rendered.startswith(".") else Path(rendered).expanduser()
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    if not target.exists():
+                        if isinstance(content, (dict, list)):
+                            target.write_text(json.dumps(content, indent=2) + "\n")
+                        else:
+                            target.write_text(str(content))
+                        _step_done("Configuring environment", f"created {target.name}")
+                except Exception:
+                    continue
+
+        compose_path = compose_dir / "docker-compose.yml"
+        if not compose_path.exists():
+            compose_path = compose_dir / "docker-compose.yaml"
+        if not compose_path.exists():
+            return
+
+        try:
+            compose_text = compose_path.read_text()
+        except Exception:
+            return
+
+        needed = {k: v for k, v in defaults.items() if isinstance(v, str) and f"${{{k}" in compose_text}
+        if not needed:
+            return
+
+        to_add = []
+        for key, val in needed.items():
+            if existing.get(key):
+                continue
+            to_add.append(f"{key}={val}")
+            try:
+                target = (compose_dir / val).resolve() if val.startswith(".") else Path(val).expanduser()
+                target.mkdir(parents=True, exist_ok=True)
+            except Exception:
+                pass
+
+        if to_add:
+            with open(env_path, "a") as f:
+                if lines and lines[-1].strip():
+                    f.write("\n")
+                f.write("\n".join(to_add) + "\n")
+            _step_done("Configuring environment", "applied path defaults for compose volumes")
+
     # ── Registration ─────────────────────────────────────────────────────────
 
     def _discover_config_structure(self) -> Dict[str, Any]:
+        # Known agents should avoid LLM-only discovery to keep installs deterministic.
+        if resolve_playbook(self.app_name):
+            return {"env": ".env", "main": None, "monitor_targets": []}
+
         files = [
             str(f.relative_to(self.install_dir))
             for f in self.install_dir.rglob("*")
@@ -1455,33 +3188,36 @@ class DynamicInstaller(BaseInstaller):
         prompt = (
             f"Analyze '{self.app_name}'. Files: {files[:100]}\n"
             f"README: {readme}\n\n"
-            "Respond with ONLY a JSON object (no markdown) with these keys:\n"
-            '  "env": ".env filename or null",\n'
-            '  "main": "main config file path or null",\n'
-            '  "monitor_targets": ["list", "of", "file patterns to monitor"]\n'
+            "Identify the application's configuration structure.\n"
         )
         try:
-            raw = self.armorer.run(
-                system_prompt=(
-                    "You are a system analyst. "
-                    "Output only valid JSON, nothing else."
-                ),
-                user_input=prompt,
-                tools=[],
-                silent=True,
+            from armorer.agent import file_read, shell
+            self.armorer.init_agent(
+                system_prompt=prompt + "\n\n" + self._get_phase_instructions("System Analyst"),
+                tools=[file_read, shell],
+                session_id=self.session_id,
+                agent_name=f"armorer:{self.app_name}"
             )
-            result = _extract_json(raw)
-            if result:
-                return result
+
+            struct: AppStructure = self.armorer.run(
+                user_input="Identify the application structure.",
+                silent=True,
+                structured_output_model=AppStructure
+            )
+            if struct:
+                return struct.model_dump()
         except Exception:
             pass
         return {"env": ".env", "main": None, "monitor_targets": []}
 
     def _register(self, is_git: bool = False, run_commands: List[Dict[str, str]] = None):
         discovery = self._discover_config_structure()
+        register_path = self._docker_compose_cwd
         metadata = AppMetadata(
-            name=self.app_name,
-            install_path=str(self.install_dir),
+            name=self.instance_name,
+            install_path=str(register_path),
+            agent_id=self.app_name,
+            installed_at=time.time(),
             description=f"Installed {self.app_name}",
             config_files={
                 k: v for k, v in discovery.items() if k in ["env", "main"]
@@ -1490,6 +3226,7 @@ class DynamicInstaller(BaseInstaller):
             run_commands=run_commands or [],
         )
         self.registry.add_app(metadata)
-        (self.install_dir / ".armorer_monitor.json").write_text(
+        register_path.mkdir(parents=True, exist_ok=True)
+        (register_path / ".armorer_monitor.json").write_text(
             json.dumps({"targets": metadata.monitor_targets})
         )

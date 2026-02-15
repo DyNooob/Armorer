@@ -64,6 +64,26 @@ sequenceDiagram
 ## Path Translation
 When running in Docker, Armorer intelligently translates paths between the container environment and the host system using the `HOST_PROJECT_ROOT` variable. This ensures that volume mounts always point to the correct physical location on your machine.
 
+## Graph-Based Installation
+
+Armorer uses a **deterministic directed graph** (DAG) architecture to orchestrate the installation process. This ensures robust, step-by-step execution where the output of one agent becomes the input for the next.
+
+```mermaid
+graph LR
+    User[User Request] --> Researcher
+    Researcher[Researcher Agent] -->|Research Summary| Planner[Planner Agent]
+    Planner -->|Deployment Plan| Executor[Execution Engine]
+    
+    subgraph "Installer Graph"
+    Researcher
+    Planner
+    end
+```
+
+- **Researcher**: Explores documentation, verifies Docker images, and identifies installation patterns.
+- **Planner**: Synthesizes research into a strictly valid `docker-compose.yml` and a set of run commands.
+- **Executor**: Applies the plan and enters the stabilization loop.
+
 ## Agentic Repair Loop
 
 When a deployment fails, Armorer enters an autonomous repair cycle. The repair agent has access to multiple tools and maintains conversation state across attempts:

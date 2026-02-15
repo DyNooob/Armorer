@@ -1,6 +1,6 @@
 import questionary
 from typing import List, Any, Optional
-from strands import tool
+from armorer.agent_sdk import tool
 from armorer.registry import AppRegistry
 
 @tool

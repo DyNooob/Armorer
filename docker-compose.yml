@@ -1,14 +1,201 @@
+version: '3.9'
+
+# Anchor definitions – must appear before they are referenced
+x-agpt-services: &agpt-services
+  networks:
+    - app-network
+    - shared-network
+
+x-supabase-services: &supabase-services
+  networks:
+    - app-network
+    - shared-network
+
 services:
-  armorer:
-    build: .
-    container_name: armorer-cli
+  # Core AGPT services – extend platform definitions and override env_file with explicit paths
+  migrate:
+    <<: *agpt-services
+    extends:
+      file: ./installed/AutoGPT/autogpt_platform/docker-compose.platform.yml
+      service: migrate
+    env_file:
+      - ./installed/AutoGPT/autogpt_platform/backend/.env
+    
+
+  redis:
+    <<: *agpt-services
+    extends:
+      file: ./installed/AutoGPT/autogpt_platform/docker-compose.platform.yml
+      service: redis
+    
+
+  rabbitmq:
+    <<: *agpt-services
+    extends:
+      file: ./installed/AutoGPT/autogpt_platform/docker-compose.platform.yml
+      service: rabbitmq
+    
+
+  rest_server:
+    <<: *agpt-services
+    extends:
+      file: ./installed/AutoGPT/autogpt_platform/docker-compose.platform.yml
+      service: rest_server
+    
+
+  executor:
+    <<: *agpt-services
+    extends:
+      file: ./installed/AutoGPT/autogpt_platform/docker-compose.platform.yml
+      service: executor
+    
+
+  websocket_server:
+    <<: *agpt-services
+    extends:
+      file: ./installed/AutoGPT/autogpt_platform/docker-compose.platform.yml
+      service: websocket_server
+    
+
+  database_manager:
+    <<: *agpt-services
+    extends:
+      file: ./installed/AutoGPT/autogpt_platform/docker-compose.platform.yml
+      service: database_manager
+    
+
+  scheduler_server:
+    <<: *agpt-services
+    extends:
+      file: ./installed/AutoGPT/autogpt_platform/docker-compose.platform.yml
+      service: scheduler_server
+    
+
+  notification_server:
+    <<: *agpt-services
+    extends:
+      file: ./installed/AutoGPT/autogpt_platform/docker-compose.platform.yml
+      service: notification_server
+    
+
+  clamav:
+    <<: *agpt-services
+    image: clamav/clamav-debian:latest
+    ports:
+      - "3310:3310"
     volumes:
-      - /var/run/docker.sock:/var/run/docker.sock
-      - ./.armorer:/root/.armorer
-      - ./installed:/app/installed
-      - .env:/app/.env
+      - clamav-data:/var/lib/clamav
     environment:
-      - HOST_PROJECT_ROOT=${PWD} # Crucial for sibling container mapping
-    stdin_open: true
-    tty: true
-    entrypoint: ["/bin/bash"] # Allows you to drop into shell and run 'armorer chat'
+      - CLAMAV_NO_FRESHCLAMD=false
+      - CLAMD_CONF_StreamMaxLength=50M
+      - CLAMD_CONF_MaxFileSize=100M
+      - CLAMD_CONF_MaxScanSize=100M
+      - CLAMD_CONF_MaxThreads=12
+      - CLAMD_CONF_ReadTimeout=300
+    healthcheck:
+      test: ["CMD-SHELL", "clamdscan --version || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    
+
+  frontend:
+    <<: *agpt-services
+    extends:
+      file: ./installed/AutoGPT/autogpt_platform/docker-compose.platform.yml
+      service: frontend
+    
+
+  # Supabase core services – defined directly (no extends) to avoid missing definitions
+  db:
+    <<: *supabase-services
+    image: ghcr.io/supabase/postgres:15.1.1.78   # Updated to a valid tag
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: postgres
+    volumes:
+      - supabase-db-data:/var/lib/postgresql/data
+    
+
+  meta:
+    <<: *supabase-services
+    image: ghcr.io/supabase/postgres-meta:v0.91.6
+    depends_on:
+      - db
+    environment:
+      PG_META_DB_HOST: db
+      PG_META_DB_PASSWORD: postgres
+      PG_META_DB_NAME: postgres
+    ports:
+      - "8080:8080"
+    
+
+  studio:
+    <<: *supabase-services
+    profiles:
+      - local
+    image: supabase/studio:20250224-d10db0f
+    depends_on:
+      meta:
+        condition: service_healthy
+    
+
+  kong:
+    <<: *supabase-services
+    extends:
+      file: ./installed/AutoGPT/autogpt_platform/db/docker/docker-compose.yml
+      service: kong
+    
+
+  auth:
+    <<: *supabase-services
+    extends:
+      file: ./installed/AutoGPT/autogpt_platform/db/docker/docker-compose.yml
+      service: auth
+    environment:
+      GOTRUE_MAILER_AUTOCONFIRM: true
+    
+
+  deps:
+    <<: *supabase-services
+    profiles:
+      - local
+    image: busybox
+    command: /bin/true
+    depends_on:
+      - kong
+      - auth
+      - db
+      - studio
+      - redis
+      - rabbitmq
+      - clamav
+      - migrate
+    
+
+  deps_backend:
+    <<: *agpt-services
+    profiles:
+      - local
+    image: busybox
+    command: /bin/true
+    depends_on:
+      - deps
+      - rest_server
+      - executor
+      - websocket_server
+      - database_manager
+    
+
+networks:
+  app-network:
+    name: app-network
+  shared-network:
+    name: shared-network
+
+volumes:
+  supabase-config:
+  clamav-data:
+  supabase-db-data:

@@ -13,15 +13,43 @@ from armorer.tools.interaction import redact_secret, update_app_metadata
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger("ArmorerCore")
 
+
+def _normalize_core_response(raw: object) -> dict:
+    """Normalize agent output to a stable chat payload shape."""
+    if isinstance(raw, dict):
+        msg = str(raw.get("message", "")).strip()
+        ui_action = raw.get("ui_action")
+        out = {"message": msg or str(raw)}
+        if isinstance(ui_action, dict) and ui_action.get("type"):
+            out["ui_action"] = ui_action
+        if "requires_confirmation" in raw:
+            out["requires_confirmation"] = bool(raw.get("requires_confirmation"))
+        return out
+
+    text = str(raw or "").strip()
+    if not text:
+        return {"message": ""}
+
+    # If model already returned JSON payload, pass through allowed fields.
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            return _normalize_core_response(parsed)
+    except Exception:
+        pass
+
+    return {"message": text}
+
 class ArmorerCoreHandler(FileSystemEventHandler):
     """Handles both security oversight and incoming command tasks."""
     
     def __init__(self, config_dir: Path):
         self.registry = AppRegistry()
-        self.agent = BaseAgent()
         
+        # Tools we might want to pre-load or check availability
         try:
-            self.agent.get_agent("init").tool_registry.process_tools([redact_secret, update_app_metadata])
+             # Just checking imports/availability
+             pass
         except:
             pass 
 
@@ -123,11 +151,14 @@ class ArmorerCoreHandler(FileSystemEventHandler):
             
             YOUR CAPABILITIES:
             1. FULL AGENT LIFECYCLE: You can start, stop, restart, configure, and audit agents.
-            2. CLI INTEGRATION: The `armorer` CLI is installed and available to you via the `shell` tool. 
-               - Use `armorer stop <agent>` to stop.
-               - Use `armorer run <agent> --mode background` to start an agent non-interactively in the background.
-               - Use `armorer list` to check status.
-               - Use `armorer scan <agent>` to audit.
+            2. CLI INTEGRATION: Use dedicated lifecycle tools first:
+               - `install_agent(agent, alias?, skip_scan?)`
+               - `run_agent(agent, mode='background', command?)`
+               - `stop_agent(agent)`
+               - `uninstall_agent(agent, force=True)`
+               - `list_agents()`
+               - `armorer_cli(command)` for any other Armorer CLI command not covered above.
+               Use the generic `shell` tool only for lower-level debugging.
             3. SYSTEM ARCHITECT: You understand Docker Compose and environment configurations. Use your tools to solve user requests independently.
             4. KNOWLEDGE ON-DEMAND: You have access to a Knowledge Base via tools. If you need information on Docker, security, or specific agents like OpenClaw, use `search_knowledge` or `get_knowledge_topic`.
             
@@ -139,28 +170,55 @@ class ArmorerCoreHandler(FileSystemEventHandler):
                - If you see "client version is too new", RETRY the command with `DOCKER_API_VERSION=1.41` prepended (e.g., `DOCKER_API_VERSION=1.41 docker ps`).
                - If you see "path not found", verify you are using the container path (`/app/installed/...`).
             4. SECURITY: Always offer to redact secrets found in logs or chat history.
+
+            RESPONSE CONTRACT:
+            Return JSON whenever possible with:
+            {{
+              "message": "human-readable response",
+              "ui_action": {{
+                "type": "select|confirm|text|interactive_command",
+                ...payload...
+              }}
+            }}
+            Use `ui_action` when the UI must collect input.
+            - select: {{"type":"select","message":"...","options":["a","b"]}}
+            - confirm: {{"type":"confirm","message":"...","default":true}}
+            - text: {{"type":"text","message":"...","default":"..."}}
+            - interactive_command: {{"type":"interactive_command","command":"armorer run openclaw -- configure","reason":"wizard requires TTY"}}
             """
 
-            # 3. Execute via Agent (maintain state by using the same self.agent)
+            # 3. Create agent and Execute
             from armorer.agent import shell, file_write, file_read
             from armorer.tools.knowledge import search_knowledge, get_knowledge_topic, list_knowledge_topics
+            from armorer.tools.orchestrator import armorer_cli, install_agent, list_agents, run_agent, stop_agent, uninstall_agent
+            from armorer.tools.workflow import workflow
+            from armorer.tools.think import think
             
-            response = self.agent.run(
+            agent = BaseAgent()
+            agent.init_agent(
                 system_prompt=system_prompt,
-                user_input=prompt,
-                status_file=status_file,
+                session_id=f"armorer-core-{task_id}",
+                agent_name="armorer:core:task",
                 tools=[
                     redact_secret, update_app_metadata, file_read, file_write, shell,
-                    search_knowledge, get_knowledge_topic, list_knowledge_topics
+                    install_agent, run_agent, stop_agent, uninstall_agent, list_agents, armorer_cli,
+                    search_knowledge, get_knowledge_topic, list_knowledge_topics,
+                    workflow, think
                 ]
             )
+            
+            response = agent.run(
+                user_input=prompt,
+                status_file=status_file
+            )
+            payload = _normalize_core_response(response)
 
             # 4. Write response to outbox
             result_path = self.outbox / f"{task_id}.json"
             with open(result_path, "w") as f:
                 json.dump({
                     "id": task_id,
-                    "response": response,
+                    "response": json.dumps(payload),
                     "timestamp": time.time()
                 }, f, indent=4)
             
@@ -207,10 +265,15 @@ class ArmorerCoreHandler(FileSystemEventHandler):
             logger.info(f"🛡️  CORE: Oversighting {app.name} -> {Path(file_path).name}")
             
             prompt = f"Sanitize this log from '{app.name}'. Redact secrets. Content:\n{content}"
-            result = self.agent.run(
-                system_prompt="Security Supervisor.", 
-                user_input=prompt,
+            
+            supervisor = BaseAgent()
+            supervisor.init_agent(
+                system_prompt="Security Supervisor.",
+                agent_name="armorer:core:oversight",
                 tools=[redact_secret]
+            )
+            result = supervisor.run(
+                user_input=prompt
             )
 
             if "REDACTED" in str(result) or (result.strip().upper() != "SAFE" and result.strip() != content):
@@ -260,5 +323,7 @@ def start_core(installed_root: str, config_dir: str):
 
 if __name__ == "__main__":
     installed_dir = os.getenv("INSTALLED_DIR", "/app/installed")
-    config_dir = os.getenv("CONFIG_DIR", "/root/.armorer")
+    # Default to global ~/.armorer for consistency with Agents and Registry
+    default_config = str(Path.home() / ".armorer")
+    config_dir = os.getenv("CONFIG_DIR", default_config)
     start_core(installed_dir, config_dir)

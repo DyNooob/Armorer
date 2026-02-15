@@ -19,10 +19,10 @@ def test_dynamic_install_flow(mock_subprocess, mock_llm_class, mock_search_class
 
     mock_llm = MagicMock()
     mock_llm.run.side_effect = [
-        "Use official redis image.", # Research summary
-        "version: '3'\nservices:\n  redis:\n    image: redis:alpine\n", # Plan (YAML)
-        '{"env": null, "main": null, "monitor_targets": []}', # Discovery
-        '[]' # Run Commands (Empty list)
+        "Use official redis image.",  # Research summary
+        '{"docker-compose": "version: \'3\'\\nservices:\\n  redis:\\n    image: redis:alpine\\n", "run_commands": []}',  # Plan (JSON with docker-compose key)
+        '{"env": null, "main": null, "monitor_targets": []}',  # Discovery
+        '[]'  # Run Commands (Empty list)
     ]
     mock_llm_class.return_value = mock_llm
 

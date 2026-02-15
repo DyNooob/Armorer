@@ -16,8 +16,7 @@ RUN apt-get update && apt-get install -y \
 
 # Install python dependencies
 RUN pip install --no-cache-dir \
-    strands-agents \
-    strands-agents-tools \
+    openai-agents \
     python-dotenv \
     rich \
     questionary \

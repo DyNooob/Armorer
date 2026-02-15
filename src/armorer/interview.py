@@ -53,9 +53,17 @@ def assess_risk(app_name: str, scan_result: Optional[ScanResult] = None) -> Risk
     If you are not yet confident, just output the next question as plain text.
     """
 
-    history = []
+    import uuid
+    session_id = f"armorer-interview-{uuid.uuid4()}"
+    
+    agent.init_agent(
+        system_prompt=system_prompt,
+        session_id=session_id,
+        agent_name="armorer:interview"
+    )
+    
     # Start the conversation
-    next_response = agent.run(system_prompt, "Start the interview.")
+    next_response = agent.run(user_input="Start the interview.")
     
     while True:
         # Check if the response is the final JSON decision
@@ -67,23 +75,25 @@ def assess_risk(app_name: str, scan_result: Optional[ScanResult] = None) -> Risk
                 decision_json = json_match.group(0)
                 decision = json.loads(decision_json)
                 
-                # Map to Python Objects
-                profile_name = decision.get("profile", "SANDBOXED")
-                network = NetworkPolicy.OPEN if decision.get("network_needed") else NetworkPolicy.WHITELIST
-                
-                fs_policy = FilesystemPolicy.NONE
-                if profile_name == "SCOPED_READ": fs_policy = FilesystemPolicy.SCOPED
-                elif profile_name == "SCOPED_WRITE": fs_policy = FilesystemPolicy.SCOPED
-                elif profile_name == "HIGH_RISK": fs_policy = FilesystemPolicy.HOME
-                
-                console.print(f"\n[bold blue]Assessment Complete:[/bold blue] {decision.get('reasoning')}")
-                
-                return RiskProfile(
-                    name=profile_name,
-                    description=decision.get("reasoning", "AI Determined"),
-                    network_policy=network,
-                    filesystem_policy=fs_policy
-                )
+                # Check for profile key to confirm it's the decision JSON
+                if "profile" in decision:
+                    # Map to Python Objects
+                    profile_name = decision.get("profile", "SANDBOXED")
+                    network = NetworkPolicy.OPEN if decision.get("network_needed") else NetworkPolicy.WHITELIST
+                    
+                    fs_policy = FilesystemPolicy.NONE
+                    if profile_name == "SCOPED_READ": fs_policy = FilesystemPolicy.SCOPED
+                    elif profile_name == "SCOPED_WRITE": fs_policy = FilesystemPolicy.SCOPED
+                    elif profile_name == "HIGH_RISK": fs_policy = FilesystemPolicy.HOME
+                    
+                    console.print(f"\n[bold blue]Assessment Complete:[/bold blue] {decision.get('reasoning')}")
+                    
+                    return RiskProfile(
+                        name=profile_name,
+                        description=decision.get("reasoning", "AI Determined"),
+                        network_policy=network,
+                        filesystem_policy=fs_policy
+                    )
         except Exception:
             pass # Not JSON, continue conversation
 
@@ -94,9 +104,5 @@ def assess_risk(app_name: str, scan_result: Optional[ScanResult] = None) -> Risk
         user_input = Prompt.ask("[bold]You[/bold]")
         
         # Run Next Turn
-        # In a real system we'd append history to the prompt or use the stateful Agent object
-        # For this prototype w/ stateless BaseAgent stub:
-        full_context = system_prompt + f"\n\nHistory: {history}\nUser: {user_input}" 
-        next_response = agent.run(full_context, user_input)
-        history.append(f"User: {user_input}\nAgent: {next_response}")
+        next_response = agent.run(user_input=user_input)
 

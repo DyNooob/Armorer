@@ -1,5 +1,28 @@
 # OpenClaw Knowledge Base
 
+## Armorer Hints (Machine Readable)
+```json
+{
+  "env_defaults": {
+    "OPENCLAW_CONFIG_DIR": "./.openclaw",
+    "OPENCLAW_WORKSPACE_DIR": "./workspace"
+  },
+  "local_images": [
+    "openclaw:local"
+  ],
+  "create_files": [
+    {
+      "path": "${OPENCLAW_CONFIG_DIR}/openclaw.json",
+      "content": {
+        "gateway": {
+          "mode": "local"
+        }
+      }
+    }
+  ]
+}
+```
+
 ## What is OpenClaw?
 OpenClaw is a self-hosted, personal AI agent platform. It is designed to be a private alternative to centralized AI services, allowing users to run powerful agents locally or on their own servers. It typically includes a web-based dashboard, a gateway for secure communication, and a CLI for management.
 
@@ -53,6 +76,8 @@ The `OPENCLAW_GATEWAY_TOKEN` is critical for securing the connection between the
    - *Fix*: Use literal relative paths like `./openclaw_data`.
 2. **Permission Denied**: The container needs to write to the volume.
    - *Fix*: Armorer will automatically pre-create these directories.
+3. **Gateway Port Collision (`18789` / `18790` already allocated)**: Happens when another OpenClaw stack is already running on default ports.
+   - *Fix*: Stop the conflicting instance first (`armorer stop <alias>`), then deploy again.
 
 ## How Armorer Helps
 Armorer provides several specialized features to make OpenClaw deployments more secure and manageable:

@@ -3,29 +3,75 @@ import os
 import subprocess
 import yaml
 import json
+import hashlib
+import re
 import shutil
+import sys
 import questionary
-from questionary import Separator
 import datetime
 import uuid
 import time
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Dict, Any
 from rich.console import Console
 from rich.rule import Rule
 from rich.panel import Panel
 from rich.table import Table
 from rich.align import Align
 from rich.text import Text
+from rich.markdown import Markdown
 from dotenv import load_dotenv
 
 from armorer.profiles import RiskProfile, FilesystemPolicy, NetworkPolicy
 from armorer.registry import AppRegistry, AppMetadata
 from armorer.config import ConfigManager
 from armorer.agent import BaseAgent
+from armorer.knowledge.hints import load_agent_hints
+from armorer.catalog import resolve_playbook
 
 app = typer.Typer(help="🛡️ Armorer: Secure AI Agent Orchestrator", no_args_is_help=True)
 console = Console()
+
+try:
+    from InquirerPy import inquirer
+    from InquirerPy.separator import Separator as InquirerSeparator
+    _HAS_INQUIRERPY = True
+except Exception:
+    inquirer = None
+    InquirerSeparator = None
+    _HAS_INQUIRERPY = False
+
+Separator = InquirerSeparator if _HAS_INQUIRERPY else questionary.Separator
+
+
+def _ui_select(message: str, choices: List[Any], default: Optional[Any] = None):
+    if _HAS_INQUIRERPY:
+        kwargs: Dict[str, Any] = {"message": message, "choices": choices, "cycle": False}
+        if default is not None:
+            kwargs["default"] = default
+        return inquirer.select(**kwargs).execute()
+    return questionary.select(message, choices=choices, default=default).ask()
+
+
+def _ui_confirm(message: str, default: bool = True) -> bool:
+    if _HAS_INQUIRERPY:
+        return bool(inquirer.confirm(message=message, default=default).execute())
+    return bool(questionary.confirm(message, default=default).ask())
+
+
+def _ui_text(message: str, default: Optional[str] = None) -> Optional[str]:
+    if _HAS_INQUIRERPY:
+        kwargs: Dict[str, Any] = {"message": message}
+        if default is not None:
+            kwargs["default"] = default
+        return inquirer.text(**kwargs).execute()
+    return questionary.text(message, default=default).ask()
+
+
+def _ui_checkbox(message: str, choices: List[Any]):
+    if _HAS_INQUIRERPY:
+        return inquirer.checkbox(message=message, choices=choices).execute()
+    return questionary.checkbox(message, choices=choices).ask()
 
 def _check_self_dockerize():
     """If running on host and ARMORER_SANDBOX=1, automatically respawn inside Docker."""
@@ -50,6 +96,7 @@ def _check_self_dockerize():
             "-v", f"{project_root}/.env:/app/.env",
             "-e", f"HOST_PROJECT_ROOT={project_root}",
             "-e", f"HOST_ARMORER_CONFIG={armorer_config}", # Pass host path to sibling
+            "-e", "BYPASS_TOOL_CONSENT=true",
             "armorer-cli"
         ] + args
         try:
@@ -208,10 +255,33 @@ def _ensure_armorer_core():
             "-e", f"OPENROUTER_API_KEY={config_manager.get_key('OPENROUTER_API_KEY') or ''}",
             "-e", f"ANTHROPIC_API_KEY={config_manager.get_key('ANTHROPIC_API_KEY') or ''}",
             "-e", f"GEMINI_API_KEY={config_manager.get_key('GEMINI_API_KEY') or ''}",
+            "-e", f"LANGFUSE_ENABLED={config_manager.get_key('LANGFUSE_ENABLED') or 'false'}",
+            "-e", f"LANGFUSE_BASE_URL={config_manager.get_key('LANGFUSE_BASE_URL') or 'https://cloud.langfuse.com'}",
+            "-e", f"LANGFUSE_PUBLIC_KEY={config_manager.find_vault_key('LANGFUSE_PUBLIC_KEY') or ''}",
+            "-e", f"LANGFUSE_SECRET_KEY={config_manager.find_vault_key('LANGFUSE_SECRET_KEY') or ''}",
+            "-e", "BYPASS_TOOL_CONSENT=true",
+        ]
+
+        
+        # Pass OLLAMA_BASE_URL if it exists
+        ollama_url = config_manager.get_key("OLLAMA_BASE_URL")
+        if ollama_url:
+            # Translate localhost to host.docker.internal for Docker-to-Host communication
+            import platform
+            if "localhost" in ollama_url.lower() or "127.0.0.1" in ollama_url.lower():
+                if platform.system() in ["Darwin", "Windows"]:
+                    ollama_url = ollama_url.replace("localhost", "host.docker.internal").replace("127.0.0.1", "host.docker.internal")
+            cmd.extend(["-e", f"OLLAMA_BASE_URL={ollama_url}"])
+
+        # Entrypoint and Image
+        cmd += [
             "-e", "PYTHONPATH=/app/src",
-            "--entrypoint", "python", # Override the default entrypoint
+            "--entrypoint", "python",
             "armorer-cli", "src/armorer/core.py"
         ]
+
+
+
         run_result = subprocess.run(cmd, capture_output=True)
         if run_result.returncode != 0:
             console.print("[bold red]❌ Failed to start Core container:[/bold red]")
@@ -219,19 +289,26 @@ def _ensure_armorer_core():
             raise SystemExit(1)
         console.print("[dim]🛡️  Armorer Core Service is active.[/dim]")
 
+
 @app.command()
 def chat():
     """
     Start an interactive session with the Armorer Core.
     """
-    from armorer.tools.interaction import ask_selection, update_app_metadata, redact_secret
-    from armorer.agent import shell, file_write
-    from strands_tools import file_read, handoff_to_user, http_request
-    
     load_dotenv(override=True)
     _ensure_armorer_core()
-    _print_logo()
     _check_notifications()
+
+    # Preferred UI: Textual chat client
+    if sys.stdin.isatty():
+        try:
+            from armorer.ui.chat_textual import ArmorerChatApp
+            ArmorerChatApp().run()
+            return
+        except Exception as e:
+            console.print(f"[dim]Textual chat unavailable, falling back to classic chat: {e}[/dim]")
+
+    _print_logo()
     
     # Calculate a safe center width
     terminal_width = console.width or 80
@@ -314,8 +391,15 @@ def chat():
 
                     os.remove(result_path)
                     
-                    console.print(f"\n[bold cyan]🛡️  Armorer Core:[/bold cyan]")
-                    console.print(f"{message}\n")
+                    console.print()
+                    console.print(Panel(
+                        Markdown(message),
+                        title="[bold cyan]🛡️  Armorer Core[/bold cyan]",
+                        border_style="cyan",
+                        padding=(1, 2)
+                    ))
+                    console.print()
+
                     
                     # Smart Client: Deterministic trigger
                     if requires_confirmation:
@@ -431,61 +515,696 @@ def _resolve_setup_cmd(service_name: str, install_dir: Path, setup_parts: list):
 
 
 def _handle_run_failure(service_name: str, install_dir: Path, extra_args: list) -> bool:
-    """Agentic diagnosis and repair for failed agent runs. Returns True if fixed."""
-    
-    # 1. Capture logs and error state
+    """Compatibility wrapper; interactive failures should call _attempt_agentic_run_repair directly."""
+    return _attempt_agentic_run_repair(
+        agent=service_name,
+        service_name=service_name,
+        install_dir=install_dir,
+        extra_args=extra_args,
+        mode="interactive",
+    )
+
+
+def _repair_memory_path() -> Path:
+    p = Path.home() / ".armorer" / "repair_memory.json"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def _load_repair_memory() -> Dict[str, Any]:
+    p = _repair_memory_path()
+    if not p.exists():
+        return {"entries": {}}
     try:
-        diag = subprocess.run(
-            ["docker", "compose", "run", "--rm", "-T", service_name] + extra_args,
-            cwd=install_dir, capture_output=True, text=True, timeout=30,
+        data = json.loads(p.read_text())
+        if isinstance(data, dict) and isinstance(data.get("entries"), dict):
+            return data
+    except Exception:
+        pass
+    return {"entries": {}}
+
+
+def _save_repair_memory(memory: Dict[str, Any]) -> None:
+    _repair_memory_path().write_text(json.dumps(memory, indent=2))
+
+
+def _extract_error_signature(error_text: str) -> str:
+    t = (error_text or "").lower()
+    if "password authentication failed for user \"supabase_auth_admin\"" in t:
+        return "supabase_auth_password_mismatch"
+    if "dependency failed to start" in t and "redis" in t and "exited (0)" in t:
+        return "redis_dependency_exited_zero"
+    if "no docker-compose file found" in t:
+        return "compose_file_missing"
+    first = next((ln.strip() for ln in (error_text or "").splitlines() if ln.strip()), "unknown_error")
+    digest = hashlib.sha1(first.encode("utf-8", errors="ignore")).hexdigest()[:12]
+    return f"generic_{digest}"
+
+
+def _signature_default_action(signature: str) -> Optional[Dict[str, Any]]:
+    if signature == "supabase_auth_password_mismatch":
+        return {"kind": "compose_down", "args": ["-v"], "label": "Reset stale DB volumes"}
+    if signature == "redis_dependency_exited_zero":
+        return {"kind": "compose_down", "args": [], "label": "Clean stale compose state"}
+    return None
+
+
+def _record_repair_memory(
+    agent: str,
+    signature: str,
+    diagnosis: str,
+    action: Optional[Dict[str, Any]] = None,
+) -> None:
+    memory = _load_repair_memory()
+    entries = memory.setdefault("entries", {})
+    key = f"{agent}::{signature}"
+    entry = entries.get(key, {})
+    entry["agent"] = agent
+    entry["signature"] = signature
+    entry["hits"] = int(entry.get("hits", 0)) + 1
+    entry["last_seen"] = int(time.time())
+    entry["last_diagnosis"] = (diagnosis or "")[:2000]
+    if action:
+        entry["action"] = action
+        entry["auto_apply"] = True
+    entries[key] = entry
+    _save_repair_memory(memory)
+
+
+def _apply_memory_action(install_dir: Path, action: Dict[str, Any]) -> bool:
+    if not action or not isinstance(action, dict):
+        return False
+    kind = action.get("kind")
+    if kind == "compose_down":
+        args = action.get("args") or []
+        res = subprocess.run(
+            ["docker", "compose", "down"] + list(args),
+            cwd=install_dir,
+            capture_output=True,
+            text=True,
         )
-        output = (diag.stdout or "") + (diag.stderr or "")
-        
-        # INTELLIGENT SUCCESS CHECK:
-        # Many CLIs return exit code 1 when run without args but print help.
-        # If we see "Usage:" or "Commands:", consider it a success.
-        if "Usage:" in output or "Commands:" in output or "Options:" in output:
-            return False # Not a failure, just help output. Don't repair.
+        return res.returncode == 0
+    return False
 
-        error_logs = output
+
+def _apply_learned_repairs_before_run(agent: str, install_dir: Path) -> None:
+    memory = _load_repair_memory()
+    entries = list(memory.get("entries", {}).values())
+    matches = [e for e in entries if e.get("agent") == agent and e.get("auto_apply") and e.get("action")]
+    # Apply only fixes that have appeared more than once (frequent pattern)
+    matches = [e for e in matches if int(e.get("hits", 0)) >= 2]
+    matches.sort(key=lambda x: int(x.get("hits", 0)), reverse=True)
+    for entry in matches[:2]:
+        action = entry.get("action", {})
+        if _apply_memory_action(install_dir, action):
+            label = action.get("label") or action.get("kind", "repair")
+            console.print(f"[dim]Applied learned pre-run repair: {label}[/dim]")
+
+
+def _parse_compose_ps_entries(install_dir: Path) -> List[Dict[str, Any]]:
+    try:
+        res = subprocess.run(
+            ["docker", "compose", "ps", "-a", "--format", "json"],
+            cwd=install_dir,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            return []
+        raw = res.stdout.strip()
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, list):
+                return [p for p in parsed if isinstance(p, dict)]
+            if isinstance(parsed, dict):
+                return [parsed]
+        except json.JSONDecodeError:
+            rows = []
+            for line in raw.splitlines():
+                try:
+                    item = json.loads(line)
+                    if isinstance(item, dict):
+                        rows.append(item)
+                except json.JSONDecodeError:
+                    continue
+            return rows
+    except Exception:
+        return []
+    return []
+
+
+def _is_expected_zero_exit(service_name: str, exit_code: int) -> bool:
+    name = (service_name or "").lower()
+    if "cli" in name:
+        return True
+    if exit_code != 0:
+        return False
+    expected = ("migrate", "init", "setup", "seed", "job", "cli")
+    return any(tok in name for tok in expected)
+
+
+def _detect_stack_instability(install_dir: Path) -> Optional[str]:
+    rows = _parse_compose_ps_entries(install_dir)
+    if not rows:
+        return "No compose services detected after startup."
+    bad: List[str] = []
+    for row in rows:
+        svc = row.get("Service", row.get("Name", "unknown"))
+        state = str(row.get("State", "")).lower()
+        status = str(row.get("Status", ""))
+        health = str(row.get("Health", "")).lower()
+        exit_code = int(row.get("ExitCode", 0) or 0)
+        if "restarting" in state:
+            bad.append(f"{svc}: restarting ({status})")
+            continue
+        if "unhealthy" in health:
+            bad.append(f"{svc}: unhealthy ({status})")
+            continue
+        if "exited" in state and not _is_expected_zero_exit(str(svc), exit_code):
+            bad.append(f"{svc}: exited({exit_code}) ({status})")
+    if bad:
+        return "\n".join(bad[:8])
+    return None
+
+
+def _collect_compose_profiles(install_dir: Path) -> List[str]:
+    compose_path = install_dir / "docker-compose.yml"
+    if not compose_path.exists():
+        compose_path = install_dir / "docker-compose.yaml"
+    if not compose_path.exists():
+        return []
+    try:
+        data = yaml.safe_load(compose_path.read_text()) or {}
+        services = data.get("services", {})
+        profiles: List[str] = []
+        for svc in services.values():
+            if not isinstance(svc, dict):
+                continue
+            prof = svc.get("profiles")
+            if isinstance(prof, str):
+                profiles.append(prof)
+            elif isinstance(prof, list):
+                profiles.extend([p for p in prof if isinstance(p, str)])
+        out: List[str] = []
+        seen = set()
+        for p in profiles:
+            if p not in seen:
+                seen.add(p)
+                out.append(p)
+        return out
+    except Exception:
+        return []
+
+
+def _is_profile_only_compose(install_dir: Path) -> bool:
+    compose_path = install_dir / "docker-compose.yml"
+    if not compose_path.exists():
+        compose_path = install_dir / "docker-compose.yaml"
+    if not compose_path.exists():
+        return False
+    try:
+        data = yaml.safe_load(compose_path.read_text()) or {}
+        services = data.get("services", {})
+        if not isinstance(services, dict) or not services:
+            return False
+        for svc in services.values():
+            if not isinstance(svc, dict):
+                return False
+            if not svc.get("profiles"):
+                return False
+        return True
+    except Exception:
+        return False
+
+
+def _infer_agent_id(raw: str) -> str:
+    text = (raw or "").strip()
+    spec = resolve_playbook(text)
+    if spec and getattr(spec, "id", None):
+        return str(spec.id).strip().lower()
+    if text.startswith("http://") or text.startswith("https://"):
+        name = text.rstrip("/").split("/")[-1]
+        if name.endswith(".git"):
+            name = name[:-4]
+        return name.lower()
+    return text.lower()
+
+
+def _instances_for_agent(registry: AppRegistry, agent_key: str) -> List[AppMetadata]:
+    needle = _infer_agent_id(agent_key)
+    out: List[AppMetadata] = []
+    for app in registry.list_apps():
+        app_id = (app.agent_id or app.name or "").lower()
+        if app_id == needle:
+            out.append(app)
+    return out
+
+
+def _next_instance_alias(registry: AppRegistry, agent_id: str) -> str:
+    """Generate next unique alias for an agent family.
+
+    Default style is '<agent>_<n>' (e.g., openclaw_2). Set
+    ARMORER_ALIAS_STYLE=generic to use 'agent_<n>'.
+    """
+    style = (os.getenv("ARMORER_ALIAS_STYLE") or "base").strip().lower()
+    existing_names = {app.name for app in registry.list_apps()}
+    family = _instances_for_agent(registry, agent_id)
+    n = max(2, len(family) + 1)
+    while True:
+        candidate = f"agent_{n}" if style == "generic" else f"{agent_id}_{n}"
+        if candidate not in existing_names:
+            return candidate
+        n += 1
+
+
+def _ensure_runtime_path_env_defaults(install_dir: Path) -> None:
+    compose_path = install_dir / "docker-compose.yml"
+    if not compose_path.exists():
+        compose_path = install_dir / "docker-compose.yaml"
+    if not compose_path.exists():
+        return
+    try:
+        compose_text = compose_path.read_text()
+    except Exception:
+        return
+    agent_name = install_dir.name
+    hints = load_agent_hints(agent_name)
+    defaults = hints.get("env_defaults", {}) if isinstance(hints, dict) else {}
+    if not isinstance(defaults, dict):
+        defaults = {}
+    needed = {k: v for k, v in defaults.items() if f"${{{k}" in compose_text}
+    if not needed:
+        return
+    env_path = install_dir / ".env"
+    if not env_path.exists():
+        env_path.write_text("")
+    try:
+        lines = env_path.read_text().splitlines()
+    except Exception:
+        lines = []
+    existing = {}
+    for ln in lines:
+        if not ln or ln.strip().startswith("#") or "=" not in ln:
+            continue
+        k, v = ln.split("=", 1)
+        existing[k.strip()] = v.strip()
+
+    added = []
+    for key, val in needed.items():
+        if existing.get(key):
+            continue
+        added.append(f"{key}={val}")
+        try:
+            (install_dir / val).resolve().mkdir(parents=True, exist_ok=True)
+        except Exception:
+            pass
+    if added:
+        with open(env_path, "a") as f:
+            if lines and lines[-1].strip():
+                f.write("\n")
+            f.write("\n".join(added) + "\n")
+        console.print("[dim]Applied runtime path defaults for compose volumes.[/dim]")
+
+    create_files = hints.get("create_files", []) if isinstance(hints, dict) else []
+    if isinstance(create_files, list):
+        for item in create_files:
+            if not isinstance(item, dict):
+                continue
+            rel_path = item.get("path")
+            content = item.get("content")
+            if not isinstance(rel_path, str) or content is None:
+                continue
+            rendered = rel_path
+            for key, value in {**needed, **existing}.items():
+                if isinstance(value, str):
+                    rendered = rendered.replace(f"${{{key}}}", value)
+            try:
+                target = (install_dir / rendered).resolve() if rendered.startswith(".") else Path(rendered).expanduser()
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if not target.exists():
+                    if isinstance(content, (dict, list)):
+                        target.write_text(json.dumps(content, indent=2) + "\n")
+                    else:
+                        target.write_text(str(content))
+                    console.print(f"[dim]Created bootstrap file: {target.name}[/dim]")
+            except Exception:
+                continue
+
+
+def _ensure_runtime_local_images(install_dir: Path) -> None:
+    compose_path = install_dir / "docker-compose.yml"
+    if not compose_path.exists():
+        compose_path = install_dir / "docker-compose.yaml"
+    if not compose_path.exists():
+        return
+    try:
+        data = yaml.safe_load(compose_path.read_text()) or {}
+    except Exception:
+        return
+    hints = load_agent_hints(install_dir.name)
+    hinted_local_images = set(hints.get("local_images", [])) if isinstance(hints, dict) else set()
+    services = data.get("services", {})
+    if not isinstance(services, dict):
+        return
+    for _svc, cfg in services.items():
+        if not isinstance(cfg, dict):
+            continue
+        image = cfg.get("image")
+        if not isinstance(image, str):
+            continue
+        if "${" in image:
+            m = re.search(r":-\s*([^}]+)\}", image)
+            if m:
+                image = m.group(1).strip()
+        if not image.endswith(":local") and image not in hinted_local_images:
+            continue
+        chk = subprocess.run(["docker", "image", "inspect", image], capture_output=True, text=True)
+        if chk.returncode == 0:
+            continue
+        dockerfile = install_dir / "Dockerfile"
+        if dockerfile.exists():
+            console.print(f"[dim]Building missing local image: {image}[/dim]")
+            subprocess.run(["docker", "build", "-t", image, "."], cwd=install_dir, capture_output=True, text=True)
+
+
+def _build_runtime_env(install_dir: Path) -> Dict[str, str]:
+    run_env = os.environ.copy()
+    if not os.path.exists("/.dockerenv"):
+        return run_env
+    from dotenv import dotenv_values
+    env_vars = dotenv_values(install_dir / ".env")
+    for key, val in env_vars.items():
+        if val and (val.startswith("/") or val.startswith("./") or val.startswith("../")):
+            abs_p = (install_dir / val).resolve()
+            host_p = _resolve_install_path(str(abs_p), to_host=True)
+            run_env[key] = str(host_p)
+    return run_env
+
+
+def _looks_like_placeholder(value: str) -> bool:
+    v = (value or "").strip().lower()
+    if not v:
+        return True
+    return v in {"change-me", "changeme", "your-token", "your-api-key", "placeholder"} or "change-me" in v
+
+
+def _parse_env_keys_from_file(path: Path) -> List[str]:
+    if not path.exists():
+        return []
+    keys: List[str] = []
+    try:
+        for ln in path.read_text().splitlines():
+            line = ln.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k = line.split("=", 1)[0].strip()
+            if k:
+                keys.append(k)
+    except Exception:
+        return []
+    return keys
+
+
+def _prefill_from_vault_checklist(agent: str, install_dir: Path, command_label: str, run_args: List[str]) -> None:
+    if not sys.stdin.isatty():
+        return
+    normalized = " ".join([command_label] + (run_args or [])).lower()
+    if not any(k in normalized for k in ("onboard", "configure", "setup")):
+        return
+
+    env_path = install_dir / ".env"
+    if not env_path.exists():
+        return
+
+    try:
+        from dotenv import dotenv_values
+        existing = dotenv_values(env_path)
+    except Exception:
+        existing = {}
+
+    key_set = set(_parse_env_keys_from_file(env_path))
+    for candidate in (".env.example", ".env.sample", ".env.default"):
+        key_set.update(_parse_env_keys_from_file(install_dir / candidate))
+
+    secretish = [
+        k for k in sorted(key_set)
+        if any(t in k for t in ("KEY", "TOKEN", "SECRET", "PASSWORD"))
+    ]
+    if not secretish:
+        return
+
+    cfg = ConfigManager()
+    candidates = []
+    values_to_apply: Dict[str, str] = {}
+    for key in secretish:
+        current = existing.get(key)
+        if current and not _looks_like_placeholder(str(current)):
+            continue
+        vault_val = cfg.find_vault_key(key)
+        if vault_val:
+            candidates.append(key)
+            values_to_apply[key] = vault_val
+    if not candidates:
+        return
+
+    if not _ui_confirm(
+        f"Found {len(candidates)} matching Vault secret(s) for onboarding. Prefill now?",
+        default=True,
+    ):
+        return
+
+    choices = [
+        {"name": f"{k}  [Vault match]", "value": k, "enabled": True}
+        for k in candidates
+    ]
+    selected = _ui_checkbox(
+        "Select secrets to prefill into local .env:",
+        choices=choices,
+    )
+    if not selected:
+        return
+
+    lines = env_path.read_text().splitlines()
+    index_by_key: Dict[str, int] = {}
+    for i, ln in enumerate(lines):
+        if "=" in ln and not ln.lstrip().startswith("#"):
+            k = ln.split("=", 1)[0].strip()
+            if k:
+                index_by_key[k] = i
+
+    for key in selected:
+        val = values_to_apply.get(key, "")
+        new_line = f"{key}={val}"
+        if key in index_by_key:
+            lines[index_by_key[key]] = new_line
+        else:
+            lines.append(new_line)
+
+    env_path.write_text("\n".join(lines).rstrip() + "\n")
+    console.print(f"[green]✓ Prefilled {len(selected)} value(s) from Vault into {env_path}[/green]")
+
+
+def _describe_run_command(cmd_data: Dict[str, Any]) -> str:
+    """Human-friendly explanation shown in run menus."""
+    explicit = str(cmd_data.get("description", "") or "").strip()
+    if explicit:
+        return explicit
+
+    label = str(cmd_data.get("label", "")).lower()
+    command = str(cmd_data.get("command", "")).lower()
+    text = f"{label} {command}"
+
+    if "onboard" in text:
+        return "First-time onboarding: connects accounts/channels and creates initial local state."
+    if "configure" in text:
+        return "Configuration wizard: sets provider/model and local CLI preferences."
+    if "setup" in text:
+        return "Initial project setup: prepares local config and required runtime values."
+    if "status" in text:
+        return "Shows current gateway/service status."
+    if "doctor" in text or "health" in text:
+        return "Runs diagnostics and reports problems with suggested fixes."
+    if "tui" in text:
+        return "Opens the interactive terminal UI."
+    return "Runs this agent command inside the CLI service container."
+
+
+def _truncate_menu_text(text: str, max_len: int) -> str:
+    raw = " ".join(str(text or "").split())
+    if max_len <= 0 or len(raw) <= max_len:
+        return raw
+    if max_len <= 3:
+        return raw[:max_len]
+    return raw[: max_len - 1].rstrip() + "…"
+
+
+def _format_action_choice_title(label: str, desc: str, *, tag: str, width: int) -> str:
+    max_width = max(56, min(width, 110))
+    label_part = _truncate_menu_text(label, 24)
+    desc_room = max(16, max_width - 38)
+    desc_part = _truncate_menu_text(desc, desc_room)
+    return f"{label_part:<24} [{tag}]  {desc_part}"
+
+
+def _collect_compose_diagnostics(install_dir: Path, seed_error: str = "") -> str:
+    chunks: List[str] = []
+    if seed_error:
+        chunks.append(seed_error)
+    try:
+        config = subprocess.run(
+            ["docker", "compose", "config"],
+            cwd=install_dir,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        if config.returncode != 0:
+            chunks.append(f"docker compose config error:\n{config.stderr}")
     except Exception as e:
-        error_logs = str(e)
+        chunks.append(f"config-check exception: {e}")
+    try:
+        ps = subprocess.run(
+            ["docker", "compose", "ps", "-a", "--format", "json"],
+            cwd=install_dir,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        chunks.append(f"compose ps:\n{ps.stdout}")
+    except Exception as e:
+        chunks.append(f"ps exception: {e}")
+    try:
+        logs = subprocess.run(
+            ["docker", "compose", "logs", "--tail", "160"],
+            cwd=install_dir,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        chunks.append((logs.stdout or "") + (logs.stderr or ""))
+    except Exception as e:
+        chunks.append(f"logs exception: {e}")
+    return "\n\n".join(c for c in chunks if c)
 
-    console.print(f"\n[yellow]⚠  {service_name} failed to start. Diagnosing...[/yellow]")
 
-    # 2. Utilize DynamicInstaller's brain for repair
+def _is_ignorable_cli_exit(container_name: str, status_text: str) -> bool:
+    name = (container_name or "").lower()
+    status = (status_text or "").lower()
+    return "cli" in name and "exited" in status
+
+
+def _attempt_agentic_run_repair(
+    agent: str,
+    service_name: str,
+    install_dir: Path,
+    extra_args: list,
+    mode: str,
+    max_attempts: int = 3,
+) -> bool:
+    """Autonomous run-time repair loop. Returns True if a fix was applied."""
+    del extra_args
+    console.print(f"\n[yellow]⚠ Run failure detected for {agent}. Starting autonomous repair...[/yellow]")
+
     from armorer.installers.dynamic import DynamicInstaller
     from armorer.profiles import RiskProfile, NetworkPolicy, FilesystemPolicy
-    
-    # Create a dummy installer instance to access the repair tools
+
     dummy_installer = DynamicInstaller(
-        app_name=install_dir.name,
+        app_name=agent,
         profile=RiskProfile("REPAIR", "", NetworkPolicy.OPEN, FilesystemPolicy.SCOPED),
-        mount_paths=[]
+        mount_paths=[],
     )
     dummy_installer.install_dir = install_dir
+    dummy_installer._compose_dir = install_dir
 
     compose_path = install_dir / "docker-compose.yml"
-    if not compose_path.exists(): compose_path = install_dir / "docker-compose.yaml"
+    if not compose_path.exists():
+        compose_path = install_dir / "docker-compose.yaml"
     compose_content = compose_path.read_text() if compose_path.exists() else ""
-    
-    # Ask the Armorer to fix the specific error
-    fix = dummy_installer._get_auto_fix(compose_content, error_logs, "", [])
-    
-    if fix and fix.get("fix_type") != "skip":
-        console.print(Panel(
-            f"[bold cyan]🔍 Armorer Diagnosis:[/bold cyan] {fix.get('diagnosis')}\n"
-            f"[dim]I can attempt to fix this automatically.[/dim]",
-            title="Auto-Repair Available", border_style="cyan"
-        ))
-        
-        if questionary.confirm("Would you like me to apply the fix and retry?").ask():
-            if dummy_installer._apply_fix(fix):
-                console.print("[green]✓ Fix applied. Retrying original command...[/green]\n")
-                return True
-    
-    console.print("[dim]No automatic fix could be determined or applied. Check the error output above.[/dim]")
+    history: List[Dict[str, Any]] = []
+
+    for attempt in range(1, max_attempts + 1):
+        error_logs = _collect_compose_diagnostics(
+            install_dir,
+            seed_error=f"Run mode={mode}, service={service_name}, attempt={attempt}",
+        )
+        fix = dummy_installer._get_auto_fix(compose_content, error_logs, "", history)
+        if not fix or fix.get("fix_type") == "skip":
+            break
+
+        diagnosis = str(fix.get("diagnosis", ""))
+        if not dummy_installer._apply_fix(fix):
+            history.append({"attempt": attempt, "diagnosis": diagnosis, "fix_type": fix.get("fix_type", "")})
+            continue
+
+        signature = _extract_error_signature(error_logs)
+        action = _signature_default_action(signature)
+        _record_repair_memory(agent=agent, signature=signature, diagnosis=diagnosis, action=action)
+        history.append({"attempt": attempt, "diagnosis": diagnosis, "fix_type": fix.get("fix_type", "")})
+        console.print(f"[cyan]↻ Applied repair attempt {attempt}/{max_attempts}. Retrying run...[/cyan]")
+        return True
+
+    console.print("[dim]Autonomous repair could not find a valid fix for this run failure.[/dim]")
     return False
+
+
+def _recent_install_skip_update(app_meta: AppMetadata, install_dir: Path, cooldown_seconds: int = 600) -> bool:
+    """Skip update prompts shortly after install to avoid noisy false positives."""
+    now = time.time()
+    installed_at = app_meta.installed_at
+    if isinstance(installed_at, (int, float)) and (now - float(installed_at) < cooldown_seconds):
+        return True
+    for p in (
+        install_dir,
+        install_dir / ".git",
+        install_dir / ".git" / "HEAD",
+        install_dir / "docker-compose.yml",
+        install_dir / "docker-compose.yaml",
+    ):
+        try:
+            if p.exists() and (now - p.stat().st_mtime < cooldown_seconds):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _is_repo_behind_upstream(install_dir: Path) -> bool:
+    """True only when local branch is behind its configured upstream."""
+    upstream = subprocess.run(
+        ["git", "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+        cwd=install_dir,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    if upstream.returncode != 0 or not upstream.stdout.strip():
+        return False
+
+    fetch = subprocess.run(
+        ["git", "fetch", "--prune", "--quiet"],
+        cwd=install_dir,
+        capture_output=True,
+        text=True,
+        timeout=12,
+    )
+    if fetch.returncode != 0:
+        return False
+
+    counts = subprocess.run(
+        ["git", "rev-list", "--left-right", "--count", "HEAD...@{u}"],
+        cwd=install_dir,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    if counts.returncode != 0:
+        return False
+    parts = counts.stdout.strip().split()
+    if len(parts) != 2 or not all(p.isdigit() for p in parts):
+        return False
+    behind = int(parts[1])
+    return behind > 0
 
 
 def _pick_interactive_service(
@@ -499,10 +1218,20 @@ def _pick_interactive_service(
     2. If extra args are provided (e.g. `onboard`, `setup`), prefer a CLI
        service (one with an explicit entrypoint and no ports) since the args
        are subcommands.
-    3. Otherwise ask the user.
+    3. For platform repos (5+ services), suggest background mode.
+    4. Otherwise ask the user with descriptions of each service.
     """
     if len(services) == 1:
         return services[0]
+
+    # Platform detection: if there are many services, this is likely a platform
+    if len(services) >= 5 and not extra_args:
+        console.print(Panel(
+            f"[bold yellow]🏗️  Platform Detected ({len(services)} services)[/bold yellow]\n"
+            "This application has many services and is best run in background mode.\n"
+            "Use [bold]armorer run <agent> --mode background[/bold] for full platform startup.",
+            border_style="yellow", expand=False
+        ))
 
     # Classify services into CLI-like vs server-like
     cli_services = []
@@ -523,60 +1252,100 @@ def _pick_interactive_service(
         console.print(f"[dim]Auto-selected [bold]{svc}[/bold] for subcommand '{' '.join(extra_args)}'[/dim]")
         return svc
 
-    # No extra args — ask the user, but put CLI services first
+    # Build descriptive choices
     ordered = cli_services + server_services
-    choice = questionary.select(
-        "Which service to run interactively?", choices=ordered
-    ).ask()
+    choice_labels = []
+    for svc_name in ordered:
+        svc_cfg = services_data.get(svc_name, {})
+        # Build a short description from image/ports
+        parts = []
+        image = svc_cfg.get("image", "")
+        if image:
+            parts.append(f"image: {image.split('/')[-1]}")
+        ports = svc_cfg.get("ports", [])
+        if ports:
+            port_strs = [str(p).split(":")[-1] if ":" in str(p) else str(p) for p in ports[:3]]
+            parts.append(f"ports: {', '.join(port_strs)}")
+        if svc_cfg.get("entrypoint"):
+            parts.append("CLI")
+        desc = ", ".join(parts) if parts else "service"
+        choice_labels.append({"name": f"{svc_name}  ·  {desc}", "value": svc_name})
+
+    choice = _ui_select("Which service to run interactively?", choices=choice_labels)
     if not choice:
         raise typer.Exit()
-    return choice
+    return str(choice)
 
 
 @app.command(context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
 def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str] = None):
-    load_dotenv(override=True); _ensure_armorer_core(); _check_notifications()
+    load_dotenv(override=True); _check_notifications()
     config_manager = ConfigManager()
     registry = AppRegistry()
     app_meta = registry.get_app(agent)
     if not app_meta:
-        console.print(f"[red]Error: Agent '{agent}' not found.[/red]  Run [bold]armorer list[/bold] to see installed agents.")
-        raise typer.Exit(1)
+        matches = _instances_for_agent(registry, agent)
+        if len(matches) == 1:
+            app_meta = matches[0]
+        elif len(matches) > 1:
+            if sys.stdin.isatty():
+                selected = _ui_select(
+                    f"Multiple '{_infer_agent_id(agent)}' instances found. Select one:",
+                    choices=[m.name for m in matches],
+                )
+                if not selected:
+                    raise typer.Exit()
+                app_meta = registry.get_app(selected)
+            else:
+                names = ", ".join(m.name for m in matches)
+                console.print(f"[red]Error: Multiple instances found for '{agent}': {names}. Use an alias.[/red]")
+                raise typer.Exit(1)
+        if not app_meta:
+            console.print(f"[red]Error: Agent '{agent}' not found.[/red]  Run [bold]armorer list[/bold] to see installed agents.")
+            raise typer.Exit(1)
+    if not app_meta.run_commands:
+        known_spec = resolve_playbook(agent) or resolve_playbook(str(app_meta.install_path))
+        if known_spec and getattr(known_spec, "run_commands", None):
+            app_meta.run_commands = [
+                {
+                    "label": c.label,
+                    "service": c.service,
+                    "command": c.command,
+                    "category": c.category or "run",
+                    "description": c.description or "",
+                }
+                for c in known_spec.run_commands
+                if c.command and c.service
+            ]
+            if app_meta.run_commands:
+                registry.add_app(app_meta)
 
     install_dir = _resolve_install_path(app_meta.install_path)
+    _ensure_runtime_path_env_defaults(install_dir)
+    _ensure_runtime_local_images(install_dir)
     if not install_dir.exists():
         console.print(f"[red]Error: Install path no longer exists:[/red] {install_dir}")
         console.print("[dim]The agent may have been moved or deleted. You can uninstall and reinstall it.[/dim]")
         raise typer.Exit(1)
 
-    # NEW: Check for Updates (if Git repo)
+    # Check for updates (if git repo with upstream tracking)
     if (install_dir / ".git").exists():
         update_available = False
         try:
-            # Skip update check for freshly installed repos (within last 60s)
-            compose_file_candidate = install_dir / "docker-compose.yml"
-            if compose_file_candidate.exists():
-                import os
-                age = time.time() - os.path.getmtime(compose_file_candidate)
-                if age < 60:
-                    update_available = False
-                else:
-                    with console.status("[bold cyan]Checking for agent updates..."):
-                        subprocess.run(["git", "fetch"], cwd=install_dir, capture_output=True, timeout=5)
-                        status = subprocess.run(
-                            ["git", "status", "-uno"], 
-                            cwd=install_dir, capture_output=True, text=True
-                        ).stdout
-                        if "behind" in status.lower():
-                            update_available = True
+            if not _recent_install_skip_update(app_meta, install_dir):
+                with console.status("[bold cyan]Checking for agent updates..."):
+                    update_available = _is_repo_behind_upstream(install_dir)
         except Exception:
             pass
 
         if update_available:
             console.print("\n[bold yellow]✨ New version available![/bold yellow]")
-            if questionary.confirm(f"Would you like to update {agent} now?", default=True).ask():
-                console.print(f"[cyan]Updating {agent}...[/cyan]")
-                subprocess.run(["git", "pull"], cwd=install_dir)
+            import sys
+            if not sys.stdin.isatty():
+                console.print("[dim]Skipping update prompt in non-interactive mode.[/dim]")
+            elif _ui_confirm(f"Would you like to update {app_meta.name} now?", default=True):
+                console.print(f"[cyan]Updating {app_meta.name}...[/cyan]")
+                subprocess.run(["git", "pull", "--ff-only"], cwd=install_dir)
                 console.print("[green]✓ Updated successfully.[/green]\n")
 
     compose_file = install_dir / "docker-compose.yml"
@@ -591,60 +1360,81 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
         # Smart detection based on cached knowledge
         choices = []
         default_choice = None
+        ui_width = max(60, min(console.width - 6, 108))
         
+        onboarding_value = None
+        choice_to_command: Dict[str, Dict[str, Any]] = {}
         # 1. If we have verified run commands (e.g. "Setup Wizard", "Onboard"), offer them
         if app_meta.run_commands:
-            choices.append(Separator("--- Cached Commands ---"))
+            choices.append(Separator("Actions"))
             for cmd in app_meta.run_commands:
-                choices.append(f"Run: {cmd.get('label')}")
-            choices.append(Separator("--- Generic Modes ---"))
-            
-        # 2. Add standard modes
-        choices.extend(["Interactive (CLI)", "Headless (Background)", "Stop"])
+                label = str(cmd.get("label", ""))
+                desc = _describe_run_command(cmd)
+                choice_value = f"run::{label}"
+                label_l = label.lower()
+                tag = "setup" if any(k in label_l for k in ("setup", "onboard", "configure", "init")) else "run"
+                choice_title = _format_action_choice_title(label, desc, tag=tag, width=ui_width)
+                choices.append({"name": choice_title, "value": choice_value})
+                choice_to_command[choice_value] = cmd
+                if "onboard" in label.lower() and onboarding_value is None:
+                    onboarding_value = choice_value
+            choices.append(Separator("Other"))
+
+        # Always provide explicit utility actions
+        choices.extend(
+            [
+                {
+                    "name": _format_action_choice_title(
+                        "Custom command",
+                        "Pick service and run any command manually.",
+                        tag="custom",
+                        width=ui_width,
+                    ),
+                    "value": "action::custom",
+                },
+                {
+                    "name": _format_action_choice_title(
+                        "Stop services",
+                        "Stop running services for this installation.",
+                        tag="control",
+                        width=ui_width,
+                    ),
+                    "value": "action::stop",
+                },
+            ]
+        )
         
-        # Determine default based on content type
-        default_choice = "Headless (Background)"
-        try:
-            compose_path = install_dir / "docker-compose.yml"
-            if not compose_path.exists(): compose_path = install_dir / "docker-compose.yaml"
-            if compose_path.exists():
-                content = compose_path.read_text().lower()
-                if "cli" in content or "onboard" in content or "setup" in content:
-                    default_choice = "Interactive (CLI)"
-        except: pass
-        
-        if app_meta.run_commands and any("setup" in c.get('label', '').lower() for c in app_meta.run_commands):
-             # If we have a specific setup command, maybe default to that or CLI
-             default_choice = "Interactive (CLI)"
+        # Determine default
+        default_choice = "action::custom"
+        if onboarding_value:
+            default_choice = onboarding_value
 
         console.print(f"\n[dim]Tip: You can also run custom commands directly: [bold]armorer run {agent} -- <command>[/bold][/dim]")
+        if onboarding_value:
+            onboard_cmd = choice_to_command.get(onboarding_value, {})
+            onboard_desc = _describe_run_command(onboard_cmd) if onboard_cmd else "Run onboarding helpers."
+            console.print(f"[dim]Recommended: [bold]Onboard[/bold] · {onboard_desc}[/dim]")
 
-        mode_choice = questionary.select(
-            f"Select action for {agent}:", 
+        mode_choice = _ui_select(
+            f"Select action for {agent}:",
             choices=choices,
-            default=default_choice
-        ).ask()
+            default=default_choice,
+        )
         
         if not mode_choice: raise typer.Exit()
         
-        if mode_choice.startswith("Run: "):
+        if str(mode_choice).startswith("run::"):
             # Execute cached command directly
-            cmd_label = mode_choice.replace("Run: ", "")
-            cmd_data = next(c for c in app_meta.run_commands if c.get("label") == cmd_label)
+            cmd_data = choice_to_command.get(str(mode_choice))
+            if not cmd_data:
+                cmd_label = str(mode_choice).replace("run::", "", 1)
+                cmd_data = next(c for c in app_meta.run_commands if c.get("label") == cmd_label)
             
             service_name = cmd_data.get("service")
             run_args = cmd_data.get("command", "").split()
             
-            # Setup env for run
-            run_env = os.environ.copy()
-            if os.path.exists('/.dockerenv'):
-                from dotenv import dotenv_values
-                env_vars = dotenv_values(install_dir / ".env")
-                for key, val in env_vars.items():
-                    if val and (val.startswith("/") or val.startswith("./") or val.startswith("../")):
-                        abs_p = (install_dir / val).resolve()
-                        host_p = _resolve_install_path(str(abs_p), to_host=True)
-                        run_env[key] = str(host_p)
+            _prefill_from_vault_checklist(agent, install_dir, cmd_data.get("label", ""), run_args)
+            run_env = _build_runtime_env(install_dir)
 
             console.print(f"\n[cyan]▶ Armorer Running Shortcut: docker compose run --rm {service_name} {' '.join(run_args)}[/cyan]")
             import sys
@@ -655,14 +1445,22 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
             )
             return # Exit after running shortcut
 
-        if "Headless" in mode_choice: run_mode = "background"
-        elif "Interactive" in mode_choice: run_mode = "interactive"
-        elif "Stop" in mode_choice: subprocess.run(["docker", "compose", "down"], cwd=install_dir); return
+        if mode_choice == "action::custom":
+            run_mode = "interactive"
+        elif mode_choice == "action::stop":
+            subprocess.run(["docker", "compose", "down"], cwd=install_dir)
+            return
+        else:
+            run_mode = "interactive"
         
-        if questionary.confirm("Remember preference?").ask():
+        if _ui_confirm("Remember preference?", default=False):
             app_meta.run_preference = run_mode
             registry.add_app(app_meta)
     
+    repair_budget = 3
+    _ensure_armorer_core()
+    _apply_learned_repairs_before_run(agent, install_dir)
+    known_spec = resolve_playbook(agent) or resolve_playbook(str(app_meta.install_path))
     while True:
         if run_mode == "background" or run_mode == "headless":
             # If in Docker, we need to translate relative volume paths back to host paths
@@ -678,10 +1476,78 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
                         host_p = _resolve_install_path(str(abs_p), to_host=True)
                         run_env[key] = str(host_p)
 
-            result = subprocess.run(["docker", "compose", "up", "-d"], cwd=install_dir, env=run_env)
+            up_cmd = ["docker", "compose", "up", "-d"]
+            if known_spec and known_spec.startup_services:
+                up_cmd.extend(known_spec.startup_services)
+            try:
+                result = subprocess.run(
+                    up_cmd,
+                    cwd=install_dir,
+                    env=run_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                )
+            except subprocess.TimeoutExpired:
+                # Some compose projects can wait on long health/migration chains.
+                # If core services are already running, continue to stabilization checks.
+                result = subprocess.CompletedProcess(up_cmd, 0, "", "compose up timed out after 120s")
+            if result.returncode != 0 and "no service selected" in ((result.stderr or "") + "\n" + (result.stdout or "")).lower():
+                profiles = _collect_compose_profiles(install_dir)
+                if profiles:
+                    profile_cmd = ["docker", "compose"]
+                    for prof in profiles:
+                        profile_cmd.extend(["--profile", prof])
+                    profile_cmd.extend(["up", "-d"])
+                    if known_spec and known_spec.startup_services:
+                        profile_cmd.extend(known_spec.startup_services)
+                    try:
+                        result = subprocess.run(
+                            profile_cmd,
+                            cwd=install_dir,
+                            env=run_env,
+                            capture_output=True,
+                            text=True,
+                            timeout=120,
+                        )
+                    except subprocess.TimeoutExpired:
+                        result = subprocess.CompletedProcess(profile_cmd, 0, "", "compose up with profiles timed out after 120s")
+                    if result.returncode == 0:
+                        console.print(f"[dim]Started with compose profiles: {', '.join(profiles)}[/dim]")
             if result.returncode == 0:
-                console.print(Panel(f"Agent [bold]{agent}[/bold] active in background.", border_style="green"))
-                break
+                if _is_profile_only_compose(install_dir):
+                    console.print(
+                        Panel(
+                            f"Agent [bold]{agent}[/bold] is ready (profile-only compose; run on-demand commands).",
+                            border_style="green",
+                        )
+                    )
+                    break
+                instability = None
+                # Give services a small stabilization window before declaring success
+                for _ in range(4):
+                    instability = _detect_stack_instability(install_dir)
+                    if not instability:
+                        break
+                    time.sleep(3)
+                if not instability:
+                    console.print(Panel(f"Agent [bold]{agent}[/bold] active in background.", border_style="green"))
+                    break
+                console.print(f"[yellow]Runtime instability detected:[/yellow]\n{instability}")
+            else:
+                console.print(f"[yellow]docker compose up failed:[/yellow] {(result.stderr or '').strip()[:300]}")
+
+            if repair_budget > 0 and _attempt_agentic_run_repair(
+                agent=agent,
+                service_name=agent,
+                install_dir=install_dir,
+                extra_args=ctx.args,
+                mode="background",
+                max_attempts=1,
+            ):
+                repair_budget -= 1
+                continue
+            raise typer.Exit(result.returncode if result.returncode != 0 else 1)
         else:
             # 1. Offer cached shortcuts if available
             if app_meta.run_commands:
@@ -691,8 +1557,10 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
                     border_style="cyan", expand=False
                 ))
                 
-                shortcut_choices = [c.get("label") for c in app_meta.run_commands] + [Separator(), "Run custom command / Pick service", "Back"]
-                sc_choice = questionary.select("Select an action:", choices=shortcut_choices).ask()
+                shortcut_labels = [c.get("label") for c in app_meta.run_commands]
+                default_shortcut = next((lbl for lbl in shortcut_labels if isinstance(lbl, str) and "onboard" in lbl.lower()), None)
+                shortcut_choices = shortcut_labels + [Separator(), "Run custom command / Pick service", "Back"]
+                sc_choice = _ui_select("Select an action:", choices=shortcut_choices, default=default_shortcut)
                 
                 if not sc_choice or sc_choice == "Back": return
                 
@@ -701,10 +1569,11 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
                     service_name = cmd_data.get("service")
                     # Replace command if arguments provided, or use cached
                     run_args = ctx.args if ctx.args else cmd_data.get("command", "").split()
+                    _prefill_from_vault_checklist(agent, install_dir, cmd_data.get("label", ""), run_args)
+                    run_env = _build_runtime_env(install_dir)
                     
                     # Execute the shortcut
                     console.print(f"\n[cyan]▶ Armorer Running Shortcut: docker compose run --rm {service_name} {' '.join(run_args)}[/cyan]")
-                    import sys
                     subprocess.run(
                         ["docker", "compose", "run", "--rm", "--service-ports", service_name] + run_args,
                         cwd=install_dir, env=run_env,
@@ -737,18 +1606,8 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
                 subprocess.run(["docker", "compose", "down"], cwd=install_dir,
                                capture_output=True)
 
-            # Path translation for interactive mode
-            run_env = os.environ.copy()
-            if os.path.exists('/.dockerenv'):
-                from dotenv import dotenv_values
-                env_vars = dotenv_values(install_dir / ".env")
-                for key, val in env_vars.items():
-                    if val and (val.startswith("/") or val.startswith("./") or val.startswith("../")):
-                        abs_p = (install_dir / val).resolve()
-                        host_p = _resolve_install_path(str(abs_p), to_host=True)
-                        run_env[key] = str(host_p)
-
-            import sys
+            _prefill_from_vault_checklist(agent, install_dir, "custom", ctx.args)
+            run_env = _build_runtime_env(install_dir)
             result = subprocess.run(
                 ["docker", "compose", "run", "--rm", "--service-ports", service_name] + ctx.args,
                 cwd=install_dir, env=run_env,
@@ -763,9 +1622,17 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
                 raise typer.Exit(0)
 
         # If we reach here, the container exited with an error
-        if not _handle_run_failure(service_name if 'service_name' in locals() else "app", install_dir, ctx.args):
-            # No fix applied or user declined
-            raise typer.Exit(result.returncode)
+        if repair_budget > 0 and _attempt_agentic_run_repair(
+            agent=agent,
+            service_name=service_name if 'service_name' in locals() else "app",
+            install_dir=install_dir,
+            extra_args=ctx.args,
+            mode="interactive",
+            max_attempts=1,
+        ):
+            repair_budget -= 1
+            continue
+        raise typer.Exit(result.returncode)
 
 
 @app.command()
@@ -787,7 +1654,15 @@ def scan(agent: str):
     scanner.render_report(result, agent)
 
 @app.command()
-def install(ctx: typer.Context, agent: str, yes: bool = False, skip_scan: bool = False):
+def install(
+    ctx: typer.Context,
+    agent: str,
+    yes: bool = False,
+    skip_scan: bool = False,
+    alias: Optional[str] = typer.Option(None, "--alias", "-a", help="Instance alias for this installation."),
+    use: Optional[str] = typer.Option(None, "--use", help="Run an existing instance alias instead of installing."),
+):
+    os.environ["BYPASS_TOOL_CONSENT"] = "true"
     load_dotenv(override=True)
     _check_notifications()
     _print_logo()
@@ -795,12 +1670,63 @@ def install(ctx: typer.Context, agent: str, yes: bool = False, skip_scan: bool =
     from armorer.scanner import VulnerabilityScanner
     from armorer.installers.dynamic import DynamicInstaller
 
+    registry = AppRegistry()
+    agent_id = _infer_agent_id(agent)
+    if use:
+        existing = registry.get_app(use)
+        if not existing:
+            console.print(f"[red]Error: Alias '{use}' not found.[/red]")
+            raise typer.Exit(1)
+        if yes or not sys.stdin.isatty():
+            run(ctx, use, mode="background")
+        else:
+            run(ctx, use)
+        return
+
+    existing_instances = _instances_for_agent(registry, agent)
+    instance_name = (alias or "").strip() if alias else ""
+    if instance_name and registry.get_app(instance_name):
+        console.print(f"[red]Error: Alias '{instance_name}' already exists.[/red]")
+        raise typer.Exit(1)
+
+    if existing_instances and not instance_name:
+        default_alias = _next_instance_alias(registry, agent_id)
+        interactive = (not yes) and sys.stdin.isatty()
+        if interactive:
+            choices = [
+                "Run existing instance",
+                "Install new instance",
+            ]
+            action = _ui_select(
+                f"An instance of '{agent_id}' already exists. What do you want to do?",
+                choices=choices,
+                default="Run existing instance",
+            )
+            if action == "Run existing instance":
+                pick_choices = [app.name for app in existing_instances]
+                selected = _ui_select("Select instance to run:", choices=pick_choices, default=pick_choices[0])
+                if selected:
+                    run(ctx, selected)
+                return
+
+            proposed = _ui_text("Alias for new instance:", default=default_alias)
+            instance_name = (proposed or default_alias).strip()
+            if registry.get_app(instance_name):
+                console.print(f"[red]Error: Alias '{instance_name}' already exists.[/red]")
+                raise typer.Exit(1)
+        else:
+            instance_name = default_alias
+            console.print(f"[dim]Existing '{agent_id}' instance detected. Using alias '{instance_name}'.[/dim]")
+
+    if not instance_name:
+        instance_name = agent_id or agent
+
     # Security scan (Interactive or via Flag)
     scan_result = None
     should_scan = not skip_scan
     
     if not yes and not skip_scan:
-        should_scan = questionary.confirm("Perform a security scan before installing?", default=True).ask()
+        should_scan = _ui_confirm("Perform a security scan before installing?", default=True)
     
     if should_scan:
         with console.status("[bold cyan]🛡️  Scanning for vulnerabilities..."):
@@ -810,7 +1736,7 @@ def install(ctx: typer.Context, agent: str, yes: bool = False, skip_scan: bool =
         if scan_result and scan_result.issues:
             scanner.render_report(scan_result, agent)
             if not yes:
-                if not questionary.confirm("Vulnerabilities found. Do you still want to proceed?", default=False).ask():
+                if not _ui_confirm("Vulnerabilities found. Do you still want to proceed?", default=False):
                     raise typer.Exit()
 
     # Default profile for agentic installation
@@ -828,10 +1754,10 @@ def install(ctx: typer.Context, agent: str, yes: bool = False, skip_scan: bool =
         app_name=agent,
         profile=profile,
         mount_paths=[os.getcwd()],
-        options={"confirm": not yes, "run_after_install": True},
+        options={"confirm": not yes, "run_after_install": True, "instance_name": instance_name},
     )
     installer.install()
-    app_name = installer.app_name
+    app_name = installer.instance_name
 
     console.print()
     console.print(Panel(
@@ -841,15 +1767,17 @@ def install(ctx: typer.Context, agent: str, yes: bool = False, skip_scan: bool =
 
     # Offer to launch the agent
     if yes:
-        # --yes means auto-launch in the background
-        console.print("[dim]Launching agent in background (--yes)...[/dim]")
-        install_dir = _resolve_install_path(installer.install_dir)
-        subprocess.run(["docker", "compose", "up", "-d"], cwd=install_dir)
-        console.print(Panel(f"Agent [bold]{app_name}[/bold] is now running in the background.", border_style="green"))
+        # Installer already performed startup/stabilization when run_after_install=True.
+        compose_cwd = getattr(installer, "_docker_compose_cwd", installer.install_dir)
+        install_dir = _resolve_install_path(compose_cwd)
+        if _is_profile_only_compose(install_dir):
+            console.print(Panel(f"Agent [bold]{app_name}[/bold] is ready (profile-only compose).", border_style="green"))
+        else:
+            console.print(Panel(f"Agent [bold]{app_name}[/bold] is running in the background.", border_style="green"))
     else:
-        launch = questionary.confirm(
+        launch = _ui_confirm(
             f"Would you like to launch {app_name} now?", default=True
-        ).ask()
+        )
         if launch:
             run(ctx, app_name)
 
@@ -878,22 +1806,36 @@ def list_apps():
         pass
 
     table = Table(title="🛡️  Installed Agents", border_style="cyan", show_lines=True)
-    table.add_column("Agent", style="bold white", no_wrap=True)
+    table.add_column("Alias", style="bold white", no_wrap=True)
+    table.add_column("Agent", style="cyan", no_wrap=True)
     table.add_column("Status", no_wrap=True)
+    table.add_column("Health", no_wrap=True)
     table.add_column("Path", style="dim")
-    table.add_column("Monitor Targets", style="dim")
 
     for app_meta in apps:
         # Determine container status by checking compose project containers
         agent_statuses = []
+        agent_health = []
         for cname, cstatus in container_statuses.items():
             # docker compose names containers as <project>-<service>-<n>
             if cname.startswith(f"{app_meta.name}-") or cname == app_meta.name:
+                if _is_ignorable_cli_exit(cname, cstatus):
+                    continue
                 agent_statuses.append(cstatus)
+                lower = cstatus.lower()
+                if "unhealthy" in lower:
+                    agent_health.append("unhealthy")
+                elif "healthy" in lower:
+                    agent_health.append("healthy")
+                elif "health: starting" in lower or "starting" in lower:
+                    agent_health.append("starting")
 
         install_path = _resolve_install_path(app_meta.install_path)
         if not agent_statuses:
-            # Try docker compose ps for this specific project
+            # Try docker compose ps for this specific project.
+            # Compose may output either:
+            # 1) a single JSON array, or
+            # 2) line-delimited JSON objects.
             try:
                 res = subprocess.run(
                     ["docker", "compose", "ps", "--format", "json"],
@@ -901,13 +1843,30 @@ def list_apps():
                     capture_output=True, text=True, timeout=5,
                 )
                 if res.returncode == 0 and res.stdout.strip():
-                    for line in res.stdout.strip().splitlines():
-                        try:
-                            info = json.loads(line)
-                            state = info.get("State", info.get("status", ""))
+                    parsed_entries = []
+                    raw = res.stdout.strip()
+                    try:
+                        parsed = json.loads(raw)
+                        if isinstance(parsed, list):
+                            parsed_entries = [p for p in parsed if isinstance(p, dict)]
+                        elif isinstance(parsed, dict):
+                            parsed_entries = [parsed]
+                    except json.JSONDecodeError:
+                        for line in raw.splitlines():
+                            try:
+                                info = json.loads(line)
+                                if isinstance(info, dict):
+                                    parsed_entries.append(info)
+                            except json.JSONDecodeError:
+                                continue
+
+                    for info in parsed_entries:
+                        state = info.get("State", info.get("status", ""))
+                        health = info.get("Health", "")
+                        if state:
                             agent_statuses.append(state)
-                        except json.JSONDecodeError:
-                            pass
+                        if isinstance(health, str) and health:
+                            agent_health.append(health.lower())
             except Exception:
                 pass
 
@@ -921,13 +1880,28 @@ def list_apps():
         else:
             status_str = f"[red]○ Stopped[/red]  [dim]({len(agent_statuses)} container{'s' if len(agent_statuses) > 1 else ''})[/dim]"
 
-        targets = ", ".join(app_meta.monitor_targets) if app_meta.monitor_targets else "—"
+        running_count = sum(1 for s in agent_statuses if "running" in s.lower() or "up" in s.lower())
+        if not agent_statuses:
+            health_str = "[dim]-[/dim]"
+        elif any("unhealthy" in h for h in agent_health):
+            health_str = "[red]Unhealthy[/red]"
+        elif any("starting" in h for h in agent_health):
+            health_str = "[yellow]Starting[/yellow]"
+        elif running_count == 0:
+            health_str = "[red]Down[/red]"
+        elif running_count < len(agent_statuses):
+            health_str = "[yellow]Degraded[/yellow]"
+        elif any("healthy" in h for h in agent_health):
+            health_str = "[green]Healthy[/green]"
+        else:
+            health_str = "[green]Running[/green]"
 
         table.add_row(
             app_meta.name,
+            (app_meta.agent_id or app_meta.name),
             status_str,
+            health_str,
             str(install_path),
-            targets,
         )
 
     console.print()
@@ -939,8 +1913,19 @@ def stop(agent: str):
     registry = AppRegistry()
     app = registry.get_app(agent)
     if not app:
-        console.print(f"[red]Error: Agent '{agent}' not found.[/red]  Run [bold]armorer list[/bold] to see installed agents.")
-        raise typer.Exit(1)
+        matches = _instances_for_agent(registry, agent)
+        if len(matches) == 1:
+            app = matches[0]
+        elif len(matches) > 1 and sys.stdin.isatty():
+            selected = questionary.select(
+                f"Multiple '{_infer_agent_id(agent)}' instances found. Select one to stop:",
+                choices=[m.name for m in matches],
+            ).ask()
+            if selected:
+                app = registry.get_app(selected)
+        if not app:
+            console.print(f"[red]Error: Agent '{agent}' not found.[/red]  Run [bold]armorer list[/bold] to see installed agents.")
+            raise typer.Exit(1)
     install_dir = _resolve_install_path(app.install_path)
     if not install_dir.exists():
         console.print(f"[red]Error: Install path no longer exists:[/red] {install_dir}")
@@ -948,47 +1933,210 @@ def stop(agent: str):
     subprocess.run(["docker", "compose", "stop"], cwd=install_dir)
 
 @app.command()
-def uninstall(agent: str):
+def uninstall(
+    agent: str,
+    force: bool = typer.Option(False, "--force", "-f", help="Force removal even if docker compose down fails or files are missing"),
+):
     registry = AppRegistry()
     app = registry.get_app(agent)
     if not app:
-        console.print(f"[red]Error: Agent '{agent}' not found.[/red]  Run [bold]armorer list[/bold] to see installed agents.")
-        raise typer.Exit(1)
-    if not questionary.confirm(f"Delete {agent}?").ask():
+        matches = _instances_for_agent(registry, agent)
+        if len(matches) == 1:
+            app = matches[0]
+        elif len(matches) > 1 and sys.stdin.isatty():
+            selected = questionary.select(
+                f"Multiple '{_infer_agent_id(agent)}' instances found. Select one to uninstall:",
+                choices=[m.name for m in matches],
+            ).ask()
+            if selected:
+                app = registry.get_app(selected)
+        if not app:
+            console.print(f"[red]Error: Agent '{agent}' not found.[/red]  Run [bold]armorer list[/bold] to see installed agents.")
+            raise typer.Exit(1)
+
+    if not force and not questionary.confirm(f"Delete {app.name} and all its data?").ask():
         return
+
     install_dir = _resolve_install_path(app.install_path)
+    
+    # 1. Attempt Graceful Shutdown
     if install_dir.exists():
-        subprocess.run(["docker", "compose", "down", "-v"], cwd=install_dir, capture_output=True)
+        console.print(f"[dim]Stopping containers in {install_dir}...[/dim]")
+        # Run visible 'down' so errors are seen
+        res = subprocess.run(["docker", "compose", "down", "-v"], cwd=install_dir)
+        
+        if res.returncode != 0:
+            console.print("[bold red]❌ 'docker compose down' failed.[/bold red]")
+            if not force:
+                console.print("[yellow]Aborting uninstall to prevent orphaned containers.[/yellow]")
+                console.print("Run with [bold]--force[/bold] to delete files anyway and attempt forced cleanup.")
+                raise typer.Exit(1)
+            else:
+                console.print("[yellow]⚠ Forcing uninstall despite errors...[/yellow]")
+
+    # 2. Backup Cleanup: Find orphaned containers by label
+    # Even if 'down' succeeded, we double-check to be sure nothing is left behind
+    # Label key: com.docker.compose.project.working_dir or com.docker.compose.project
+    # We look for containers where the working_dir label matches our install_dir
+    try:
+        orphans = []
+        # Get all containers with labels
+        ps_res = subprocess.run(
+            ["docker", "ps", "-a", "--format", "{{.ID}}\t{{.Names}}\t{{.Label \"com.docker.compose.project.working_dir\"}}\t{{.Label \"com.docker.compose.project\"}}"],
+            capture_output=True, text=True
+        )
+        
+        if ps_res.returncode == 0:
+            for line in ps_res.stdout.splitlines():
+                parts = line.split("\t")
+                if len(parts) >= 4:
+                    cid, cname, working_dir, project = parts
+                    # Check if it matches our install
+                    # Logic 1: Exact working directory match
+                    if str(install_dir) in working_dir:
+                        orphans.append((cid, cname))
+                    # Logic 2: Project name matches app name (fallback, clearer for known projects like 'autogpt_platform')
+                    elif project == app.name or (app.agent_id.lower() == "autogpt" and project == "autogpt_platform"):
+                        orphans.append((cid, cname))
+
+        if orphans:
+            console.print(f"[yellow]Found {len(orphans)} orphaned containers:[/yellow]")
+            for cid, cname in orphans:
+                console.print(f"  - {cname} ({cid})")
+            
+            if force or questionary.confirm("Remove these orphaned containers?").ask():
+                ids = [o[0] for o in orphans]
+                subprocess.run(["docker", "rm", "-f"] + ids, check=False)
+                console.print("[green]✓ Orphaned containers removed.[/green]")
+
+    except Exception as e:
+        console.print(f"[yellow]⚠ Warning: Backup cleanup failed: {e}[/yellow]")
+
+    # 3. Delete Files
+    if install_dir.exists():
         shutil.rmtree(install_dir, ignore_errors=True)
-        registry.remove_app(agent)
-    console.print(f"[green]✓ {agent} uninstalled.[/green]")
+        console.print(f"[dim]Removed {install_dir}[/dim]")
+
+    # 4. Remove from Registry
+    registry.remove_app(app.name)
+    console.print(f"[green]✓ {app.name} uninstalled successfully.[/green]")
+
+
+@app.command()
+def cleanup(
+    pattern: str = typer.Argument(..., help="Search term (container name, project label, or working directory)"),
+    force: bool = typer.Option(False, "--force", "-f", help="Force removal"),
+):
+    """Find and remove orphaned containers matching a pattern."""
+    console.print(f"[dim]Searching for containers matching '{pattern}'...[/dim]")
+    
+    try:
+        orphans = []
+        # Get all containers with labels
+        ps_res = subprocess.run(
+            ["docker", "ps", "-a", "--format", "{{.ID}}\t{{.Names}}\t{{.Label \"com.docker.compose.project.working_dir\"}}\t{{.Label \"com.docker.compose.project\"}}"],
+            capture_output=True, text=True
+        )
+        
+        if ps_res.returncode == 0:
+            for line in ps_res.stdout.splitlines():
+                parts = line.split("\t")
+                if len(parts) >= 4:
+                    cid, cname, working_dir, project = parts
+                    
+                    # Check if it matches pattern
+                    if (pattern.lower() in cname.lower() or 
+                        pattern.lower() in project.lower() or 
+                        pattern.lower() in working_dir.lower()):
+                        orphans.append((cid, cname, project))
+
+        if not orphans:
+            console.print(f"[yellow]No containers found matching '{pattern}'[/yellow]")
+            return
+
+        console.print(f"[yellow]Found {len(orphans)} matching containers:[/yellow]")
+        for cid, cname, project in orphans:
+            p_label = f" [dim](project: {project})[/dim]" if project else ""
+            console.print(f"  - {cname} ({cid}){p_label}")
+        
+        if force or questionary.confirm("Remove these containers?").ask():
+            ids = [o[0] for o in orphans]
+            subprocess.run(["docker", "rm", "-f"] + ids, check=False)
+            console.print("[green]✓ Containers removed.[/green]")
+
+    except Exception as e:
+        console.print(f"[red]Error during cleanup: {e}[/red]")
+        raise typer.Exit(1)
+
 
 @app.command()
 def config():
+
     """Manage Armorer configuration and model settings."""
     _print_logo()
     config_manager = ConfigManager()
     
     choices = [
-        "Change Model Provider",
+        "Change Model",
         "Update API Keys",
-        "Change Default Model",
+        "Configure Langfuse",
         "View Current Config",
-        "Back"
+        "Back",
     ]
     
     while True:
         choice = questionary.select("Settings:", choices=choices).ask()
         if not choice or choice == "Back": break
         
-        if choice == "Change Model Provider":
-            provider = questionary.select("Select Provider:", choices=["openai", "anthropic", "gemini", "bedrock", "openrouter"]).ask()
-            if provider:
-                config_manager.set_key("MODEL_PROVIDER", provider)
-                console.print(f"[green]✓ Provider set to {provider}[/green]")
+        if choice == "Change Model":
+            provider = questionary.select("Select Provider:", choices=["openai", "anthropic", "gemini", "bedrock", "openrouter", "ollama"]).ask()
+            if not provider:
+                continue
+            config_manager.set_key("MODEL_PROVIDER", provider)
+
+            defaults = {
+                "openai": "gpt-4o",
+                "anthropic": "claude-sonnet-4-20250514",
+                "gemini": "gemini-2.0-flash",
+                "bedrock": "us.anthropic.claude-3-7-sonnet-20250219-v1:0",
+                "openrouter": "qwen/qwen-2.5-coder-32b-instruct",
+                "ollama": "llama3",
+            }
+            default_model = defaults.get(provider, "gpt-4o")
+            model = questionary.text(
+                f"Enter Model ID (default: {default_model}):",
+            ).ask()
+            model = model.strip() if model else ""
+            if not model:
+                model = default_model
+            config_manager.set_key("Armorer_MODEL", model)
+            
+            if provider == "ollama":
+                base_url = questionary.text("Enter Ollama Base URL (default: http://localhost:11434/v1/):").ask()
+                if not base_url:
+                    base_url = "http://localhost:11434/v1/"
+                
+                # Check connectivity
+                with console.status(f"[bold cyan]Testing connectivity to {base_url}..."):
+                    try:
+                        import httpx
+                        # Try to list models (OpenAI compatible endpoint)
+                        resp = httpx.get(f"{base_url.rstrip('/')}/models", timeout=5.0)
+                        if resp.status_code == 200:
+                            console.print(f"[green]✓ Ollama is reachable![/green]")
+                        else:
+                            console.print(f"[yellow]⚠ Ollama endpoint returned {resp.status_code}. Proceeding anyway.[/yellow]")
+                    except Exception:
+                        console.print(f"[yellow]⚠ Could not reach Ollama at {base_url}. Make sure it is running (`ollama serve`). Proceeding anyway.[/yellow]")
+                
+                config_manager.set_key("OLLAMA_BASE_URL", base_url)
+                
+
+
+            console.print(f"[green]✓ Provider set to [bold]{provider}[/bold], model: [bold]{model}[/bold][/green]")
         
         elif choice == "Update API Keys":
-            provider = questionary.select("Which provider?", choices=["openai", "anthropic", "gemini", "bedrock", "openrouter"]).ask()
+            provider = questionary.select("Which provider?", choices=["openai", "anthropic", "gemini", "bedrock", "openrouter", "ollama"]).ask()
             if provider:
                 key_name = f"{provider.upper()}_API_KEY"
                 key_val = questionary.password(f"Enter {key_name}:").ask()
@@ -996,11 +2144,92 @@ def config():
                     config_manager.save_to_vault(key_name, key_val, description=f"{provider.capitalize()} API Key")
                     console.print(f"[green]✓ {key_name} updated in vault.[/green]")
 
-        elif choice == "Change Default Model":
-            model = questionary.text("Enter Model Name (e.g. gpt-4o, qwen/qwen-2.5-coder-32b-instruct):").ask()
-            if model:
-                config_manager.set_key("Armorer_MODEL", model)
-                console.print(f"[green]✓ Default model set to {model}[/green]")
+        elif choice == "Configure Langfuse":
+            current_lf = (config_manager.get_key("LANGFUSE_ENABLED") or "false").lower() == "true"
+            toggle_label = "Disable (currently on)" if current_lf else "Enable (currently off)"
+            lf_action = questionary.select(
+                "Langfuse Observability:",
+                choices=[toggle_label, "Set API Keys", "Set Base URL", "Back"]
+            ).ask()
+            if not lf_action or lf_action == "Back":
+                continue
+
+            if lf_action == toggle_label:
+                if current_lf:
+                    # Disabling — no validation needed
+                    config_manager.set_key("LANGFUSE_ENABLED", "false")
+                    console.print("[green]✗ Disabled[/green] Langfuse tracing")
+                else:
+                    # Enabling — ensure credentials are present
+                    pub = config_manager.find_vault_key("LANGFUSE_PUBLIC_KEY")
+                    sec = config_manager.find_vault_key("LANGFUSE_SECRET_KEY")
+                    base = config_manager.get_key("LANGFUSE_BASE_URL")
+
+                    if not pub:
+                        pub = questionary.password("LANGFUSE_PUBLIC_KEY is required:").ask()
+                        if pub:
+                            config_manager.save_to_vault("LANGFUSE_PUBLIC_KEY", pub, description="Langfuse Public Key")
+                    if not sec:
+                        sec = questionary.password("LANGFUSE_SECRET_KEY is required:").ask()
+                        if sec:
+                            config_manager.save_to_vault("LANGFUSE_SECRET_KEY", sec, description="Langfuse Secret Key")
+                    if not base:
+                        region = questionary.select(
+                            "Langfuse Region:",
+                            choices=[
+                                "EU (cloud.langfuse.com)",
+                                "US (us.cloud.langfuse.com)",
+                                "Custom / Self-hosted",
+                            ]
+                        ).ask()
+                        if region and "EU" in region:
+                            base = "https://cloud.langfuse.com"
+                        elif region and "US" in region:
+                            base = "https://us.cloud.langfuse.com"
+                        elif region:
+                            base = questionary.text("Enter Langfuse base URL:").ask()
+                        if base:
+                            config_manager.set_key("LANGFUSE_BASE_URL", base)
+
+                    if pub and sec:
+                        config_manager.set_key("LANGFUSE_ENABLED", "true")
+                        console.print("[green]✓ Enabled[/green] Langfuse tracing")
+                    else:
+                        console.print("[red]✗ Cannot enable — missing API keys.[/red]")
+
+            elif lf_action == "Set API Keys":
+                pub = questionary.password("Enter LANGFUSE_PUBLIC_KEY:").ask()
+                if pub:
+                    config_manager.save_to_vault(
+                        "LANGFUSE_PUBLIC_KEY", pub, description="Langfuse Public Key"
+                    )
+                    console.print("[green]✓ LANGFUSE_PUBLIC_KEY saved[/green]")
+                sec = questionary.password("Enter LANGFUSE_SECRET_KEY:").ask()
+                if sec:
+                    config_manager.save_to_vault(
+                        "LANGFUSE_SECRET_KEY", sec, description="Langfuse Secret Key"
+                    )
+                    console.print("[green]✓ LANGFUSE_SECRET_KEY saved[/green]")
+
+            elif lf_action == "Set Base URL":
+                region = questionary.select(
+                    "Langfuse Region:",
+                    choices=[
+                        "EU (cloud.langfuse.com)",
+                        "US (us.cloud.langfuse.com)",
+                        "Custom / Self-hosted",
+                    ]
+                ).ask()
+                if region and "EU" in region:
+                    config_manager.set_key("LANGFUSE_BASE_URL", "https://cloud.langfuse.com")
+                elif region and "US" in region:
+                    config_manager.set_key("LANGFUSE_BASE_URL", "https://us.cloud.langfuse.com")
+                elif region:
+                    url = questionary.text("Enter Langfuse base URL:").ask()
+                    if url:
+                        config_manager.set_key("LANGFUSE_BASE_URL", url)
+                if region:
+                    console.print(f"[green]✓ Langfuse base URL updated[/green]")
 
         elif choice == "View Current Config":
             table = Table(title="Current Configuration", border_style="cyan")
@@ -1012,10 +2241,27 @@ def config():
             table.add_row("Armorer_MODEL", env.get("Armorer_MODEL", os.getenv("Armorer_MODEL", "gpt-4o")))
             
             # Check vault for keys (mask them)
-            for p in ["OPENAI", "ANTHROPIC", "GEMINI", "BEDROCK", "OPENROUTER"]:
+            for p in ["OPENAI", "ANTHROPIC", "GEMINI", "BEDROCK", "OPENROUTER", "OLLAMA"]:
                 k = f"{p}_API_KEY"
-                val = config_manager.find_vault_key(k)
-                table.add_row(k, "********" if val else "[red]Missing[/red]")
+                if p == "OLLAMA":
+                     val = "ollama (internal default)"
+                else:
+                     val = config_manager.find_vault_key(k)
+                     val = "********" if val else "[red]Missing[/red]"
+                table.add_row(k, val)
+            
+            if env.get("MODEL_PROVIDER") == "ollama":
+                table.add_row("OLLAMA_BASE_URL", env.get("OLLAMA_BASE_URL", "http://localhost:11434/v1/"))
+
+            # Langfuse status
+            table.add_section()
+            lf_enabled = (env.get("LANGFUSE_ENABLED", "false")).lower() == "true"
+            table.add_row("LANGFUSE_ENABLED", "[green]true[/green]" if lf_enabled else "false")
+            lf_pub = config_manager.find_vault_key("LANGFUSE_PUBLIC_KEY")
+            table.add_row("LANGFUSE_PUBLIC_KEY", "********" if lf_pub else "[red]Not set[/red]")
+            lf_sec = config_manager.find_vault_key("LANGFUSE_SECRET_KEY")
+            table.add_row("LANGFUSE_SECRET_KEY", "********" if lf_sec else "[red]Not set[/red]")
+            table.add_row("LANGFUSE_BASE_URL", env.get("LANGFUSE_BASE_URL", "https://cloud.langfuse.com"))
                 
             console.print(table)
 

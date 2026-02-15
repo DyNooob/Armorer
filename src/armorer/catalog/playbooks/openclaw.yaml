@@ -1,0 +1,47 @@
+id: openclaw
+repo_url: https://github.com/openclaw/openclaw.git
+compose_subdir: .
+run:
+  startup_services:
+    - openclaw-gateway
+  commands:
+    - label: Setup (configure)
+      service: openclaw-cli
+      command: configure
+      category: setup
+      description: Run interactive setup wizard.
+    - label: Onboard
+      service: openclaw-cli
+      command: onboard
+      category: setup
+      description: Run onboarding helpers.
+    - label: Gateway status
+      service: openclaw-cli
+      command: status
+      category: run
+      description: Check gateway status quickly.
+    - label: Health check
+      service: openclaw-cli
+      command: doctor
+      category: run
+      description: Run OpenClaw health checks.
+    - label: Open TUI
+      service: openclaw-cli
+      command: tui
+      category: run
+      description: Launch terminal UI.
+setup:
+  env_copies:
+    - from: .env.example
+      to: .env
+  commands:
+    - label: "Preflight: Check gateway ports"
+      command: >-
+        bash -lc 'for p in 18789 18790; do
+        if docker ps --format "{{.Names}} {{.Ports}}" | grep -q "0.0.0.0:${p}->"; then
+        echo "[Armorer] Port ${p} is already in use. Stop the conflicting stack (for example: armorer stop <alias>) before deploying this OpenClaw instance.";
+        fi; done'
+      cwd: .
+    - label: Build local image
+      command: docker build -t openclaw:local .
+      cwd: .

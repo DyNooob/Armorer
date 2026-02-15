@@ -5,7 +5,7 @@ Stores a full error log in memory and serves batches of lines on demand,
 allowing the repair agent to navigate through long logs without truncation.
 """
 
-from strands import tool
+from armorer.agent_sdk import tool
 
 # ── In-memory log store ──────────────────────────────────────────────────────
 
