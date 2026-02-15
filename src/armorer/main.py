@@ -1088,6 +1088,65 @@ def _attempt_agentic_run_repair(
     return False
 
 
+def _recent_install_skip_update(app_meta: AppMetadata, install_dir: Path, cooldown_seconds: int = 600) -> bool:
+    """Skip update prompts shortly after install to avoid noisy false positives."""
+    now = time.time()
+    installed_at = app_meta.installed_at
+    if isinstance(installed_at, (int, float)) and (now - float(installed_at) < cooldown_seconds):
+        return True
+    for p in (
+        install_dir,
+        install_dir / ".git",
+        install_dir / ".git" / "HEAD",
+        install_dir / "docker-compose.yml",
+        install_dir / "docker-compose.yaml",
+    ):
+        try:
+            if p.exists() and (now - p.stat().st_mtime < cooldown_seconds):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _is_repo_behind_upstream(install_dir: Path) -> bool:
+    """True only when local branch is behind its configured upstream."""
+    upstream = subprocess.run(
+        ["git", "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+        cwd=install_dir,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    if upstream.returncode != 0 or not upstream.stdout.strip():
+        return False
+
+    fetch = subprocess.run(
+        ["git", "fetch", "--prune", "--quiet"],
+        cwd=install_dir,
+        capture_output=True,
+        text=True,
+        timeout=12,
+    )
+    if fetch.returncode != 0:
+        return False
+
+    counts = subprocess.run(
+        ["git", "rev-list", "--left-right", "--count", "HEAD...@{u}"],
+        cwd=install_dir,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    if counts.returncode != 0:
+        return False
+    parts = counts.stdout.strip().split()
+    if len(parts) != 2 or not all(p.isdigit() for p in parts):
+        return False
+    behind = int(parts[1])
+    return behind > 0
+
+
 def _pick_interactive_service(
     services_data: dict, services: list, extra_args: list
 ) -> str:
@@ -1212,25 +1271,13 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
         console.print("[dim]The agent may have been moved or deleted. You can uninstall and reinstall it.[/dim]")
         raise typer.Exit(1)
 
-    # NEW: Check for Updates (if Git repo)
+    # Check for updates (if git repo with upstream tracking)
     if (install_dir / ".git").exists():
         update_available = False
         try:
-            # Skip update check for freshly installed repos (within last 60s)
-            compose_file_candidate = install_dir / "docker-compose.yml"
-            if compose_file_candidate.exists():
-                age = time.time() - os.path.getmtime(compose_file_candidate)
-                if age < 60:
-                    update_available = False
-                else:
-                    with console.status("[bold cyan]Checking for agent updates..."):
-                        subprocess.run(["git", "fetch"], cwd=install_dir, capture_output=True, timeout=5)
-                        status = subprocess.run(
-                            ["git", "status", "-uno"], 
-                            cwd=install_dir, capture_output=True, text=True
-                        ).stdout
-                        if "behind" in status.lower():
-                            update_available = True
+            if not _recent_install_skip_update(app_meta, install_dir):
+                with console.status("[bold cyan]Checking for agent updates..."):
+                    update_available = _is_repo_behind_upstream(install_dir)
         except Exception:
             pass
 
@@ -1239,9 +1286,9 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
             import sys
             if not sys.stdin.isatty():
                 console.print("[dim]Skipping update prompt in non-interactive mode.[/dim]")
-            elif questionary.confirm(f"Would you like to update {agent} now?", default=True).ask():
-                console.print(f"[cyan]Updating {agent}...[/cyan]")
-                subprocess.run(["git", "pull"], cwd=install_dir)
+            elif questionary.confirm(f"Would you like to update {app_meta.name} now?", default=True).ask():
+                console.print(f"[cyan]Updating {app_meta.name}...[/cyan]")
+                subprocess.run(["git", "pull", "--ff-only"], cwd=install_dir)
                 console.print("[green]✓ Updated successfully.[/green]\n")
 
     compose_file = install_dir / "docker-compose.yml"

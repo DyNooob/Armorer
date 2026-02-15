@@ -3163,6 +3163,7 @@ class DynamicInstaller(BaseInstaller):
             name=self.instance_name,
             install_path=str(register_path),
             agent_id=self.app_name,
+            installed_at=time.time(),
             description=f"Installed {self.app_name}",
             config_files={
                 k: v for k, v in discovery.items() if k in ["env", "main"]
