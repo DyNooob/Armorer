@@ -987,6 +987,23 @@ def _describe_run_command(cmd_data: Dict[str, Any]) -> str:
     return "Runs this agent command inside the CLI service container."
 
 
+def _truncate_menu_text(text: str, max_len: int) -> str:
+    raw = " ".join(str(text or "").split())
+    if max_len <= 0 or len(raw) <= max_len:
+        return raw
+    if max_len <= 3:
+        return raw[:max_len]
+    return raw[: max_len - 1].rstrip() + "…"
+
+
+def _format_action_choice_title(label: str, desc: str, *, tag: str, width: int) -> str:
+    max_width = max(56, min(width, 110))
+    label_part = _truncate_menu_text(label, 24)
+    desc_room = max(16, max_width - 38)
+    desc_part = _truncate_menu_text(desc, desc_room)
+    return f"{label_part:<24} [{tag}]  {desc_part}"
+
+
 def _collect_compose_diagnostics(install_dir: Path, seed_error: str = "") -> str:
     chunks: List[str] = []
     if seed_error:
@@ -1208,16 +1225,20 @@ def _pick_interactive_service(
             parts.append(f"ports: {', '.join(port_strs)}")
         if svc_cfg.get("entrypoint"):
             parts.append("CLI")
-        desc = f"  ({', '.join(parts)})" if parts else ""
-        choice_labels.append(f"{svc_name}{desc}")
+        desc = ", ".join(parts) if parts else "service"
+        choice_labels.append(
+            questionary.Choice(
+                title=f"{svc_name}  ·  {desc}",
+                value=svc_name,
+            )
+        )
 
     choice = questionary.select(
         "Which service to run interactively?", choices=choice_labels
     ).ask()
     if not choice:
         raise typer.Exit()
-    # Extract service name from choice label
-    return choice.split("  (")[0].strip()
+    return str(choice)
 
 
 @app.command(context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
@@ -1303,55 +1324,81 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
         # Smart detection based on cached knowledge
         choices = []
         default_choice = None
+        ui_width = max(60, min(console.width - 6, 108))
         
-        onboarding_label = None
+        onboarding_value = None
         choice_to_command: Dict[str, Dict[str, Any]] = {}
-        command_guide: List[tuple[str, str]] = []
         # 1. If we have verified run commands (e.g. "Setup Wizard", "Onboard"), offer them
         if app_meta.run_commands:
-            choices.append(Separator("--- Cached Commands ---"))
+            choices.append(Separator("Actions"))
             for cmd in app_meta.run_commands:
                 label = str(cmd.get("label", ""))
-                choice_label = f"Run: {label}"
-                choices.append(choice_label)
-                choice_to_command[choice_label] = cmd
-                command_guide.append((label, _describe_run_command(cmd)))
-                if "onboard" in label.lower() and onboarding_label is None:
-                    onboarding_label = choice_label
-            choices.append(Separator("--- Generic Modes ---"))
+                desc = _describe_run_command(cmd)
+                choice_value = f"run::{label}"
+                label_l = label.lower()
+                tag = "setup" if any(k in label_l for k in ("setup", "onboard", "configure", "init")) else "run"
+                choice_title = _format_action_choice_title(label, desc, tag=tag, width=ui_width)
+                choices.append(questionary.Choice(title=choice_title, value=choice_value))
+                choice_to_command[choice_value] = cmd
+                if "onboard" in label.lower() and onboarding_value is None:
+                    onboarding_value = choice_value
+            choices.append(Separator("Modes"))
             
         # 2. Add standard modes
-        choices.extend(["Interactive (CLI)", "Headless (Background)", "Stop"])
+        choices.extend(
+            [
+                questionary.Choice(
+                    title=_format_action_choice_title(
+                        "Interactive",
+                        "Open an interactive shell-style session.",
+                        tag="mode",
+                        width=ui_width,
+                    ),
+                    value="mode::interactive",
+                ),
+                questionary.Choice(
+                    title=_format_action_choice_title(
+                        "Headless",
+                        "Start services detached with Docker Compose.",
+                        tag="mode",
+                        width=ui_width,
+                    ),
+                    value="mode::background",
+                ),
+                questionary.Choice(
+                    title=_format_action_choice_title(
+                        "Stop",
+                        "Stop running services for this installation.",
+                        tag="mode",
+                        width=ui_width,
+                    ),
+                    value="mode::stop",
+                ),
+            ]
+        )
         
         # Determine default based on content type
-        default_choice = "Headless (Background)"
+        default_choice = "mode::background"
         try:
             compose_path = install_dir / "docker-compose.yml"
             if not compose_path.exists(): compose_path = install_dir / "docker-compose.yaml"
             if compose_path.exists():
                 content = compose_path.read_text().lower()
                 if "cli" in content or "onboard" in content or "setup" in content:
-                    default_choice = "Interactive (CLI)"
+                    default_choice = "mode::interactive"
         except: pass
         
         if app_meta.run_commands and any("setup" in c.get('label', '').lower() for c in app_meta.run_commands):
              # If we have a specific setup command, maybe default to that or CLI
-             default_choice = "Interactive (CLI)"
-        if onboarding_label:
-            default_choice = onboarding_label
+             default_choice = "mode::interactive"
+        if onboarding_value:
+            default_choice = onboarding_value
 
         console.print(f"\n[dim]Tip: You can also run custom commands directly: [bold]armorer run {agent} -- <command>[/bold][/dim]")
-        if command_guide:
-            guide = Table(title="Command Guide", show_header=True, header_style="bold cyan")
-            guide.add_column("Command", style="bold")
-            guide.add_column("What It Does", style="dim", overflow="fold")
-            for cmd_label, cmd_desc in command_guide:
-                guide.add_row(cmd_label, cmd_desc)
-            console.print(guide)
-        if onboarding_label:
-            onboard_cmd = choice_to_command.get(onboarding_label, {})
-            onboard_desc = _describe_run_command(onboard_cmd)
-            console.print(f"[dim]Recommended first step: [bold]Onboard[/bold] - {onboard_desc}[/dim]")
+        if onboarding_value:
+            onboard_cmd = choice_to_command.get(onboarding_value, {})
+            onboard_desc = _describe_run_command(onboard_cmd) if onboard_cmd else "Run onboarding helpers."
+            console.print(f"[dim]Recommended: [bold]Onboard[/bold] · {onboard_desc}[/dim]")
 
         mode_choice = questionary.select(
             f"Select action for {agent}:", 
@@ -1361,11 +1408,11 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
         
         if not mode_choice: raise typer.Exit()
         
-        if mode_choice.startswith("Run: "):
+        if str(mode_choice).startswith("run::"):
             # Execute cached command directly
-            cmd_data = choice_to_command.get(mode_choice)
+            cmd_data = choice_to_command.get(str(mode_choice))
             if not cmd_data:
-                cmd_label = mode_choice.replace("Run: ", "")
+                cmd_label = str(mode_choice).replace("run::", "", 1)
                 cmd_data = next(c for c in app_meta.run_commands if c.get("label") == cmd_label)
             
             service_name = cmd_data.get("service")
@@ -1383,9 +1430,13 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
             )
             return # Exit after running shortcut
 
-        if "Headless" in mode_choice: run_mode = "background"
-        elif "Interactive" in mode_choice: run_mode = "interactive"
-        elif "Stop" in mode_choice: subprocess.run(["docker", "compose", "down"], cwd=install_dir); return
+        if mode_choice == "mode::background":
+            run_mode = "background"
+        elif mode_choice == "mode::interactive":
+            run_mode = "interactive"
+        elif mode_choice == "mode::stop":
+            subprocess.run(["docker", "compose", "down"], cwd=install_dir)
+            return
         
         if questionary.confirm("Remember preference?").ask():
             app_meta.run_preference = run_mode

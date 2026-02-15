@@ -1216,58 +1216,69 @@ class DynamicInstaller(BaseInstaller):
             else:
                 other_cmds.append(c)
 
-        # Build a rich info panel
-        info_lines = ["[bold cyan]🚀 Available Commands[/bold cyan]", ""]
-
-        if setup_cmds:
-            info_lines.append("[bold yellow]⚡ Setup (run these first):[/bold yellow]")
-            for c in setup_cmds:
-                desc = c.get("description", "")
-                desc_str = f" — [dim]{desc}[/dim]" if desc else ""
-                info_lines.append(f"  • [bold]{c.get('label')}[/bold]{desc_str}")
-            info_lines.append("")
-
-        if run_cmds:
-            info_lines.append("[bold green]▶ Run:[/bold green]")
-            for c in run_cmds:
-                desc = c.get("description", "")
-                desc_str = f" — [dim]{desc}[/dim]" if desc else ""
-                info_lines.append(f"  • [bold]{c.get('label')}[/bold]{desc_str}")
-            info_lines.append("")
-
-        if other_cmds:
-            info_lines.append("[bold blue]🔧 Other:[/bold blue]")
-            for c in other_cmds:
-                desc = c.get("description", "")
-                desc_str = f" — [dim]{desc}[/dim]" if desc else ""
-                info_lines.append(f"  • [bold]{c.get('label')}[/bold]{desc_str}")
-
-        console.print(Panel("\n".join(info_lines), border_style="cyan", expand=False))
+        def describe(cmd: Dict[str, str]) -> str:
+            explicit = str(cmd.get("description", "") or "").strip()
+            if explicit:
+                return explicit
+            label = str(cmd.get("label", "")).lower()
+            command = str(cmd.get("command", "")).lower()
+            text = f"{label} {command}"
+            if "onboard" in text:
+                return "First-time onboarding and account/channel initialization."
+            if "configure" in text or "setup" in text:
+                return "Configure local runtime and provider settings."
+            if "status" in text:
+                return "Show service status."
+            if "doctor" in text or "health" in text:
+                return "Run diagnostics and suggest fixes."
+            return "Run this command inside the CLI container."
 
         # Build ordered menu: setup first, then run, then other
         ordered = setup_cmds + run_cmds + other_cmds
-        menu_options = []
+        menu_options: list[Any] = []
+        value_to_cmd: Dict[str, Dict[str, str]] = {}
         import questionary
 
+        recommended = next((c for c in ordered if "onboard" in str(c.get("label", "")).lower()), None)
+        if recommended:
+            console.print(f"[dim]Recommended first step: [bold]{recommended.get('label')}[/bold] - {describe(recommended)}[/dim]")
+
         if setup_cmds:
-            menu_options.append(Separator("── Setup ──"))
-            menu_options.extend(c.get("label", "Unknown") for c in setup_cmds)
+            menu_options.append(Separator("━━ Setup ━━"))
+            for c in setup_cmds:
+                label = c.get("label", "Unknown")
+                value = f"cmd::{label}"
+                title = f"{label}  ·  {describe(c)}"
+                menu_options.append(questionary.Choice(title=title, value=value))
+                value_to_cmd[value] = c
         if run_cmds:
-            menu_options.append(Separator("── Run ──"))
-            menu_options.extend(c.get("label", "Unknown") for c in run_cmds)
+            menu_options.append(Separator("━━ Run ━━"))
+            for c in run_cmds:
+                label = c.get("label", "Unknown")
+                value = f"cmd::{label}"
+                title = f"{label}  ·  {describe(c)}"
+                menu_options.append(questionary.Choice(title=title, value=value))
+                value_to_cmd[value] = c
         if other_cmds:
-            menu_options.append(Separator("── Other ──"))
-            menu_options.extend(c.get("label", "Unknown") for c in other_cmds)
-        menu_options.append(Separator("────────"))
-        menu_options.append("Skip")
+            menu_options.append(Separator("━━ Other ━━"))
+            for c in other_cmds:
+                label = c.get("label", "Unknown")
+                value = f"cmd::{label}"
+                title = f"{label}  ·  {describe(c)}"
+                menu_options.append(questionary.Choice(title=title, value=value))
+                value_to_cmd[value] = c
+        menu_options.append(Separator("━━ Control ━━"))
+        menu_options.append(questionary.Choice(title="Skip  ·  Continue without running additional commands", value="skip"))
 
         while True:
-            choice = questionary.select("Run a command?", choices=menu_options).ask()
-            if not choice or choice == "Skip": break
+            choice = questionary.select("Choose next action:", choices=menu_options).ask()
+            if not choice or choice == "skip":
+                break
 
             # Find the command data
-            cmd_data = next((c for c in commands if c.get("label") == choice), None)
-            if not cmd_data: continue
+            cmd_data = value_to_cmd.get(str(choice))
+            if not cmd_data:
+                continue
 
             service = cmd_data.get("service")
             cmd = cmd_data.get("command")
