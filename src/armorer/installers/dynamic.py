@@ -20,7 +20,19 @@ from rich.syntax import Syntax
 from rich.text import Text
 from rich.rule import Rule
 from rich.table import Table
-from questionary import Separator
+import questionary
+from questionary import Separator as QuestionarySeparator
+
+try:
+    from InquirerPy import inquirer
+    from InquirerPy.separator import Separator as InquirerSeparator
+    _HAS_INQUIRERPY = True
+except Exception:
+    inquirer = None
+    InquirerSeparator = None
+    _HAS_INQUIRERPY = False
+
+Separator = InquirerSeparator if _HAS_INQUIRERPY else QuestionarySeparator
 
 from armorer.installers.base import BaseInstaller
 from armorer.installers.graph import InstallerGraphBuilder
@@ -71,6 +83,12 @@ def _step_done(label: str, detail: str = ""):
 def _step_fail(label: str, detail: str = ""):
     suffix = f"  [dim]{detail}[/dim]" if detail else ""
     console.print(f"{_STEP_FAIL} [red]{label}[/red]{suffix}")
+
+
+def _ui_select(message: str, choices: List[Any]):
+    if _HAS_INQUIRERPY:
+        return inquirer.select(message=message, choices=choices, cycle=False).execute()
+    return questionary.select(message, choices=choices).ask()
 
 
 class _LiveLogPanel:
@@ -1237,7 +1255,6 @@ class DynamicInstaller(BaseInstaller):
         ordered = setup_cmds + run_cmds + other_cmds
         menu_options: list[Any] = []
         value_to_cmd: Dict[str, Dict[str, str]] = {}
-        import questionary
 
         recommended = next((c for c in ordered if "onboard" in str(c.get("label", "")).lower()), None)
         if recommended:
@@ -1249,7 +1266,7 @@ class DynamicInstaller(BaseInstaller):
                 label = c.get("label", "Unknown")
                 value = f"cmd::{label}"
                 title = f"{label}  ·  {describe(c)}"
-                menu_options.append(questionary.Choice(title=title, value=value))
+                menu_options.append({"name": title, "value": value})
                 value_to_cmd[value] = c
         if run_cmds:
             menu_options.append(Separator("━━ Run ━━"))
@@ -1257,7 +1274,7 @@ class DynamicInstaller(BaseInstaller):
                 label = c.get("label", "Unknown")
                 value = f"cmd::{label}"
                 title = f"{label}  ·  {describe(c)}"
-                menu_options.append(questionary.Choice(title=title, value=value))
+                menu_options.append({"name": title, "value": value})
                 value_to_cmd[value] = c
         if other_cmds:
             menu_options.append(Separator("━━ Other ━━"))
@@ -1265,13 +1282,13 @@ class DynamicInstaller(BaseInstaller):
                 label = c.get("label", "Unknown")
                 value = f"cmd::{label}"
                 title = f"{label}  ·  {describe(c)}"
-                menu_options.append(questionary.Choice(title=title, value=value))
+                menu_options.append({"name": title, "value": value})
                 value_to_cmd[value] = c
         menu_options.append(Separator("━━ Control ━━"))
-        menu_options.append(questionary.Choice(title="Skip  ·  Continue without running additional commands", value="skip"))
+        menu_options.append({"name": "Skip  ·  Continue without running additional commands", "value": "skip"})
 
         while True:
-            choice = questionary.select("Choose next action:", choices=menu_options).ask()
+            choice = _ui_select("Choose next action:", choices=menu_options)
             if not choice or choice == "skip":
                 break
 

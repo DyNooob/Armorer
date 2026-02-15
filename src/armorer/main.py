@@ -8,7 +8,6 @@ import re
 import shutil
 import sys
 import questionary
-from questionary import Separator
 import datetime
 import uuid
 import time
@@ -32,6 +31,47 @@ from armorer.catalog import resolve_playbook
 
 app = typer.Typer(help="🛡️ Armorer: Secure AI Agent Orchestrator", no_args_is_help=True)
 console = Console()
+
+try:
+    from InquirerPy import inquirer
+    from InquirerPy.separator import Separator as InquirerSeparator
+    _HAS_INQUIRERPY = True
+except Exception:
+    inquirer = None
+    InquirerSeparator = None
+    _HAS_INQUIRERPY = False
+
+Separator = InquirerSeparator if _HAS_INQUIRERPY else questionary.Separator
+
+
+def _ui_select(message: str, choices: List[Any], default: Optional[Any] = None):
+    if _HAS_INQUIRERPY:
+        kwargs: Dict[str, Any] = {"message": message, "choices": choices, "cycle": False}
+        if default is not None:
+            kwargs["default"] = default
+        return inquirer.select(**kwargs).execute()
+    return questionary.select(message, choices=choices, default=default).ask()
+
+
+def _ui_confirm(message: str, default: bool = True) -> bool:
+    if _HAS_INQUIRERPY:
+        return bool(inquirer.confirm(message=message, default=default).execute())
+    return bool(questionary.confirm(message, default=default).ask())
+
+
+def _ui_text(message: str, default: Optional[str] = None) -> Optional[str]:
+    if _HAS_INQUIRERPY:
+        kwargs: Dict[str, Any] = {"message": message}
+        if default is not None:
+            kwargs["default"] = default
+        return inquirer.text(**kwargs).execute()
+    return questionary.text(message, default=default).ask()
+
+
+def _ui_checkbox(message: str, choices: List[Any]):
+    if _HAS_INQUIRERPY:
+        return inquirer.checkbox(message=message, choices=choices).execute()
+    return questionary.checkbox(message, choices=choices).ask()
 
 def _check_self_dockerize():
     """If running on host and ARMORER_SANDBOX=1, automatically respawn inside Docker."""
@@ -255,13 +295,20 @@ def chat():
     """
     Start an interactive session with the Armorer Core.
     """
-    from armorer.tools.interaction import ask_selection, update_app_metadata, redact_secret
-    from armorer.agent import shell, file_write, file_read
-    
     load_dotenv(override=True)
     _ensure_armorer_core()
-    _print_logo()
     _check_notifications()
+
+    # Preferred UI: Textual chat client
+    if sys.stdin.isatty():
+        try:
+            from armorer.ui.chat_textual import ArmorerChatApp
+            ArmorerChatApp().run()
+            return
+        except Exception as e:
+            console.print(f"[dim]Textual chat unavailable, falling back to classic chat: {e}[/dim]")
+
+    _print_logo()
     
     # Calculate a safe center width
     terminal_width = console.width or 80
@@ -921,24 +968,20 @@ def _prefill_from_vault_checklist(agent: str, install_dir: Path, command_label: 
     if not candidates:
         return
 
-    if not questionary.confirm(
+    if not _ui_confirm(
         f"Found {len(candidates)} matching Vault secret(s) for onboarding. Prefill now?",
         default=True,
-    ).ask():
+    ):
         return
 
     choices = [
-        questionary.Choice(
-            title=f"{k}  [Vault match]",
-            value=k,
-            checked=True,
-        )
+        {"name": f"{k}  [Vault match]", "value": k, "enabled": True}
         for k in candidates
     ]
-    selected = questionary.checkbox(
+    selected = _ui_checkbox(
         "Select secrets to prefill into local .env:",
         choices=choices,
-    ).ask()
+    )
     if not selected:
         return
 
@@ -1226,16 +1269,9 @@ def _pick_interactive_service(
         if svc_cfg.get("entrypoint"):
             parts.append("CLI")
         desc = ", ".join(parts) if parts else "service"
-        choice_labels.append(
-            questionary.Choice(
-                title=f"{svc_name}  ·  {desc}",
-                value=svc_name,
-            )
-        )
+        choice_labels.append({"name": f"{svc_name}  ·  {desc}", "value": svc_name})
 
-    choice = questionary.select(
-        "Which service to run interactively?", choices=choice_labels
-    ).ask()
+    choice = _ui_select("Which service to run interactively?", choices=choice_labels)
     if not choice:
         raise typer.Exit()
     return str(choice)
@@ -1253,10 +1289,10 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
             app_meta = matches[0]
         elif len(matches) > 1:
             if sys.stdin.isatty():
-                selected = questionary.select(
+                selected = _ui_select(
                     f"Multiple '{_infer_agent_id(agent)}' instances found. Select one:",
                     choices=[m.name for m in matches],
-                ).ask()
+                )
                 if not selected:
                     raise typer.Exit()
                 app_meta = registry.get_app(selected)
@@ -1307,7 +1343,7 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
             import sys
             if not sys.stdin.isatty():
                 console.print("[dim]Skipping update prompt in non-interactive mode.[/dim]")
-            elif questionary.confirm(f"Would you like to update {app_meta.name} now?", default=True).ask():
+            elif _ui_confirm(f"Would you like to update {app_meta.name} now?", default=True):
                 console.print(f"[cyan]Updating {app_meta.name}...[/cyan]")
                 subprocess.run(["git", "pull", "--ff-only"], cwd=install_dir)
                 console.print("[green]✓ Updated successfully.[/green]\n")
@@ -1338,59 +1374,38 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
                 label_l = label.lower()
                 tag = "setup" if any(k in label_l for k in ("setup", "onboard", "configure", "init")) else "run"
                 choice_title = _format_action_choice_title(label, desc, tag=tag, width=ui_width)
-                choices.append(questionary.Choice(title=choice_title, value=choice_value))
+                choices.append({"name": choice_title, "value": choice_value})
                 choice_to_command[choice_value] = cmd
                 if "onboard" in label.lower() and onboarding_value is None:
                     onboarding_value = choice_value
-            choices.append(Separator("Modes"))
-            
-        # 2. Add standard modes
+            choices.append(Separator("Other"))
+
+        # Always provide explicit utility actions
         choices.extend(
             [
-                questionary.Choice(
-                    title=_format_action_choice_title(
-                        "Interactive",
-                        "Open an interactive shell-style session.",
-                        tag="mode",
+                {
+                    "name": _format_action_choice_title(
+                        "Custom command",
+                        "Pick service and run any command manually.",
+                        tag="custom",
                         width=ui_width,
                     ),
-                    value="mode::interactive",
-                ),
-                questionary.Choice(
-                    title=_format_action_choice_title(
-                        "Headless",
-                        "Start services detached with Docker Compose.",
-                        tag="mode",
-                        width=ui_width,
-                    ),
-                    value="mode::background",
-                ),
-                questionary.Choice(
-                    title=_format_action_choice_title(
-                        "Stop",
+                    "value": "action::custom",
+                },
+                {
+                    "name": _format_action_choice_title(
+                        "Stop services",
                         "Stop running services for this installation.",
-                        tag="mode",
+                        tag="control",
                         width=ui_width,
                     ),
-                    value="mode::stop",
-                ),
+                    "value": "action::stop",
+                },
             ]
         )
         
-        # Determine default based on content type
-        default_choice = "mode::background"
-        try:
-            compose_path = install_dir / "docker-compose.yml"
-            if not compose_path.exists(): compose_path = install_dir / "docker-compose.yaml"
-            if compose_path.exists():
-                content = compose_path.read_text().lower()
-                if "cli" in content or "onboard" in content or "setup" in content:
-                    default_choice = "mode::interactive"
-        except: pass
-        
-        if app_meta.run_commands and any("setup" in c.get('label', '').lower() for c in app_meta.run_commands):
-             # If we have a specific setup command, maybe default to that or CLI
-             default_choice = "mode::interactive"
+        # Determine default
+        default_choice = "action::custom"
         if onboarding_value:
             default_choice = onboarding_value
 
@@ -1400,11 +1415,11 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
             onboard_desc = _describe_run_command(onboard_cmd) if onboard_cmd else "Run onboarding helpers."
             console.print(f"[dim]Recommended: [bold]Onboard[/bold] · {onboard_desc}[/dim]")
 
-        mode_choice = questionary.select(
-            f"Select action for {agent}:", 
+        mode_choice = _ui_select(
+            f"Select action for {agent}:",
             choices=choices,
-            default=default_choice
-        ).ask()
+            default=default_choice,
+        )
         
         if not mode_choice: raise typer.Exit()
         
@@ -1430,15 +1445,15 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
             )
             return # Exit after running shortcut
 
-        if mode_choice == "mode::background":
-            run_mode = "background"
-        elif mode_choice == "mode::interactive":
+        if mode_choice == "action::custom":
             run_mode = "interactive"
-        elif mode_choice == "mode::stop":
+        elif mode_choice == "action::stop":
             subprocess.run(["docker", "compose", "down"], cwd=install_dir)
             return
+        else:
+            run_mode = "interactive"
         
-        if questionary.confirm("Remember preference?").ask():
+        if _ui_confirm("Remember preference?", default=False):
             app_meta.run_preference = run_mode
             registry.add_app(app_meta)
     
@@ -1545,7 +1560,7 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
                 shortcut_labels = [c.get("label") for c in app_meta.run_commands]
                 default_shortcut = next((lbl for lbl in shortcut_labels if isinstance(lbl, str) and "onboard" in lbl.lower()), None)
                 shortcut_choices = shortcut_labels + [Separator(), "Run custom command / Pick service", "Back"]
-                sc_choice = questionary.select("Select an action:", choices=shortcut_choices, default=default_shortcut).ask()
+                sc_choice = _ui_select("Select an action:", choices=shortcut_choices, default=default_shortcut)
                 
                 if not sc_choice or sc_choice == "Back": return
                 
@@ -1682,19 +1697,19 @@ def install(
                 "Run existing instance",
                 "Install new instance",
             ]
-            action = questionary.select(
+            action = _ui_select(
                 f"An instance of '{agent_id}' already exists. What do you want to do?",
                 choices=choices,
                 default="Run existing instance",
-            ).ask()
+            )
             if action == "Run existing instance":
                 pick_choices = [app.name for app in existing_instances]
-                selected = questionary.select("Select instance to run:", choices=pick_choices, default=pick_choices[0]).ask()
+                selected = _ui_select("Select instance to run:", choices=pick_choices, default=pick_choices[0])
                 if selected:
                     run(ctx, selected)
                 return
 
-            proposed = questionary.text("Alias for new instance:", default=default_alias).ask()
+            proposed = _ui_text("Alias for new instance:", default=default_alias)
             instance_name = (proposed or default_alias).strip()
             if registry.get_app(instance_name):
                 console.print(f"[red]Error: Alias '{instance_name}' already exists.[/red]")
@@ -1711,7 +1726,7 @@ def install(
     should_scan = not skip_scan
     
     if not yes and not skip_scan:
-        should_scan = questionary.confirm("Perform a security scan before installing?", default=True).ask()
+        should_scan = _ui_confirm("Perform a security scan before installing?", default=True)
     
     if should_scan:
         with console.status("[bold cyan]🛡️  Scanning for vulnerabilities..."):
@@ -1721,7 +1736,7 @@ def install(
         if scan_result and scan_result.issues:
             scanner.render_report(scan_result, agent)
             if not yes:
-                if not questionary.confirm("Vulnerabilities found. Do you still want to proceed?", default=False).ask():
+                if not _ui_confirm("Vulnerabilities found. Do you still want to proceed?", default=False):
                     raise typer.Exit()
 
     # Default profile for agentic installation
@@ -1760,9 +1775,9 @@ def install(
         else:
             console.print(Panel(f"Agent [bold]{app_name}[/bold] is running in the background.", border_style="green"))
     else:
-        launch = questionary.confirm(
+        launch = _ui_confirm(
             f"Would you like to launch {app_name} now?", default=True
-        ).ask()
+        )
         if launch:
             run(ctx, app_name)
 
