@@ -3,6 +3,7 @@ import shlex
 import subprocess
 import time
 import uuid
+from collections import deque
 from pathlib import Path
 from threading import Thread
 
@@ -22,6 +23,7 @@ class ArmorerChatApp(App):
         ("ctrl+r", "focus_input", "Input"),
         ("ctrl+c", "quit", "Quit"),
     ]
+    _SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
 
     CSS = """
     Screen {
@@ -92,18 +94,7 @@ class ArmorerChatApp(App):
             )
             with Horizontal(id="main"):
                 yield RichLog(id="chatlog", wrap=True, highlight=True, markup=True)
-                yield Static(
-                    "[bold]Session Guide[/bold]\n\n"
-                    "[#8fd3ff]•[/#8fd3ff] [bold]Onboard[/bold]: first-time account/channel setup\n"
-                    "[#8fd3ff]•[/#8fd3ff] [bold]Configure[/bold]: provider/model/env setup\n"
-                    "[#8fd3ff]•[/#8fd3ff] [bold]Doctor[/bold]: diagnostics and quick fixes\n\n"
-                    "[bold]Commands[/bold]\n"
-                    "[dim]exit[/dim]  quit chat\n"
-                    "[dim]yes/no[/dim]  approval replies\n"
-                    "[dim]Ctrl+R[/dim]  focus input\n"
-                    "[dim]Ctrl+L[/dim]  clear log",
-                    id="sidebar",
-                )
+                yield Static(self._render_sidebar(), id="sidebar")
             yield Static("Status: Ready", id="statusbar")
             yield Input(placeholder="Type a message (or 'exit')...", id="input")
         yield Footer()
@@ -117,11 +108,51 @@ class ArmorerChatApp(App):
         self.outbox.mkdir(exist_ok=True)
         self.status_dir.mkdir(exist_ok=True)
         self.busy = False
+        self._busy_started_at = 0.0
+        self._busy_message = ""
+        self._spinner_idx = 0
+        self._activity_lines: deque[str] = deque(maxlen=8)
         self.pending_ui_action: dict | None = None
         log = self.query_one("#chatlog", RichLog)
         log.write("[bold #8fd3ff]Welcome to Armorer Chat[/bold #8fd3ff]")
         log.write("[dim]Connected to Armorer Core. Ask for install, run, repair, or hardening tasks.[/dim]\n")
         self.query_one("#input", Input).focus()
+        self.set_interval(0.15, self._tick_busy_status)
+
+    def _render_sidebar(self) -> str:
+        activity = "\n".join(f"[dim]• {line}[/dim]" for line in self._activity_lines) or "[dim]No activity yet[/dim]"
+        return (
+            "[bold]Session Guide[/bold]\n\n"
+            "[#8fd3ff]•[/#8fd3ff] [bold]Onboard[/bold]: first-time account/channel setup\n"
+            "[#8fd3ff]•[/#8fd3ff] [bold]Configure[/bold]: provider/model/env setup\n"
+            "[#8fd3ff]•[/#8fd3ff] [bold]Doctor[/bold]: diagnostics and quick fixes\n\n"
+            "[bold]Commands[/bold]\n"
+            "[dim]exit[/dim]  quit chat\n"
+            "[dim]yes/no[/dim]  approval replies\n"
+            "[dim]Ctrl+R[/dim]  focus input\n"
+            "[dim]Ctrl+L[/dim]  clear log\n\n"
+            "[bold]Live Activity[/bold]\n"
+            f"{activity}"
+        )
+
+    def _record_activity(self, text: str) -> None:
+        line = " ".join(str(text or "").split())
+        if not line:
+            return
+        if not self._activity_lines or self._activity_lines[-1] != line:
+            self._activity_lines.append(line[:120])
+            self.query_one("#sidebar", Static).update(self._render_sidebar())
+
+    def _tick_busy_status(self) -> None:
+        if not self.busy:
+            return
+        self._spinner_idx = (self._spinner_idx + 1) % len(self._SPINNER_FRAMES)
+        elapsed = int(max(0, time.time() - self._busy_started_at))
+        frame = self._SPINNER_FRAMES[self._spinner_idx]
+        detail = self._busy_message or "Armorer is thinking..."
+        self.query_one("#statusbar", Static).update(
+            f"Status: {frame} {detail}  [dim]({elapsed}s)[/dim]"
+        )
 
     def _append(self, role: str, text: str) -> None:
         log = self.query_one("#chatlog", RichLog)
@@ -145,10 +176,16 @@ class ArmorerChatApp(App):
         inp.disabled = busy
         if placeholder:
             inp.placeholder = placeholder
-            status.update(f"Status: {placeholder}")
+            self._busy_message = placeholder
+            self._record_activity(placeholder)
+        if busy and self._busy_started_at == 0.0:
+            self._busy_started_at = time.time()
+            self._spinner_idx = 0
         if not busy:
             inp.placeholder = "Type a message (or 'exit')..."
             status.update("Status: Ready")
+            self._busy_started_at = 0.0
+            self._busy_message = ""
             inp.focus()
 
     def action_clear_chat(self) -> None:
@@ -294,9 +331,7 @@ class ArmorerChatApp(App):
         status_path = self.status_dir / f"{task_id}.json"
         last_status = ""
 
-        waited = 0.0
-        max_wait = 300.0
-        while waited < max_wait and not result_path.exists():
+        while not result_path.exists():
             if status_path.exists():
                 try:
                     msg = json.loads(status_path.read_text()).get("message", "")
@@ -306,12 +341,6 @@ class ArmorerChatApp(App):
                 except Exception:
                     pass
             time.sleep(0.5)
-            waited += 0.5
-
-        if not result_path.exists():
-            self.call_from_thread(self._append, "system", "Core timed out. Check `armorer core logs`.")
-            self.call_from_thread(self._set_busy, False)
-            return
 
         try:
             result = json.loads(result_path.read_text())

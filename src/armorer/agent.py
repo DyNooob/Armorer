@@ -27,7 +27,7 @@ MAX_CHARS = 20000
 
 
 @tool
-def shell(command: str, work_dir: str = None, timeout: int = 30) -> str:
+def shell(command: str, work_dir: str = None, timeout: Optional[int] = None) -> str:
     """Execute a shell command on the system."""
     cwd = Path.cwd().resolve()
     installed_dir = cwd / "installed"
@@ -60,7 +60,15 @@ def shell(command: str, work_dir: str = None, timeout: int = 30) -> str:
         if not path_decision.allowed:
             return f"Error: Security Policy Violation. {path_decision.reason}"
 
-        result = subprocess.run(command, shell=True, cwd=run_dir, capture_output=True, text=True, timeout=timeout)
+        run_kwargs = {
+            "shell": True,
+            "cwd": run_dir,
+            "capture_output": True,
+            "text": True,
+        }
+        if timeout is not None and timeout > 0:
+            run_kwargs["timeout"] = timeout
+        result = subprocess.run(command, **run_kwargs)
         output = result.stdout
         if result.stderr:
             output += f"\nSTDERR: {result.stderr}"
@@ -200,7 +208,8 @@ class BaseAgent:
     def _build_openai_client(self, provider: Optional[str] = None) -> AsyncOpenAI:
         cm = self._config_manager
         provider = (provider or self.provider).lower()
-        timeout_s = float(cm.get_key("ARMORER_MODEL_TIMEOUT") or 60)
+        timeout_raw = cm.get_key("ARMORER_MODEL_TIMEOUT")
+        timeout_s: Optional[float] = float(timeout_raw) if timeout_raw else None
 
         if provider == "ollama":
             base_url = cm.get_key("OLLAMA_BASE_URL") or "http://localhost:11434/v1/"

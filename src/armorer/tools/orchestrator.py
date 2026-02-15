@@ -7,16 +7,14 @@ from typing import Any, Dict, List, Optional
 from armorer.agent_sdk import tool
 
 
-def _run_armorer(args: List[str], timeout: int = 1200) -> Dict[str, Any]:
+def _run_armorer(args: List[str], timeout: Optional[int] = None) -> Dict[str, Any]:
     """Run an armorer CLI command non-interactively and capture output."""
     cmd = ["armorer"] + args
     try:
-        res = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-        )
+        run_kwargs = {"capture_output": True, "text": True}
+        if timeout is not None and timeout > 0:
+            run_kwargs["timeout"] = timeout
+        res = subprocess.run(cmd, **run_kwargs)
         return {
             "ok": res.returncode == 0,
             "returncode": res.returncode,
@@ -58,7 +56,7 @@ def install_agent(agent: str, alias: Optional[str] = None, skip_scan: bool = Tru
         args.append("--skip-scan")
     if alias:
         args.extend(["--alias", alias.strip()])
-    return _run_armorer(args, timeout=1800)
+    return _run_armorer(args)
 
 
 @tool
@@ -79,13 +77,13 @@ def run_agent(agent: str, mode: str = "background", command: Optional[str] = Non
         if parts:
             args.append("--")
             args.extend(parts)
-    return _run_armorer(args, timeout=1200)
+    return _run_armorer(args)
 
 
 @tool
 def stop_agent(agent: str) -> Dict[str, Any]:
     """Stop an installed agent's running services."""
-    return _run_armorer(["stop", agent], timeout=240)
+    return _run_armorer(["stop", agent])
 
 
 @tool
@@ -94,17 +92,17 @@ def uninstall_agent(agent: str, force: bool = True) -> Dict[str, Any]:
     args = ["uninstall", agent]
     if force:
         args.append("--force")
-    return _run_armorer(args, timeout=600)
+    return _run_armorer(args)
 
 
 @tool
 def list_agents() -> Dict[str, Any]:
     """Return the output of `armorer list`."""
-    return _run_armorer(["list"], timeout=120)
+    return _run_armorer(["list"])
 
 
 @tool
-def armorer_cli(command: str, timeout: int = 1200) -> Dict[str, Any]:
+def armorer_cli(command: str, timeout: Optional[int] = None) -> Dict[str, Any]:
     """
     Run any Armorer CLI command (without using a shell).
 
