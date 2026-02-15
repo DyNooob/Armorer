@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Optional, Dict, Any
 
 class ConfigManager:
-    """Manages configuration via keyring (for secrets) and .env (for non-secrets)."""
+    """Manages configuration via vault/keyring (for secrets) and .env (for non-secrets)."""
     
     SERVICE_NAME = "armorer"
     VAULT_FILE = Path.home() / ".armorer" / "vault.json"
@@ -23,7 +23,7 @@ class ConfigManager:
         self.VAULT_FILE.parent.mkdir(parents=True, exist_ok=True)
         if not self.VAULT_FILE.exists():
             with open(self.VAULT_FILE, "w") as f:
-                json.dump({"keys": {}}, f)
+                json.dump({"keys": {}, "secrets": {}}, f)
 
         # Detect Docker environment
         self.is_docker = os.path.exists('/.dockerenv')
@@ -41,16 +41,68 @@ class ConfigManager:
             kr.file_path = str(self.CONFIG_DIR / "vault.cfg")
             keyring.set_keyring(kr)
 
+        # One-time hygiene: move legacy secrets out of .env into the vault.
+        self._migrate_env_secrets_to_vault()
+
+    def _ensure_vault_shape(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        if not isinstance(data, dict):
+            data = {}
+        if not isinstance(data.get("keys"), dict):
+            data["keys"] = {}
+        if not isinstance(data.get("secrets"), dict):
+            data["secrets"] = {}
+        return data
+
     def _load_vault(self) -> Dict[str, Any]:
         try:
             with open(self.VAULT_FILE, "r") as f:
-                return json.load(f)
-        except:
-            return {"keys": {}}
+                raw = json.load(f)
+                return self._ensure_vault_shape(raw)
+        except Exception:
+            return {"keys": {}, "secrets": {}}
 
     def _save_vault(self, data: Dict[str, Any]):
+        payload = self._ensure_vault_shape(data)
         with open(self.VAULT_FILE, "w") as f:
-            json.dump(data, f, indent=4)
+            json.dump(payload, f, indent=4)
+        try:
+            os.chmod(self.VAULT_FILE, 0o600)
+        except Exception:
+            pass
+
+    def _migrate_env_secrets_to_vault(self):
+        """Move any legacy secrets from .env into vault storage."""
+        config = self.load_env()
+        if not config:
+            return
+
+        vault = self._load_vault()
+        vault_changed = False
+        env_changed = False
+
+        for key, value in list(config.items()):
+            if not self.is_secret(key):
+                continue
+            if not value:
+                continue
+
+            if self.use_keyring:
+                try:
+                    keyring.set_password(self.SERVICE_NAME, key, value)
+                except Exception:
+                    pass
+
+            if vault["secrets"].get(key) != value:
+                vault["secrets"][key] = value
+                vault_changed = True
+
+            del config[key]
+            env_changed = True
+
+        if vault_changed:
+            self._save_vault(vault)
+        if env_changed:
+            self._write_env(config)
 
     def find_vault_key(self, search_key: str) -> Optional[str]:
         """
@@ -102,34 +154,65 @@ class ConfigManager:
     
     def is_secret(self, key: str) -> bool:
         """Heuristic to determine if a key is a secret."""
-        return key.endswith("_KEY") or key.endswith("_SECRET") or "PASSWORD" in key
+        key_u = key.upper()
+        return (
+            key_u.endswith("_KEY")
+            or key_u.endswith("_SECRET")
+            or key_u.endswith("_TOKEN")
+            or "PASSWORD" in key_u
+        )
 
     def get_key(self, key: str) -> Optional[str]:
-        """Get value from keyring (if secret and available) or environment."""
-        if self.is_secret(key) and self.use_keyring:
-            try:
-                val = keyring.get_password(self.SERVICE_NAME, key)
-                if val: return val
-            except Exception:
-                pass # Fallback to env if keyring fails
-        
+        """Get secret from keyring/vault; non-secrets from .env/environment."""
+        if self.is_secret(key):
+            if self.use_keyring:
+                try:
+                    val = keyring.get_password(self.SERVICE_NAME, key)
+                    if val:
+                        return val
+                except Exception:
+                    pass
+
+            vault = self._load_vault()
+            val = vault.get("secrets", {}).get(key)
+            if val:
+                return str(val).strip()
+
+            # Fallback for backward compatibility in transient sessions.
+            config = self.load_env()
+            val = config.get(key) or os.getenv(key)
+            return val.strip() if val else None
+
         config = self.load_env()
         val = config.get(key) or os.getenv(key)
         return val.strip() if val else None
 
     def set_key(self, key: str, value: str):
-        """Set value in keyring (if secret and available) and ALWAYS in .env file."""
-        if self.is_secret(key) and self.use_keyring:
-            try:
-                keyring.set_password(self.SERVICE_NAME, key, value)
-            except Exception as e:
-                print(f"Warning: Keyring failed ({e}).")
+        """Store secrets in vault/keyring only; store non-secrets in .env."""
+        if self.is_secret(key):
+            if self.use_keyring:
+                try:
+                    keyring.set_password(self.SERVICE_NAME, key, value)
+                except Exception as e:
+                    print(f"Warning: Keyring failed ({e}).")
 
-        # Always update .env for visibility and Docker bridge
+            vault = self._load_vault()
+            vault["secrets"][key] = value
+            self._save_vault(vault)
+
+            # Remove legacy secret copy from .env if present.
+            config = self.load_env()
+            if key in config:
+                del config[key]
+                self._write_env(config)
+
+            os.environ[key] = value
+            return
+
         config = self.load_env()
         config[key] = value
         self._write_env(config)
-        os.environ[key] = value # Update current session
+        os.environ[key] = value
 
     def _write_env(self, config: Dict[str, str]):
         """Writes the configuration back to the .env file."""

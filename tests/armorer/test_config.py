@@ -1,7 +1,9 @@
 import os
-import sys
 import unittest
-from unittest.mock import patch, MagicMock
+import tempfile
+import json
+from pathlib import Path
+from unittest.mock import patch
 from armorer.config import ConfigManager
 
 class TestConfigManager(unittest.TestCase):
@@ -9,10 +11,20 @@ class TestConfigManager(unittest.TestCase):
         self.env_path = "test_env"
         if os.path.exists(self.env_path):
             os.remove(self.env_path)
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.vault_file = Path(self.tmpdir.name) / "vault.json"
+        self.config_dir = Path(self.tmpdir.name)
+        self.patch_vault = patch.object(ConfigManager, "VAULT_FILE", self.vault_file)
+        self.patch_config_dir = patch.object(ConfigManager, "CONFIG_DIR", self.config_dir)
+        self.patch_vault.start()
+        self.patch_config_dir.start()
 
     def tearDown(self):
         if os.path.exists(self.env_path):
             os.remove(self.env_path)
+        self.patch_vault.stop()
+        self.patch_config_dir.stop()
+        self.tmpdir.cleanup()
 
     @patch("armorer.config.platform.system")
     def test_headless_detection(self, mock_system):
@@ -40,7 +52,7 @@ class TestConfigManager(unittest.TestCase):
     @patch("armorer.config.keyring")
     @patch("armorer.config.platform.system")
     def test_set_key_headless(self, mock_system, mock_keyring):
-        """Test set_key writes to .env and skips keyring in headless mode."""
+        """Test secret set_key stores in vault and skips keyring in headless mode."""
         mock_system.return_value = "Linux"
         
         with patch.dict(os.environ):
@@ -53,15 +65,18 @@ class TestConfigManager(unittest.TestCase):
             # Verify keyring was NOT used
             mock_keyring.set_password.assert_not_called()
             
-            # Verify written to .env
-            with open(self.env_path, "r") as f:
-                content = f.read()
-            self.assertIn("TEST_SECRET_KEY=secret_value", content)
+            # Verify secret not persisted in .env
+            env_content = Path(self.env_path).read_text()
+            self.assertNotIn("TEST_SECRET_KEY=secret_value", env_content)
+
+            # Verify persisted in vault
+            vault = json.loads(self.vault_file.read_text())
+            self.assertEqual(vault["secrets"]["TEST_SECRET_KEY"], "secret_value")
 
     @patch("armorer.config.keyring")
     @patch("armorer.config.platform.system")
     def test_set_key_headful(self, mock_system, mock_keyring):
-        """Test set_key uses keyring in headful mode AND writes to .env."""
+        """Test set_key uses keyring and vault for secrets; not .env."""
         mock_system.return_value = "Linux"
     
         with patch.dict(os.environ, {"DISPLAY": ":0"}):
@@ -71,9 +86,36 @@ class TestConfigManager(unittest.TestCase):
             # Verify keyring WAS used
             mock_keyring.set_password.assert_called_with("armorer", "TEST_SECRET_KEY", "secret_value")
     
-            # Verify ALSO written to .env (new behavior for visibility/Docker)
-            with open(self.env_path, "r") as f:
-                content = f.read()
-            self.assertIn("TEST_SECRET_KEY=secret_value", content)
-    if __name__ == "__main__":
-        unittest.main()
+            # Verify not written to .env
+            env_content = Path(self.env_path).read_text()
+            self.assertNotIn("TEST_SECRET_KEY=secret_value", env_content)
+
+            # Verify in vault
+            vault = json.loads(self.vault_file.read_text())
+            self.assertEqual(vault["secrets"]["TEST_SECRET_KEY"], "secret_value")
+
+    @patch("armorer.config.platform.system")
+    def test_non_secret_still_uses_env(self, mock_system):
+        mock_system.return_value = "Linux"
+        with patch.dict(os.environ, {"DISPLAY": ":0"}):
+            config = ConfigManager(env_path=self.env_path)
+            config.set_key("MODEL_PROVIDER", "openai")
+            env_content = Path(self.env_path).read_text()
+            self.assertIn("MODEL_PROVIDER=openai", env_content)
+
+    @patch("armorer.config.platform.system")
+    def test_migrate_env_secret_to_vault(self, mock_system):
+        mock_system.return_value = "Linux"
+        Path(self.env_path).write_text("TELEGRAM_BOT_TOKEN=test-token\nMODEL_PROVIDER=openai\n")
+
+        with patch.dict(os.environ, {"DISPLAY": ":0"}):
+            config = ConfigManager(env_path=self.env_path)
+
+        env_content = Path(self.env_path).read_text()
+        self.assertNotIn("TELEGRAM_BOT_TOKEN=test-token", env_content)
+        self.assertIn("MODEL_PROVIDER=openai", env_content)
+        self.assertEqual(config.get_key("TELEGRAM_BOT_TOKEN"), "test-token")
+
+
+if __name__ == "__main__":
+    unittest.main()
