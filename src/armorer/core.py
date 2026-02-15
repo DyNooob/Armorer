@@ -124,11 +124,14 @@ class ArmorerCoreHandler(FileSystemEventHandler):
             
             YOUR CAPABILITIES:
             1. FULL AGENT LIFECYCLE: You can start, stop, restart, configure, and audit agents.
-            2. CLI INTEGRATION: The `armorer` CLI is installed and available to you via the `shell` tool. 
-               - Use `armorer stop <agent>` to stop.
-               - Use `armorer run <agent> --mode background` to start an agent non-interactively in the background.
-               - Use `armorer list` to check status.
-               - Use `armorer scan <agent>` to audit.
+            2. CLI INTEGRATION: Use dedicated lifecycle tools first:
+               - `install_agent(agent, alias?, skip_scan?)`
+               - `run_agent(agent, mode='background', command?)`
+               - `stop_agent(agent)`
+               - `uninstall_agent(agent, force=True)`
+               - `list_agents()`
+               - `armorer_cli(command)` for any other Armorer CLI command not covered above.
+               Use the generic `shell` tool only for lower-level debugging.
             3. SYSTEM ARCHITECT: You understand Docker Compose and environment configurations. Use your tools to solve user requests independently.
             4. KNOWLEDGE ON-DEMAND: You have access to a Knowledge Base via tools. If you need information on Docker, security, or specific agents like OpenClaw, use `search_knowledge` or `get_knowledge_topic`.
             
@@ -145,6 +148,7 @@ class ArmorerCoreHandler(FileSystemEventHandler):
             # 3. Create agent and Execute
             from armorer.agent import shell, file_write, file_read
             from armorer.tools.knowledge import search_knowledge, get_knowledge_topic, list_knowledge_topics
+            from armorer.tools.orchestrator import armorer_cli, install_agent, list_agents, run_agent, stop_agent, uninstall_agent
             from armorer.tools.workflow import workflow
             from armorer.tools.think import think
             
@@ -155,6 +159,7 @@ class ArmorerCoreHandler(FileSystemEventHandler):
                 agent_name="armorer:core:task",
                 tools=[
                     redact_secret, update_app_metadata, file_read, file_write, shell,
+                    install_agent, run_agent, stop_agent, uninstall_agent, list_agents, armorer_cli,
                     search_knowledge, get_knowledge_topic, list_knowledge_topics,
                     workflow, think
                 ]
