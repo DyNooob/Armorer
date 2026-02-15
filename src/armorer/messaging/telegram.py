@@ -22,7 +22,7 @@ class TelegramGateway(MessagingGateway):
     def _api_url(self, method: str) -> str:
         return f"{self.api_base}/bot{self.bot_token}/{method}"
 
-    def _api_post(self, method: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+    def _api_post(self, method: str, payload: Mapping[str, Any], timeout: Optional[int] = None) -> dict[str, Any]:
         body = json.dumps(dict(payload)).encode("utf-8")
         req = request.Request(
             self._api_url(method),
@@ -30,8 +30,9 @@ class TelegramGateway(MessagingGateway):
             headers={"Content-Type": "application/json"},
             method="POST",
         )
+        request_timeout = int(timeout) if timeout is not None else self.timeout
         try:
-            with request.urlopen(req, timeout=self.timeout) as resp:
+            with request.urlopen(req, timeout=request_timeout) as resp:
                 data = json.loads(resp.read().decode("utf-8") or "{}")
         except error.HTTPError as exc:
             err_body = exc.read().decode("utf-8", errors="ignore")
@@ -67,9 +68,14 @@ class TelegramGateway(MessagingGateway):
             payload["offset"] = int(offset)
         if allowed_updates:
             payload["allowed_updates"] = allowed_updates
-        data = self._api_post("getUpdates", payload)
+        request_timeout = max(self.timeout, int(timeout) + 5)
+        data = self._api_post("getUpdates", payload, timeout=request_timeout)
         result = data.get("result", []) if isinstance(data, dict) else []
         return result if isinstance(result, list) else []
+
+    def send_chat_action(self, channel_id: str, action: str = "typing") -> dict[str, Any]:
+        data = self._api_post("sendChatAction", {"chat_id": channel_id, "action": action})
+        return {"ok": bool(data.get("ok")), "provider": self.provider, "raw": data}
 
     def normalize_event(self, payload: Mapping[str, Any]) -> Optional[MessagingEvent]:
         update = dict(payload)

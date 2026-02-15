@@ -6,6 +6,7 @@ import time
 import uuid
 from collections import deque
 from pathlib import Path
+from threading import Event, Thread
 from typing import Any, Mapping, Optional
 
 from armorer.messaging.telegram import TelegramGateway
@@ -96,11 +97,13 @@ class TelegramCoreBridge:
         relay: InboxOutboxRelay,
         response_timeout: int = 300,
         state_file: Optional[Path] = None,
+        typing_interval: float = 4.0,
     ):
         self.gateway = gateway
         self.relay = relay
         self.response_timeout = response_timeout
         self.state_file = state_file or (relay.config_dir / "telegram_gateway_state.json")
+        self.typing_interval = max(1.0, float(typing_interval))
         self.next_offset = 0
         self._recent_update_ids: deque[int] = deque(maxlen=512)
         self._load_state()
@@ -148,16 +151,40 @@ class TelegramCoreBridge:
             "message_id": event.message_id,
         }
         task_id = self.relay.submit_task(prompt=event.text, source="telegram", metadata=metadata)
-        result = self.relay.wait_for_response(task_id, timeout=self.response_timeout)
+        stop_typing = Event()
+        typing_thread = Thread(
+            target=self._typing_loop,
+            args=(event.channel_id, stop_typing),
+            daemon=True,
+        )
+        typing_thread.start()
+        try:
+            result = self.relay.wait_for_response(task_id, timeout=self.response_timeout)
+        finally:
+            stop_typing.set()
+            typing_thread.join(timeout=1.0)
+
         reply_text = result.get("message") or "No response generated."
         return self.gateway.send_message(event.channel_id, reply_text, reply_to=event.message_id)
 
+    def _typing_loop(self, channel_id: str, stop_event: Event) -> None:
+        while not stop_event.is_set():
+            try:
+                self.gateway.send_chat_action(channel_id, action="typing")
+            except Exception as exc:
+                logger.debug("Failed to send typing action: %s", exc)
+            stop_event.wait(self.typing_interval)
+
     def run_once(self, poll_timeout: int = 30) -> int:
-        updates = self.gateway.get_updates(
-            offset=self.next_offset if self.next_offset > 0 else None,
-            timeout=poll_timeout,
-            allowed_updates=["message", "edited_message", "channel_post", "edited_channel_post"],
-        )
+        try:
+            updates = self.gateway.get_updates(
+                offset=self.next_offset if self.next_offset > 0 else None,
+                timeout=poll_timeout,
+                allowed_updates=["message", "edited_message", "channel_post", "edited_channel_post"],
+            )
+        except Exception as exc:
+            logger.error("Telegram polling failed: %s", exc)
+            return 0
         processed = 0
         for upd in updates:
             update_id = upd.get("update_id")

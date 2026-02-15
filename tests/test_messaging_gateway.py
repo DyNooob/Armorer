@@ -110,4 +110,15 @@ def test_telegram_get_updates():
     mock_post.assert_called_once_with(
         "getUpdates",
         {"timeout": 20, "offset": 1000, "allowed_updates": ["message"]},
+        timeout=25,
     )
+
+
+def test_telegram_send_chat_action():
+    gw = TelegramGateway(bot_token="test-token")
+    with patch.object(gw, "_api_post", return_value={"ok": True, "result": True}) as mock_post:
+        out = gw.send_chat_action("777123", action="typing")
+
+    assert out["ok"] is True
+    assert out["provider"] == "telegram"
+    mock_post.assert_called_once_with("sendChatAction", {"chat_id": "777123", "action": "typing"})

@@ -60,6 +60,13 @@ class ArmorerCoreHandler(FileSystemEventHandler):
         self.inbox.mkdir(exist_ok=True)
         self.outbox.mkdir(exist_ok=True)
         self.status_dir.mkdir(exist_ok=True)
+        # Ensure host-side gateway process can write/read task queues even when
+        # these directories are created from inside the core container.
+        for p in (self.inbox, self.outbox, self.status_dir):
+            try:
+                os.chmod(p, 0o777)
+            except Exception:
+                pass
         
         self.last_processed = {} # path -> timestamp
         self.is_processing = False

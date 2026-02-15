@@ -41,6 +41,7 @@ def test_telegram_core_bridge_process_update():
     event.user_id = "9911"
     event.message_id = "42"
     gateway.normalize_event.return_value = event
+    gateway.send_chat_action.return_value = {"ok": True}
 
     relay.submit_task.return_value = "task-1"
     relay.wait_for_response.return_value = {"id": "task-1", "message": "all green", "raw": {}}
@@ -49,6 +50,7 @@ def test_telegram_core_bridge_process_update():
     out = bridge.process_update({"update_id": 1001})
     assert out == {"ok": True}
     relay.submit_task.assert_called_once()
+    assert gateway.send_chat_action.called
     gateway.send_message.assert_called_once_with("777", "all green", reply_to="42")
 
 
