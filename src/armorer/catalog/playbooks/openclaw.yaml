@@ -71,8 +71,12 @@ setup:
     - label: Build local image
       command: >-
         bash -lc 'set -euo pipefail;
-        if [ -n "${OPENCLAW_IMAGE:-}" ] && [ "${OPENCLAW_IMAGE##*:}" != "local" ]; then
-          echo "[Armorer] OPENCLAW_IMAGE is set to ${OPENCLAW_IMAGE}; skipping local build.";
+        IMG="${OPENCLAW_IMAGE:-}";
+        if [ -z "${IMG}" ] && [ -f .env ]; then
+          IMG="$(grep -E "^[[:space:]]*OPENCLAW_IMAGE=" .env | tail -n 1 | cut -d= -f2- | sed -e "s/^[[:space:]]*//" -e "s/[[:space:]]*$//" -e "s/^\\\"//" -e "s/\\\"$//" -e "s/^\\x27//" -e "s/\\x27$//" || true)";
+        fi;
+        if [ -n "${IMG}" ] && [ "${IMG##*:}" != "local" ]; then
+          echo "[Armorer] OPENCLAW_IMAGE is set to ${IMG}; skipping local build.";
           exit 0;
         fi;
         export DOCKER_BUILDKIT=1 BUILDKIT_PROGRESS=plain;
