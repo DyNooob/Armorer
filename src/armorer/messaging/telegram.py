@@ -2,11 +2,20 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from typing import Any, Mapping, Optional
 from urllib import error, request
 
 from armorer.messaging.gateway import MessagingGateway
 from armorer.messaging.models import MessagingEvent, UserMapping
+
+
+_MDV2_SPECIAL = re.compile(r"([_*\[\]()~`>#+\-=|{}.!\\\\])")
+
+
+def escape_markdown_v2(text: str) -> str:
+    """Escape Telegram MarkdownV2 special characters."""
+    return _MDV2_SPECIAL.sub(r"\\\1", str(text or ""))
 
 
 class TelegramGateway(MessagingGateway):
@@ -44,10 +53,21 @@ class TelegramGateway(MessagingGateway):
             raise RuntimeError(f"Telegram API error: {data}")
         return data
 
-    def send_message(self, channel_id: str, text: str, reply_to: Optional[str] = None) -> dict[str, Any]:
+    def send_message(
+        self,
+        channel_id: str,
+        text: str,
+        reply_to: Optional[str] = None,
+        reply_markup: Optional[Mapping[str, Any]] = None,
+        parse_mode: Optional[str] = None,
+    ) -> dict[str, Any]:
         payload: dict[str, Any] = {"chat_id": channel_id, "text": text}
         if reply_to:
             payload["reply_to_message_id"] = int(reply_to)
+        if reply_markup:
+            payload["reply_markup"] = dict(reply_markup)
+        if parse_mode:
+            payload["parse_mode"] = str(parse_mode)
         data = self._api_post("sendMessage", payload)
         result = data.get("result", {}) if isinstance(data, dict) else {}
         return {
@@ -77,8 +97,40 @@ class TelegramGateway(MessagingGateway):
         data = self._api_post("sendChatAction", {"chat_id": channel_id, "action": action})
         return {"ok": bool(data.get("ok")), "provider": self.provider, "raw": data}
 
+    def answer_callback_query(
+        self, callback_query_id: str, text: Optional[str] = None, show_alert: bool = False
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"callback_query_id": callback_query_id, "show_alert": bool(show_alert)}
+        if text:
+            payload["text"] = text
+        data = self._api_post("answerCallbackQuery", payload)
+        return {"ok": bool(data.get("ok")), "provider": self.provider, "raw": data}
+
     def normalize_event(self, payload: Mapping[str, Any]) -> Optional[MessagingEvent]:
         update = dict(payload)
+        callback = update.get("callback_query")
+        if isinstance(callback, dict):
+            message = callback.get("message") if isinstance(callback.get("message"), dict) else {}
+            chat = message.get("chat") if isinstance(message.get("chat"), dict) else {}
+            sender = callback.get("from") if isinstance(callback.get("from"), dict) else {}
+            chat_id = chat.get("id")
+            user_id = sender.get("id")
+            if chat_id is None or user_id is None:
+                return None
+            return MessagingEvent(
+                provider=self.provider,
+                event_id=str(update.get("update_id") or callback.get("id") or ""),
+                channel_id=str(chat_id),
+                user_id=str(user_id),
+                text=str(callback.get("data") or ""),
+                message_id=str(message.get("message_id")) if message.get("message_id") is not None else None,
+                timestamp=int(callback["message"]["date"])
+                if isinstance(callback.get("message"), dict)
+                and isinstance(callback["message"].get("date"), int)
+                else None,
+                raw=update,
+            )
+
         message = (
             update.get("message")
             or update.get("edited_message")

@@ -31,9 +31,30 @@ def test_create_gateway_signal():
     assert isinstance(gw, SignalGateway)
 
 def test_signal_send_not_implemented():
-    gw = create_messaging_gateway("signal")
-    with pytest.raises(NotImplementedError):
-        gw.send_message("123", "hello")
+    gw = create_messaging_gateway("signal", endpoint="http://127.0.0.1:8085", account="+15551234567")
+    with patch.object(gw, "_request", return_value={"timestamp": 1}) as mock_req:
+        out = gw.send_message("+15550001111", "hello")
+    assert out["ok"] is True
+    mock_req.assert_called_once()
+
+
+def test_signal_normalize_event():
+    gw = SignalGateway(endpoint="http://127.0.0.1:8085", account="+15551234567")
+    event = gw.normalize_event(
+        {
+            "envelope": {
+                "source": "+15550001111",
+                "sourceNumber": "+15550001111",
+                "sourceName": "Alice",
+                "timestamp": 1710000000000,
+                "dataMessage": {"message": "hello", "timestamp": 1710000000000},
+            }
+        }
+    )
+    assert event is not None
+    assert event.provider == "signal"
+    assert event.channel_id == "+15550001111"
+    assert event.text == "hello"
 
 
 def test_create_gateway_invalid_provider():
@@ -122,3 +143,14 @@ def test_telegram_send_chat_action():
     assert out["ok"] is True
     assert out["provider"] == "telegram"
     mock_post.assert_called_once_with("sendChatAction", {"chat_id": "777123", "action": "typing"})
+
+
+def test_telegram_answer_callback_query():
+    gw = TelegramGateway(bot_token="test-token")
+    with patch.object(gw, "_api_post", return_value={"ok": True, "result": True}) as mock_post:
+        out = gw.answer_callback_query("cb-id", text="ok")
+    assert out["ok"] is True
+    mock_post.assert_called_once_with(
+        "answerCallbackQuery",
+        {"callback_query_id": "cb-id", "show_alert": False, "text": "ok"},
+    )

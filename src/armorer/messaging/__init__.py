@@ -1,4 +1,4 @@
-from armorer.messaging.bridge import InboxOutboxRelay, TelegramCoreBridge
+from armorer.messaging.bridge import InboxOutboxRelay, SignalCoreBridge, TelegramCoreBridge
 from armorer.messaging.gateway import MessagingGateway
 from armorer.messaging.models import MessagingEvent, UserMapping
 from armorer.messaging.router import create_messaging_gateway
@@ -10,6 +10,7 @@ __all__ = [
     "MessagingGateway",
     "MessagingEvent",
     "SignalGateway",
+    "SignalCoreBridge",
     "TelegramCoreBridge",
     "UserMapping",
     "TelegramGateway",

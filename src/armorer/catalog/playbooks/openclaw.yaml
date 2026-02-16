@@ -1,6 +1,16 @@
 id: openclaw
 repo_url: https://github.com/openclaw/openclaw.git
 compose_subdir: .
+monitor_targets:
+  # OpenClaw stores runtime sessions under config/agents/... in this installer layout.
+  - config/agents/**/sessions/**/*.json
+  - config/agents/**/sessions/**/*.jsonl
+  - config/agents/**/sessions.json
+  - agents/**/sessions/**/*.json
+  - agents/**/sessions/**/*.jsonl
+  - agents/**/sessions.json
+  - sessions/**/*.json
+  - sessions/**/*.jsonl
 run:
   startup_services:
     - openclaw-gateway

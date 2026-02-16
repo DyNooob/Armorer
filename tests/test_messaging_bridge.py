@@ -2,7 +2,7 @@ import json
 from pathlib import Path
 from unittest.mock import MagicMock
 
-from armorer.messaging.bridge import InboxOutboxRelay, TelegramCoreBridge, _extract_core_message
+from armorer.messaging.bridge import InboxOutboxRelay, SignalCoreBridge, TelegramCoreBridge, _extract_core_message
 
 
 def test_extract_core_message_json_payload():
@@ -88,3 +88,49 @@ def test_telegram_core_bridge_persists_offset_and_dedup(tmp_path: Path):
     relay2.config_dir = tmp_path
     bridge2 = TelegramCoreBridge(gateway=gateway2, relay=relay2, response_timeout=30)
     assert bridge2.next_offset == 2002
+
+
+def test_telegram_core_bridge_callback_action_routes_to_core():
+    gateway = MagicMock()
+    relay = MagicMock()
+    bridge = TelegramCoreBridge(gateway=gateway, relay=relay, response_timeout=30)
+    relay.submit_task.return_value = "task-cb"
+    relay.wait_for_response.return_value = {"id": "task-cb", "message": "Applied action.", "raw": {}}
+    gateway.send_message.return_value = {"ok": True}
+
+    update = {
+        "update_id": 99,
+        "callback_query": {
+            "id": "cb-1",
+            "data": "guard|agent-shutdown|openclaw",
+            "from": {"id": 111},
+            "message": {"chat": {"id": 222}, "message_id": 7},
+        },
+    }
+    out = bridge.process_update(update)
+    assert out == {"ok": True}
+    gateway.answer_callback_query.assert_called_once()
+    relay.submit_task.assert_called_once()
+
+
+def test_signal_core_bridge_process_and_dedup(tmp_path: Path):
+    gateway = MagicMock()
+    relay = MagicMock()
+    relay.config_dir = tmp_path
+    bridge = SignalCoreBridge(gateway=gateway, relay=relay, response_timeout=30)
+
+    event = MagicMock()
+    event.text = "hello"
+    event.event_id = "evt-1"
+    event.channel_id = "+15550001111"
+    event.user_id = "+15550001111"
+    event.message_id = "171000"
+    gateway.normalize_event.return_value = event
+    relay.submit_task.return_value = "task-1"
+    relay.wait_for_response.return_value = {"id": "task-1", "message": "ok", "raw": {}}
+    gateway.send_message.return_value = {"ok": True}
+
+    out1 = bridge.process_event({"envelope": {}})
+    out2 = bridge.process_event({"envelope": {}})
+    assert out1 == {"ok": True}
+    assert out2 is None

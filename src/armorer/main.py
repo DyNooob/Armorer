@@ -28,7 +28,7 @@ from armorer.config import ConfigManager
 from armorer.agent import BaseAgent
 from armorer.knowledge.hints import load_agent_hints
 from armorer.catalog import resolve_playbook
-from armorer.messaging import InboxOutboxRelay, TelegramCoreBridge, create_messaging_gateway
+from armorer.messaging import InboxOutboxRelay, SignalCoreBridge, TelegramCoreBridge, create_messaging_gateway
 
 app = typer.Typer(help="🛡️ Armorer: Secure AI Agent Orchestrator", no_args_is_help=True)
 console = Console()
@@ -321,6 +321,7 @@ def _ensure_armorer_core():
             "-e", f"LANGFUSE_BASE_URL={config_manager.get_key('LANGFUSE_BASE_URL') or 'https://cloud.langfuse.com'}",
             "-e", f"LANGFUSE_PUBLIC_KEY={config_manager.find_vault_key('LANGFUSE_PUBLIC_KEY') or ''}",
             "-e", f"LANGFUSE_SECRET_KEY={config_manager.find_vault_key('LANGFUSE_SECRET_KEY') or ''}",
+            "-e", f"TELEGRAM_ALERT_CHAT_ID={config_manager.get_key('TELEGRAM_ALERT_CHAT_ID') or ''}",
             "-e", "BYPASS_TOOL_CONSENT=true",
         ]
 
@@ -2336,6 +2337,8 @@ app.add_typer(core_app, name="core")
 # --- Messaging Gateways ---
 gateway_app = typer.Typer(help="Run messaging gateways")
 app.add_typer(gateway_app, name="gateway")
+signal_app = typer.Typer(help="Signal gateway and provisioning commands")
+gateway_app.add_typer(signal_app, name="signal")
 
 @gateway_app.command("telegram")
 def gateway_telegram(
@@ -2359,12 +2362,107 @@ def gateway_telegram(
     except KeyboardInterrupt:
         console.print("[dim]Telegram gateway stopped.[/dim]")
 
-@gateway_app.command("signal")
-def gateway_signal():
-    """
-    Signal gateway placeholder.
-    """
-    console.print("[yellow]Signal gateway scaffold is ready, but transport wiring is not implemented yet.[/yellow]")
+@signal_app.command("setup")
+def gateway_signal_setup(
+    port: int = typer.Option(8085, help="Host port for signal-cli-rest-api."),
+    image: str = typer.Option("bbernhard/signal-cli-rest-api:latest", help="Signal REST API image."),
+):
+    """Start local signal-cli-rest-api service in Docker with persistent state."""
+    state_dir = Path.home() / ".armorer" / "signal"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    container_name = "armorer-signal-api"
+
+    subprocess.run(["docker", "rm", "-f", container_name], capture_output=True)
+    cmd = [
+        "docker", "run", "-d",
+        "--name", container_name,
+        "-p", f"{port}:8080",
+        "-v", f"{state_dir}:/home/.local/share/signal-cli",
+        "-e", "MODE=native",
+        image,
+    ]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode != 0:
+        console.print(f"[red]Failed to start Signal API: {result.stderr.strip()}[/red]")
+        raise typer.Exit(1)
+
+    cm = ConfigManager()
+    cm.set_key("SIGNAL_ENDPOINT", f"http://127.0.0.1:{port}")
+    console.print("[green]✓ Signal API service started.[/green]")
+    console.print(f"[dim]Container: {container_name} | Endpoint: http://127.0.0.1:{port}[/dim]")
+
+
+@signal_app.command("register")
+def gateway_signal_register(
+    number: str = typer.Option(..., help="Signal number in E.164 format, e.g. +15551234567."),
+    use_voice: bool = typer.Option(False, "--voice", help="Use voice call instead of SMS."),
+    captcha: Optional[str] = typer.Option(None, help="Optional captcha token if required by Signal."),
+):
+    """Request Signal verification code for a phone number."""
+    cm = ConfigManager()
+    endpoint = cm.get_key("SIGNAL_ENDPOINT") or "http://127.0.0.1:8085"
+    gw = create_messaging_gateway("signal", endpoint=endpoint, account=number)
+    try:
+        gw.register(number=number, use_voice=use_voice, captcha=captcha)  # type: ignore[attr-defined]
+        cm.set_key("SIGNAL_ACCOUNT", number)
+        cm.set_key("ARMORER_GATEWAY_SIGNAL_ENABLED", "true")
+        console.print("[green]✓ Verification request sent.[/green]")
+        console.print("[dim]Now run: armorer gateway signal verify --code <CODE>[/dim]")
+    except Exception as e:
+        console.print(f"[red]Signal register failed: {e}[/red]")
+        raise typer.Exit(1)
+
+
+@signal_app.command("verify")
+def gateway_signal_verify(
+    code: str = typer.Option(..., help="Verification code received via SMS/voice."),
+    number: Optional[str] = typer.Option(None, help="Signal number; defaults to configured SIGNAL_ACCOUNT."),
+    pin: Optional[str] = typer.Option(None, help="Signal PIN if registration lock is enabled."),
+):
+    """Verify Signal registration with code and optional PIN."""
+    cm = ConfigManager()
+    account = number or cm.get_key("SIGNAL_ACCOUNT")
+    if not account:
+        console.print("[red]Missing Signal account number. Provide --number or run register first.[/red]")
+        raise typer.Exit(1)
+    endpoint = cm.get_key("SIGNAL_ENDPOINT") or "http://127.0.0.1:8085"
+    gw = create_messaging_gateway("signal", endpoint=endpoint, account=account)
+    try:
+        gw.verify(number=account, code=code, pin=pin)  # type: ignore[attr-defined]
+        cm.set_key("SIGNAL_ACCOUNT", account)
+        cm.set_key("ARMORER_GATEWAY_SIGNAL_ENABLED", "true")
+        console.print("[green]✓ Signal account verified.[/green]")
+    except Exception as e:
+        console.print(f"[red]Signal verify failed: {e}[/red]")
+        raise typer.Exit(1)
+
+
+@signal_app.command("run")
+def gateway_signal_run(
+    response_timeout: int = typer.Option(300, help="Max wait time for Armorer Core response."),
+    receive_timeout: int = typer.Option(1, help="Signal receive poll timeout in seconds."),
+    max_messages: int = typer.Option(10, help="Max messages per receive poll."),
+):
+    """Run Signal gateway poller and route messages through Armorer Core."""
+    load_dotenv(override=True)
+    _ensure_armorer_core()
+    config_dir = Path.home() / ".armorer"
+    cm = ConfigManager()
+    endpoint = cm.get_key("SIGNAL_ENDPOINT") or "http://127.0.0.1:8085"
+    account = cm.get_key("SIGNAL_ACCOUNT")
+    if not account:
+        console.print("[red]Missing SIGNAL_ACCOUNT. Run register/verify first.[/red]")
+        raise typer.Exit(1)
+
+    gateway = create_messaging_gateway("signal", endpoint=endpoint, account=account)
+    relay = InboxOutboxRelay(config_dir=config_dir)
+    bridge = SignalCoreBridge(gateway=gateway, relay=relay, response_timeout=response_timeout)
+
+    console.print("[dim]Signal gateway active. Press Ctrl+C to stop.[/dim]")
+    try:
+        bridge.run_forever(receive_timeout=receive_timeout, max_messages=max_messages)
+    except KeyboardInterrupt:
+        console.print("[dim]Signal gateway stopped.[/dim]")
 
 @core_app.command("status")
 def core_status():
