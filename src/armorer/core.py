@@ -8,6 +8,7 @@ import subprocess
 import fnmatch
 import re
 from datetime import datetime, timedelta
+from textwrap import wrap
 from pathlib import Path
 from watchdog.observers import Observer
 from watchdog.events import FileSystemEventHandler
@@ -93,6 +94,16 @@ class ArmorerCoreHandler(FileSystemEventHandler):
             tg.send_message(str(chat_id), text, reply_markup=reply_markup, parse_mode="MarkdownV2")
         except Exception as e:
             logger.warning("Guard notification failed: %s", e)
+
+    def _send_guard_document(self, chat_id: str, file_path: Path, caption: str | None = None) -> None:
+        try:
+            token = self.config_manager.get_key("TELEGRAM_BOT_TOKEN")
+            if not token:
+                return
+            tg = TelegramGateway(bot_token=token)
+            tg.send_document(str(chat_id), str(file_path), caption=caption)
+        except Exception as e:
+            logger.warning("Guard document upload failed (%s): %s", file_path, e)
 
     def _conversation_id_for_task(self, source: str, task: dict) -> str:
         meta = task.get("metadata", {}) if isinstance(task.get("metadata"), dict) else {}
@@ -612,10 +623,11 @@ class ArmorerCoreHandler(FileSystemEventHandler):
             window_hours = 24
         return enabled, report_time, window_hours
 
-    def _collect_daily_report_stats(self, end_time: datetime, window_hours: int) -> tuple[datetime, dict[str, dict]]:
+    def _collect_daily_report_stats(self, end_time: datetime, window_hours: int) -> tuple[datetime, dict[str, dict], dict[str, list[str]]]:
         start_time = end_time - timedelta(hours=window_hours)
         history_dir = self.config_dir / "conversation_history"
         by_agent: dict[str, dict] = {}
+        snippets_by_agent: dict[str, list[str]] = {}
 
         for app in self.registry.list_apps():
             by_agent[app.name] = {
@@ -625,6 +637,7 @@ class ArmorerCoreHandler(FileSystemEventHandler):
                 "redactions": 0,
                 "reasons": {},
             }
+            snippets_by_agent[app.name] = []
 
         if history_dir.exists():
             for f in history_dir.glob("agent:*.jsonl"):
@@ -665,11 +678,78 @@ class ArmorerCoreHandler(FileSystemEventHandler):
                         for reason in row.get("reasons", []) or []:
                             rs = str(reason)
                             info["reasons"][rs] = info["reasons"].get(rs, 0) + 1
+                    snippet = " ".join(str(row.get("text") or "").split())
+                    if snippet:
+                        snippet = snippet[:220]
+                        arr = snippets_by_agent.setdefault(app_name, [])
+                        if len(arr) < 12:
+                            arr.append(snippet)
 
-        return start_time, by_agent
+        return start_time, by_agent, snippets_by_agent
+
+    def _summarize_agent_activity_with_core_agent(
+        self,
+        app_name: str,
+        window_label: str,
+        info: dict,
+        snippets: list[str],
+    ) -> str:
+        fallback = (
+            f"Observed {info.get('events', 0)} events for {app_name}, with "
+            f"{info.get('suspicious', 0)} flagged events and {info.get('redactions', 0)} redactions. "
+            "Review flagged rules and keep sensitive operations gated behind confirmation."
+        )
+        provider = (self.config_manager.get_key("MODEL_PROVIDER") or "openai").strip().lower()
+        key_by_provider = {
+            "openai": "OPENAI_API_KEY",
+            "anthropic": "ANTHROPIC_API_KEY",
+            "gemini": "GEMINI_API_KEY",
+            "openrouter": "OPENROUTER_API_KEY",
+        }
+        req_key = key_by_provider.get(provider)
+        if req_key and not self.config_manager.get_key(req_key):
+            return fallback
+        try:
+            context_snippets = "\n".join(f"- {s}" for s in snippets[:10]) or "- No snippets captured."
+            reason_items = sorted((info.get("reasons") or {}).items(), key=lambda x: x[1], reverse=True)[:8]
+            reason_summary = ", ".join(f"{k}({v})" for k, v in reason_items) or "none"
+            analyst = BaseAgent()
+            analyst.init_agent(
+                system_prompt=(
+                    "You are Armorer Daily Analyst. "
+                    "Summarize one managed agent's day from sanitized security telemetry. "
+                    "Be concise, factual, and actionable."
+                ),
+                agent_name="armorer:core:daily-analyst",
+                tools=[],
+            )
+            user_input = (
+                f"Agent: {app_name}\n"
+                f"Window: {window_label}\n"
+                f"Events: {info.get('events', 0)}\n"
+                f"Runtime events: {info.get('runtime_events', 0)}\n"
+                f"Flags: {info.get('suspicious', 0)}\n"
+                f"Redactions: {info.get('redactions', 0)}\n"
+                f"Top rules: {reason_summary}\n\n"
+                "Sanitized conversation/runtime snippets:\n"
+                f"{context_snippets}\n\n"
+                "Return plain text with exactly 4 short bullets:\n"
+                "1) What the agent worked on\n"
+                "2) Risky behavior observed\n"
+                "3) Security posture assessment\n"
+                "4) Next action for operator"
+            )
+            out = analyst.run(user_input=user_input)
+            text = str(out or "").strip()
+            if not text:
+                return fallback
+            # keep report compact and readable
+            return text[:1600]
+        except Exception:
+            return fallback
 
     def _build_daily_report(self, end_time: datetime, window_hours: int) -> str:
-        start_time, by_agent = self._collect_daily_report_stats(end_time=end_time, window_hours=window_hours)
+        start_time, by_agent, _snippets = self._collect_daily_report_stats(end_time=end_time, window_hours=window_hours)
         total_events = sum(v["events"] for v in by_agent.values())
         total_flags = sum(v["suspicious"] for v in by_agent.values())
         total_redactions = sum(v["redactions"] for v in by_agent.values())
@@ -709,15 +789,17 @@ class ArmorerCoreHandler(FileSystemEventHandler):
     def _generate_agent_pdf_reports(self, end_time: datetime, window_hours: int) -> list[Path]:
         try:
             from reportlab.lib.pagesizes import LETTER
+            from reportlab.lib import colors
             from reportlab.pdfgen import canvas
         except Exception:
             return []
 
-        start_time, by_agent = self._collect_daily_report_stats(end_time=end_time, window_hours=window_hours)
+        start_time, by_agent, snippets_by_agent = self._collect_daily_report_stats(end_time=end_time, window_hours=window_hours)
         reports_dir = self.config_dir / "reports"
         reports_dir.mkdir(parents=True, exist_ok=True)
         stamp = end_time.strftime("%Y%m%d")
         generated: list[Path] = []
+        window_label = f"{start_time.strftime('%Y-%m-%d %H:%M')} -> {end_time.strftime('%Y-%m-%d %H:%M')}"
 
         for app_name in sorted(by_agent.keys()):
             info = by_agent[app_name]
@@ -726,7 +808,18 @@ class ArmorerCoreHandler(FileSystemEventHandler):
             try:
                 c = canvas.Canvas(str(out_path), pagesize=LETTER)
                 w, h = LETTER
-                y = h - 50
+                y = h - 36
+
+                # Header band
+                c.setFillColor(colors.HexColor("#0f172a"))
+                c.rect(0, h - 90, w, 90, stroke=0, fill=1)
+                c.setFillColor(colors.HexColor("#e2e8f0"))
+                c.setFont("Helvetica-Bold", 17)
+                c.drawString(36, h - 48, "Armorer Daily Agent Report")
+                c.setFont("Helvetica", 10)
+                c.drawString(36, h - 68, f"Agent: {app_name}")
+                c.drawRightString(w - 36, h - 68, f"Date: {end_time.strftime('%Y-%m-%d')}")
+                y = h - 110
 
                 def line(txt: str, size: int = 11) -> None:
                     nonlocal y
@@ -737,22 +830,66 @@ class ArmorerCoreHandler(FileSystemEventHandler):
                     c.drawString(50, y, txt[:140])
                     y -= 16
 
+                def section(title: str) -> None:
+                    nonlocal y
+                    if y < 90:
+                        c.showPage()
+                        y = h - 50
+                    c.setFillColor(colors.HexColor("#1d4ed8"))
+                    c.rect(36, y - 14, w - 72, 18, stroke=0, fill=1)
+                    c.setFillColor(colors.white)
+                    c.setFont("Helvetica-Bold", 11)
+                    c.drawString(42, y - 1, title)
+                    y -= 26
+                    c.setFillColor(colors.black)
+
+                def wrapped_block(text: str, font_size: int = 10, indent: int = 42) -> None:
+                    nonlocal y
+                    width_chars = 105
+                    for raw_line in str(text or "").splitlines():
+                        chunks = wrap(raw_line, width=width_chars) or [""]
+                        for chunk in chunks:
+                            if y < 60:
+                                c.showPage()
+                                y = h - 50
+                            c.setFont("Helvetica", font_size)
+                            c.drawString(indent, y, chunk)
+                            y -= 14
+
                 c.setTitle(f"Armorer Daily Report - {app_name}")
-                line("Armorer Daily Agent Report", 14)
-                line(f"Agent: {app_name}")
-                line(f"Window: {start_time.strftime('%Y-%m-%d %H:%M')} -> {end_time.strftime('%Y-%m-%d %H:%M')}")
+                section("Scope")
+                line(f"Window: {window_label}")
+                line(f"Events: {info['events']}   Runtime events: {info['runtime_events']}")
+                line(f"Flags: {info['suspicious']}   Redactions: {info['redactions']}")
                 line("")
-                line(f"Events: {info['events']}")
-                line(f"Runtime events: {info['runtime_events']}")
-                line(f"Flags: {info['suspicious']}")
-                line(f"Redactions: {info['redactions']}")
-                line("")
-                line("Top matched rules:", 12)
+
+                section("Top Matched Rules")
                 if top_reasons:
                     for reason, count in top_reasons:
                         line(f"- {reason}: {count}")
                 else:
                     line("- None")
+
+                section("AI Analyst Summary")
+                ai_summary = self._summarize_agent_activity_with_core_agent(
+                    app_name=app_name,
+                    window_label=window_label,
+                    info=info,
+                    snippets=snippets_by_agent.get(app_name, []),
+                )
+                wrapped_block(ai_summary)
+
+                section("Sample Sanitized Snippets")
+                samples = snippets_by_agent.get(app_name, [])[:10]
+                if samples:
+                    for s in samples:
+                        wrapped_block(f"- {s}", font_size=9, indent=44)
+                else:
+                    line("- No snippets captured.")
+
+                c.setFont("Helvetica-Oblique", 8)
+                c.setFillColor(colors.HexColor("#64748b"))
+                c.drawRightString(w - 36, 24, "Generated by Armorer Guard")
                 c.save()
                 generated.append(out_path)
             except Exception:
@@ -792,16 +929,9 @@ class ArmorerCoreHandler(FileSystemEventHandler):
             self._send_guard_notification(str(chat_id), msg)
             pdf_reports = self._generate_agent_pdf_reports(end_time=now, window_hours=window_hours)
             if pdf_reports:
-                preview = ", ".join(str(p) for p in pdf_reports[:6])
-                if len(pdf_reports) > 6:
-                    preview += ", ..."
-                pdf_msg = "\n".join(
-                    [
-                        "*Daily Agent PDF Reports Generated*",
-                        f"`{escape_markdown_v2(preview)}`",
-                    ]
-                )
-                self._send_guard_notification(str(chat_id), pdf_msg)
+                for pdf in pdf_reports:
+                    caption = f"Armorer daily agent report: {pdf.name}"
+                    self._send_guard_document(str(chat_id), pdf, caption=caption)
             state["last_sent_date"] = today
             state["last_sent_ts"] = now_ts
             self._save_daily_report_state(state)
