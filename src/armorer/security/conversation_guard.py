@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 import time
+from threading import Lock, Thread
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
@@ -32,6 +33,12 @@ class ConversationGuard:
         self._llm_output_scanners: list[Any] = []
         self._scan_prompt = None
         self._scan_output = None
+        self._llm_prompt_injection_cls = None
+        self._llm_secrets_cls = None
+        self._llm_sensitive_cls = None
+        self._llm_scanners_ready = False
+        self._llm_init_started = False
+        self._llm_init_lock = Lock()
         self._setup_llm_guard()
 
     def _setup_llm_guard(self) -> None:
@@ -42,11 +49,41 @@ class ConversationGuard:
 
             self._scan_prompt = scan_prompt
             self._scan_output = scan_output
-            self._llm_input_scanners = [PromptInjection(), Secrets()]
-            self._llm_output_scanners = [Sensitive()]
+            self._llm_prompt_injection_cls = PromptInjection
+            self._llm_secrets_cls = Secrets
+            self._llm_sensitive_cls = Sensitive
             self._llm_guard_enabled = True
         except Exception:
             self._llm_guard_enabled = False
+
+    def _ensure_llm_scanners(self) -> None:
+        if not self._llm_guard_enabled:
+            return
+        if self._llm_scanners_ready:
+            return
+        with self._llm_init_lock:
+            if self._llm_init_started:
+                return
+            self._llm_init_started = True
+
+        def _init_scanners() -> None:
+            try:
+                input_scanners: list[Any] = []
+                output_scanners: list[Any] = []
+                if self._llm_prompt_injection_cls is not None and self._llm_secrets_cls is not None:
+                    input_scanners = [self._llm_prompt_injection_cls(), self._llm_secrets_cls()]
+                if self._llm_sensitive_cls is not None:
+                    output_scanners = [self._llm_sensitive_cls()]
+                self._llm_input_scanners = input_scanners
+                self._llm_output_scanners = output_scanners
+                self._llm_scanners_ready = bool(input_scanners or output_scanners)
+            except Exception:
+                # If scanner initialization fails at runtime, keep guard active with heuristics.
+                self._llm_input_scanners = []
+                self._llm_output_scanners = []
+                self._llm_scanners_ready = False
+
+        Thread(target=_init_scanners, daemon=True).start()
 
     def conversation_id(self, source: str, metadata: Optional[Dict[str, Any]]) -> str:
         meta = metadata or {}
@@ -68,6 +105,9 @@ class ConversationGuard:
 
         if self._llm_guard_enabled:
             try:
+                self._ensure_llm_scanners()
+                if not self._llm_scanners_ready:
+                    raise RuntimeError("llm_guard scanners not ready")
                 if is_output and self._scan_output is not None:
                     sanitized_llm, valid, score = self._scan_output(self._llm_output_scanners, "", original)
                 elif not is_output and self._scan_prompt is not None:
