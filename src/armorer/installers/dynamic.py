@@ -88,6 +88,50 @@ def _render_host_disk_full_panel(context: str, err_text: str) -> None:
     )
     console.print(Panel(msg, title="Disk Full", border_style="red"))
 
+
+def _load_dotenv_kv(path: Path) -> dict:
+    """Parse a simple KEY=VALUE .env file (no interpolation)."""
+    out: dict[str, str] = {}
+    try:
+        if not path.exists():
+            return out
+        for raw in path.read_text().splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip()
+            if not k:
+                continue
+            # Strip basic quoting.
+            if (v.startswith('"') and v.endswith('"')) or (v.startswith("'") and v.endswith("'")):
+                v = v[1:-1]
+            out[k] = v
+    except Exception:
+        return out
+    return out
+
+
+def _resolve_compose_var_default(expr: str, env: dict) -> str:
+    """Resolve a compose ${VAR:-default} or ${VAR} expression against env.
+
+    If VAR is set and non-empty, use it. Otherwise use default (when provided).
+    Returns empty string if unresolvable.
+    """
+    s = str(expr or "").strip()
+    m = re.search(r"\$\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?::-\s*([^}]+))?\s*\}", s)
+    if not m:
+        return ""
+    var = m.group(1)
+    default = (m.group(2) or "").strip()
+    val = str(env.get(var) or os.environ.get(var) or "").strip()
+    if val:
+        return val
+    if default:
+        return default
+    return ""
+
 # ── Step Display Helpers ─────────────────────────────────────────────────────
 
 _STEP_OK = "[green]  ✓[/green]"
@@ -1749,6 +1793,9 @@ class DynamicInstaller(BaseInstaller):
         if not isinstance(services, dict):
             return
 
+        # Compose reads .env from the working directory by default.
+        compose_env = _load_dotenv_kv(self._docker_compose_cwd / ".env")
+
         for svc_name, svc in services.items():
             if not isinstance(svc, dict):
                 continue
@@ -1756,10 +1803,10 @@ class DynamicInstaller(BaseInstaller):
             if not image or not isinstance(image, str):
                 continue
             if "${" in image:
-                # Resolve docker compose default syntax: ${VAR:-repo:tag}
-                m = re.search(r":-\s*([^}]+)\}", image)
-                if m:
-                    image = m.group(1).strip()
+                # Resolve ${VAR:-repo:tag} using .env / environment (not always the default).
+                resolved = _resolve_compose_var_default(image, compose_env)
+                if resolved:
+                    image = resolved
                 else:
                     continue
             if not image.endswith(":local") and image not in hinted_local_images:
