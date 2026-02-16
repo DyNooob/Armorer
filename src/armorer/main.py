@@ -2543,9 +2543,11 @@ def gateway_telegram(
     load_dotenv(override=True)
     _ensure_armorer_core()
     config_dir = Path.home() / ".armorer"
+    cm = ConfigManager()
+    signing_key = cm.get_key("ARMORER_TASK_SIGNING_KEY")
 
     gateway = create_messaging_gateway("telegram")
-    relay = InboxOutboxRelay(config_dir=config_dir)
+    relay = InboxOutboxRelay(config_dir=config_dir, signing_key=signing_key)
     bridge = TelegramCoreBridge(gateway=gateway, relay=relay, response_timeout=response_timeout)
 
     console.print("[dim]Telegram gateway active. Press Ctrl+C to stop.[/dim]")
@@ -2640,6 +2642,7 @@ def gateway_signal_run(
     _ensure_armorer_core()
     config_dir = Path.home() / ".armorer"
     cm = ConfigManager()
+    signing_key = cm.get_key("ARMORER_TASK_SIGNING_KEY")
     endpoint = cm.get_key("SIGNAL_ENDPOINT") or "http://127.0.0.1:8085"
     account = cm.get_key("SIGNAL_ACCOUNT")
     if not account:
@@ -2647,7 +2650,7 @@ def gateway_signal_run(
         raise typer.Exit(1)
 
     gateway = create_messaging_gateway("signal", endpoint=endpoint, account=account)
-    relay = InboxOutboxRelay(config_dir=config_dir)
+    relay = InboxOutboxRelay(config_dir=config_dir, signing_key=signing_key)
     bridge = SignalCoreBridge(gateway=gateway, relay=relay, response_timeout=response_timeout)
 
     console.print("[dim]Signal gateway active. Press Ctrl+C to stop.[/dim]")

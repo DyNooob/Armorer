@@ -2,6 +2,8 @@ import os
 import json
 import time
 import logging
+import hmac
+import hashlib
 import uuid
 import shlex
 import subprocess
@@ -85,6 +87,39 @@ class ArmorerCoreHandler(FileSystemEventHandler):
         self.guard = ConversationGuard(config_dir=config_dir, notifier=self._send_guard_notification)
         self._daily_report_state_file = self.config_dir / "daily_report_state.json"
         self._daily_report_last_check_ts = 0.0
+        self._audit_file = self.config_dir / "security_audit.jsonl"
+        self._task_signing_key = str(self.config_manager.get_key("ARMORER_TASK_SIGNING_KEY") or "").strip()
+        self._last_backlog_alert_ts = 0.0
+
+    def _audit(self, event: str, **details: object) -> None:
+        row = {"ts": time.time(), "component": "core", "event": event, "details": details}
+        try:
+            with open(self._audit_file, "a") as f:
+                f.write(json.dumps(row, sort_keys=True) + "\n")
+        except Exception as e:
+            logger.warning("Security audit write failed: %s", e)
+
+    def _compute_task_signature(self, task: dict) -> str:
+        payload = {
+            "id": task.get("id"),
+            "prompt": task.get("prompt"),
+            "source": task.get("source"),
+            "timestamp": task.get("timestamp"),
+            "metadata": task.get("metadata", {}),
+        }
+        body = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return hmac.new(self._task_signing_key.encode("utf-8"), body, hashlib.sha256).hexdigest()
+
+    def _verify_task_signature(self, task: dict) -> tuple[bool, str]:
+        if not self._task_signing_key:
+            return True, "disabled"
+        supplied = str(task.get("signature") or "").strip()
+        if not supplied:
+            return False, "missing_signature"
+        expected = self._compute_task_signature(task)
+        if not hmac.compare_digest(supplied, expected):
+            return False, "invalid_signature"
+        return True, "ok"
 
     def _send_guard_notification(self, chat_id: str, text: str, reply_markup: dict | None = None) -> None:
         try:
@@ -325,7 +360,28 @@ class ArmorerCoreHandler(FileSystemEventHandler):
         
         try:
             with open(task_path, "r") as f:
-                task = json.load(f)
+                loaded = json.load(f)
+            task = loaded if isinstance(loaded, dict) else {}
+
+            sig_ok, sig_reason = self._verify_task_signature(task)
+            if not sig_ok:
+                task_id = str(task.get("id") or str(uuid.uuid4()))
+                self._audit("task_rejected_signature", task_id=task_id, reason=sig_reason, source=task.get("source"))
+                logger.warning("Rejected task '%s' due to signature verification failure (%s).", task_id, sig_reason)
+                result_path = self.outbox / f"{task_id}.json"
+                with open(result_path, "w") as f:
+                    json.dump(
+                        {
+                            "id": task_id,
+                            "response": json.dumps({"message": "Request rejected by security policy (signature verification failed)."}),
+                            "timestamp": time.time(),
+                        },
+                        f,
+                        indent=4,
+                    )
+                self.last_processed[str(task_path)] = time.time()
+                os.remove(task_path)
+                return
             
             task_id = task.get("id", str(uuid.uuid4()))
             prompt = str(task.get("prompt") or "")
@@ -334,6 +390,7 @@ class ArmorerCoreHandler(FileSystemEventHandler):
             
             status_file = self.status_dir / f"{task_id}.json"
             logger.info(f"📨  CORE: Processing task '{task_id}' from {source}")
+            self._audit("task_processing_started", task_id=task_id, source=source)
 
             # 1. Clear busy status file if it exists from a previous failed run
             if status_file.exists(): os.remove(status_file)
@@ -347,6 +404,7 @@ class ArmorerCoreHandler(FileSystemEventHandler):
                 self.last_processed[str(task_path)] = time.time()
                 os.remove(task_path)
                 logger.info(f"✅ CORE: Guard command processed for task '{task_id}'.")
+                self._audit("task_completed_guard_command", task_id=task_id, source=source)
                 return
 
             # 1.2 Guard inspection and redaction on inbound text.
@@ -363,6 +421,17 @@ class ArmorerCoreHandler(FileSystemEventHandler):
                     reasons=in_scan.reasons,
                     confidence=in_scan.confidence,
                 )
+            should_block, block_reason = self.guard.should_block_input(in_scan)
+            if should_block:
+                result_path = self.outbox / f"{task_id}.json"
+                payload = {"message": block_reason or "Blocked by guard policy."}
+                with open(result_path, "w") as f:
+                    json.dump({"id": task_id, "response": json.dumps(payload), "timestamp": time.time()}, f, indent=4)
+                self.last_processed[str(task_path)] = time.time()
+                os.remove(task_path)
+                self._audit("task_blocked_guard", task_id=task_id, reason=block_reason, conversation_id=conversation_id)
+                logger.warning("Task blocked by guard input policy for %s", conversation_id)
+                return
 
             blocked, effective_prompt, control_note = self.guard.apply_controls(conversation_id, in_scan.sanitized_text)
             if blocked:
@@ -501,9 +570,11 @@ class ArmorerCoreHandler(FileSystemEventHandler):
             self.last_processed[str(task_path)] = time.time()
             os.remove(task_path)
             logger.info(f"✅ CORE: Task '{task_id}' completed.")
+            self._audit("task_completed", task_id=task_id, source=source)
 
         except Exception as e:
             logger.error(f"Failed to process task: {e}")
+            self._audit("task_failed", task_path=task_path, error=str(e))
             # If it failed, don't leave the user hanging
             try:
                 result_path = self.outbox / f"{task_id}.json"
@@ -1039,12 +1110,19 @@ class ArmorerCoreHandler(FileSystemEventHandler):
     def _poll_inbox(self):
         """Manual polling to handle Docker volume filesystem limitations."""
         try:
-            for task_file in self.inbox.glob("*.json"):
+            task_files = list(self.inbox.glob("*.json"))
+            if len(task_files) > 20 and (time.time() - self._last_backlog_alert_ts) > 300:
+                self._last_backlog_alert_ts = time.time()
+                logger.warning("Inbox backlog detected: %s pending tasks", len(task_files))
+                self._audit("inbox_backlog", count=len(task_files))
+            for task_file in task_files:
                 if str(task_file) not in self.last_processed:
                     self.last_processed[str(task_file)] = time.time()
                     self._process_inbox_task(str(task_file))
             self._maybe_send_daily_report()
-        except Exception: pass
+        except Exception as e:
+            logger.exception("Inbox polling failure: %s", e)
+            self._audit("polling_failure", error=str(e))
 
 def start_core(installed_root: str, config_dir: str):
     logger.info(f"🛡️  Armorer Core Active.")

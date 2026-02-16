@@ -14,7 +14,7 @@ from typing import Any, Callable, Dict, Optional
 
 from armorer.messaging.telegram import escape_markdown_v2
 
-_DEFAULT_ENABLED_INPUT = {"Secrets"}
+_DEFAULT_ENABLED_INPUT = {"Secrets", "PromptInjection"}
 _DEFAULT_ENABLED_OUTPUT = {"Sensitive"}
 
 
@@ -96,6 +96,14 @@ class ConversationGuard:
     def _default_guard_settings(self) -> dict[str, Any]:
         return {
             "llm_guard_enabled": True,
+            "input_block_enabled": True,
+            "input_block_confidence_threshold": 0.85,
+            "block_on_flags": [
+                "Prompt injection",
+                "Data exfiltration",
+                "Destructive command",
+                "Safety bypass",
+            ],
             "input_scanners": {
                 name: {"enabled": name in _DEFAULT_ENABLED_INPUT, "kwargs": {}}
                 for name in self._input_registry.keys()
@@ -119,6 +127,18 @@ class ConversationGuard:
     def _normalize_guard_settings(self, raw: Any, existing_file: bool) -> dict[str, Any]:
         base = raw if isinstance(raw, dict) else {}
         llm_guard_enabled = bool(base.get("llm_guard_enabled", True))
+        input_block_enabled = bool(base.get("input_block_enabled", True))
+        try:
+            input_block_confidence_threshold = float(base.get("input_block_confidence_threshold", 0.85))
+        except Exception:
+            input_block_confidence_threshold = 0.85
+        input_block_confidence_threshold = min(max(input_block_confidence_threshold, 0.0), 1.0)
+        block_on_flags = base.get("block_on_flags", [])
+        if not isinstance(block_on_flags, list):
+            block_on_flags = []
+        block_on_flags = [str(x).strip() for x in block_on_flags if str(x).strip()]
+        if not block_on_flags:
+            block_on_flags = ["Prompt injection", "Data exfiltration", "Destructive command", "Safety bypass"]
 
         in_cfg_raw = base.get("input_scanners", {})
         out_cfg_raw = base.get("output_scanners", {})
@@ -137,6 +157,9 @@ class ConversationGuard:
 
         return {
             "llm_guard_enabled": llm_guard_enabled,
+            "input_block_enabled": input_block_enabled,
+            "input_block_confidence_threshold": input_block_confidence_threshold,
+            "block_on_flags": block_on_flags,
             "input_scanners": normalized_in,
             "output_scanners": normalized_out,
         }
@@ -339,6 +362,20 @@ class ConversationGuard:
             if p in t:
                 reasons.append(f"heuristic:{p}")
         return reasons
+
+    def should_block_input(self, inspection: GuardInspection) -> tuple[bool, str]:
+        settings = self._guard_settings or {}
+        if not bool(settings.get("input_block_enabled", True)):
+            return False, ""
+        flags = set(self.summarize_flags(inspection.reasons))
+        block_flags = {str(x).strip() for x in settings.get("block_on_flags", []) if str(x).strip()}
+        if flags.intersection(block_flags):
+            matched = ", ".join(sorted(flags.intersection(block_flags)))
+            return True, f"Blocked by guard policy due to high-risk flags: {matched}."
+        threshold = float(settings.get("input_block_confidence_threshold", 0.85) or 0.85)
+        if inspection.confidence >= threshold:
+            return True, f"Blocked by guard policy due to confidence score {inspection.confidence:.2f} >= {threshold:.2f}."
+        return False, ""
 
     def summarize_flags(self, reasons: list[str]) -> list[str]:
         """Map low-level scanner reasons to human-readable categories."""

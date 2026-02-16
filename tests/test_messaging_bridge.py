@@ -29,10 +29,20 @@ def test_relay_submit_and_wait_for_response(tmp_path: Path):
     assert not outbox_file.exists()
 
 
+def test_relay_submit_task_adds_signature_when_configured(tmp_path: Path):
+    relay = InboxOutboxRelay(config_dir=tmp_path, signing_key="test-signing-key")
+    task_id = relay.submit_task("restart openclaw", source="telegram", metadata={"channel_id": "7"})
+    task_data = json.loads((tmp_path / "inbox" / f"{task_id}.json").read_text())
+    assert "signature" in task_data
+    assert len(task_data["signature"]) == 64
+
+
 def test_telegram_core_bridge_process_update():
     gateway = MagicMock()
     relay = MagicMock()
     bridge = TelegramCoreBridge(gateway=gateway, relay=relay, response_timeout=30)
+    bridge._admin_user_ids = set()
+    bridge._admin_chat_ids = set()
 
     event = MagicMock()
     event.text = "check status"
@@ -54,10 +64,17 @@ def test_telegram_core_bridge_process_update():
     gateway.send_message.assert_called_once_with("777", "all green", reply_to="42")
 
 
-def test_telegram_core_bridge_run_once_advances_offset():
+def test_telegram_core_bridge_run_once_advances_offset(tmp_path: Path):
     gateway = MagicMock()
     relay = MagicMock()
-    bridge = TelegramCoreBridge(gateway=gateway, relay=relay, response_timeout=30)
+    bridge = TelegramCoreBridge(
+        gateway=gateway,
+        relay=relay,
+        response_timeout=30,
+        state_file=tmp_path / "telegram_gateway_state.json",
+    )
+    bridge._admin_user_ids = set()
+    bridge._admin_chat_ids = set()
 
     gateway.get_updates.return_value = [{"update_id": 1001}, {"update_id": 1002}]
     bridge.process_update = MagicMock(return_value={"ok": True})  # type: ignore[method-assign]
@@ -73,6 +90,8 @@ def test_telegram_core_bridge_persists_offset_and_dedup(tmp_path: Path):
     relay = MagicMock()
     relay.config_dir = tmp_path
     bridge = TelegramCoreBridge(gateway=gateway, relay=relay, response_timeout=30)
+    bridge._admin_user_ids = set()
+    bridge._admin_chat_ids = set()
     bridge.process_update = MagicMock(return_value={"ok": True})  # type: ignore[method-assign]
 
     gateway.get_updates.return_value = [{"update_id": 2001}, {"update_id": 2001}]
@@ -94,6 +113,8 @@ def test_telegram_core_bridge_callback_action_routes_to_core():
     gateway = MagicMock()
     relay = MagicMock()
     bridge = TelegramCoreBridge(gateway=gateway, relay=relay, response_timeout=30)
+    bridge._admin_user_ids = set()
+    bridge._admin_chat_ids = set()
     relay.submit_task.return_value = "task-cb"
     relay.wait_for_response.return_value = {"id": "task-cb", "message": "Applied action.", "raw": {}}
     gateway.send_message.return_value = {"ok": True}
@@ -102,7 +123,7 @@ def test_telegram_core_bridge_callback_action_routes_to_core():
         "update_id": 99,
         "callback_query": {
             "id": "cb-1",
-            "data": "guard|agent-shutdown|openclaw",
+            "data": "guard|agent-scan|openclaw",
             "from": {"id": 111},
             "message": {"chat": {"id": 222}, "message_id": 7},
         },
@@ -111,6 +132,48 @@ def test_telegram_core_bridge_callback_action_routes_to_core():
     assert out == {"ok": True}
     gateway.answer_callback_query.assert_called_once()
     relay.submit_task.assert_called_once()
+
+
+def test_telegram_core_bridge_blocks_non_admin():
+    gateway = MagicMock()
+    relay = MagicMock()
+    bridge = TelegramCoreBridge(gateway=gateway, relay=relay, response_timeout=30)
+    bridge._admin_user_ids = {"123"}
+    bridge._admin_chat_ids = {"123"}
+
+    event = MagicMock()
+    event.text = "status"
+    event.event_id = "1001"
+    event.channel_id = "777"
+    event.user_id = "9911"
+    event.message_id = "42"
+    gateway.normalize_event.return_value = event
+    gateway.send_message.return_value = {"ok": True}
+
+    out = bridge.process_update({"update_id": 1001})
+    assert out == {"ok": True}
+    relay.submit_task.assert_not_called()
+
+
+def test_telegram_core_bridge_requires_confirmation_for_dangerous_prompt():
+    gateway = MagicMock()
+    relay = MagicMock()
+    bridge = TelegramCoreBridge(gateway=gateway, relay=relay, response_timeout=30)
+    bridge._admin_user_ids = set()
+    bridge._admin_chat_ids = set()
+
+    event = MagicMock()
+    event.text = "please shutdown openclaw"
+    event.event_id = "1001"
+    event.channel_id = "777"
+    event.user_id = "9911"
+    event.message_id = "42"
+    gateway.normalize_event.return_value = event
+    gateway.send_message.return_value = {"ok": True}
+
+    out = bridge.process_update({"update_id": 1001})
+    assert out == {"ok": True}
+    relay.submit_task.assert_not_called()
 
 
 def test_signal_core_bridge_process_and_dedup(tmp_path: Path):

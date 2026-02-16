@@ -177,11 +177,7 @@ class ConfigManager:
             val = vault.get("secrets", {}).get(key)
             if val:
                 return str(val).strip()
-
-            # Fallback for backward compatibility in transient sessions.
-            config = self.load_env()
-            val = config.get(key) or os.getenv(key)
-            return val.strip() if val else None
+            return None
 
         config = self.load_env()
         val = config.get(key) or os.getenv(key)

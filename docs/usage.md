@@ -96,3 +96,19 @@ armorer core restart
 
 For more details on how the oversight system works, see the [Oversight Hub Documentation](features/oversight.md).
 
+## 7. Messaging Security Controls
+
+If you use Telegram/Signal gateways, configure security controls before production use:
+
+1. Set admin allowlists:
+   - `ARMORER_TELEGRAM_ADMIN_USER_IDS`
+   - `ARMORER_TELEGRAM_ADMIN_CHAT_IDS`
+2. Set a task signing key:
+   - `ARMORER_TASK_SIGNING_KEY` (vault secret)
+3. Keep confirmations enabled for high-risk actions:
+   - `/confirm <token>` flow is required for destructive lifecycle actions.
+4. Tune rate limits:
+   - `ARMORER_TELEGRAM_RATE_LIMIT_COUNT`
+   - `ARMORER_TELEGRAM_RATE_LIMIT_WINDOW_S`
+
+See [Security Baseline](security_baseline.md) for full details and defaults.

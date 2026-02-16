@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import json
 import logging
+import hmac
+import hashlib
+import re
 import time
 import uuid
 from collections import deque
@@ -9,6 +12,7 @@ from pathlib import Path
 from threading import Event, Thread
 from typing import Any, Mapping, Optional
 
+from armorer.config import ConfigManager
 from armorer.messaging.signal import SignalGateway
 from armorer.messaging.telegram import TelegramGateway
 
@@ -50,14 +54,28 @@ def _extract_core_message(raw_response: Any) -> str:
 class InboxOutboxRelay:
     """Bridge utility for posting prompts to core and reading responses."""
 
-    def __init__(self, config_dir: Path):
+    def __init__(self, config_dir: Path, signing_key: Optional[str] = None):
         self.config_dir = config_dir
         self.inbox = config_dir / "inbox"
         self.outbox = config_dir / "outbox"
         self.status_dir = config_dir / "status"
+        self.signing_key = str(signing_key or "").strip()
         self.inbox.mkdir(parents=True, exist_ok=True)
         self.outbox.mkdir(parents=True, exist_ok=True)
         self.status_dir.mkdir(parents=True, exist_ok=True)
+
+    def _task_signature(self, task: Mapping[str, Any]) -> Optional[str]:
+        if not self.signing_key:
+            return None
+        payload = {
+            "id": task.get("id"),
+            "prompt": task.get("prompt"),
+            "source": task.get("source"),
+            "timestamp": task.get("timestamp"),
+            "metadata": task.get("metadata", {}),
+        }
+        body = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return hmac.new(self.signing_key.encode("utf-8"), body, hashlib.sha256).hexdigest()
 
     def submit_task(self, prompt: str, source: str, metadata: Optional[Mapping[str, Any]] = None) -> str:
         task_id = str(uuid.uuid4())
@@ -69,6 +87,9 @@ class InboxOutboxRelay:
         }
         if metadata:
             task["metadata"] = dict(metadata)
+        sig = self._task_signature(task)
+        if sig:
+            task["signature"] = sig
         (self.inbox / f"{task_id}.json").write_text(json.dumps(task))
         return task_id
 
@@ -117,11 +138,199 @@ class TelegramCoreBridge:
         self.gateway = gateway
         self.relay = relay
         self.response_timeout = response_timeout
-        self.state_file = state_file or (relay.config_dir / "telegram_gateway_state.json")
+        self.config = ConfigManager()
+        base_dir = relay.config_dir if isinstance(getattr(relay, "config_dir", None), Path) else (Path.home() / ".armorer")
+        self.state_file = state_file or (base_dir / "telegram_gateway_state.json")
         self.typing_interval = max(1.0, float(typing_interval))
         self.next_offset = 0
         self._recent_update_ids: deque[int] = deque(maxlen=512)
+        self._pending_confirmations_file = base_dir / "telegram_pending_confirmations.json"
+        self._audit_file = base_dir / "security_audit.jsonl"
+        self._rate_limit_events: dict[str, deque[float]] = {}
+        self._pending_confirmations: dict[str, dict[str, Any]] = {}
+        self._admin_user_ids: set[str] = set()
+        self._admin_chat_ids: set[str] = set()
+        self._rate_limit_count = 15
+        self._rate_limit_window_s = 60
+        self._confirm_ttl_s = 60
         self._load_state()
+        self._load_security_policy()
+        self._load_confirmations()
+
+    @staticmethod
+    def _csv_set(raw: Optional[str]) -> set[str]:
+        if not raw:
+            return set()
+        return {x.strip() for x in str(raw).split(",") if x.strip()}
+
+    def _audit(self, event: str, **details: Any) -> None:
+        row = {"ts": time.time(), "provider": "telegram", "event": event, "details": details}
+        try:
+            self._audit_file.parent.mkdir(parents=True, exist_ok=True)
+            with open(self._audit_file, "a") as f:
+                f.write(json.dumps(row, sort_keys=True) + "\n")
+        except Exception as exc:
+            logger.warning("Failed writing security audit event: %s", exc)
+
+    def _load_security_policy(self) -> None:
+        admin_users = (
+            self.config.get_key("ARMORER_TELEGRAM_ADMIN_USER_IDS")
+            or self.config.get_key("ARMORER_ADMIN_USER_IDS")
+            or ""
+        )
+        admin_chats = (
+            self.config.get_key("ARMORER_TELEGRAM_ADMIN_CHAT_IDS")
+            or self.config.get_key("ARMORER_ADMIN_CHAT_IDS")
+            or ""
+        )
+        alert_chat = self.config.get_key("TELEGRAM_ALERT_CHAT_ID") or ""
+        self._admin_user_ids = self._csv_set(admin_users)
+        self._admin_chat_ids = self._csv_set(admin_chats)
+        if alert_chat:
+            self._admin_chat_ids.add(str(alert_chat).strip())
+
+        try:
+            self._rate_limit_count = max(1, int(self.config.get_key("ARMORER_TELEGRAM_RATE_LIMIT_COUNT") or "15"))
+        except Exception:
+            self._rate_limit_count = 15
+        try:
+            self._rate_limit_window_s = max(10, int(self.config.get_key("ARMORER_TELEGRAM_RATE_LIMIT_WINDOW_S") or "60"))
+        except Exception:
+            self._rate_limit_window_s = 60
+        try:
+            self._confirm_ttl_s = max(15, int(self.config.get_key("ARMORER_CONFIRM_TTL_S") or "60"))
+        except Exception:
+            self._confirm_ttl_s = 60
+
+    def _load_confirmations(self) -> None:
+        try:
+            if self._pending_confirmations_file.exists():
+                raw = json.loads(self._pending_confirmations_file.read_text())
+                if isinstance(raw, dict):
+                    self._pending_confirmations = raw
+        except Exception as exc:
+            logger.warning("Failed loading pending confirmations: %s", exc)
+            self._pending_confirmations = {}
+        self._expire_confirmations()
+
+    def _save_confirmations(self) -> None:
+        try:
+            self._pending_confirmations_file.parent.mkdir(parents=True, exist_ok=True)
+            self._pending_confirmations_file.write_text(json.dumps(self._pending_confirmations, sort_keys=True))
+        except Exception as exc:
+            logger.warning("Failed saving pending confirmations: %s", exc)
+
+    def _expire_confirmations(self) -> None:
+        now = time.time()
+        expired = [tok for tok, row in self._pending_confirmations.items() if float(row.get("expires_at", 0)) < now]
+        for tok in expired:
+            self._pending_confirmations.pop(tok, None)
+        if expired:
+            self._save_confirmations()
+
+    def _is_admin(self, user_id: str, channel_id: str) -> bool:
+        # If no allowlist configured at all, keep compatibility but log as insecure.
+        if not self._admin_user_ids and not self._admin_chat_ids:
+            return True
+        return (user_id in self._admin_user_ids) or (channel_id in self._admin_chat_ids)
+
+    def _check_rate_limit(self, user_id: str) -> bool:
+        now = time.time()
+        bucket = self._rate_limit_events.setdefault(user_id, deque())
+        while bucket and (now - bucket[0]) > self._rate_limit_window_s:
+            bucket.popleft()
+        if len(bucket) >= self._rate_limit_count:
+            return False
+        bucket.append(now)
+        return True
+
+    @staticmethod
+    def _requires_confirmation(prompt: str) -> bool:
+        t = str(prompt or "").strip().lower()
+        if not t:
+            return False
+        if t.startswith("/guard agent-shutdown") or t.startswith("/guard agent-restart"):
+            return True
+        patterns = [
+            r"\bshutdown\b",
+            r"\brestart\b",
+            r"\binstall\b",
+            r"\buninstall\b",
+            r"\brm\s+-rf\b",
+            r"\bdocker\s+compose\s+down\b",
+            r"\bshell\b",
+            r"\brun\s+command\b",
+            r"\bexecute\s+command\b",
+        ]
+        return any(re.search(p, t) for p in patterns)
+
+    def _issue_confirmation(self, channel_id: str, user_id: str, prompt: str, reply_to: Optional[str]) -> dict[str, Any]:
+        self._expire_confirmations()
+        token = uuid.uuid4().hex[:8]
+        self._pending_confirmations[token] = {
+            "channel_id": channel_id,
+            "user_id": user_id,
+            "prompt": prompt,
+            "created_at": time.time(),
+            "expires_at": time.time() + self._confirm_ttl_s,
+        }
+        self._save_confirmations()
+        self._audit("confirmation_issued", channel_id=channel_id, user_id=user_id, token=token)
+        msg = (
+            "High-risk action detected.\n"
+            f"Reply with `/confirm {token}` within {self._confirm_ttl_s}s to proceed."
+        )
+        markup = {
+            "inline_keyboard": [
+                [
+                    {"text": "Confirm", "callback_data": f"confirm|{token}|ok"},
+                    {"text": "Cancel", "callback_data": f"confirm|{token}|cancel"},
+                ]
+            ]
+        }
+        return self.gateway.send_message(channel_id, msg, reply_to=reply_to, reply_markup=markup)
+
+    def _handle_confirm_command(self, channel_id: str, user_id: str, text: str, reply_to: Optional[str]) -> Optional[dict[str, Any]]:
+        t = str(text or "").strip()
+        if not t.lower().startswith("/confirm "):
+            return None
+        parts = t.split(None, 1)
+        token = parts[1].strip() if len(parts) > 1 else ""
+        row = self._pending_confirmations.get(token)
+        if not row:
+            return self.gateway.send_message(channel_id, "Invalid or expired confirmation token.", reply_to=reply_to)
+        if str(row.get("channel_id")) != str(channel_id) or str(row.get("user_id")) != str(user_id):
+            self._audit("confirmation_denied_mismatch", channel_id=channel_id, user_id=user_id, token=token)
+            return self.gateway.send_message(channel_id, "Token does not match this user/chat.", reply_to=reply_to)
+        if float(row.get("expires_at", 0)) < time.time():
+            self._pending_confirmations.pop(token, None)
+            self._save_confirmations()
+            return self.gateway.send_message(channel_id, "Confirmation token expired.", reply_to=reply_to)
+        prompt = str(row.get("prompt", "")).strip()
+        self._pending_confirmations.pop(token, None)
+        self._save_confirmations()
+        self._audit("confirmation_approved", channel_id=channel_id, user_id=user_id, token=token)
+        return self._submit_to_core(channel_id=channel_id, user_id=user_id, prompt=prompt, reply_to=reply_to)
+
+    def _submit_to_core(self, channel_id: str, user_id: str, prompt: str, reply_to: Optional[str]) -> dict[str, Any]:
+        metadata = {
+            "provider": "telegram",
+            "channel_id": channel_id,
+            "user_id": user_id,
+            "message_id": reply_to,
+        }
+        task_id = self.relay.submit_task(prompt=prompt, source="telegram", metadata=metadata)
+        self._audit("task_submitted", channel_id=channel_id, user_id=user_id, task_id=task_id)
+        stop_typing = Event()
+        typing_thread = Thread(target=self._typing_loop, args=(channel_id, stop_typing), daemon=True)
+        typing_thread.start()
+        try:
+            result = self.relay.wait_for_response(task_id, timeout=self.response_timeout)
+        finally:
+            stop_typing.set()
+            typing_thread.join(timeout=1.0)
+        reply_text = result.get("message") or "No response generated."
+        return self.gateway.send_message(channel_id, reply_text, reply_to=reply_to)
 
     def _load_state(self) -> None:
         try:
@@ -142,6 +351,7 @@ class TelegramCoreBridge:
 
     def _save_state(self) -> None:
         try:
+            self.state_file.parent.mkdir(parents=True, exist_ok=True)
             payload = {
                 "next_offset": self.next_offset,
                 "recent_update_ids": list(self._recent_update_ids),
@@ -161,30 +371,38 @@ class TelegramCoreBridge:
             return None
         if not event.text.strip():
             return None
+        if not self._is_admin(event.user_id, event.channel_id):
+            self._audit("authz_denied", channel_id=event.channel_id, user_id=event.user_id)
+            return self.gateway.send_message(event.channel_id, "Access denied. Your user/chat is not in Armorer admin allowlist.", reply_to=event.message_id)
+        if not self._check_rate_limit(event.user_id):
+            self._audit("rate_limited", channel_id=event.channel_id, user_id=event.user_id)
+            return self.gateway.send_message(
+                event.channel_id,
+                f"Rate limit exceeded. Max {self._rate_limit_count} requests/{self._rate_limit_window_s}s.",
+                reply_to=event.message_id,
+            )
 
-        metadata = {
-            "provider": "telegram",
-            "event_id": event.event_id,
-            "channel_id": event.channel_id,
-            "user_id": event.user_id,
-            "message_id": event.message_id,
-        }
-        task_id = self.relay.submit_task(prompt=event.text, source="telegram", metadata=metadata)
-        stop_typing = Event()
-        typing_thread = Thread(
-            target=self._typing_loop,
-            args=(event.channel_id, stop_typing),
-            daemon=True,
+        confirmed = self._handle_confirm_command(
+            channel_id=event.channel_id,
+            user_id=event.user_id,
+            text=event.text,
+            reply_to=event.message_id,
         )
-        typing_thread.start()
-        try:
-            result = self.relay.wait_for_response(task_id, timeout=self.response_timeout)
-        finally:
-            stop_typing.set()
-            typing_thread.join(timeout=1.0)
-
-        reply_text = result.get("message") or "No response generated."
-        return self.gateway.send_message(event.channel_id, reply_text, reply_to=event.message_id)
+        if confirmed is not None:
+            return confirmed
+        if self._requires_confirmation(event.text):
+            return self._issue_confirmation(
+                channel_id=event.channel_id,
+                user_id=event.user_id,
+                prompt=event.text,
+                reply_to=event.message_id,
+            )
+        return self._submit_to_core(
+            channel_id=event.channel_id,
+            user_id=event.user_id,
+            prompt=event.text,
+            reply_to=event.message_id,
+        )
 
     def _process_callback_query(
         self, update: Mapping[str, Any], callback: Mapping[str, Any]
@@ -197,6 +415,25 @@ class TelegramCoreBridge:
             except Exception:
                 pass
         if not data.startswith("guard|"):
+            # Confirmation callbacks.
+            if data.startswith("confirm|"):
+                parts = data.split("|")
+                if len(parts) < 3:
+                    return None
+                _, token, action = parts[:3]
+                message = callback.get("message") if isinstance(callback.get("message"), Mapping) else {}
+                chat = message.get("chat") if isinstance(message, Mapping) else {}
+                sender = callback.get("from") if isinstance(callback.get("from"), Mapping) else {}
+                channel_id = str(chat.get("id") or "")
+                user_id = str(sender.get("id") or "")
+                if action == "cancel":
+                    self._pending_confirmations.pop(token, None)
+                    self._save_confirmations()
+                    self._audit("confirmation_cancelled", channel_id=channel_id, user_id=user_id, token=token)
+                    if channel_id:
+                        return self.gateway.send_message(channel_id, "Action cancelled.")
+                    return {"ok": True, "provider": "telegram", "raw": {"cancelled": True}}
+                return self._handle_confirm_command(channel_id=channel_id, user_id=user_id, text=f"/confirm {token}", reply_to=None)
             return None
 
         parts = data.split("|")
@@ -219,16 +456,19 @@ class TelegramCoreBridge:
         sender = callback.get("from") if isinstance(callback.get("from"), Mapping) else {}
         channel_id = str(chat.get("id") or "")
         user_id = str(sender.get("id") or "")
-        task_id = self.relay.submit_task(
-            prompt=prompt,
-            source="telegram",
-            metadata={"provider": "telegram", "channel_id": channel_id, "user_id": user_id},
-        )
-        result = self.relay.wait_for_response(task_id, timeout=self.response_timeout)
-        reply = result.get("message") or f"Applied action: {action}"
+        if not self._is_admin(user_id, channel_id):
+            self._audit("authz_denied_callback", channel_id=channel_id, user_id=user_id, action=action)
+            if channel_id:
+                return self.gateway.send_message(channel_id, "Access denied.")
+            return None
+        if self._requires_confirmation(prompt):
+            if channel_id:
+                return self._issue_confirmation(channel_id=channel_id, user_id=user_id, prompt=prompt, reply_to=None)
+            return None
+        out = self._submit_to_core(channel_id=channel_id, user_id=user_id, prompt=prompt, reply_to=None)
         if channel_id:
-            return self.gateway.send_message(channel_id, reply)
-        return {"ok": True, "provider": "telegram", "raw": result}
+            return out
+        return {"ok": True, "provider": "telegram", "raw": {"message": "callback processed"}}
 
     def _typing_loop(self, channel_id: str, stop_event: Event) -> None:
         while not stop_event.is_set():
