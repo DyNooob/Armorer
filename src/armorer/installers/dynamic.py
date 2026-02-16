@@ -368,6 +368,38 @@ class DynamicInstaller(BaseInstaller):
         self._install_lock_fd = None
         self._image_policy_failures: list[str] = []
         self._image_digest_cache: dict[str, Optional[str]] = {}
+        self._compose_cmd_cache: Optional[list[str]] = None
+
+    def _compose_cmd(self) -> list[str]:
+        """Return the available compose command as argv prefix.
+
+        Prefers Docker Compose v2 (`docker compose`). Falls back to v1 (`docker-compose`)
+        if the plugin is unavailable.
+        """
+        if self._compose_cmd_cache is not None:
+            return list(self._compose_cmd_cache)
+
+        try:
+            res = subprocess.run(
+                ["docker", "compose", "version"],
+                capture_output=True,
+                text=True,
+            )
+            if res.returncode == 0:
+                self._compose_cmd_cache = ["docker", "compose"]
+                return list(self._compose_cmd_cache)
+        except Exception:
+            pass
+
+        import shutil
+
+        if shutil.which("docker-compose"):
+            self._compose_cmd_cache = ["docker-compose"]
+            return list(self._compose_cmd_cache)
+
+        # As a last resort, return v2 prefix (it will fail with a clear error downstream).
+        self._compose_cmd_cache = ["docker", "compose"]
+        return list(self._compose_cmd_cache)
 
     def _run_with_live_logs(
         self,
@@ -648,6 +680,26 @@ class DynamicInstaller(BaseInstaller):
             fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             existing_pid = lock_fd.read().strip()
+            # Recover from stale locks (common after SIGKILL / crashes).
+            stale = False
+            try:
+                pid = int(existing_pid) if existing_pid else -1
+                if pid > 1 and not Path(f"/proc/{pid}").exists():
+                    stale = True
+            except Exception:
+                pass
+            if stale:
+                try:
+                    lock_fd.close()
+                except Exception:
+                    pass
+                try:
+                    self._install_lock_path.unlink(missing_ok=True)  # py3.8+ compat ok in 3.11
+                except Exception:
+                    pass
+                # Retry once after clearing stale lock.
+                return self._acquire_install_lock()
+
             _step_fail("Install lock", f"Another install is running (pid={existing_pid or 'unknown'})")
             raise typer.Exit(code=1)
 
@@ -1169,7 +1221,7 @@ class DynamicInstaller(BaseInstaller):
 
             # Check 1: Does the binary exist? (with service dependencies)
             check = subprocess.run(
-                ["docker", "compose", "run", "--rm", "-T", "--entrypoint", "which", service, cmd_binary],
+                self._compose_cmd() + ["run", "--rm", "-T", "--entrypoint", "which", service, cmd_binary],
                 cwd=self._docker_compose_cwd,
                 capture_output=True,
                 text=True,
@@ -1183,7 +1235,7 @@ class DynamicInstaller(BaseInstaller):
 
             # Check 2: Does it respond to --help? (Stronger check for some images)
             check_help = subprocess.run(
-                ["docker", "compose", "run", "--rm", "-T", service, cmd_binary, "--help"],
+                self._compose_cmd() + ["run", "--rm", "-T", service, cmd_binary, "--help"],
                 cwd=self._docker_compose_cwd,
                 capture_output=True,
                 text=True,
@@ -1205,11 +1257,11 @@ class DynamicInstaller(BaseInstaller):
         try:
             # List available binaries in the container
             ls_bin = subprocess.run(
-                ["docker", "compose", "run", "--rm", "-T", "--entrypoint", "ls", service, "-F", "/usr/local/bin"],
+                self._compose_cmd() + ["run", "--rm", "-T", "--entrypoint", "ls", service, "-F", "/usr/local/bin"],
                 cwd=self._docker_compose_cwd, capture_output=True, text=True
             ).stdout or "(empty)"
             ls_usr = subprocess.run(
-                ["docker", "compose", "run", "--rm", "-T", "--entrypoint", "ls", service, "-F", "/usr/bin"],
+                self._compose_cmd() + ["run", "--rm", "-T", "--entrypoint", "ls", service, "-F", "/usr/bin"],
                 cwd=self._docker_compose_cwd, capture_output=True, text=True
             ).stdout or "(empty)"
 
@@ -1329,12 +1381,13 @@ class DynamicInstaller(BaseInstaller):
 
             history = []
             for attempt in range(10):
-                console.print(f"\n[cyan]▶ Armorer Running: docker compose run --rm {service} {cmd}[/cyan]")
+                compose_prefix = " ".join(self._compose_cmd())
+                console.print(f"\n[cyan]▶ Armorer Running: {compose_prefix} run --rm {service} {cmd}[/cyan]")
 
                 # IMPORTANT: We MUST run this with stdin/stdout connected for interactive wizards
                 # to work correctly.
                 res = subprocess.run(
-                    ["docker", "compose", "run", "--rm", service] + cmd.split(),
+                    self._compose_cmd() + ["run", "--rm", service] + cmd.split(),
                     cwd=compose_cwd, stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr
                 )
 
@@ -1350,7 +1403,7 @@ class DynamicInstaller(BaseInstaller):
                 console.print(f"  [yellow]⚠  Command failed (Exit Code {res.returncode}). Capturing error output...[/yellow]")
 
                 capture_res = subprocess.run(
-                    ["docker", "compose", "run", "--rm", "-T", service] + cmd.split(),
+                    self._compose_cmd() + ["run", "--rm", "-T", service] + cmd.split(),
                     cwd=compose_cwd, capture_output=True, text=True, timeout=30
                 )
                 captured_error = (
@@ -1504,7 +1557,7 @@ class DynamicInstaller(BaseInstaller):
                 live_panel.set_header("Validating compose")
                 # 0. Pre-Flight Config Check (Catch syntax/variable errors early)
                 config_check = subprocess.run(
-                    ["docker", "compose", "config"],
+                    self._compose_cmd() + ["config"],
                     cwd=self._docker_compose_cwd,
                     capture_output=True,
                     text=True,
@@ -1522,7 +1575,7 @@ class DynamicInstaller(BaseInstaller):
                 console.print(f"\n[bold cyan]  ⠿ {label} — Launching...[/bold cyan]")
                 live_panel.set_header("Launching containers")
 
-                launch_cmd = ["docker", "compose", "up", "-d", "--remove-orphans"]
+                launch_cmd = self._compose_cmd() + ["up", "-d", "--remove-orphans"]
                 process = subprocess.Popen(
                     launch_cmd,
                     cwd=self._docker_compose_cwd,
@@ -1548,7 +1601,7 @@ class DynamicInstaller(BaseInstaller):
                         profiles = self._collect_compose_profiles()
                         if profiles:
                             console.print(f"  [dim]No default services. Retrying with profiles: {', '.join(profiles)}[/dim]")
-                            profile_cmd = ["docker", "compose"]
+                            profile_cmd = self._compose_cmd()
                             for prof in profiles:
                                 profile_cmd.extend(["--profile", prof])
                             profile_cmd.extend(["up", "-d", "--remove-orphans"])
@@ -1563,7 +1616,7 @@ class DynamicInstaller(BaseInstaller):
                                 continue
 
                     full_capture = subprocess.run(
-                        ["docker", "compose", "up", "-d"],
+                        self._compose_cmd() + ["up", "-d"],
                         cwd=self._docker_compose_cwd,
                         capture_output=True,
                         text=True,
@@ -1673,7 +1726,7 @@ class DynamicInstaller(BaseInstaller):
             if svc.get("build"):
                 console.print(f"  [dim]Building missing local image via compose: {svc_name} -> {image}[/dim]")
                 self._run_with_live_logs(
-                    ["docker", "compose", "build", svc_name],
+                    self._compose_cmd() + ["build", svc_name],
                     cwd=self._docker_compose_cwd,
                     label=f"Building image for {svc_name}",
                     check=False,
@@ -1684,10 +1737,11 @@ class DynamicInstaller(BaseInstaller):
             if dockerfile.exists():
                 console.print(f"  [dim]Building missing local image: {image}[/dim]")
                 self._run_with_live_logs(
-                    ["docker", "build", "-t", image, "."],
+                    ["docker", "build", "--progress=plain", "-t", image, "."],
                     cwd=self._docker_compose_cwd,
                     label=f"Building image {image}",
                     check=False,
+                    env={**os.environ, "DOCKER_BUILDKIT": "1", "BUILDKIT_PROGRESS": "plain"},
                 )
 
     def _collect_compose_profiles(self) -> list[str]:
@@ -1752,13 +1806,13 @@ class DynamicInstaller(BaseInstaller):
         # Get actual filesystem view and system status
         fs_view = self._safe_fs_view(self.install_dir)
         sys_context = subprocess.run(["docker", "ps", "-a"], capture_output=True, text=True).stdout
-        config_check = subprocess.run(["docker", "compose", "config"], cwd=self._docker_compose_cwd, capture_output=True, text=True).stderr
+        config_check = subprocess.run(self._compose_cmd() + ["config"], cwd=self._docker_compose_cwd, capture_output=True, text=True).stderr
 
         # VISION FIX: Fetch logs for any container that isn't running healthy
         container_logs = ""
         try:
             ps_json = subprocess.run(
-                ["docker", "compose", "ps", "-a", "--format", "json"],
+                self._compose_cmd() + ["ps", "-a", "--format", "json"],
                 cwd=self._docker_compose_cwd, capture_output=True, text=True
             ).stdout
             for line in ps_json.splitlines():
@@ -2618,7 +2672,7 @@ class DynamicInstaller(BaseInstaller):
                     if not containers:
                         # If no containers and 'up' failed, don't wait 30s
                         # We use 'docker compose config' as a quick health check for the YML itself
-                        config_check = subprocess.run(["docker", "compose", "config"], cwd=self._docker_compose_cwd, capture_output=True, text=True)
+                        config_check = subprocess.run(self._compose_cmd() + ["config"], cwd=self._docker_compose_cwd, capture_output=True, text=True)
                         if config_check.returncode != 0:
                             # Pre-emptive strike: Try normalization if we see the env_file error
                             if "expected type 'string', got unconvertible type 'map" in config_check.stderr:
@@ -2634,7 +2688,7 @@ class DynamicInstaller(BaseInstaller):
                                     if fixed != orig:
                                         compose_path.write_text(fixed)
                                         status.update("[bold cyan]  ↻ Retrying with normalized config...[/bold cyan]")
-                                        subprocess.run(["docker", "compose", "up", "-d"], cwd=self._docker_compose_cwd, capture_output=True)
+                                        subprocess.run(self._compose_cmd() + ["up", "-d"], cwd=self._docker_compose_cwd, capture_output=True)
                                         continue
 
                             status.update("[bold red]  ! Configuration error detected![/bold red]")
@@ -2682,7 +2736,7 @@ class DynamicInstaller(BaseInstaller):
 
             # Fetch deeper logs (100 lines)
             logs = subprocess.run(
-                ["docker", "compose", "logs", "--tail", "100"],
+                self._compose_cmd() + ["logs", "--tail", "100"],
                 cwd=self._docker_compose_cwd, capture_output=True, text=True,
             )
             error_logs = (logs.stdout or "") + (logs.stderr or "")
@@ -2730,8 +2784,8 @@ class DynamicInstaller(BaseInstaller):
             })
 
             console.print("  [cyan]↻  Restarting stack with new configuration...[/cyan]")
-            subprocess.run(["docker", "compose", "down"], cwd=self._docker_compose_cwd, capture_output=True)
-            up_res = subprocess.run(["docker", "compose", "up", "-d"], cwd=self._docker_compose_cwd, capture_output=True, text=True)
+            subprocess.run(self._compose_cmd() + ["down"], cwd=self._docker_compose_cwd, capture_output=True)
+            up_res = subprocess.run(self._compose_cmd() + ["up", "-d"], cwd=self._docker_compose_cwd, capture_output=True, text=True)
             
             if up_res.returncode != 0:
                 console.print(f"  [yellow]!  Restart failed immediately: {up_res.stderr.strip().splitlines()[0]}[/yellow]")
@@ -2748,7 +2802,7 @@ class DynamicInstaller(BaseInstaller):
     def _get_containers(self) -> list:
         try:
             result = subprocess.run(
-                ["docker", "compose", "ps", "--format", "json"],
+                self._compose_cmd() + ["ps", "--format", "json"],
                 cwd=self._docker_compose_cwd, capture_output=True, text=True,
             )
             containers = []

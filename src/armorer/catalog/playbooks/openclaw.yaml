@@ -54,5 +54,7 @@ setup:
         fi; done'
       cwd: .
     - label: Build local image
-      command: docker build -t openclaw:local .
+      command: >-
+        bash -lc 'export DOCKER_BUILDKIT=1 BUILDKIT_PROGRESS=plain;
+        docker build --progress=plain -t openclaw:local .'
       cwd: .
