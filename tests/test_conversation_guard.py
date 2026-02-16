@@ -41,3 +41,32 @@ def test_guard_controls_one_time_steer(tmp_path: Path):
     assert blocked2 is False
     assert prompt2 == "deploy now"
 
+
+def test_guard_creates_default_settings_file(tmp_path: Path):
+    guard = ConversationGuard(config_dir=tmp_path)
+    settings_file = tmp_path / "guard_settings.json"
+    assert settings_file.exists()
+
+    settings = guard.get_guard_settings()
+    assert isinstance(settings.get("llm_guard_enabled"), bool)
+    assert isinstance(settings.get("input_scanners"), dict)
+    assert isinstance(settings.get("output_scanners"), dict)
+
+
+def test_guard_settings_persist_scanner_changes(tmp_path: Path):
+    guard = ConversationGuard(config_dir=tmp_path)
+    settings = guard.get_guard_settings()
+    input_scanners = settings.get("input_scanners", {})
+    if not input_scanners:
+        return
+
+    first_name = sorted(input_scanners.keys())[0]
+    input_scanners[first_name]["enabled"] = True
+    input_scanners[first_name]["kwargs"] = {"threshold": 0.5}
+    settings["input_scanners"] = input_scanners
+    guard.save_guard_settings(settings)
+
+    guard2 = ConversationGuard(config_dir=tmp_path)
+    settings2 = guard2.get_guard_settings()
+    assert settings2["input_scanners"][first_name]["enabled"] is True
+    assert settings2["input_scanners"][first_name]["kwargs"] == {"threshold": 0.5}

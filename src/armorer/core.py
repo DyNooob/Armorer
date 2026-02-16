@@ -25,10 +25,12 @@ logger = logging.getLogger("ArmorerCore")
 
 def _normalize_core_response(raw: object) -> dict:
     """Normalize agent output to a stable chat payload shape."""
+    fallback = "I couldn't generate a response. Please try again."
+
     if isinstance(raw, dict):
         msg = str(raw.get("message", "")).strip()
         ui_action = raw.get("ui_action")
-        out = {"message": msg or str(raw)}
+        out = {"message": msg or fallback}
         if isinstance(ui_action, dict) and ui_action.get("type"):
             out["ui_action"] = ui_action
         if "requires_confirmation" in raw:
@@ -37,7 +39,7 @@ def _normalize_core_response(raw: object) -> dict:
 
     text = str(raw or "").strip()
     if not text:
-        return {"message": ""}
+        return {"message": fallback}
 
     # If model already returned JSON payload, pass through allowed fields.
     try:
@@ -47,7 +49,7 @@ def _normalize_core_response(raw: object) -> dict:
     except Exception:
         pass
 
-    return {"message": text}
+    return {"message": text or fallback}
 
 class ArmorerCoreHandler(FileSystemEventHandler):
     """Handles both security oversight and incoming command tasks."""
@@ -1049,6 +1051,8 @@ def start_core(installed_root: str, config_dir: str):
     logger.info(f"📍 Monitoring Agents: {installed_root}")
     logger.info(f"📥 Monitoring Inbox: {config_dir}/inbox")
     
+    # Ensure watched directories exist to prevent watchdog startup crashes.
+    Path(installed_root).mkdir(parents=True, exist_ok=True)
     config_path = Path(config_dir)
     handler = ArmorerCoreHandler(config_path)
     
@@ -1066,7 +1070,15 @@ def start_core(installed_root: str, config_dir: str):
     observer.join()
 
 if __name__ == "__main__":
-    installed_dir = os.getenv("INSTALLED_DIR", "/app/installed")
+    installed_dir = os.getenv("INSTALLED_DIR")
+    if not installed_dir:
+        repo_installed = Path(__file__).resolve().parents[2] / "installed"
+        if os.path.exists("/.dockerenv"):
+            installed_dir = "/app/installed"
+        elif repo_installed.exists():
+            installed_dir = str(repo_installed)
+        else:
+            installed_dir = str(Path.cwd() / "installed")
     # Default to global ~/.armorer for consistency with Agents and Registry
     default_config = str(Path.home() / ".armorer")
     config_dir = os.getenv("CONFIG_DIR", default_config)

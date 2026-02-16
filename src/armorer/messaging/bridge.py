@@ -16,12 +16,20 @@ logger = logging.getLogger(__name__)
 
 
 def _extract_core_message(raw_response: Any) -> str:
+    fallback = "I couldn't generate a response. Please try again."
+
     if isinstance(raw_response, dict):
-        return str(raw_response.get("message", "")).strip() or str(raw_response)
+        msg = str(raw_response.get("message", "")).strip()
+        if msg:
+            return msg
+        err = str(raw_response.get("error", "")).strip()
+        if err:
+            return err
+        return fallback
 
     text = str(raw_response or "").strip()
     if not text:
-        return ""
+        return fallback
 
     try:
         parsed = json.loads(text)
@@ -29,7 +37,13 @@ def _extract_core_message(raw_response: Any) -> str:
         return text
 
     if isinstance(parsed, dict):
-        return str(parsed.get("message", "")).strip() or text
+        msg = str(parsed.get("message", "")).strip()
+        if msg:
+            return msg
+        err = str(parsed.get("error", "")).strip()
+        if err:
+            return err
+        return fallback
     return text
 
 

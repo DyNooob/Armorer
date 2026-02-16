@@ -1,8 +1,10 @@
 from unittest.mock import patch
+from pathlib import Path
 
 import pytest
 
 from armorer.messaging.models import MessagingEvent
+from armorer.messaging.bridge import _extract_core_message
 from armorer.messaging.router import create_messaging_gateway
 from armorer.messaging.signal import SignalGateway
 from armorer.messaging.telegram import TelegramGateway
@@ -154,3 +156,30 @@ def test_telegram_answer_callback_query():
         "answerCallbackQuery",
         {"callback_query_id": "cb-id", "show_alert": False, "text": "ok"},
     )
+
+
+def test_telegram_send_document(tmp_path: Path):
+    gw = TelegramGateway(bot_token="test-token")
+    doc = tmp_path / "report.pdf"
+    doc.write_bytes(b"%PDF-1.4 test")
+    with patch.object(
+        gw,
+        "_api_post_multipart",
+        return_value={"ok": True, "result": {"message_id": 99}},
+    ) as mock_post:
+        out = gw.send_document("777123", str(doc), caption="daily")
+
+    assert out["ok"] is True
+    assert out["provider"] == "telegram"
+    assert out["message_id"] == "99"
+    mock_post.assert_called_once()
+
+
+def test_extract_core_message_empty_json_message_uses_fallback():
+    out = _extract_core_message('{"message": ""}')
+    assert out == "I couldn't generate a response. Please try again."
+
+
+def test_extract_core_message_prefers_error_field():
+    out = _extract_core_message('{"message": "", "error": "Model backend unavailable"}')
+    assert out == "Model backend unavailable"

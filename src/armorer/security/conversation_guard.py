@@ -1,14 +1,21 @@
 from __future__ import annotations
 
+import copy
+import importlib
+import inspect
 import json
+import pkgutil
 import re
 import time
-from threading import Lock, Thread
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Lock, Thread
 from typing import Any, Callable, Dict, Optional
 
 from armorer.messaging.telegram import escape_markdown_v2
+
+_DEFAULT_ENABLED_INPUT = {"Secrets"}
+_DEFAULT_ENABLED_OUTPUT = {"Sensitive"}
 
 
 @dataclass
@@ -27,34 +34,154 @@ class ConversationGuard:
         self.notifier = notifier
         self.history_dir = config_dir / "conversation_history"
         self.controls_file = config_dir / "conversation_controls.json"
+        self.settings_file = config_dir / "guard_settings.json"
         self.history_dir.mkdir(parents=True, exist_ok=True)
+
+        self._llm_guard_available = False
         self._llm_guard_enabled = False
         self._llm_input_scanners: list[Any] = []
         self._llm_output_scanners: list[Any] = []
         self._scan_prompt = None
         self._scan_output = None
-        self._llm_prompt_injection_cls = None
-        self._llm_secrets_cls = None
-        self._llm_sensitive_cls = None
+        self._input_registry: dict[str, type] = {}
+        self._output_registry: dict[str, type] = {}
+        self._input_signatures: dict[str, str] = {}
+        self._output_signatures: dict[str, str] = {}
+        self._guard_settings: dict[str, Any] = {}
+        self._scanner_init_errors: list[str] = []
+
         self._llm_scanners_ready = False
         self._llm_init_started = False
         self._llm_init_lock = Lock()
+
         self._setup_llm_guard()
+        self._load_guard_settings()
 
     def _setup_llm_guard(self) -> None:
         try:
             from llm_guard import scan_output, scan_prompt
-            from llm_guard.input_scanners import PromptInjection, Secrets
-            from llm_guard.output_scanners import Sensitive
 
             self._scan_prompt = scan_prompt
             self._scan_output = scan_output
-            self._llm_prompt_injection_cls = PromptInjection
-            self._llm_secrets_cls = Secrets
-            self._llm_sensitive_cls = Sensitive
-            self._llm_guard_enabled = True
+            self._input_registry, self._input_signatures = self._discover_scanners("llm_guard.input_scanners")
+            self._output_registry, self._output_signatures = self._discover_scanners("llm_guard.output_scanners")
+            self._llm_guard_available = True
         except Exception:
-            self._llm_guard_enabled = False
+            self._llm_guard_available = False
+
+    def _discover_scanners(self, package_name: str) -> tuple[dict[str, type], dict[str, str]]:
+        registry: dict[str, type] = {}
+        signatures: dict[str, str] = {}
+        package = importlib.import_module(package_name)
+
+        for _, module_name, _ in pkgutil.iter_modules(package.__path__):
+            if module_name.startswith("_"):
+                continue
+            module = importlib.import_module(f"{package_name}.{module_name}")
+            for cls_name, cls in inspect.getmembers(module, inspect.isclass):
+                if cls.__module__ != module.__name__:
+                    continue
+                if cls_name in {"Scanner", "MatchType", "MatchingStrategy"}:
+                    continue
+                if cls_name.startswith("_"):
+                    continue
+                registry[cls_name] = cls
+                try:
+                    signatures[cls_name] = str(inspect.signature(cls.__init__))
+                except Exception:
+                    signatures[cls_name] = "(unknown)"
+
+        return dict(sorted(registry.items())), signatures
+
+    def _default_guard_settings(self) -> dict[str, Any]:
+        return {
+            "llm_guard_enabled": True,
+            "input_scanners": {
+                name: {"enabled": name in _DEFAULT_ENABLED_INPUT, "kwargs": {}}
+                for name in self._input_registry.keys()
+            },
+            "output_scanners": {
+                name: {"enabled": name in _DEFAULT_ENABLED_OUTPUT, "kwargs": {}}
+                for name in self._output_registry.keys()
+            },
+        }
+
+    @staticmethod
+    def _normalize_scanner_node(node: Any, default_enabled: bool) -> dict[str, Any]:
+        if not isinstance(node, dict):
+            node = {}
+        enabled = bool(node.get("enabled", default_enabled))
+        kwargs = node.get("kwargs", {})
+        if not isinstance(kwargs, dict):
+            kwargs = {}
+        return {"enabled": enabled, "kwargs": kwargs}
+
+    def _normalize_guard_settings(self, raw: Any, existing_file: bool) -> dict[str, Any]:
+        base = raw if isinstance(raw, dict) else {}
+        llm_guard_enabled = bool(base.get("llm_guard_enabled", True))
+
+        in_cfg_raw = base.get("input_scanners", {})
+        out_cfg_raw = base.get("output_scanners", {})
+        in_cfg_raw = in_cfg_raw if isinstance(in_cfg_raw, dict) else {}
+        out_cfg_raw = out_cfg_raw if isinstance(out_cfg_raw, dict) else {}
+
+        normalized_in: dict[str, Any] = {}
+        for name in self._input_registry.keys():
+            default_enabled = name in _DEFAULT_ENABLED_INPUT if not existing_file else False
+            normalized_in[name] = self._normalize_scanner_node(in_cfg_raw.get(name), default_enabled)
+
+        normalized_out: dict[str, Any] = {}
+        for name in self._output_registry.keys():
+            default_enabled = name in _DEFAULT_ENABLED_OUTPUT if not existing_file else False
+            normalized_out[name] = self._normalize_scanner_node(out_cfg_raw.get(name), default_enabled)
+
+        return {
+            "llm_guard_enabled": llm_guard_enabled,
+            "input_scanners": normalized_in,
+            "output_scanners": normalized_out,
+        }
+
+    def _save_guard_settings(self, data: dict[str, Any]) -> None:
+        self.settings_file.parent.mkdir(parents=True, exist_ok=True)
+        with open(self.settings_file, "w") as f:
+            json.dump(data, f, indent=2)
+
+    def _load_guard_settings(self) -> None:
+        existing_file = self.settings_file.exists()
+        raw: Any = None
+        if existing_file:
+            try:
+                raw = json.loads(self.settings_file.read_text())
+            except Exception:
+                raw = None
+
+        normalized = self._normalize_guard_settings(raw, existing_file=existing_file)
+        self._guard_settings = normalized
+        self._save_guard_settings(normalized)
+
+        self._llm_guard_enabled = self._llm_guard_available and bool(normalized.get("llm_guard_enabled", True))
+        self._llm_scanners_ready = False
+        self._llm_init_started = False
+
+    def get_guard_settings(self) -> dict[str, Any]:
+        return copy.deepcopy(self._guard_settings)
+
+    def save_guard_settings(self, settings: dict[str, Any]) -> None:
+        normalized = self._normalize_guard_settings(settings, existing_file=True)
+        self._guard_settings = normalized
+        self._save_guard_settings(normalized)
+        self._llm_guard_enabled = self._llm_guard_available and bool(normalized.get("llm_guard_enabled", True))
+        self._llm_input_scanners = []
+        self._llm_output_scanners = []
+        self._llm_scanners_ready = False
+        self._llm_init_started = False
+
+    def available_scanners(self, scanner_type: str) -> dict[str, str]:
+        if scanner_type == "input":
+            return dict(self._input_signatures)
+        if scanner_type == "output":
+            return dict(self._output_signatures)
+        raise ValueError("scanner_type must be 'input' or 'output'")
 
     def _ensure_llm_scanners(self) -> None:
         if not self._llm_guard_enabled:
@@ -66,24 +193,61 @@ class ConversationGuard:
                 return
             self._llm_init_started = True
 
+        input_cfg = self._guard_settings.get("input_scanners", {})
+        output_cfg = self._guard_settings.get("output_scanners", {})
+
         def _init_scanners() -> None:
             try:
                 input_scanners: list[Any] = []
                 output_scanners: list[Any] = []
-                if self._llm_prompt_injection_cls is not None and self._llm_secrets_cls is not None:
-                    input_scanners = [self._llm_prompt_injection_cls(), self._llm_secrets_cls()]
-                if self._llm_sensitive_cls is not None:
-                    output_scanners = [self._llm_sensitive_cls()]
+                errors: list[str] = []
+
+                for name, cls in self._input_registry.items():
+                    cfg = input_cfg.get(name, {})
+                    if not isinstance(cfg, dict) or not cfg.get("enabled"):
+                        continue
+                    kwargs = cfg.get("kwargs", {})
+                    if not isinstance(kwargs, dict):
+                        kwargs = {}
+                    try:
+                        input_scanners.append(cls(**kwargs))
+                    except Exception as e:
+                        errors.append(f"input:{name}:{e}")
+
+                for name, cls in self._output_registry.items():
+                    cfg = output_cfg.get(name, {})
+                    if not isinstance(cfg, dict) or not cfg.get("enabled"):
+                        continue
+                    kwargs = cfg.get("kwargs", {})
+                    if not isinstance(kwargs, dict):
+                        kwargs = {}
+                    try:
+                        output_scanners.append(cls(**kwargs))
+                    except Exception as e:
+                        errors.append(f"output:{name}:{e}")
+
                 self._llm_input_scanners = input_scanners
                 self._llm_output_scanners = output_scanners
+                self._scanner_init_errors = errors
                 self._llm_scanners_ready = bool(input_scanners or output_scanners)
             except Exception:
-                # If scanner initialization fails at runtime, keep guard active with heuristics.
                 self._llm_input_scanners = []
                 self._llm_output_scanners = []
+                self._scanner_init_errors = ["fatal:scanner_init"]
                 self._llm_scanners_ready = False
 
         Thread(target=_init_scanners, daemon=True).start()
+
+    def llm_guard_status(self) -> dict[str, Any]:
+        return {
+            "available": self._llm_guard_available,
+            "enabled": self._llm_guard_enabled,
+            "scanners_ready": self._llm_scanners_ready,
+            "input_loaded": [type(s).__name__ for s in self._llm_input_scanners],
+            "output_loaded": [type(s).__name__ for s in self._llm_output_scanners],
+            "init_errors": list(self._scanner_init_errors),
+            "settings_file": str(self.settings_file),
+        }
 
     def conversation_id(self, source: str, metadata: Optional[Dict[str, Any]]) -> str:
         meta = metadata or {}
@@ -120,7 +284,6 @@ class ConversationGuard:
             except Exception:
                 pass
 
-        # Fallback heuristics (also useful when llm-guard package is not present)
         heuristic_reasons = self._heuristic_reasons(original)
         if heuristic_reasons:
             suspicious = True
@@ -216,7 +379,7 @@ class ConversationGuard:
         return redacted
 
     def append_history(self, conversation_id: str, role: str, text: str, inspection: GuardInspection) -> None:
-        safe_name = re.sub(r"[^a-zA-Z0-9_\-:]", "_", conversation_id)
+        safe_name = re.sub(r"[^a-zA-Z0-9_:-]", "_", conversation_id)
         history_file = self.history_dir / f"{safe_name}.jsonl"
         row = {
             "ts": time.time(),
@@ -228,7 +391,7 @@ class ConversationGuard:
             "confidence": inspection.confidence,
         }
         with open(history_file, "a") as f:
-            f.write(json.dumps(row) + "\n")
+            f.write(json.dumps(row) + "\\n")
 
     def notify_suspicious(
         self,
@@ -242,12 +405,12 @@ class ConversationGuard:
     ) -> None:
         if not self.notifier or not channel_id:
             return
-        preview = self._regex_redact(snippet).strip().replace("\n", " ")
+        preview = self._regex_redact(snippet).strip().replace("\\n", " ")
         if len(preview) > 280:
             preview = preview[:280] + "..."
         flags = self.summarize_flags(reasons)
         reason_items = reasons[:8] if reasons else ["unknown"]
-        msg = "\n".join(
+        msg = "\\n".join(
             [
                 "*ARMORER GUARD ALERT*",
                 f"*Conversation:* `{escape_markdown_v2(conversation_id)}`",
@@ -255,7 +418,7 @@ class ConversationGuard:
                 f"*Flagged:* {escape_markdown_v2(', '.join(flags) if flags else 'Suspicious behavior')}",
                 f"*Confidence:* `{escape_markdown_v2(f'{confidence:.2f}')}`",
                 "*Matched rules:*",
-                *(f"\\- `{escape_markdown_v2(r)}`" for r in reason_items),
+                *(f"\\\\- `{escape_markdown_v2(r)}`" for r in reason_items),
                 f"*Snippet:* `{escape_markdown_v2(preview)}`",
                 "",
                 "*Actions:*",
@@ -284,7 +447,7 @@ class ConversationGuard:
         self.notifier(channel_id, msg, reply_markup)
 
     def latest_history_snippet(self, conversation_id: str, role: Optional[str] = None) -> str:
-        safe_name = re.sub(r"[^a-zA-Z0-9_\-:]", "_", conversation_id)
+        safe_name = re.sub(r"[^a-zA-Z0-9_:-]", "_", conversation_id)
         history_file = self.history_dir / f"{safe_name}.jsonl"
         if not history_file.exists():
             return ""
@@ -340,7 +503,7 @@ class ConversationGuard:
 
         steer = str(state.get("steer", "")).strip()
         if steer:
-            merged = f"[Guard Steering Instruction]\n{steer}\n\n[User Message]\n{prompt}"
+            merged = f"[Guard Steering Instruction]\\n{steer}\\n\\n[User Message]\\n{prompt}"
             state.pop("steer", None)
             controls[conversation_id] = state
             self._save_controls(controls)

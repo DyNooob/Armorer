@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import uuid
+from pathlib import Path
 from typing import Any, Mapping, Optional
 from urllib import error, request
 
@@ -53,6 +55,58 @@ class TelegramGateway(MessagingGateway):
             raise RuntimeError(f"Telegram API error: {data}")
         return data
 
+    def _api_post_multipart(
+        self,
+        method: str,
+        fields: Mapping[str, Any],
+        file_field: str,
+        file_path: Path,
+        content_type: str = "application/octet-stream",
+        timeout: Optional[int] = None,
+    ) -> dict[str, Any]:
+        boundary = f"----armorer-{uuid.uuid4().hex}"
+        body = bytearray()
+
+        def _add_line(line: str) -> None:
+            body.extend(line.encode("utf-8"))
+            body.extend(b"\r\n")
+
+        for k, v in fields.items():
+            _add_line(f"--{boundary}")
+            _add_line(f'Content-Disposition: form-data; name="{k}"')
+            _add_line("")
+            _add_line(str(v))
+
+        _add_line(f"--{boundary}")
+        _add_line(
+            f'Content-Disposition: form-data; name="{file_field}"; filename="{file_path.name}"'
+        )
+        _add_line(f"Content-Type: {content_type}")
+        _add_line("")
+        body.extend(file_path.read_bytes())
+        body.extend(b"\r\n")
+        _add_line(f"--{boundary}--")
+
+        req = request.Request(
+            self._api_url(method),
+            data=bytes(body),
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            method="POST",
+        )
+        request_timeout = int(timeout) if timeout is not None else self.timeout
+        try:
+            with request.urlopen(req, timeout=request_timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8") or "{}")
+        except error.HTTPError as exc:
+            err_body = exc.read().decode("utf-8", errors="ignore")
+            raise RuntimeError(f"Telegram API HTTP {exc.code}: {err_body}") from exc
+        except error.URLError as exc:
+            raise RuntimeError(f"Telegram API connection error: {exc.reason}") from exc
+
+        if not data.get("ok", False):
+            raise RuntimeError(f"Telegram API error: {data}")
+        return data
+
     def send_message(
         self,
         channel_id: str,
@@ -69,6 +123,30 @@ class TelegramGateway(MessagingGateway):
         if parse_mode:
             payload["parse_mode"] = str(parse_mode)
         data = self._api_post("sendMessage", payload)
+        result = data.get("result", {}) if isinstance(data, dict) else {}
+        return {
+            "ok": bool(data.get("ok")),
+            "provider": self.provider,
+            "message_id": str(result.get("message_id")) if result.get("message_id") is not None else None,
+            "raw": data,
+        }
+
+    def send_document(
+        self,
+        channel_id: str,
+        document_path: str,
+        caption: Optional[str] = None,
+        parse_mode: Optional[str] = None,
+    ) -> dict[str, Any]:
+        p = Path(document_path)
+        if not p.exists():
+            raise FileNotFoundError(f"Document not found: {document_path}")
+        fields: dict[str, Any] = {"chat_id": channel_id}
+        if caption:
+            fields["caption"] = caption
+        if parse_mode:
+            fields["parse_mode"] = parse_mode
+        data = self._api_post_multipart("sendDocument", fields, file_field="document", file_path=p)
         result = data.get("result", {}) if isinstance(data, dict) else {}
         return {
             "ok": bool(data.get("ok")),
