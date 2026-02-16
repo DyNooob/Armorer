@@ -3180,7 +3180,7 @@ class DynamicInstaller(BaseInstaller):
                 "env": ".env",
                 "main": None,
                 "monitor_targets": list(getattr(playbook, "monitor_targets", []) or []),
-                "monitoring_mode": str(getattr(playbook, "monitoring_mode", "file") or "file"),
+                "monitoring_mode": str(getattr(playbook, "monitoring_mode", "hybrid") or "hybrid"),
             }
 
         files = [
@@ -3214,7 +3214,7 @@ class DynamicInstaller(BaseInstaller):
                 return struct.model_dump()
         except Exception:
             pass
-        return {"env": ".env", "main": None, "monitor_targets": [], "monitoring_mode": "file"}
+        return {"env": ".env", "main": None, "monitor_targets": [], "monitoring_mode": "hybrid"}
 
     def _register(self, is_git: bool = False, run_commands: List[Dict[str, str]] = None):
         discovery = self._discover_config_structure()

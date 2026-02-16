@@ -50,7 +50,7 @@ class AppStructure(BaseModel):
     env: Optional[str] = Field(None, description=".env filename or null")
     main: Optional[str] = Field(None, description="Main config file path or null")
     monitor_targets: List[str] = Field(default_factory=list, description="List of file patterns to monitor")
-    monitoring_mode: str = Field("file", description="Monitoring mode: file or otel")
+    monitoring_mode: str = Field("hybrid", description="Monitoring mode: file, otel, or hybrid")
 
     @field_validator("monitor_targets", mode="before")
     @classmethod
@@ -64,8 +64,8 @@ class AppStructure(BaseModel):
     @field_validator("monitoring_mode", mode="before")
     @classmethod
     def normalize_mode(cls, v):
-        mode = str(v or "file").strip().lower()
-        return mode if mode in {"file", "otel"} else "file"
+        mode = str(v or "hybrid").strip().lower()
+        return mode if mode in {"file", "otel", "hybrid"} else "hybrid"
 
 class ExecutionResult(BaseModel):
     """Result of the execution phase."""

@@ -21,7 +21,7 @@ class AppMetadata:
     injected_skills: List[str] = field(default_factory=list) # Skills from Armory used here
     capabilities: List[str] = field(default_factory=list) # e.g. ["mcp", "docker"]
     monitor_targets: List[str] = field(default_factory=list) # Files/patterns to monitor (e.g. ["sessions/*.json"])
-    monitoring_mode: str = "file" # one of: file, otel
+    monitoring_mode: str = "hybrid" # one of: file, otel, hybrid
     run_commands: List[Dict[str, str]] = field(default_factory=list) # e.g. [{"label": "Setup", "service": "cli", "command": "onboard"}]
 
 class AppRegistry:
@@ -99,7 +99,7 @@ class AppRegistry:
                     monitor_file.write_text(json.dumps({"targets": merged}))
                 except Exception:
                     pass
-            if pb_mode in {"file", "otel"} and str(data.get("monitoring_mode") or "").strip().lower() != pb_mode:
+            if pb_mode in {"file", "otel", "hybrid"} and str(data.get("monitoring_mode") or "").strip().lower() != pb_mode:
                 data["monitoring_mode"] = pb_mode
                 registry[app_name] = data
                 changed = True

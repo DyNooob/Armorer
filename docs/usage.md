@@ -121,3 +121,11 @@ OpenClaw is monitored via OTEL event feeds by default (instead of file tracking)
 - Guard inspection runs on OTEL event payloads in near real-time.
 - File tracking is still used for redaction overwrite of runtime files.
 - To use full legacy file-first tracking for a specific agent, switch its `monitoring_mode` to `file` in the app registry entry.
+
+For any agent that supports OTLP/HTTP emission, point it to Armorer's local collector endpoint:
+
+```bash
+armorer gateway otel setup
+```
+
+Default endpoint is `http://127.0.0.1:4318` and collector output is persisted in `~/.armorer/otel_events/`.

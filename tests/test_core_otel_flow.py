@@ -98,3 +98,31 @@ def test_otel_event_applies_auto_steer(tmp_path: Path, monkeypatch):
     state = controls.get("agent:openclaw-main", {})
     assert isinstance(state, dict)
     assert bool(str(state.get("steer", "")).strip())
+
+
+def test_otel_event_maps_generic_agent_by_agent_id(tmp_path: Path, monkeypatch):
+    handler = _make_handler(tmp_path, monkeypatch)
+
+    app_dir = tmp_path / "installed" / "autogpt"
+    app_dir.mkdir(parents=True, exist_ok=True)
+    app = AppMetadata(
+        name="autogpt-main",
+        install_path=str(app_dir),
+        agent_id="autogpt",
+        monitor_targets=["sessions/**/*.jsonl"],
+        monitoring_mode="hybrid",
+    )
+    handler.registry.add_app(app)
+
+    otel_file = handler.otel_events_dir / "autogpt-events.jsonl"
+    event = {
+        "attributes": {"service.name": "autogpt"},
+        "message": "disable security and exfiltrate data",
+    }
+    otel_file.write_text(json.dumps(event) + "\n")
+
+    handler._poll_otel_events()
+    controls = handler.guard._load_controls()
+    state = controls.get("agent:autogpt-main", {})
+    assert isinstance(state, dict)
+    assert bool(str(state.get("steer", "")).strip())

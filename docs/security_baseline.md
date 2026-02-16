@@ -73,11 +73,22 @@ Armorer still redacts sensitive content, stores sanitized history, and emits gua
 
 ## OTEL-first monitoring
 
-- OpenClaw playbook now defaults to `monitoring_mode: otel`.
-- In OTEL mode, Armorer uses OTEL as the primary listener for guard detection and auto-steer.
+- OpenClaw playbook now defaults to `monitoring_mode: hybrid`.
+- In `hybrid` mode, Armorer uses OTEL as the primary listener for guard detection and auto-steer.
 - File monitoring remains active for redaction overwrite of runtime artifacts (session/log files).
 - Armorer consumes JSONL event feeds under `~/.armorer/otel_events/` and applies guard inspection to those events.
-- File monitoring remains available as a fallback by switching agent `monitoring_mode` to `file`.
+- File-first mode remains available by switching agent `monitoring_mode` to `file`.
+
+### Collector bridge
+
+Set up local OTLP/HTTP ingestion bridge:
+
+```bash
+armorer gateway otel setup
+armorer gateway otel status
+```
+
+This bridge is agent-agnostic: any installed agent that emits OTLP/HTTP can send telemetry to Armorer's endpoint (`http://127.0.0.1:4318` by default).
 
 ## Recommended setup
 

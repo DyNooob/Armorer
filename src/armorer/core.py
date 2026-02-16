@@ -180,22 +180,134 @@ class ArmorerCoreHandler(FileSystemEventHandler):
                 return v.strip()
         return ""
 
+    @staticmethod
+    def _otlp_any_value(value: object) -> object:
+        if not isinstance(value, dict):
+            return value
+        for key in [
+            "stringValue",
+            "intValue",
+            "doubleValue",
+            "boolValue",
+            "bytesValue",
+        ]:
+            if key in value:
+                return value.get(key)
+        if "arrayValue" in value and isinstance(value.get("arrayValue"), dict):
+            arr = value["arrayValue"].get("values", [])
+            if isinstance(arr, list):
+                return [ArmorerCoreHandler._otlp_any_value(v) for v in arr]
+        if "kvlistValue" in value and isinstance(value.get("kvlistValue"), dict):
+            out: dict[str, object] = {}
+            for item in value["kvlistValue"].get("values", []) if isinstance(value["kvlistValue"].get("values"), list) else []:
+                if not isinstance(item, dict):
+                    continue
+                k = str(item.get("key") or "").strip()
+                if not k:
+                    continue
+                out[k] = ArmorerCoreHandler._otlp_any_value(item.get("value"))
+            return out
+        return value
+
+    @staticmethod
+    def _otlp_attrs(attrs: object) -> dict[str, object]:
+        out: dict[str, object] = {}
+        if not isinstance(attrs, list):
+            return out
+        for item in attrs:
+            if not isinstance(item, dict):
+                continue
+            key = str(item.get("key") or "").strip()
+            if not key:
+                continue
+            out[key] = ArmorerCoreHandler._otlp_any_value(item.get("value"))
+        return out
+
+    def _extract_otel_records(self, row: dict) -> list[dict[str, object]]:
+        records: list[dict[str, object]] = []
+        if not isinstance(row, dict):
+            return records
+
+        direct_text = self._extract_otel_text(row)
+        if direct_text:
+            attrs = row.get("attributes") if isinstance(row.get("attributes"), dict) else {}
+            records.append({"text": direct_text, "attributes": attrs})
+
+        # OTLP JSON logs payload shape.
+        for rl in row.get("resourceLogs", []) if isinstance(row.get("resourceLogs"), list) else []:
+            if not isinstance(rl, dict):
+                continue
+            base_attrs = self._otlp_attrs((rl.get("resource") or {}).get("attributes") if isinstance(rl.get("resource"), dict) else [])
+            scope_logs = rl.get("scopeLogs")
+            if not isinstance(scope_logs, list):
+                scope_logs = rl.get("instrumentationLibraryLogs", [])
+            if not isinstance(scope_logs, list):
+                continue
+            for sl in scope_logs:
+                if not isinstance(sl, dict):
+                    continue
+                for rec in sl.get("logRecords", []) if isinstance(sl.get("logRecords"), list) else []:
+                    if not isinstance(rec, dict):
+                        continue
+                    attrs = dict(base_attrs)
+                    attrs.update(self._otlp_attrs(rec.get("attributes")))
+                    body = self._otlp_any_value(rec.get("body"))
+                    txt = " ".join(str(body).split()).strip()
+                    if txt:
+                        records.append({"text": txt, "attributes": attrs})
+
+        # OTLP JSON traces payload shape.
+        for rs in row.get("resourceSpans", []) if isinstance(row.get("resourceSpans"), list) else []:
+            if not isinstance(rs, dict):
+                continue
+            base_attrs = self._otlp_attrs((rs.get("resource") or {}).get("attributes") if isinstance(rs.get("resource"), dict) else [])
+            scope_spans = rs.get("scopeSpans")
+            if not isinstance(scope_spans, list):
+                scope_spans = rs.get("instrumentationLibrarySpans", [])
+            if not isinstance(scope_spans, list):
+                continue
+            for ss in scope_spans:
+                if not isinstance(ss, dict):
+                    continue
+                for span in ss.get("spans", []) if isinstance(ss.get("spans"), list) else []:
+                    if not isinstance(span, dict):
+                        continue
+                    attrs = dict(base_attrs)
+                    attrs.update(self._otlp_attrs(span.get("attributes")))
+                    span_name = str(span.get("name") or "").strip()
+                    status = span.get("status") if isinstance(span.get("status"), dict) else {}
+                    status_msg = str(status.get("message") or "").strip()
+                    text = " ".join(x for x in [span_name, status_msg] if x).strip()
+                    if text:
+                        records.append({"text": text, "attributes": attrs})
+        return records
+
     def _extract_otel_app_name(self, row: dict, file_path: Path) -> str:
         attrs = row.get("attributes") if isinstance(row.get("attributes"), dict) else {}
-        app = (
-            str(attrs.get("openclaw.app") or "").strip()
-            or str(attrs.get("app") or "").strip()
-            or str(attrs.get("service.name") or "").strip()
-            or file_path.stem
-        )
-        app = app.lower().replace("openclaw-gateway", "openclaw")
+        identities = [
+            str(attrs.get("armorer.app") or "").strip(),
+            str(attrs.get("app") or "").strip(),
+            str(attrs.get("agent") or "").strip(),
+            str(attrs.get("service.name") or "").strip(),
+            str(attrs.get("serviceName") or "").strip(),
+            str(file_path.stem or "").strip(),
+        ]
+        normalized = []
+        for x in identities:
+            s = x.lower()
+            s = re.sub(r"[^a-z0-9_.:-]+", "", s)
+            if s:
+                normalized.append(s)
+
         for meta in self.registry.list_apps():
-            if meta.name.lower() == app:
-                return meta.name
-        # If service-level name is generic (openclaw), map to installed app alias.
-        if app.startswith("openclaw"):
-            for meta in self.registry.list_apps():
-                if str(meta.agent_id or "").strip().lower() == "openclaw":
+            candidates = {
+                str(meta.name or "").strip().lower(),
+                str(meta.agent_id or "").strip().lower(),
+                Path(str(meta.install_path or "")).name.strip().lower(),
+            }
+            candidates = {re.sub(r"[^a-z0-9_.:-]+", "", c) for c in candidates if c}
+            for ident in normalized:
+                if ident in candidates or any(ident in c for c in candidates) or any(c in ident for c in candidates):
                     return meta.name
         return ""
 
@@ -219,41 +331,47 @@ class ArmorerCoreHandler(FileSystemEventHandler):
                             row = json.loads(line)
                         except Exception:
                             continue
-                        text = self._extract_otel_text(row)
-                        if not text:
+                        records = self._extract_otel_records(row)
+                        if not records:
                             continue
-                        app_name = self._extract_otel_app_name(row, event_file)
-                        if not app_name:
-                            continue
-                        scan = self.guard.inspect_input(text)
-                        self.guard.append_history(
-                            conversation_id=f"agent:{app_name}",
-                            role="agent_runtime",
-                            text=text,
-                            inspection=scan,
-                        )
-                        if scan.suspicious:
-                            self._notify_agent_guard_alert(
-                                app_name=app_name,
-                                file_path=str(event_file),
-                                snippet=text[:400],
-                                reasons=scan.reasons,
-                                confidence=scan.confidence,
+                        for rec in records:
+                            text = str(rec.get("text") or "").strip()
+                            if not text:
+                                continue
+                            app_name = self._extract_otel_app_name({"attributes": rec.get("attributes", {})}, event_file)
+                            if not app_name:
+                                continue
+                            scan = self.guard.inspect_input(text)
+                            self.guard.append_history(
+                                conversation_id=f"agent:{app_name}",
+                                role="agent_runtime",
+                                text=text,
+                                inspection=scan,
                             )
-                            if self._auto_steer_enabled(source="otel"):
-                                steer_result = self._auto_steer_agent(
+                            if scan.suspicious:
+                                self._notify_agent_guard_alert(
                                     app_name=app_name,
-                                    trigger=f"otel:{event_file.name}",
-                                    snippet=text,
+                                    file_path=str(event_file),
+                                    snippet=text[:400],
+                                    reasons=scan.reasons,
+                                    confidence=scan.confidence,
                                 )
-                                self._audit(
-                                    "auto_steer_applied",
-                                    source="otel",
-                                    app_name=app_name,
-                                    event_file=str(event_file),
-                                    result=steer_result,
-                                )
-                        processed += 1
+                                if self._auto_steer_enabled(source="otel"):
+                                    steer_result = self._auto_steer_agent(
+                                        app_name=app_name,
+                                        trigger=f"otel:{event_file.name}",
+                                        snippet=text,
+                                    )
+                                    self._audit(
+                                        "auto_steer_applied",
+                                        source="otel",
+                                        app_name=app_name,
+                                        event_file=str(event_file),
+                                        result=steer_result,
+                                    )
+                            processed += 1
+                            if processed >= 250:
+                                break
                 self._otel_offsets[key] = pos
             except Exception as e:
                 logger.debug("OTEL event polling failed for %s: %s", event_file, e)
