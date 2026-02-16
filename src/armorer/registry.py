@@ -64,6 +64,10 @@ class AppRegistry:
         for app_name, data in list(registry.items()):
             if not isinstance(data, dict):
                 continue
+            if str(data.get("monitoring_mode") or "").strip().lower() not in {"file", "otel", "hybrid"}:
+                data["monitoring_mode"] = "hybrid"
+                registry[app_name] = data
+                changed = True
 
             agent_id = str(data.get("agent_id") or "").strip()
             install_path = str(data.get("install_path") or "").strip()

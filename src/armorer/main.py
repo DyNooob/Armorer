@@ -241,6 +241,10 @@ def _write_otel_collector_config(config_dir: Path) -> Path:
     otel_dir.mkdir(parents=True, exist_ok=True)
     events_dir = config_dir / "otel_events"
     events_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(events_dir, 0o777)
+    except Exception:
+        pass
     cfg_path = otel_dir / "collector-config.yaml"
     cfg = """
 receivers:
@@ -304,6 +308,7 @@ def _ensure_otel_bridge_autostart():
         "docker", "run", "-d",
         "--name", name,
         "--restart", "unless-stopped",
+        "--user", "0:0",
         "-p", f"127.0.0.1:{port}:4318",
         "-v", f"{cfg_path}:/etc/otelcol-contrib/config.yaml:ro",
         "-v", f"{events_dir}:/var/lib/armorer-otel",
@@ -2773,6 +2778,7 @@ def gateway_otel_setup(
         "docker", "run", "-d",
         "--name", name,
         "--restart", "unless-stopped",
+        "--user", "0:0",
         "-p", f"127.0.0.1:{port}:4318",
         "-v", f"{cfg_path}:/etc/otelcol-contrib/config.yaml:ro",
         "-v", f"{events_dir}:/var/lib/armorer-otel",
