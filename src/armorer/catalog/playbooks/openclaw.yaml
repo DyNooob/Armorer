@@ -46,6 +46,21 @@ setup:
     - from: .env.example
       to: .env
   commands:
+    - label: Set default OPENCLAW_IMAGE (prebuilt)
+      command: >-
+        bash -lc 'set -euo pipefail;
+        IMG="ghcr.io/openclaw/openclaw:main";
+        if [ ! -f .env ]; then
+          echo "[Armorer] Missing .env; expected previous step to copy it." >&2;
+          exit 1;
+        fi;
+        if grep -qE "^[[:space:]]*OPENCLAW_IMAGE=" .env; then
+          echo "[Armorer] OPENCLAW_IMAGE already set in .env; leaving as-is.";
+          exit 0;
+        fi;
+        echo "OPENCLAW_IMAGE=${IMG}" >> .env;
+        echo "[Armorer] Set OPENCLAW_IMAGE=${IMG} in .env to use prebuilt image (skips local build)."'
+      cwd: .
     - label: "Preflight: Check gateway ports"
       command: >-
         bash -lc 'for p in 18789 18790; do
