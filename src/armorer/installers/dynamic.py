@@ -3174,8 +3174,13 @@ class DynamicInstaller(BaseInstaller):
 
     def _discover_config_structure(self) -> Dict[str, Any]:
         # Known agents should avoid LLM-only discovery to keep installs deterministic.
-        if resolve_playbook(self.app_name):
-            return {"env": ".env", "main": None, "monitor_targets": []}
+        playbook = resolve_playbook(self.app_name)
+        if playbook:
+            return {
+                "env": ".env",
+                "main": None,
+                "monitor_targets": list(getattr(playbook, "monitor_targets", []) or []),
+            }
 
         files = [
             str(f.relative_to(self.install_dir))

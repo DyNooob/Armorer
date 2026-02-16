@@ -28,6 +28,7 @@ from armorer.config import ConfigManager
 from armorer.agent import BaseAgent
 from armorer.knowledge.hints import load_agent_hints
 from armorer.catalog import resolve_playbook
+from armorer.messaging import InboxOutboxRelay, SignalCoreBridge, TelegramCoreBridge, create_messaging_gateway
 
 app = typer.Typer(help="🛡️ Armorer: Secure AI Agent Orchestrator", no_args_is_help=True)
 console = Console()
@@ -174,6 +175,66 @@ def _check_notifications():
         console.print()
     except: pass
 
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except Exception:
+        return False
+
+def _ensure_telegram_gateway_autostart():
+    """Start Telegram gateway in the background when configured."""
+    if os.path.exists("/.dockerenv"):
+        return
+    if os.getenv("ARMORER_DISABLE_GATEWAY_AUTOSTART") == "1":
+        return
+
+    cm = ConfigManager()
+    enabled = (cm.get_key("ARMORER_GATEWAY_TELEGRAM_ENABLED") or "true").strip().lower()
+    if enabled in {"0", "false", "off", "no"}:
+        return
+
+    token = cm.get_key("TELEGRAM_BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
+    if not token:
+        return
+
+    config_dir = Path.home() / ".armorer"
+    config_dir.mkdir(parents=True, exist_ok=True)
+    pid_file = config_dir / "gateway-telegram.pid"
+    log_file = config_dir / "gateway-telegram.log"
+
+    if pid_file.exists():
+        try:
+            pid = int(pid_file.read_text().strip() or "0")
+        except Exception:
+            pid = 0
+        if _is_pid_alive(pid):
+            return
+        try:
+            pid_file.unlink()
+        except Exception:
+            pass
+
+    env = os.environ.copy()
+    env["ARMORER_DISABLE_GATEWAY_AUTOSTART"] = "1"
+    env["TELEGRAM_BOT_TOKEN"] = token
+    env.setdefault("PYTHONPATH", str(Path.cwd() / "src"))
+
+    with open(log_file, "a") as logh:
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "armorer.main", "gateway", "telegram"],
+            stdout=logh,
+            stderr=logh,
+            stdin=subprocess.DEVNULL,
+            env=env,
+            start_new_session=True,
+            cwd=str(Path.cwd()),
+        )
+    pid_file.write_text(str(proc.pid))
+    console.print("[dim]📡 Telegram gateway auto-started.[/dim]")
+
 def _ensure_armorer_core():
     """Ensure the Armorer Core background service is running and healthy."""
     # If we are already in Docker, we don't manage the core (to avoid suicide)
@@ -189,6 +250,7 @@ def _ensure_armorer_core():
     if not is_dev:
         result = subprocess.run(["docker", "ps", "--filter", f"name={core_name}", "--format", "{{.Status}}"], capture_output=True, text=True)
         if core_name in result.stdout and "Up" in result.stdout:
+            _ensure_telegram_gateway_autostart()
             return
 
     # 2. Recreate or Start
@@ -259,6 +321,7 @@ def _ensure_armorer_core():
             "-e", f"LANGFUSE_BASE_URL={config_manager.get_key('LANGFUSE_BASE_URL') or 'https://cloud.langfuse.com'}",
             "-e", f"LANGFUSE_PUBLIC_KEY={config_manager.find_vault_key('LANGFUSE_PUBLIC_KEY') or ''}",
             "-e", f"LANGFUSE_SECRET_KEY={config_manager.find_vault_key('LANGFUSE_SECRET_KEY') or ''}",
+            "-e", f"TELEGRAM_ALERT_CHAT_ID={config_manager.get_key('TELEGRAM_ALERT_CHAT_ID') or ''}",
             "-e", "BYPASS_TOOL_CONSENT=true",
         ]
 
@@ -288,6 +351,7 @@ def _ensure_armorer_core():
             console.print(run_result.stderr.decode() if run_result.stderr else "Unknown error")
             raise SystemExit(1)
         console.print("[dim]🛡️  Armorer Core Service is active.[/dim]")
+    _ensure_telegram_gateway_autostart()
 
 
 @app.command()
@@ -1664,6 +1728,7 @@ def install(
 ):
     os.environ["BYPASS_TOOL_CONSENT"] = "true"
     load_dotenv(override=True)
+    _ensure_telegram_gateway_autostart()
     _check_notifications()
     _print_logo()
 
@@ -2079,6 +2144,8 @@ def config():
     choices = [
         "Change Model",
         "Update API Keys",
+        "Configure Guard (LLM Guard)",
+        "Configure Daily Reports",
         "Configure Langfuse",
         "View Current Config",
         "Back",
@@ -2231,6 +2298,190 @@ def config():
                 if region:
                     console.print(f"[green]✓ Langfuse base URL updated[/green]")
 
+        elif choice == "Configure Guard (LLM Guard)":
+            from armorer.security.conversation_guard import ConversationGuard
+
+            guard = ConversationGuard(config_dir=Path.home() / ".armorer")
+
+            while True:
+                settings = guard.get_guard_settings()
+                status = guard.llm_guard_status()
+                enabled = bool(settings.get("llm_guard_enabled", True))
+                state_label = "on" if enabled else "off"
+                available_label = "available" if status.get("available") else "not installed"
+                sub_choice = questionary.select(
+                    f"Guard settings (LLM Guard is {state_label}, package {available_label}):",
+                    choices=[
+                        "Toggle LLM Guard",
+                        "Configure Input Scanners",
+                        "Configure Output Scanners",
+                        "View Guard Status",
+                        "Back",
+                    ],
+                ).ask()
+
+                if not sub_choice or sub_choice == "Back":
+                    break
+
+                if sub_choice == "Toggle LLM Guard":
+                    settings["llm_guard_enabled"] = not enabled
+                    guard.save_guard_settings(settings)
+                    console.print(
+                        f"[green]✓ LLM Guard {'enabled' if settings['llm_guard_enabled'] else 'disabled'} in guard settings.[/green]"
+                    )
+                    continue
+
+                if sub_choice in {"Configure Input Scanners", "Configure Output Scanners"}:
+                    scanner_type = "input" if "Input" in sub_choice else "output"
+                    scanner_key = f"{scanner_type}_scanners"
+                    signatures = guard.available_scanners(scanner_type)
+                    scanner_cfg = settings.get(scanner_key, {})
+                    scanner_cfg = scanner_cfg if isinstance(scanner_cfg, dict) else {}
+                    names = sorted(signatures.keys())
+                    if not names:
+                        console.print(f"[yellow]No {scanner_type} scanners discovered.[/yellow]")
+                        continue
+
+                    current_enabled = {
+                        n for n, cfg in scanner_cfg.items() if isinstance(cfg, dict) and bool(cfg.get("enabled"))
+                    }
+                    q_choices = [
+                        questionary.Choice(
+                            title=f"{name}  [dim]{signatures.get(name, '(unknown)')}[/dim]",
+                            value=name,
+                            checked=name in current_enabled,
+                        )
+                        for name in names
+                    ]
+                    selected = questionary.checkbox(
+                        f"Select enabled {scanner_type} scanners:",
+                        choices=q_choices,
+                    ).ask()
+                    if selected is None:
+                        continue
+
+                    selected_set = set(selected)
+                    new_cfg: dict[str, Any] = {}
+                    for name in names:
+                        prev = scanner_cfg.get(name, {})
+                        prev = prev if isinstance(prev, dict) else {}
+                        kwargs_obj = prev.get("kwargs", {})
+                        kwargs_obj = kwargs_obj if isinstance(kwargs_obj, dict) else {}
+
+                        if name in selected_set:
+                            default_kwargs = json.dumps(kwargs_obj, separators=(",", ":"))
+                            kwargs_raw = questionary.text(
+                                f"{name} kwargs as JSON (leave blank to keep current):",
+                                default=default_kwargs,
+                            ).ask()
+                            parsed_kwargs = kwargs_obj
+                            if kwargs_raw is not None and kwargs_raw.strip():
+                                try:
+                                    parsed = json.loads(kwargs_raw.strip())
+                                    if not isinstance(parsed, dict):
+                                        raise ValueError("kwargs JSON must be an object")
+                                    parsed_kwargs = parsed
+                                except Exception as e:
+                                    console.print(
+                                        f"[yellow]⚠ Invalid JSON for {name} kwargs ({e}); keeping previous kwargs.[/yellow]"
+                                    )
+                            new_cfg[name] = {"enabled": True, "kwargs": parsed_kwargs}
+                        else:
+                            new_cfg[name] = {"enabled": False, "kwargs": kwargs_obj}
+
+                    settings[scanner_key] = new_cfg
+                    guard.save_guard_settings(settings)
+                    console.print(f"[green]✓ Updated {scanner_type} scanner configuration.[/green]")
+                    continue
+
+                if sub_choice == "View Guard Status":
+                    settings = guard.get_guard_settings()
+                    status = guard.llm_guard_status()
+                    table = Table(title="Guard / LLM Guard Status", border_style="cyan")
+                    table.add_column("Key", style="bold")
+                    table.add_column("Value")
+                    table.add_row("settings_file", str(status.get("settings_file", "")))
+                    table.add_row("llm_guard_available", str(status.get("available")))
+                    table.add_row("llm_guard_enabled", str(status.get("enabled")))
+                    table.add_row("scanners_ready", str(status.get("scanners_ready")))
+                    table.add_row("input_loaded", ", ".join(status.get("input_loaded", [])) or "-")
+                    table.add_row("output_loaded", ", ".join(status.get("output_loaded", [])) or "-")
+                    init_errors = status.get("init_errors", [])
+                    table.add_row("init_errors", "; ".join(init_errors) if init_errors else "-")
+                    table.add_row(
+                        "enabled_input_scanners",
+                        ", ".join(
+                            sorted(
+                                k
+                                for k, v in (settings.get("input_scanners", {}) or {}).items()
+                                if isinstance(v, dict) and v.get("enabled")
+                            )
+                        )
+                        or "-",
+                    )
+                    table.add_row(
+                        "enabled_output_scanners",
+                        ", ".join(
+                            sorted(
+                                k
+                                for k, v in (settings.get("output_scanners", {}) or {}).items()
+                                if isinstance(v, dict) and v.get("enabled")
+                            )
+                        )
+                        or "-",
+                    )
+                    console.print(table)
+
+        elif choice == "Configure Daily Reports":
+            enabled_raw = (config_manager.get_key("ARMORER_DAILY_REPORT_ENABLED") or "true").strip().lower()
+            enabled = enabled_raw not in {"0", "false", "off", "no"}
+            current_time = (config_manager.get_key("ARMORER_DAILY_REPORT_TIME") or "09:00").strip()
+            current_window = (config_manager.get_key("ARMORER_DAILY_REPORT_WINDOW_HOURS") or "24").strip()
+
+            action = questionary.select(
+                f"Daily reports are currently {'ON' if enabled else 'OFF'}",
+                choices=[
+                    "Toggle On/Off",
+                    "Set Send Time (HH:MM)",
+                    "Set Window Hours",
+                    "Back",
+                ],
+            ).ask()
+            if not action or action == "Back":
+                continue
+
+            if action == "Toggle On/Off":
+                config_manager.set_key("ARMORER_DAILY_REPORT_ENABLED", "false" if enabled else "true")
+                console.print(f"[green]✓ Daily reports {'enabled' if not enabled else 'disabled'}.[/green]")
+                continue
+
+            if action == "Set Send Time (HH:MM)":
+                new_time = questionary.text(
+                    "Enter daily report time (HH:MM, local timezone):",
+                    default=current_time if current_time else "09:00",
+                ).ask()
+                if new_time and re.match(r"^[0-2][0-9]:[0-5][0-9]$", new_time.strip()):
+                    config_manager.set_key("ARMORER_DAILY_REPORT_TIME", new_time.strip())
+                    console.print(f"[green]✓ Daily report time set to {new_time.strip()}.[/green]")
+                else:
+                    console.print("[yellow]⚠ Invalid time format. Use HH:MM.[/yellow]")
+                continue
+
+            if action == "Set Window Hours":
+                new_window = questionary.text(
+                    "Enter window hours (1-168):",
+                    default=current_window if current_window else "24",
+                ).ask()
+                try:
+                    val = int(str(new_window).strip())
+                    if val < 1 or val > 168:
+                        raise ValueError("out of range")
+                    config_manager.set_key("ARMORER_DAILY_REPORT_WINDOW_HOURS", str(val))
+                    console.print(f"[green]✓ Daily report window set to {val} hours.[/green]")
+                except Exception:
+                    console.print("[yellow]⚠ Invalid number. Use an integer from 1 to 168.[/yellow]")
+                continue
+
         elif choice == "View Current Config":
             table = Table(title="Current Configuration", border_style="cyan")
             table.add_column("Key", style="bold")
@@ -2262,12 +2513,148 @@ def config():
             lf_sec = config_manager.find_vault_key("LANGFUSE_SECRET_KEY")
             table.add_row("LANGFUSE_SECRET_KEY", "********" if lf_sec else "[red]Not set[/red]")
             table.add_row("LANGFUSE_BASE_URL", env.get("LANGFUSE_BASE_URL", "https://cloud.langfuse.com"))
+
+            table.add_section()
+            dr_enabled = (env.get("ARMORER_DAILY_REPORT_ENABLED", "true")).lower() not in {"0", "false", "off", "no"}
+            table.add_row("ARMORER_DAILY_REPORT_ENABLED", "[green]true[/green]" if dr_enabled else "false")
+            table.add_row("ARMORER_DAILY_REPORT_TIME", env.get("ARMORER_DAILY_REPORT_TIME", "09:00"))
+            table.add_row("ARMORER_DAILY_REPORT_WINDOW_HOURS", env.get("ARMORER_DAILY_REPORT_WINDOW_HOURS", "24"))
                 
             console.print(table)
 
 # --- Core Management ---
 core_app = typer.Typer(help="Manage the Armorer Core Service")
 app.add_typer(core_app, name="core")
+
+# --- Messaging Gateways ---
+gateway_app = typer.Typer(help="Run messaging gateways")
+app.add_typer(gateway_app, name="gateway")
+signal_app = typer.Typer(help="Signal gateway and provisioning commands")
+gateway_app.add_typer(signal_app, name="signal")
+
+@gateway_app.command("telegram")
+def gateway_telegram(
+    poll_timeout: int = typer.Option(30, help="Telegram long-poll timeout in seconds."),
+    response_timeout: int = typer.Option(300, help="Max wait time for Armorer Core response."),
+):
+    """
+    Run Telegram long-polling gateway and route messages through Armorer Core.
+    """
+    load_dotenv(override=True)
+    _ensure_armorer_core()
+    config_dir = Path.home() / ".armorer"
+
+    gateway = create_messaging_gateway("telegram")
+    relay = InboxOutboxRelay(config_dir=config_dir)
+    bridge = TelegramCoreBridge(gateway=gateway, relay=relay, response_timeout=response_timeout)
+
+    console.print("[dim]Telegram gateway active. Press Ctrl+C to stop.[/dim]")
+    try:
+        bridge.run_forever(poll_timeout=poll_timeout)
+    except KeyboardInterrupt:
+        console.print("[dim]Telegram gateway stopped.[/dim]")
+
+@signal_app.command("setup")
+def gateway_signal_setup(
+    port: int = typer.Option(8085, help="Host port for signal-cli-rest-api."),
+    image: str = typer.Option("bbernhard/signal-cli-rest-api:latest", help="Signal REST API image."),
+):
+    """Start local signal-cli-rest-api service in Docker with persistent state."""
+    state_dir = Path.home() / ".armorer" / "signal"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    container_name = "armorer-signal-api"
+
+    subprocess.run(["docker", "rm", "-f", container_name], capture_output=True)
+    cmd = [
+        "docker", "run", "-d",
+        "--name", container_name,
+        "-p", f"{port}:8080",
+        "-v", f"{state_dir}:/home/.local/share/signal-cli",
+        "-e", "MODE=native",
+        image,
+    ]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode != 0:
+        console.print(f"[red]Failed to start Signal API: {result.stderr.strip()}[/red]")
+        raise typer.Exit(1)
+
+    cm = ConfigManager()
+    cm.set_key("SIGNAL_ENDPOINT", f"http://127.0.0.1:{port}")
+    console.print("[green]✓ Signal API service started.[/green]")
+    console.print(f"[dim]Container: {container_name} | Endpoint: http://127.0.0.1:{port}[/dim]")
+
+
+@signal_app.command("register")
+def gateway_signal_register(
+    number: str = typer.Option(..., help="Signal number in E.164 format, e.g. +15551234567."),
+    use_voice: bool = typer.Option(False, "--voice", help="Use voice call instead of SMS."),
+    captcha: Optional[str] = typer.Option(None, help="Optional captcha token if required by Signal."),
+):
+    """Request Signal verification code for a phone number."""
+    cm = ConfigManager()
+    endpoint = cm.get_key("SIGNAL_ENDPOINT") or "http://127.0.0.1:8085"
+    gw = create_messaging_gateway("signal", endpoint=endpoint, account=number)
+    try:
+        gw.register(number=number, use_voice=use_voice, captcha=captcha)  # type: ignore[attr-defined]
+        cm.set_key("SIGNAL_ACCOUNT", number)
+        cm.set_key("ARMORER_GATEWAY_SIGNAL_ENABLED", "true")
+        console.print("[green]✓ Verification request sent.[/green]")
+        console.print("[dim]Now run: armorer gateway signal verify --code <CODE>[/dim]")
+    except Exception as e:
+        console.print(f"[red]Signal register failed: {e}[/red]")
+        raise typer.Exit(1)
+
+
+@signal_app.command("verify")
+def gateway_signal_verify(
+    code: str = typer.Option(..., help="Verification code received via SMS/voice."),
+    number: Optional[str] = typer.Option(None, help="Signal number; defaults to configured SIGNAL_ACCOUNT."),
+    pin: Optional[str] = typer.Option(None, help="Signal PIN if registration lock is enabled."),
+):
+    """Verify Signal registration with code and optional PIN."""
+    cm = ConfigManager()
+    account = number or cm.get_key("SIGNAL_ACCOUNT")
+    if not account:
+        console.print("[red]Missing Signal account number. Provide --number or run register first.[/red]")
+        raise typer.Exit(1)
+    endpoint = cm.get_key("SIGNAL_ENDPOINT") or "http://127.0.0.1:8085"
+    gw = create_messaging_gateway("signal", endpoint=endpoint, account=account)
+    try:
+        gw.verify(number=account, code=code, pin=pin)  # type: ignore[attr-defined]
+        cm.set_key("SIGNAL_ACCOUNT", account)
+        cm.set_key("ARMORER_GATEWAY_SIGNAL_ENABLED", "true")
+        console.print("[green]✓ Signal account verified.[/green]")
+    except Exception as e:
+        console.print(f"[red]Signal verify failed: {e}[/red]")
+        raise typer.Exit(1)
+
+
+@signal_app.command("run")
+def gateway_signal_run(
+    response_timeout: int = typer.Option(300, help="Max wait time for Armorer Core response."),
+    receive_timeout: int = typer.Option(1, help="Signal receive poll timeout in seconds."),
+    max_messages: int = typer.Option(10, help="Max messages per receive poll."),
+):
+    """Run Signal gateway poller and route messages through Armorer Core."""
+    load_dotenv(override=True)
+    _ensure_armorer_core()
+    config_dir = Path.home() / ".armorer"
+    cm = ConfigManager()
+    endpoint = cm.get_key("SIGNAL_ENDPOINT") or "http://127.0.0.1:8085"
+    account = cm.get_key("SIGNAL_ACCOUNT")
+    if not account:
+        console.print("[red]Missing SIGNAL_ACCOUNT. Run register/verify first.[/red]")
+        raise typer.Exit(1)
+
+    gateway = create_messaging_gateway("signal", endpoint=endpoint, account=account)
+    relay = InboxOutboxRelay(config_dir=config_dir)
+    bridge = SignalCoreBridge(gateway=gateway, relay=relay, response_timeout=response_timeout)
+
+    console.print("[dim]Signal gateway active. Press Ctrl+C to stop.[/dim]")
+    try:
+        bridge.run_forever(receive_timeout=receive_timeout, max_messages=max_messages)
+    except KeyboardInterrupt:
+        console.print("[dim]Signal gateway stopped.[/dim]")
 
 @core_app.command("status")
 def core_status():

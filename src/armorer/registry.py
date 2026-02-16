@@ -31,6 +31,7 @@ class AppRegistry:
     def __init__(self):
         self.REGISTRY_FILE.parent.mkdir(parents=True, exist_ok=True)
         self._ensure_registry()
+        self._sync_known_monitor_targets()
 
     def _ensure_registry(self):
         if not self.REGISTRY_FILE.exists():
@@ -46,6 +47,59 @@ class AppRegistry:
     def _save_registry(self, data: Dict[str, dict]):
         with open(self.REGISTRY_FILE, "w") as f:
             json.dump(data, f, indent=4)
+
+    def _sync_known_monitor_targets(self):
+        """
+        Auto-merge playbook monitor targets into existing registry entries.
+        This makes monitor target improvements apply to already-installed apps.
+        """
+        try:
+            from armorer.catalog import resolve_playbook
+        except Exception:
+            return
+
+        registry = self._load_registry()
+        changed = False
+        for app_name, data in list(registry.items()):
+            if not isinstance(data, dict):
+                continue
+
+            agent_id = str(data.get("agent_id") or "").strip()
+            install_path = str(data.get("install_path") or "").strip()
+            playbook = (
+                resolve_playbook(agent_id)
+                or resolve_playbook(app_name)
+                or resolve_playbook(install_path)
+            )
+            if not playbook:
+                continue
+
+            pb_targets = [str(t) for t in (getattr(playbook, "monitor_targets", []) or []) if t]
+            if not pb_targets:
+                continue
+
+            existing = [str(t) for t in (data.get("monitor_targets") or []) if t]
+            merged: List[str] = []
+            seen = set()
+            for target in existing + pb_targets:
+                if target in seen:
+                    continue
+                merged.append(target)
+                seen.add(target)
+
+            if merged != existing:
+                data["monitor_targets"] = merged
+                registry[app_name] = data
+                changed = True
+                try:
+                    monitor_file = Path(install_path) / ".armorer_monitor.json"
+                    monitor_file.parent.mkdir(parents=True, exist_ok=True)
+                    monitor_file.write_text(json.dumps({"targets": merged}))
+                except Exception:
+                    pass
+
+        if changed:
+            self._save_registry(registry)
 
     def add_app(self, app: AppMetadata):
         """Register a new application."""
