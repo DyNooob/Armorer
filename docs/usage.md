@@ -119,4 +119,5 @@ OpenClaw is monitored via OTEL event feeds by default (instead of file tracking)
 
 - Armorer reads runtime events from: `~/.armorer/otel_events/*.jsonl`
 - Guard inspection runs on OTEL event payloads in near real-time.
-- To use legacy file tracking for a specific agent, switch its `monitoring_mode` to `file` in the app registry entry.
+- File tracking is still used for redaction overwrite of runtime files.
+- To use full legacy file-first tracking for a specific agent, switch its `monitoring_mode` to `file` in the app registry entry.

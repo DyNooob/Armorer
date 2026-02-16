@@ -74,7 +74,8 @@ Armorer still redacts sensitive content, stores sanitized history, and emits gua
 ## OTEL-first monitoring
 
 - OpenClaw playbook now defaults to `monitoring_mode: otel`.
-- In OTEL mode, Armorer does not perform file-diff monitoring for that agent.
+- In OTEL mode, Armorer uses OTEL as the primary listener for guard detection and auto-steer.
+- File monitoring remains active for redaction overwrite of runtime artifacts (session/log files).
 - Armorer consumes JSONL event feeds under `~/.armorer/otel_events/` and applies guard inspection to those events.
 - File monitoring remains available as a fallback by switching agent `monitoring_mode` to `file`.
 
