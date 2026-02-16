@@ -33,8 +33,9 @@
 - If a container creates files as root, consider adding `user: "1000:1000"` to the service.
 
 ## Monitoring
-- Armorer monitors configured file patterns for changes (secrets, config drift).
-- Set `monitor_targets` in the app registry to watch critical files.
+- Prefer OTEL-first monitoring for agent runtime activity (events, tool outcomes, message flow).
+- Armorer can consume OTEL-derived JSONL feeds from `~/.armorer/otel_events/`.
+- File-pattern monitoring (`monitor_targets`) is available as a fallback mode.
 - The Core service performs periodic security scans on registered agents.
 - Review container logs regularly: `docker compose logs --tail 50`.
 

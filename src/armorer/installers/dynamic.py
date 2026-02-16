@@ -3180,6 +3180,7 @@ class DynamicInstaller(BaseInstaller):
                 "env": ".env",
                 "main": None,
                 "monitor_targets": list(getattr(playbook, "monitor_targets", []) or []),
+                "monitoring_mode": str(getattr(playbook, "monitoring_mode", "file") or "file"),
             }
 
         files = [
@@ -3213,7 +3214,7 @@ class DynamicInstaller(BaseInstaller):
                 return struct.model_dump()
         except Exception:
             pass
-        return {"env": ".env", "main": None, "monitor_targets": []}
+        return {"env": ".env", "main": None, "monitor_targets": [], "monitoring_mode": "file"}
 
     def _register(self, is_git: bool = False, run_commands: List[Dict[str, str]] = None):
         discovery = self._discover_config_structure()
@@ -3228,6 +3229,7 @@ class DynamicInstaller(BaseInstaller):
                 k: v for k, v in discovery.items() if k in ["env", "main"]
             },
             monitor_targets=discovery.get("monitor_targets", []),
+            monitoring_mode=str(discovery.get("monitoring_mode", "file") or "file"),
             run_commands=run_commands or [],
         )
         self.registry.add_app(metadata)

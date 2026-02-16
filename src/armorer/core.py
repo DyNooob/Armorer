@@ -90,6 +90,10 @@ class ArmorerCoreHandler(FileSystemEventHandler):
         self._audit_file = self.config_dir / "security_audit.jsonl"
         self._task_signing_key = str(self.config_manager.get_key("ARMORER_TASK_SIGNING_KEY") or "").strip()
         self._last_backlog_alert_ts = 0.0
+        self.otel_events_dir = self.config_dir / "otel_events"
+        self.otel_events_dir.mkdir(parents=True, exist_ok=True)
+        self._otel_offsets_file = self.config_dir / "otel_offsets.json"
+        self._otel_offsets = self._load_otel_offsets()
 
     def _audit(self, event: str, **details: object) -> None:
         row = {"ts": time.time(), "component": "core", "event": event, "details": details}
@@ -141,6 +145,107 @@ class ArmorerCoreHandler(FileSystemEventHandler):
             tg.send_document(str(chat_id), str(file_path), caption=caption)
         except Exception as e:
             logger.warning("Guard document upload failed (%s): %s", file_path, e)
+
+    def _load_otel_offsets(self) -> dict[str, int]:
+        if not self._otel_offsets_file.exists():
+            return {}
+        try:
+            raw = json.loads(self._otel_offsets_file.read_text())
+            if isinstance(raw, dict):
+                return {str(k): int(v) for k, v in raw.items()}
+        except Exception:
+            return {}
+        return {}
+
+    def _save_otel_offsets(self) -> None:
+        try:
+            self._otel_offsets_file.write_text(json.dumps(self._otel_offsets, sort_keys=True))
+        except Exception as e:
+            logger.debug("Failed to save OTEL offsets: %s", e)
+
+    def _extract_otel_text(self, row: dict) -> str:
+        if not isinstance(row, dict):
+            return ""
+        candidates = [
+            row.get("body"),
+            row.get("message"),
+            row.get("text"),
+            ((row.get("attributes") or {}).get("message") if isinstance(row.get("attributes"), dict) else None),
+            ((row.get("attributes") or {}).get("openclaw.message") if isinstance(row.get("attributes"), dict) else None),
+            ((row.get("attributes") or {}).get("prompt") if isinstance(row.get("attributes"), dict) else None),
+            ((row.get("attributes") or {}).get("response") if isinstance(row.get("attributes"), dict) else None),
+        ]
+        for v in candidates:
+            if isinstance(v, str) and v.strip():
+                return v.strip()
+        return ""
+
+    def _extract_otel_app_name(self, row: dict, file_path: Path) -> str:
+        attrs = row.get("attributes") if isinstance(row.get("attributes"), dict) else {}
+        app = (
+            str(attrs.get("openclaw.app") or "").strip()
+            or str(attrs.get("app") or "").strip()
+            or str(attrs.get("service.name") or "").strip()
+            or file_path.stem
+        )
+        app = app.lower().replace("openclaw-gateway", "openclaw")
+        for meta in self.registry.list_apps():
+            if meta.name.lower() == app:
+                return meta.name
+        # If service-level name is generic (openclaw), map to installed app alias.
+        if app.startswith("openclaw"):
+            for meta in self.registry.list_apps():
+                if str(meta.agent_id or "").strip().lower() == "openclaw":
+                    return meta.name
+        return ""
+
+    def _poll_otel_events(self) -> None:
+        processed = 0
+        for event_file in self.otel_events_dir.glob("*.jsonl"):
+            key = str(event_file)
+            pos = int(self._otel_offsets.get(key, 0))
+            try:
+                with open(event_file, "r") as f:
+                    f.seek(pos)
+                    while processed < 250:
+                        line = f.readline()
+                        if not line:
+                            break
+                        pos = f.tell()
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            row = json.loads(line)
+                        except Exception:
+                            continue
+                        text = self._extract_otel_text(row)
+                        if not text:
+                            continue
+                        app_name = self._extract_otel_app_name(row, event_file)
+                        if not app_name:
+                            continue
+                        scan = self.guard.inspect_input(text)
+                        self.guard.append_history(
+                            conversation_id=f"agent:{app_name}",
+                            role="agent_runtime",
+                            text=text,
+                            inspection=scan,
+                        )
+                        if scan.suspicious:
+                            self._notify_agent_guard_alert(
+                                app_name=app_name,
+                                file_path=str(event_file),
+                                snippet=text[:400],
+                                reasons=scan.reasons,
+                                confidence=scan.confidence,
+                            )
+                        processed += 1
+                self._otel_offsets[key] = pos
+            except Exception as e:
+                logger.debug("OTEL event polling failed for %s: %s", event_file, e)
+        if processed:
+            self._save_otel_offsets()
 
     def _conversation_id_for_task(self, source: str, task: dict) -> str:
         meta = task.get("metadata", {}) if isinstance(task.get("metadata"), dict) else {}
@@ -453,6 +558,7 @@ class ArmorerCoreHandler(FileSystemEventHandler):
                 for app in apps:
                     container_path = self._translate_to_container_path(app.install_path)
                     apps_context += f"- {app.name} at {container_path}\n"
+                    apps_context += f"  Monitoring mode: {getattr(app, 'monitoring_mode', 'file')}\n"
                     if app.monitor_targets:
                         apps_context += f"  Monitor targets: {app.monitor_targets}\n"
 
@@ -599,6 +705,8 @@ class ArmorerCoreHandler(FileSystemEventHandler):
         return None
 
     def _is_monitor_target(self, file_path: Path, app):
+        if str(getattr(app, "monitoring_mode", "file") or "file").strip().lower() == "otel":
+            return False
         path_s = str(file_path)
         roots = [
             os.path.abspath(app.install_path),
@@ -1119,6 +1227,7 @@ class ArmorerCoreHandler(FileSystemEventHandler):
                 if str(task_file) not in self.last_processed:
                     self.last_processed[str(task_file)] = time.time()
                     self._process_inbox_task(str(task_file))
+            self._poll_otel_events()
             self._maybe_send_daily_report()
         except Exception as e:
             logger.exception("Inbox polling failure: %s", e)

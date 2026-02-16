@@ -41,6 +41,7 @@ class AgentPlaybook:
     compose_subdir: str = "."
     startup_services: List[str] = field(default_factory=list)
     monitor_targets: List[str] = field(default_factory=list)
+    monitoring_mode: str = "file"
     env_copies: List[Dict[str, str]] = field(default_factory=list)
     commands: List[PlaybookCommand] = field(default_factory=list)
     run_commands: List[PlaybookRunCommand] = field(default_factory=list)
@@ -118,6 +119,7 @@ def _load_playbook(name: str) -> Optional[AgentPlaybook]:
         compose_subdir=str(raw.get("compose_subdir", ".")).strip() or ".",
         startup_services=[str(s) for s in run.get("startup_services", []) if s],
         monitor_targets=[str(t) for t in raw.get("monitor_targets", []) if t],
+        monitoring_mode=str(raw.get("monitoring_mode", "file")).strip().lower() or "file",
         env_copies=[{"from": str(x.get("from", "")), "to": str(x.get("to", ""))} for x in (setup.get("env_copies", []) if isinstance(setup.get("env_copies"), list) else []) if isinstance(x, dict)],
         commands=cmd_objs,
         run_commands=run_cmd_objs,
@@ -156,5 +158,6 @@ def resolve_playbook(name_or_url: str) -> Optional[AgentPlaybook]:
             compose_subdir=spec.compose_subdir,
             startup_services=spec.startup_services or [],
             monitor_targets=[],
+            monitoring_mode="file",
         )
     return None

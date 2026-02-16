@@ -1,6 +1,7 @@
 id: openclaw
 repo_url: https://github.com/openclaw/openclaw.git
 compose_subdir: .
+monitoring_mode: otel
 monitor_targets:
   # OpenClaw stores runtime sessions under config/agents/... in this installer layout.
   - config/agents/**/sessions/**/*.json

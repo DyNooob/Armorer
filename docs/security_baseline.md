@@ -13,6 +13,7 @@ Armorer now enforces a default security baseline for Telegram/Signal gateway flo
 7. Vault-only secret reads (no secret fallback to `.env` for runtime secret retrieval).
 8. Security audit log for auth, confirmation, signature, and processing events.
 9. Backlog detection and explicit poller failure logging.
+10. OTEL-first agent runtime monitoring (OpenClaw defaults to OTEL mode).
 
 ## Vault / config keys
 
@@ -67,6 +68,15 @@ Armorer still redacts sensitive content, stores sanitized history, and emits gua
   - Pending confirmation tokens and expirations.
 - `~/.armorer/guard_settings.json`
   - Guard scanner and policy toggles.
+- `~/.armorer/otel_events/*.jsonl`
+  - OTEL-derived event stream consumed by Armorer for runtime guard monitoring.
+
+## OTEL-first monitoring
+
+- OpenClaw playbook now defaults to `monitoring_mode: otel`.
+- In OTEL mode, Armorer does not perform file-diff monitoring for that agent.
+- Armorer consumes JSONL event feeds under `~/.armorer/otel_events/` and applies guard inspection to those events.
+- File monitoring remains available as a fallback by switching agent `monitoring_mode` to `file`.
 
 ## Recommended setup
 

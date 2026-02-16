@@ -112,3 +112,11 @@ If you use Telegram/Signal gateways, configure security controls before producti
    - `ARMORER_TELEGRAM_RATE_LIMIT_WINDOW_S`
 
 See [Security Baseline](security_baseline.md) for full details and defaults.
+
+### OTEL Monitoring (Default for OpenClaw)
+
+OpenClaw is monitored via OTEL event feeds by default (instead of file tracking).
+
+- Armorer reads runtime events from: `~/.armorer/otel_events/*.jsonl`
+- Guard inspection runs on OTEL event payloads in near real-time.
+- To use legacy file tracking for a specific agent, switch its `monitoring_mode` to `file` in the app registry entry.
