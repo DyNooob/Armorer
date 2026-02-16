@@ -59,6 +59,35 @@ class SearchTool:
 
 console = Console()
 
+_DISK_FULL_PATTERNS = (
+    "no space left on device",
+    "enospc",
+    "errno 28",
+)
+
+
+def _looks_like_host_disk_full(err_text: str) -> bool:
+    t = " ".join(str(err_text or "").lower().split())
+    return any(p in t for p in _DISK_FULL_PATTERNS)
+
+
+def _render_host_disk_full_panel(context: str, err_text: str) -> None:
+    msg = (
+        "[bold red]Host disk is full (ENOSPC).[/bold red]\n\n"
+        f"[bold]Context:[/bold] {context}\n\n"
+        "This is not an Armorer error. Docker could not write/extract image layers or build artifacts.\n\n"
+        "[bold]Fix:[/bold]\n"
+        "1) Free disk space (especially Docker storage)\n"
+        "2) Retry the install\n\n"
+        "[bold]Common commands:[/bold]\n"
+        "- `docker system prune -af`\n"
+        "- `docker builder prune -af`\n"
+        "- Move Docker data-root to a larger disk (recommended on small root partitions)\n\n"
+        "[bold]Raw error (tail):[/bold]\n"
+        + (str(err_text or "").strip()[-700:] or "(no output)")
+    )
+    console.print(Panel(msg, title="Disk Full", border_style="red"))
+
 # ── Step Display Helpers ─────────────────────────────────────────────────────
 
 _STEP_OK = "[green]  ✓[/green]"
@@ -470,7 +499,10 @@ class DynamicInstaller(BaseInstaller):
         """
         env = {**os.environ, "DOCKER_BUILDKIT": "1", "BUILDKIT_PROGRESS": "plain"}
         cmd = ["docker", "buildx", "build", "--load", "--progress=plain", "-t", image, "."]
-        return self._run_with_live_logs(cmd, cwd=cwd, label=label, check=False, env=env)
+        res = self._run_with_live_logs(cmd, cwd=cwd, label=label, check=False, env=env)
+        if res.returncode != 0 and _looks_like_host_disk_full(res.stdout or ""):
+            _render_host_disk_full_panel(label, res.stdout or "")
+        return res
 
     def _normalize_compose_yaml(self, content: str) -> str:
         """
@@ -1193,6 +1225,8 @@ class DynamicInstaller(BaseInstaller):
                     if res.returncode == 0:
                         _step_done(step_label)
                     else:
+                        if _looks_like_host_disk_full(res.stdout or ""):
+                            _render_host_disk_full_panel(step_label, res.stdout or "")
                         _step_fail(step_label, "failed")
 
         console.print()
@@ -1607,6 +1641,9 @@ class DynamicInstaller(BaseInstaller):
 
                 if process.returncode != 0:
                     combined_output = "\n".join(output_buffer).lower()
+                    if _looks_like_host_disk_full(combined_output):
+                        _render_host_disk_full_panel(f"{label} (docker compose up)", "\n".join(output_buffer))
+                        raise typer.Exit(1)
                     if "no service selected" in combined_output:
                         profiles = self._collect_compose_profiles()
                         if profiles:
@@ -1632,6 +1669,9 @@ class DynamicInstaller(BaseInstaller):
                         text=True,
                     )
                     error_context = (full_capture.stderr or "") + "\n" + (full_capture.stdout or "") + "\n" + "\n".join(output_buffer)
+                    if _looks_like_host_disk_full(error_context):
+                        _render_host_disk_full_panel(f"{label} (docker compose up)", error_context)
+                        raise typer.Exit(1)
 
                     console.print(f"  [yellow]⚠  {label} — Deployment failed. Investigating...[/yellow]")
                     live_panel.add_line("Deployment failed, invoking repair agent.")
