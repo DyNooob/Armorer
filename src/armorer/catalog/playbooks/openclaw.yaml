@@ -55,6 +55,12 @@ setup:
       cwd: .
     - label: Build local image
       command: >-
-        bash -lc 'export DOCKER_BUILDKIT=1 BUILDKIT_PROGRESS=plain;
-        docker buildx build --load --progress=plain -t openclaw:local .'
+        bash -lc 'set -euo pipefail;
+        if [ -n "${OPENCLAW_IMAGE:-}" ] && [ "${OPENCLAW_IMAGE##*:}" != "local" ]; then
+          echo "[Armorer] OPENCLAW_IMAGE is set to ${OPENCLAW_IMAGE}; skipping local build.";
+          exit 0;
+        fi;
+        export DOCKER_BUILDKIT=1 BUILDKIT_PROGRESS=plain;
+        echo "[Armorer] Building openclaw:local (this can take a while on first run)...";
+        timeout 1800s docker buildx build --load --progress=plain -t openclaw:local .'
       cwd: .
