@@ -1940,26 +1940,28 @@ def install(
 @app.command(name="list")
 def list_apps():
     """Show all installed agents and their current status."""
-    registry = AppRegistry()
-    apps = registry.list_apps()
+    with console.status("[bold cyan]Loading installed agents...[/bold cyan]"):
+        registry = AppRegistry()
+        apps = registry.list_apps()
 
     if not apps:
         console.print("[yellow]No agents installed yet.[/yellow]  Run [bold]armorer install <agent>[/bold] to get started.")
         return
 
-    # Batch-query docker for all compose projects at once
-    container_statuses: dict[str, str] = {}
-    try:
-        result = subprocess.run(
-            ["docker", "ps", "-a", "--format", "{{.Names}}\t{{.Status}}"],
-            capture_output=True, text=True,
-        )
-        for line in result.stdout.strip().splitlines():
-            if "\t" in line:
-                name, status = line.split("\t", 1)
-                container_statuses[name] = status
-    except Exception:
-        pass
+    with console.status("[bold cyan]Checking Docker container status...[/bold cyan]"):
+        # Batch-query docker for all compose projects at once
+        container_statuses: dict[str, str] = {}
+        try:
+            result = subprocess.run(
+                ["docker", "ps", "-a", "--format", "{{.Names}}\t{{.Status}}"],
+                capture_output=True, text=True,
+            )
+            for line in result.stdout.strip().splitlines():
+                if "\t" in line:
+                    name, status = line.split("\t", 1)
+                    container_statuses[name] = status
+        except Exception:
+            pass
 
     table = Table(title="🛡️  Installed Agents", border_style="cyan", show_lines=True)
     table.add_column("Alias", style="bold white", no_wrap=True)
@@ -1968,97 +1970,98 @@ def list_apps():
     table.add_column("Health", no_wrap=True)
     table.add_column("Path", style="dim")
 
-    for app_meta in apps:
+    with console.status("[bold cyan]Building agent status table...[/bold cyan]"):
+        for app_meta in apps:
         # Determine container status by checking compose project containers
-        agent_statuses = []
-        agent_health = []
-        for cname, cstatus in container_statuses.items():
-            # docker compose names containers as <project>-<service>-<n>
-            if cname.startswith(f"{app_meta.name}-") or cname == app_meta.name:
-                if _is_ignorable_cli_exit(cname, cstatus):
-                    continue
-                agent_statuses.append(cstatus)
-                lower = cstatus.lower()
-                if "unhealthy" in lower:
-                    agent_health.append("unhealthy")
-                elif "healthy" in lower:
-                    agent_health.append("healthy")
-                elif "health: starting" in lower or "starting" in lower:
-                    agent_health.append("starting")
+            agent_statuses = []
+            agent_health = []
+            for cname, cstatus in container_statuses.items():
+                # docker compose names containers as <project>-<service>-<n>
+                if cname.startswith(f"{app_meta.name}-") or cname == app_meta.name:
+                    if _is_ignorable_cli_exit(cname, cstatus):
+                        continue
+                    agent_statuses.append(cstatus)
+                    lower = cstatus.lower()
+                    if "unhealthy" in lower:
+                        agent_health.append("unhealthy")
+                    elif "healthy" in lower:
+                        agent_health.append("healthy")
+                    elif "health: starting" in lower or "starting" in lower:
+                        agent_health.append("starting")
 
-        install_path = _resolve_install_path(app_meta.install_path)
-        if not agent_statuses:
-            # Try docker compose ps for this specific project.
-            # Compose may output either:
-            # 1) a single JSON array, or
-            # 2) line-delimited JSON objects.
-            try:
-                res = subprocess.run(
-                    ["docker", "compose", "ps", "--format", "json"],
-                    cwd=install_path,
-                    capture_output=True, text=True, timeout=5,
-                )
-                if res.returncode == 0 and res.stdout.strip():
-                    parsed_entries = []
-                    raw = res.stdout.strip()
-                    try:
-                        parsed = json.loads(raw)
-                        if isinstance(parsed, list):
-                            parsed_entries = [p for p in parsed if isinstance(p, dict)]
-                        elif isinstance(parsed, dict):
-                            parsed_entries = [parsed]
-                    except json.JSONDecodeError:
-                        for line in raw.splitlines():
-                            try:
-                                info = json.loads(line)
-                                if isinstance(info, dict):
-                                    parsed_entries.append(info)
-                            except json.JSONDecodeError:
-                                continue
+            install_path = _resolve_install_path(app_meta.install_path)
+            if not agent_statuses:
+                # Try docker compose ps for this specific project.
+                # Compose may output either:
+                # 1) a single JSON array, or
+                # 2) line-delimited JSON objects.
+                try:
+                    res = subprocess.run(
+                        ["docker", "compose", "ps", "--format", "json"],
+                        cwd=install_path,
+                        capture_output=True, text=True, timeout=5,
+                    )
+                    if res.returncode == 0 and res.stdout.strip():
+                        parsed_entries = []
+                        raw = res.stdout.strip()
+                        try:
+                            parsed = json.loads(raw)
+                            if isinstance(parsed, list):
+                                parsed_entries = [p for p in parsed if isinstance(p, dict)]
+                            elif isinstance(parsed, dict):
+                                parsed_entries = [parsed]
+                        except json.JSONDecodeError:
+                            for line in raw.splitlines():
+                                try:
+                                    info = json.loads(line)
+                                    if isinstance(info, dict):
+                                        parsed_entries.append(info)
+                                except json.JSONDecodeError:
+                                    continue
 
-                    for info in parsed_entries:
-                        state = info.get("State", info.get("status", ""))
-                        health = info.get("Health", "")
-                        if state:
-                            agent_statuses.append(state)
-                        if isinstance(health, str) and health:
-                            agent_health.append(health.lower())
-            except Exception:
-                pass
+                        for info in parsed_entries:
+                            state = info.get("State", info.get("status", ""))
+                            health = info.get("Health", "")
+                            if state:
+                                agent_statuses.append(state)
+                            if isinstance(health, str) and health:
+                                agent_health.append(health.lower())
+                except Exception:
+                    pass
 
-        if not agent_statuses:
-            status_str = "[dim]○ Not running[/dim]"
-        elif all("running" in s.lower() or "up" in s.lower() for s in agent_statuses):
-            status_str = f"[green]● Running[/green]  [dim]({len(agent_statuses)} container{'s' if len(agent_statuses) > 1 else ''})[/dim]"
-        elif any("running" in s.lower() or "up" in s.lower() for s in agent_statuses):
-            running = sum(1 for s in agent_statuses if "running" in s.lower() or "up" in s.lower())
-            status_str = f"[yellow]◐ Partial[/yellow]  [dim]({running}/{len(agent_statuses)} up)[/dim]"
-        else:
-            status_str = f"[red]○ Stopped[/red]  [dim]({len(agent_statuses)} container{'s' if len(agent_statuses) > 1 else ''})[/dim]"
+            if not agent_statuses:
+                status_str = "[dim]○ Not running[/dim]"
+            elif all("running" in s.lower() or "up" in s.lower() for s in agent_statuses):
+                status_str = f"[green]● Running[/green]  [dim]({len(agent_statuses)} container{'s' if len(agent_statuses) > 1 else ''})[/dim]"
+            elif any("running" in s.lower() or "up" in s.lower() for s in agent_statuses):
+                running = sum(1 for s in agent_statuses if "running" in s.lower() or "up" in s.lower())
+                status_str = f"[yellow]◐ Partial[/yellow]  [dim]({running}/{len(agent_statuses)} up)[/dim]"
+            else:
+                status_str = f"[red]○ Stopped[/red]  [dim]({len(agent_statuses)} container{'s' if len(agent_statuses) > 1 else ''})[/dim]"
 
-        running_count = sum(1 for s in agent_statuses if "running" in s.lower() or "up" in s.lower())
-        if not agent_statuses:
-            health_str = "[dim]-[/dim]"
-        elif any("unhealthy" in h for h in agent_health):
-            health_str = "[red]Unhealthy[/red]"
-        elif any("starting" in h for h in agent_health):
-            health_str = "[yellow]Starting[/yellow]"
-        elif running_count == 0:
-            health_str = "[red]Down[/red]"
-        elif running_count < len(agent_statuses):
-            health_str = "[yellow]Degraded[/yellow]"
-        elif any("healthy" in h for h in agent_health):
-            health_str = "[green]Healthy[/green]"
-        else:
-            health_str = "[green]Running[/green]"
+            running_count = sum(1 for s in agent_statuses if "running" in s.lower() or "up" in s.lower())
+            if not agent_statuses:
+                health_str = "[dim]-[/dim]"
+            elif any("unhealthy" in h for h in agent_health):
+                health_str = "[red]Unhealthy[/red]"
+            elif any("starting" in h for h in agent_health):
+                health_str = "[yellow]Starting[/yellow]"
+            elif running_count == 0:
+                health_str = "[red]Down[/red]"
+            elif running_count < len(agent_statuses):
+                health_str = "[yellow]Degraded[/yellow]"
+            elif any("healthy" in h for h in agent_health):
+                health_str = "[green]Healthy[/green]"
+            else:
+                health_str = "[green]Running[/green]"
 
-        table.add_row(
-            app_meta.name,
-            (app_meta.agent_id or app_meta.name),
-            status_str,
-            health_str,
-            str(install_path),
-        )
+            table.add_row(
+                app_meta.name,
+                (app_meta.agent_id or app_meta.name),
+                status_str,
+                health_str,
+                str(install_path),
+            )
 
     console.print()
     console.print(table)
