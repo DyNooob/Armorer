@@ -462,6 +462,16 @@ class DynamicInstaller(BaseInstaller):
         finally:
             panel.stop()
 
+    def _docker_build_local_image(self, image: str, cwd: Path, *, label: str) -> subprocess.CompletedProcess:
+        """Build a local image tag reliably.
+
+        Some Docker installs route `docker build` through buildx without loading the result into the local
+        image store. Using `docker buildx build --load` ensures the `image:tag` is available for compose.
+        """
+        env = {**os.environ, "DOCKER_BUILDKIT": "1", "BUILDKIT_PROGRESS": "plain"}
+        cmd = ["docker", "buildx", "build", "--load", "--progress=plain", "-t", image, "."]
+        return self._run_with_live_logs(cmd, cwd=cwd, label=label, check=False, env=env)
+
     def _normalize_compose_yaml(self, content: str) -> str:
         """
         Normalize docker-compose.yml to ensure compatibility with older versions.
@@ -1736,13 +1746,7 @@ class DynamicInstaller(BaseInstaller):
             dockerfile = self._docker_compose_cwd / "Dockerfile"
             if dockerfile.exists():
                 console.print(f"  [dim]Building missing local image: {image}[/dim]")
-                self._run_with_live_logs(
-                    ["docker", "build", "--progress=plain", "-t", image, "."],
-                    cwd=self._docker_compose_cwd,
-                    label=f"Building image {image}",
-                    check=False,
-                    env={**os.environ, "DOCKER_BUILDKIT": "1", "BUILDKIT_PROGRESS": "plain"},
-                )
+                self._docker_build_local_image(image, self._docker_compose_cwd, label=f"Building image {image}")
 
     def _collect_compose_profiles(self) -> list[str]:
         """Extract unique compose profile names from the current compose manifest."""

@@ -56,5 +56,5 @@ setup:
     - label: Build local image
       command: >-
         bash -lc 'export DOCKER_BUILDKIT=1 BUILDKIT_PROGRESS=plain;
-        docker build --progress=plain -t openclaw:local .'
+        docker buildx build --load --progress=plain -t openclaw:local .'
       cwd: .
