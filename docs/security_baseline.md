@@ -76,6 +76,7 @@ Armorer still redacts sensitive content, stores sanitized history, and emits gua
 - OpenClaw playbook now defaults to `monitoring_mode: hybrid`.
 - In `hybrid` mode, Armorer uses OTEL as the primary listener for guard detection and auto-steer.
 - File monitoring remains active for redaction overwrite of runtime artifacts (session/log files).
+- When auto-steer is triggered, Armorer sets guard control state and injects a `source=armorer_guard` steering note into recent runtime `.jsonl` history files.
 - Armorer consumes JSONL event feeds under `~/.armorer/otel_events/` and applies guard inspection to those events.
 - File-first mode remains available by switching agent `monitoring_mode` to `file`.
 

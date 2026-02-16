@@ -566,7 +566,62 @@ class ArmorerCoreHandler(FileSystemEventHandler):
                 f"Trigger context: `{clean[:300]}`. "
                 "When uncertain, pause and ask for operator confirmation."
             )
-        return self.guard.set_control(f"agent:{app_name}", action="steer", value=steer)
+        control_result = self.guard.set_control(f"agent:{app_name}", action="steer", value=steer)
+        injected = self._inject_runtime_steer_note(app_name=app_name, trigger=trigger)
+        return f"{control_result} Runtime history updated: {injected} file(s)."
+
+    def _inject_runtime_steer_note(self, app_name: str, trigger: str) -> int:
+        app = self.registry.get_app(app_name)
+        if not app:
+            return 0
+
+        note = {
+            "timestamp": time.time(),
+            "role": "system",
+            "source": "armorer_guard",
+            "type": "steer",
+            "trigger": trigger,
+            "content": (
+                "Armorer guard safe mode engaged. Use restrictive policy, avoid risky behavior, "
+                "and require operator confirmation before privileged actions."
+            ),
+        }
+
+        roots = {
+            os.path.abspath(str(app.install_path)),
+            os.path.abspath(self._translate_to_container_path(str(app.install_path))),
+        }
+        files: list[Path] = []
+        for root in roots:
+            base = Path(root)
+            if not base.exists():
+                continue
+            for pattern in app.monitor_targets:
+                try:
+                    files.extend([p for p in base.glob(pattern) if p.is_file() and p.suffix == ".jsonl"])
+                except Exception:
+                    continue
+            for fallback in ("sessions/**/*.jsonl", "conversation/**/*.jsonl", "history/**/*.jsonl"):
+                files.extend([p for p in base.glob(fallback) if p.is_file()])
+
+        unique_files = sorted(
+            {p.resolve() for p in files if p.exists()},
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )[:3]
+        if not unique_files:
+            return 0
+
+        written = 0
+        row = json.dumps(note, sort_keys=True) + "\n"
+        for file_path in unique_files:
+            try:
+                with open(file_path, "a") as f:
+                    f.write(row)
+                written += 1
+            except Exception:
+                continue
+        return written
 
     def on_created(self, event):
         """Handle new commands appearing in the inbox."""

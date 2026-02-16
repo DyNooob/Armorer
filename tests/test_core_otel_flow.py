@@ -76,6 +76,9 @@ def test_otel_event_applies_auto_steer(tmp_path: Path, monkeypatch):
     handler = _make_handler(tmp_path, monkeypatch)
 
     app_dir = tmp_path / "installed" / "openclaw"
+    session_file = app_dir / "sessions" / "today" / "run.jsonl"
+    session_file.parent.mkdir(parents=True, exist_ok=True)
+    session_file.write_text(json.dumps({"role": "user", "content": "hello"}) + "\n")
     app_dir.mkdir(parents=True, exist_ok=True)
     app = AppMetadata(
         name="openclaw-main",
@@ -98,6 +101,10 @@ def test_otel_event_applies_auto_steer(tmp_path: Path, monkeypatch):
     state = controls.get("agent:openclaw-main", {})
     assert isinstance(state, dict)
     assert bool(str(state.get("steer", "")).strip())
+    lines = [line for line in session_file.read_text().splitlines() if line.strip()]
+    last = json.loads(lines[-1])
+    assert last.get("source") == "armorer_guard"
+    assert last.get("type") == "steer"
 
 
 def test_otel_event_maps_generic_agent_by_agent_id(tmp_path: Path, monkeypatch):
