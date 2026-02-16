@@ -810,36 +810,67 @@ class ArmorerCoreHandler(FileSystemEventHandler):
                 w, h = LETTER
                 y = h - 36
 
-                # Header band
-                c.setFillColor(colors.HexColor("#0f172a"))
-                c.rect(0, h - 90, w, 90, stroke=0, fill=1)
-                c.setFillColor(colors.HexColor("#e2e8f0"))
-                c.setFont("Helvetica-Bold", 17)
-                c.drawString(36, h - 48, "Armorer Daily Agent Report")
-                c.setFont("Helvetica", 10)
-                c.drawString(36, h - 68, f"Agent: {app_name}")
-                c.drawRightString(w - 36, h - 68, f"Date: {end_time.strftime('%Y-%m-%d')}")
-                y = h - 110
+                def draw_header() -> None:
+                    # Header band
+                    c.setFillColor(colors.HexColor("#0f172a"))
+                    c.rect(0, h - 96, w, 96, stroke=0, fill=1)
+                    c.setFillColor(colors.HexColor("#e2e8f0"))
+                    c.setFont("Helvetica-Bold", 17)
+                    c.drawString(36, h - 50, "Armorer Daily Agent Report")
+                    c.setFont("Helvetica", 10)
+                    c.drawString(36, h - 70, f"Agent: {app_name}")
+                    c.drawRightString(w - 36, h - 70, f"Date: {end_time.strftime('%Y-%m-%d')}")
+                    c.setFillColor(colors.HexColor("#93c5fd"))
+                    c.setFont("Helvetica", 9)
+                    c.drawString(36, h - 84, f"Window: {window_label}")
+                    # Reset body text color after header accents.
+                    c.setFillColor(colors.black)
+
+                def draw_footer() -> None:
+                    c.setFillColor(colors.HexColor("#64748b"))
+                    c.setFont("Helvetica-Oblique", 8)
+                    c.drawString(36, 22, "SecureNeural Armorer Guard")
+                    c.drawRightString(w - 36, 22, f"Generated {datetime.now().strftime('%Y-%m-%d %H:%M')}")
+
+                draw_header()
+                y = h - 122
 
                 def line(txt: str, size: int = 11) -> None:
                     nonlocal y
                     if y < 60:
+                        draw_footer()
                         c.showPage()
-                        y = h - 50
+                        draw_header()
+                        y = h - 122
+                    c.setFillColor(colors.black)
                     c.setFont("Helvetica", size)
                     c.drawString(50, y, txt[:140])
                     y -= 16
 
+                def ensure_space(min_height: int) -> None:
+                    nonlocal y
+                    if y < min_height:
+                        draw_footer()
+                        c.showPage()
+                        draw_header()
+                        y = h - 122
+
                 def section(title: str) -> None:
                     nonlocal y
-                    if y < 90:
-                        c.showPage()
-                        y = h - 50
+                    ensure_space(90)
                     c.setFillColor(colors.HexColor("#1d4ed8"))
-                    c.rect(36, y - 14, w - 72, 18, stroke=0, fill=1)
+                    bar_x = 36
+                    bar_y = y - 14
+                    bar_w = w - 72
+                    bar_h = 18
+                    c.rect(bar_x, bar_y, bar_w, bar_h, stroke=0, fill=1)
                     c.setFillColor(colors.white)
                     c.setFont("Helvetica-Bold", 11)
-                    c.drawString(42, y - 1, title)
+                    tw = c.stringWidth(title, "Helvetica-Bold", 11)
+                    tx = bar_x + max(0, (bar_w - tw) / 2)
+                    # Vertical centering for 11pt text in an 18px bar.
+                    ty = bar_y + 5
+                    c.drawString(tx, ty, title)
                     y -= 26
                     c.setFillColor(colors.black)
 
@@ -849,19 +880,85 @@ class ArmorerCoreHandler(FileSystemEventHandler):
                     for raw_line in str(text or "").splitlines():
                         chunks = wrap(raw_line, width=width_chars) or [""]
                         for chunk in chunks:
-                            if y < 60:
-                                c.showPage()
-                                y = h - 50
+                            ensure_space(60)
                             c.setFont("Helvetica", font_size)
                             c.drawString(indent, y, chunk)
                             y -= 14
 
+                def draw_centered_text(x: float, y_pos: float, width: float, text: str, font: str, size: int, color) -> None:
+                    c.setFont(font, size)
+                    c.setFillColor(color)
+                    tw = c.stringWidth(text, font, size)
+                    tx = x + max(0, (width - tw) / 2)
+                    c.drawString(tx, y_pos, text)
+
                 c.setTitle(f"Armorer Daily Report - {app_name}")
                 section("Scope")
-                line(f"Window: {window_label}")
-                line(f"Events: {info['events']}   Runtime events: {info['runtime_events']}")
-                line(f"Flags: {info['suspicious']}   Redactions: {info['redactions']}")
-                line("")
+
+                # Metric cards row
+                ensure_space(150)
+                card_y = y
+                card_w = (w - 96) / 4
+                metrics = [
+                    ("Events", str(info["events"]), "#0ea5e9"),
+                    ("Runtime", str(info["runtime_events"]), "#22c55e"),
+                    ("Flags", str(info["suspicious"]), "#f97316"),
+                    ("Redactions", str(info["redactions"]), "#a855f7"),
+                ]
+                for i, (label, value, color_hex) in enumerate(metrics):
+                    x = 36 + i * card_w
+                    c.setFillColor(colors.HexColor(color_hex))
+                    box_w = card_w - 8
+                    c.roundRect(x, card_y - 40, box_w, 36, 6, stroke=0, fill=1)
+                    draw_centered_text(
+                        x=x,
+                        y_pos=card_y - 22,
+                        width=box_w,
+                        text=value,
+                        font="Helvetica-Bold",
+                        size=13,
+                        color=colors.white,
+                    )
+                    draw_centered_text(
+                        x=x,
+                        y_pos=card_y - 34,
+                        width=box_w,
+                        text=label,
+                        font="Helvetica",
+                        size=8,
+                        color=colors.white,
+                    )
+                y -= 52
+
+                # Risk badge
+                flags = int(info["suspicious"])
+                risk_label = "LOW"
+                risk_color = "#16a34a"
+                if flags >= 10:
+                    risk_label = "HIGH"
+                    risk_color = "#dc2626"
+                elif flags >= 3:
+                    risk_label = "MEDIUM"
+                    risk_color = "#d97706"
+                badge_x = 36
+                badge_w = 108
+                badge_h = 18
+                badge_y = y - 20
+                c.setFillColor(colors.HexColor(risk_color))
+                c.roundRect(badge_x, badge_y, badge_w, badge_h, 6, stroke=0, fill=1)
+                draw_centered_text(
+                    x=badge_x,
+                    y_pos=badge_y + 5,
+                    width=badge_w,
+                    text=f"Risk: {risk_label}",
+                    font="Helvetica-Bold",
+                    size=9,
+                    color=colors.white,
+                )
+                c.setFillColor(colors.black)
+                c.setFont("Helvetica", 10)
+                c.drawString(156, y - 8, "Risk is based on suspicious event count in the selected window.")
+                y -= 30
 
                 section("Top Matched Rules")
                 if top_reasons:
@@ -887,9 +984,7 @@ class ArmorerCoreHandler(FileSystemEventHandler):
                 else:
                     line("- No snippets captured.")
 
-                c.setFont("Helvetica-Oblique", 8)
-                c.setFillColor(colors.HexColor("#64748b"))
-                c.drawRightString(w - 36, 24, "Generated by Armorer Guard")
+                draw_footer()
                 c.save()
                 generated.append(out_path)
             except Exception:
