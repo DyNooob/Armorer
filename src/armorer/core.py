@@ -6,6 +6,8 @@ import uuid
 import shlex
 import subprocess
 import fnmatch
+import re
+from datetime import datetime, timedelta
 from pathlib import Path
 from watchdog.observers import Observer
 from watchdog.events import FileSystemEventHandler
@@ -78,6 +80,8 @@ class ArmorerCoreHandler(FileSystemEventHandler):
         self.last_processed = {} # path -> timestamp
         self.is_processing = False
         self.guard = ConversationGuard(config_dir=config_dir, notifier=self._send_guard_notification)
+        self._daily_report_state_file = self.config_dir / "daily_report_state.json"
+        self._daily_report_last_check_ts = 0.0
 
     def _send_guard_notification(self, chat_id: str, text: str, reply_markup: dict | None = None) -> None:
         try:
@@ -578,6 +582,163 @@ class ArmorerCoreHandler(FileSystemEventHandler):
             with open(events_file, "w") as f: json.dump(events[-100:], f, indent=4)
         except: pass
 
+    def _load_daily_report_state(self) -> dict:
+        if not self._daily_report_state_file.exists():
+            return {}
+        try:
+            with open(self._daily_report_state_file, "r") as f:
+                raw = json.load(f)
+            return raw if isinstance(raw, dict) else {}
+        except Exception:
+            return {}
+
+    def _save_daily_report_state(self, state: dict) -> None:
+        try:
+            with open(self._daily_report_state_file, "w") as f:
+                json.dump(state, f, indent=2)
+        except Exception:
+            pass
+
+    def _daily_report_config(self) -> tuple[bool, str, int]:
+        enabled_raw = (self.config_manager.get_key("ARMORER_DAILY_REPORT_ENABLED") or "true").strip().lower()
+        enabled = enabled_raw not in {"0", "false", "off", "no"}
+        report_time = (self.config_manager.get_key("ARMORER_DAILY_REPORT_TIME") or "09:00").strip()
+        if not re.match(r"^[0-2][0-9]:[0-5][0-9]$", report_time):
+            report_time = "09:00"
+        window_raw = self.config_manager.get_key("ARMORER_DAILY_REPORT_WINDOW_HOURS") or "24"
+        try:
+            window_hours = max(1, min(168, int(str(window_raw).strip())))
+        except Exception:
+            window_hours = 24
+        return enabled, report_time, window_hours
+
+    def _build_daily_report(self, end_time: datetime, window_hours: int) -> str:
+        start_time = end_time - timedelta(hours=window_hours)
+        history_dir = self.config_dir / "conversation_history"
+        by_agent: dict[str, dict] = {}
+
+        for app in self.registry.list_apps():
+            by_agent[app.name] = {
+                "events": 0,
+                "runtime_events": 0,
+                "suspicious": 0,
+                "redactions": 0,
+                "reasons": {},
+            }
+
+        if history_dir.exists():
+            for f in history_dir.glob("agent:*.jsonl"):
+                app_name = f.stem.split("agent:", 1)[-1]
+                if app_name not in by_agent:
+                    by_agent[app_name] = {
+                        "events": 0,
+                        "runtime_events": 0,
+                        "suspicious": 0,
+                        "redactions": 0,
+                        "reasons": {},
+                    }
+                try:
+                    lines = f.read_text().splitlines()
+                except Exception:
+                    continue
+                for line in lines:
+                    try:
+                        row = json.loads(line)
+                    except Exception:
+                        continue
+                    ts = row.get("ts")
+                    if not isinstance(ts, (int, float)):
+                        continue
+                    dt = datetime.fromtimestamp(float(ts))
+                    if dt < start_time or dt > end_time:
+                        continue
+
+                    info = by_agent[app_name]
+                    info["events"] += 1
+                    if str(row.get("role")) == "agent_runtime":
+                        info["runtime_events"] += 1
+                    text = str(row.get("text") or "")
+                    if "[REDACTED_" in text:
+                        info["redactions"] += 1
+                    if bool(row.get("suspicious")):
+                        info["suspicious"] += 1
+                        for reason in row.get("reasons", []) or []:
+                            rs = str(reason)
+                            info["reasons"][rs] = info["reasons"].get(rs, 0) + 1
+
+        total_events = sum(v["events"] for v in by_agent.values())
+        total_flags = sum(v["suspicious"] for v in by_agent.values())
+        total_redactions = sum(v["redactions"] for v in by_agent.values())
+
+        window_label = f"{start_time.strftime('%Y-%m-%d %H:%M')} -> {end_time.strftime('%Y-%m-%d %H:%M')}"
+        lines = [
+            "*ARMORER DAILY REPORT*",
+            f"*Window:* `{escape_markdown_v2(window_label)}`",
+            f"*Totals:* events=`{total_events}` flags=`{total_flags}` redactions=`{total_redactions}`",
+            "",
+        ]
+
+        if not by_agent:
+            lines.append("No managed agents found\\.")
+            return "\n".join(lines)
+
+        for app_name in sorted(by_agent.keys()):
+            info = by_agent[app_name]
+            top_reasons = sorted(info["reasons"].items(), key=lambda x: x[1], reverse=True)[:3]
+            reason_text = ", ".join(f"{k}({v})" for k, v in top_reasons) if top_reasons else "-"
+            lines.extend(
+                [
+                    f"*Agent:* `{escape_markdown_v2(app_name)}`",
+                    f"\\- events=`{info['events']}` runtime=`{info['runtime_events']}`",
+                    f"\\- flags=`{info['suspicious']}` redactions=`{info['redactions']}`",
+                    f"\\- top rules: `{escape_markdown_v2(reason_text)}`",
+                    "",
+                ]
+            )
+
+        msg = "\n".join(lines).strip()
+        # Telegram max message is 4096 chars.
+        if len(msg) > 3900:
+            msg = msg[:3900] + "\n\\.\\.\\. truncated"
+        return msg
+
+    def _maybe_send_daily_report(self) -> None:
+        now_ts = time.time()
+        # Run schedule check every 60 seconds to avoid expensive repeated parsing.
+        if now_ts - self._daily_report_last_check_ts < 60:
+            return
+        self._daily_report_last_check_ts = now_ts
+
+        enabled, report_time, window_hours = self._daily_report_config()
+        if not enabled:
+            return
+
+        chat_id = self.config_manager.get_key("TELEGRAM_ALERT_CHAT_ID")
+        if not chat_id:
+            return
+
+        now = datetime.now()
+        hh, mm = report_time.split(":")
+        target = now.replace(hour=int(hh), minute=int(mm), second=0, microsecond=0)
+        if now < target:
+            return
+
+        state = self._load_daily_report_state()
+        last_sent = str(state.get("last_sent_date") or "")
+        today = now.strftime("%Y-%m-%d")
+        if last_sent == today:
+            return
+
+        try:
+            msg = self._build_daily_report(end_time=now, window_hours=window_hours)
+            self._send_guard_notification(str(chat_id), msg)
+            state["last_sent_date"] = today
+            state["last_sent_ts"] = now_ts
+            self._save_daily_report_state(state)
+            logger.info("📊 Daily guard report sent to Telegram.")
+        except Exception as e:
+            logger.warning("Daily report send failed: %s", e)
+
     def _poll_inbox(self):
         """Manual polling to handle Docker volume filesystem limitations."""
         try:
@@ -585,6 +746,7 @@ class ArmorerCoreHandler(FileSystemEventHandler):
                 if str(task_file) not in self.last_processed:
                     self.last_processed[str(task_file)] = time.time()
                     self._process_inbox_task(str(task_file))
+            self._maybe_send_daily_report()
         except Exception: pass
 
 def start_core(installed_root: str, config_dir: str):

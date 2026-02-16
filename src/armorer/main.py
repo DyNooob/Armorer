@@ -2144,6 +2144,8 @@ def config():
     choices = [
         "Change Model",
         "Update API Keys",
+        "Configure Guard (LLM Guard)",
+        "Configure Daily Reports",
         "Configure Langfuse",
         "View Current Config",
         "Back",
@@ -2296,6 +2298,190 @@ def config():
                 if region:
                     console.print(f"[green]✓ Langfuse base URL updated[/green]")
 
+        elif choice == "Configure Guard (LLM Guard)":
+            from armorer.security.conversation_guard import ConversationGuard
+
+            guard = ConversationGuard(config_dir=Path.home() / ".armorer")
+
+            while True:
+                settings = guard.get_guard_settings()
+                status = guard.llm_guard_status()
+                enabled = bool(settings.get("llm_guard_enabled", True))
+                state_label = "on" if enabled else "off"
+                available_label = "available" if status.get("available") else "not installed"
+                sub_choice = questionary.select(
+                    f"Guard settings (LLM Guard is {state_label}, package {available_label}):",
+                    choices=[
+                        "Toggle LLM Guard",
+                        "Configure Input Scanners",
+                        "Configure Output Scanners",
+                        "View Guard Status",
+                        "Back",
+                    ],
+                ).ask()
+
+                if not sub_choice or sub_choice == "Back":
+                    break
+
+                if sub_choice == "Toggle LLM Guard":
+                    settings["llm_guard_enabled"] = not enabled
+                    guard.save_guard_settings(settings)
+                    console.print(
+                        f"[green]✓ LLM Guard {'enabled' if settings['llm_guard_enabled'] else 'disabled'} in guard settings.[/green]"
+                    )
+                    continue
+
+                if sub_choice in {"Configure Input Scanners", "Configure Output Scanners"}:
+                    scanner_type = "input" if "Input" in sub_choice else "output"
+                    scanner_key = f"{scanner_type}_scanners"
+                    signatures = guard.available_scanners(scanner_type)
+                    scanner_cfg = settings.get(scanner_key, {})
+                    scanner_cfg = scanner_cfg if isinstance(scanner_cfg, dict) else {}
+                    names = sorted(signatures.keys())
+                    if not names:
+                        console.print(f"[yellow]No {scanner_type} scanners discovered.[/yellow]")
+                        continue
+
+                    current_enabled = {
+                        n for n, cfg in scanner_cfg.items() if isinstance(cfg, dict) and bool(cfg.get("enabled"))
+                    }
+                    q_choices = [
+                        questionary.Choice(
+                            title=f"{name}  [dim]{signatures.get(name, '(unknown)')}[/dim]",
+                            value=name,
+                            checked=name in current_enabled,
+                        )
+                        for name in names
+                    ]
+                    selected = questionary.checkbox(
+                        f"Select enabled {scanner_type} scanners:",
+                        choices=q_choices,
+                    ).ask()
+                    if selected is None:
+                        continue
+
+                    selected_set = set(selected)
+                    new_cfg: dict[str, Any] = {}
+                    for name in names:
+                        prev = scanner_cfg.get(name, {})
+                        prev = prev if isinstance(prev, dict) else {}
+                        kwargs_obj = prev.get("kwargs", {})
+                        kwargs_obj = kwargs_obj if isinstance(kwargs_obj, dict) else {}
+
+                        if name in selected_set:
+                            default_kwargs = json.dumps(kwargs_obj, separators=(",", ":"))
+                            kwargs_raw = questionary.text(
+                                f"{name} kwargs as JSON (leave blank to keep current):",
+                                default=default_kwargs,
+                            ).ask()
+                            parsed_kwargs = kwargs_obj
+                            if kwargs_raw is not None and kwargs_raw.strip():
+                                try:
+                                    parsed = json.loads(kwargs_raw.strip())
+                                    if not isinstance(parsed, dict):
+                                        raise ValueError("kwargs JSON must be an object")
+                                    parsed_kwargs = parsed
+                                except Exception as e:
+                                    console.print(
+                                        f"[yellow]⚠ Invalid JSON for {name} kwargs ({e}); keeping previous kwargs.[/yellow]"
+                                    )
+                            new_cfg[name] = {"enabled": True, "kwargs": parsed_kwargs}
+                        else:
+                            new_cfg[name] = {"enabled": False, "kwargs": kwargs_obj}
+
+                    settings[scanner_key] = new_cfg
+                    guard.save_guard_settings(settings)
+                    console.print(f"[green]✓ Updated {scanner_type} scanner configuration.[/green]")
+                    continue
+
+                if sub_choice == "View Guard Status":
+                    settings = guard.get_guard_settings()
+                    status = guard.llm_guard_status()
+                    table = Table(title="Guard / LLM Guard Status", border_style="cyan")
+                    table.add_column("Key", style="bold")
+                    table.add_column("Value")
+                    table.add_row("settings_file", str(status.get("settings_file", "")))
+                    table.add_row("llm_guard_available", str(status.get("available")))
+                    table.add_row("llm_guard_enabled", str(status.get("enabled")))
+                    table.add_row("scanners_ready", str(status.get("scanners_ready")))
+                    table.add_row("input_loaded", ", ".join(status.get("input_loaded", [])) or "-")
+                    table.add_row("output_loaded", ", ".join(status.get("output_loaded", [])) or "-")
+                    init_errors = status.get("init_errors", [])
+                    table.add_row("init_errors", "; ".join(init_errors) if init_errors else "-")
+                    table.add_row(
+                        "enabled_input_scanners",
+                        ", ".join(
+                            sorted(
+                                k
+                                for k, v in (settings.get("input_scanners", {}) or {}).items()
+                                if isinstance(v, dict) and v.get("enabled")
+                            )
+                        )
+                        or "-",
+                    )
+                    table.add_row(
+                        "enabled_output_scanners",
+                        ", ".join(
+                            sorted(
+                                k
+                                for k, v in (settings.get("output_scanners", {}) or {}).items()
+                                if isinstance(v, dict) and v.get("enabled")
+                            )
+                        )
+                        or "-",
+                    )
+                    console.print(table)
+
+        elif choice == "Configure Daily Reports":
+            enabled_raw = (config_manager.get_key("ARMORER_DAILY_REPORT_ENABLED") or "true").strip().lower()
+            enabled = enabled_raw not in {"0", "false", "off", "no"}
+            current_time = (config_manager.get_key("ARMORER_DAILY_REPORT_TIME") or "09:00").strip()
+            current_window = (config_manager.get_key("ARMORER_DAILY_REPORT_WINDOW_HOURS") or "24").strip()
+
+            action = questionary.select(
+                f"Daily reports are currently {'ON' if enabled else 'OFF'}",
+                choices=[
+                    "Toggle On/Off",
+                    "Set Send Time (HH:MM)",
+                    "Set Window Hours",
+                    "Back",
+                ],
+            ).ask()
+            if not action or action == "Back":
+                continue
+
+            if action == "Toggle On/Off":
+                config_manager.set_key("ARMORER_DAILY_REPORT_ENABLED", "false" if enabled else "true")
+                console.print(f"[green]✓ Daily reports {'enabled' if not enabled else 'disabled'}.[/green]")
+                continue
+
+            if action == "Set Send Time (HH:MM)":
+                new_time = questionary.text(
+                    "Enter daily report time (HH:MM, local timezone):",
+                    default=current_time if current_time else "09:00",
+                ).ask()
+                if new_time and re.match(r"^[0-2][0-9]:[0-5][0-9]$", new_time.strip()):
+                    config_manager.set_key("ARMORER_DAILY_REPORT_TIME", new_time.strip())
+                    console.print(f"[green]✓ Daily report time set to {new_time.strip()}.[/green]")
+                else:
+                    console.print("[yellow]⚠ Invalid time format. Use HH:MM.[/yellow]")
+                continue
+
+            if action == "Set Window Hours":
+                new_window = questionary.text(
+                    "Enter window hours (1-168):",
+                    default=current_window if current_window else "24",
+                ).ask()
+                try:
+                    val = int(str(new_window).strip())
+                    if val < 1 or val > 168:
+                        raise ValueError("out of range")
+                    config_manager.set_key("ARMORER_DAILY_REPORT_WINDOW_HOURS", str(val))
+                    console.print(f"[green]✓ Daily report window set to {val} hours.[/green]")
+                except Exception:
+                    console.print("[yellow]⚠ Invalid number. Use an integer from 1 to 168.[/yellow]")
+                continue
+
         elif choice == "View Current Config":
             table = Table(title="Current Configuration", border_style="cyan")
             table.add_column("Key", style="bold")
@@ -2327,6 +2513,12 @@ def config():
             lf_sec = config_manager.find_vault_key("LANGFUSE_SECRET_KEY")
             table.add_row("LANGFUSE_SECRET_KEY", "********" if lf_sec else "[red]Not set[/red]")
             table.add_row("LANGFUSE_BASE_URL", env.get("LANGFUSE_BASE_URL", "https://cloud.langfuse.com"))
+
+            table.add_section()
+            dr_enabled = (env.get("ARMORER_DAILY_REPORT_ENABLED", "true")).lower() not in {"0", "false", "off", "no"}
+            table.add_row("ARMORER_DAILY_REPORT_ENABLED", "[green]true[/green]" if dr_enabled else "false")
+            table.add_row("ARMORER_DAILY_REPORT_TIME", env.get("ARMORER_DAILY_REPORT_TIME", "09:00"))
+            table.add_row("ARMORER_DAILY_REPORT_WINDOW_HOURS", env.get("ARMORER_DAILY_REPORT_WINDOW_HOURS", "24"))
                 
             console.print(table)
 
