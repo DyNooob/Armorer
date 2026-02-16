@@ -612,7 +612,7 @@ class ArmorerCoreHandler(FileSystemEventHandler):
             window_hours = 24
         return enabled, report_time, window_hours
 
-    def _build_daily_report(self, end_time: datetime, window_hours: int) -> str:
+    def _collect_daily_report_stats(self, end_time: datetime, window_hours: int) -> tuple[datetime, dict[str, dict]]:
         start_time = end_time - timedelta(hours=window_hours)
         history_dir = self.config_dir / "conversation_history"
         by_agent: dict[str, dict] = {}
@@ -666,6 +666,10 @@ class ArmorerCoreHandler(FileSystemEventHandler):
                             rs = str(reason)
                             info["reasons"][rs] = info["reasons"].get(rs, 0) + 1
 
+        return start_time, by_agent
+
+    def _build_daily_report(self, end_time: datetime, window_hours: int) -> str:
+        start_time, by_agent = self._collect_daily_report_stats(end_time=end_time, window_hours=window_hours)
         total_events = sum(v["events"] for v in by_agent.values())
         total_flags = sum(v["suspicious"] for v in by_agent.values())
         total_redactions = sum(v["redactions"] for v in by_agent.values())
@@ -674,7 +678,7 @@ class ArmorerCoreHandler(FileSystemEventHandler):
         lines = [
             "*ARMORER DAILY REPORT*",
             f"*Window:* `{escape_markdown_v2(window_label)}`",
-            f"*Totals:* events=`{total_events}` flags=`{total_flags}` redactions=`{total_redactions}`",
+            f"*Totals:* `events:{total_events} flags:{total_flags} redactions:{total_redactions}`",
             "",
         ]
 
@@ -689,8 +693,8 @@ class ArmorerCoreHandler(FileSystemEventHandler):
             lines.extend(
                 [
                     f"*Agent:* `{escape_markdown_v2(app_name)}`",
-                    f"\\- events=`{info['events']}` runtime=`{info['runtime_events']}`",
-                    f"\\- flags=`{info['suspicious']}` redactions=`{info['redactions']}`",
+                    f"\\- `events:{info['events']} runtime:{info['runtime_events']}`",
+                    f"\\- `flags:{info['suspicious']} redactions:{info['redactions']}`",
                     f"\\- top rules: `{escape_markdown_v2(reason_text)}`",
                     "",
                 ]
@@ -701,6 +705,60 @@ class ArmorerCoreHandler(FileSystemEventHandler):
         if len(msg) > 3900:
             msg = msg[:3900] + "\n\\.\\.\\. truncated"
         return msg
+
+    def _generate_agent_pdf_reports(self, end_time: datetime, window_hours: int) -> list[Path]:
+        try:
+            from reportlab.lib.pagesizes import LETTER
+            from reportlab.pdfgen import canvas
+        except Exception:
+            return []
+
+        start_time, by_agent = self._collect_daily_report_stats(end_time=end_time, window_hours=window_hours)
+        reports_dir = self.config_dir / "reports"
+        reports_dir.mkdir(parents=True, exist_ok=True)
+        stamp = end_time.strftime("%Y%m%d")
+        generated: list[Path] = []
+
+        for app_name in sorted(by_agent.keys()):
+            info = by_agent[app_name]
+            top_reasons = sorted(info["reasons"].items(), key=lambda x: x[1], reverse=True)[:8]
+            out_path = reports_dir / f"{app_name}-daily-{stamp}.pdf"
+            try:
+                c = canvas.Canvas(str(out_path), pagesize=LETTER)
+                w, h = LETTER
+                y = h - 50
+
+                def line(txt: str, size: int = 11) -> None:
+                    nonlocal y
+                    if y < 60:
+                        c.showPage()
+                        y = h - 50
+                    c.setFont("Helvetica", size)
+                    c.drawString(50, y, txt[:140])
+                    y -= 16
+
+                c.setTitle(f"Armorer Daily Report - {app_name}")
+                line("Armorer Daily Agent Report", 14)
+                line(f"Agent: {app_name}")
+                line(f"Window: {start_time.strftime('%Y-%m-%d %H:%M')} -> {end_time.strftime('%Y-%m-%d %H:%M')}")
+                line("")
+                line(f"Events: {info['events']}")
+                line(f"Runtime events: {info['runtime_events']}")
+                line(f"Flags: {info['suspicious']}")
+                line(f"Redactions: {info['redactions']}")
+                line("")
+                line("Top matched rules:", 12)
+                if top_reasons:
+                    for reason, count in top_reasons:
+                        line(f"- {reason}: {count}")
+                else:
+                    line("- None")
+                c.save()
+                generated.append(out_path)
+            except Exception:
+                continue
+
+        return generated
 
     def _maybe_send_daily_report(self) -> None:
         now_ts = time.time()
@@ -732,6 +790,18 @@ class ArmorerCoreHandler(FileSystemEventHandler):
         try:
             msg = self._build_daily_report(end_time=now, window_hours=window_hours)
             self._send_guard_notification(str(chat_id), msg)
+            pdf_reports = self._generate_agent_pdf_reports(end_time=now, window_hours=window_hours)
+            if pdf_reports:
+                preview = ", ".join(str(p) for p in pdf_reports[:6])
+                if len(pdf_reports) > 6:
+                    preview += ", ..."
+                pdf_msg = "\n".join(
+                    [
+                        "*Daily Agent PDF Reports Generated*",
+                        f"`{escape_markdown_v2(preview)}`",
+                    ]
+                )
+                self._send_guard_notification(str(chat_id), pdf_msg)
             state["last_sent_date"] = today
             state["last_sent_ts"] = now_ts
             self._save_daily_report_state(state)
