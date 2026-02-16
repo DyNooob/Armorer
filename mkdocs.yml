@@ -22,6 +22,7 @@ nav:
   - Home: index.md
   - Installation: installation.md
   - Usage: usage.md
+  - Security Baseline: security_baseline.md
   - Features:
       - Vulnerability Scanning: features/scanning.md
       - Secure Credentials: features/credentials.md

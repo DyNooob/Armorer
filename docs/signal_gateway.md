@@ -41,3 +41,6 @@ This polls Signal messages and routes them through Armorer Core.
 - `SIGNAL_ENDPOINT` (default `http://127.0.0.1:8085`)
 - `SIGNAL_ACCOUNT` (your Signal number)
 - `ARMORER_GATEWAY_SIGNAL_ENABLED`
+- `ARMORER_TASK_SIGNING_KEY` (recommended; signs gateway tasks for core verification)
+
+For global gateway security controls (admin allowlist, rate limits, confirmations, audit log), see `docs/security_baseline.md`.

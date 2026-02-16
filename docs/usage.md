@@ -96,3 +96,36 @@ armorer core restart
 
 For more details on how the oversight system works, see the [Oversight Hub Documentation](features/oversight.md).
 
+## 7. Messaging Security Controls
+
+If you use Telegram/Signal gateways, configure security controls before production use:
+
+1. Set admin allowlists:
+   - `ARMORER_TELEGRAM_ADMIN_USER_IDS`
+   - `ARMORER_TELEGRAM_ADMIN_CHAT_IDS`
+2. Set a task signing key:
+   - `ARMORER_TASK_SIGNING_KEY` (vault secret)
+3. Keep confirmations enabled for high-risk actions:
+   - `/confirm <token>` flow is required for destructive lifecycle actions.
+4. Tune rate limits:
+   - `ARMORER_TELEGRAM_RATE_LIMIT_COUNT`
+   - `ARMORER_TELEGRAM_RATE_LIMIT_WINDOW_S`
+
+See [Security Baseline](security_baseline.md) for full details and defaults.
+
+### OTEL Monitoring (Default for OpenClaw)
+
+OpenClaw is monitored via OTEL event feeds by default (instead of file tracking).
+
+- Armorer reads runtime events from: `~/.armorer/otel_events/*.jsonl`
+- Guard inspection runs on OTEL event payloads in near real-time.
+- File tracking is still used for redaction overwrite of runtime files.
+- To use full legacy file-first tracking for a specific agent, switch its `monitoring_mode` to `file` in the app registry entry.
+
+For any agent that supports OTLP/HTTP emission, point it to Armorer's local collector endpoint:
+
+```bash
+armorer gateway otel setup
+```
+
+Default endpoint is `http://127.0.0.1:4318` and collector output is persisted in `~/.armorer/otel_events/`.

@@ -235,6 +235,94 @@ def _ensure_telegram_gateway_autostart():
     pid_file.write_text(str(proc.pid))
     console.print("[dim]📡 Telegram gateway auto-started.[/dim]")
 
+
+def _write_otel_collector_config(config_dir: Path) -> Path:
+    otel_dir = config_dir / "otel"
+    otel_dir.mkdir(parents=True, exist_ok=True)
+    events_dir = config_dir / "otel_events"
+    events_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(events_dir, 0o777)
+    except Exception:
+        pass
+    cfg_path = otel_dir / "collector-config.yaml"
+    cfg = """
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+processors:
+  batch: {}
+exporters:
+  file/armorer:
+    path: /var/lib/armorer-otel/otel-events.jsonl
+service:
+  pipelines:
+    logs:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [file/armorer]
+    traces:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [file/armorer]
+    metrics:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [file/armorer]
+""".strip()
+    cfg_path.write_text(cfg + "\n")
+    return cfg_path
+
+
+def _ensure_otel_bridge_autostart():
+    """Ensure local OTEL collector bridge is running for runtime guard ingestion."""
+    if os.path.exists("/.dockerenv"):
+        return
+    if os.getenv("ARMORER_DISABLE_OTEL_AUTOSTART") == "1":
+        return
+
+    cm = ConfigManager()
+    enabled = (cm.get_key("ARMORER_OTEL_COLLECTOR_ENABLED") or "true").strip().lower()
+    if enabled in {"0", "false", "off", "no"}:
+        return
+
+    config_dir = Path.home() / ".armorer"
+    cfg_path = _write_otel_collector_config(config_dir)
+    events_dir = config_dir / "otel_events"
+    port = int((cm.get_key("ARMORER_OTEL_COLLECTOR_PORT") or "4318").strip() or "4318")
+    image = (cm.get_key("ARMORER_OTEL_COLLECTOR_IMAGE") or "otel/opentelemetry-collector-contrib:0.120.0").strip()
+    name = "armorer-otel-collector"
+
+    ps = subprocess.run(
+        ["docker", "ps", "--filter", f"name={name}", "--format", "{{.Names}}"],
+        capture_output=True,
+        text=True,
+    )
+    if name in (ps.stdout or ""):
+        return
+
+    subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+    run_cmd = [
+        "docker", "run", "-d",
+        "--name", name,
+        "--restart", "unless-stopped",
+        "--user", "0:0",
+        "-p", f"127.0.0.1:{port}:4318",
+        "-v", f"{cfg_path}:/etc/otelcol-contrib/config.yaml:ro",
+        "-v", f"{events_dir}:/var/lib/armorer-otel",
+        image,
+        "--config=/etc/otelcol-contrib/config.yaml",
+    ]
+    result = subprocess.run(run_cmd, capture_output=True, text=True)
+    if result.returncode != 0:
+        console.print(f"[yellow]⚠️ OTEL bridge autostart failed: {(result.stderr or result.stdout).strip()}[/yellow]")
+        return
+
+    cm.set_key("ARMORER_OTEL_ENDPOINT", f"http://127.0.0.1:{port}")
+    console.print("[dim]📈 OTEL collector bridge auto-started.[/dim]")
+
 def _ensure_armorer_core():
     """Ensure the Armorer Core background service is running and healthy."""
     # If we are already in Docker, we don't manage the core (to avoid suicide)
@@ -250,6 +338,7 @@ def _ensure_armorer_core():
     if not is_dev:
         result = subprocess.run(["docker", "ps", "--filter", f"name={core_name}", "--format", "{{.Status}}"], capture_output=True, text=True)
         if core_name in result.stdout and "Up" in result.stdout:
+            _ensure_otel_bridge_autostart()
             _ensure_telegram_gateway_autostart()
             return
 
@@ -351,6 +440,7 @@ def _ensure_armorer_core():
             console.print(run_result.stderr.decode() if run_result.stderr else "Unknown error")
             raise SystemExit(1)
         console.print("[dim]🛡️  Armorer Core Service is active.[/dim]")
+    _ensure_otel_bridge_autostart()
     _ensure_telegram_gateway_autostart()
 
 
@@ -1728,6 +1818,7 @@ def install(
 ):
     os.environ["BYPASS_TOOL_CONSENT"] = "true"
     load_dotenv(override=True)
+    _ensure_otel_bridge_autostart()
     _ensure_telegram_gateway_autostart()
     _check_notifications()
     _print_logo()
@@ -2531,6 +2622,8 @@ gateway_app = typer.Typer(help="Run messaging gateways")
 app.add_typer(gateway_app, name="gateway")
 signal_app = typer.Typer(help="Signal gateway and provisioning commands")
 gateway_app.add_typer(signal_app, name="signal")
+otel_app = typer.Typer(help="OTEL collector bridge commands")
+gateway_app.add_typer(otel_app, name="otel")
 
 @gateway_app.command("telegram")
 def gateway_telegram(
@@ -2543,9 +2636,11 @@ def gateway_telegram(
     load_dotenv(override=True)
     _ensure_armorer_core()
     config_dir = Path.home() / ".armorer"
+    cm = ConfigManager()
+    signing_key = cm.get_key("ARMORER_TASK_SIGNING_KEY")
 
     gateway = create_messaging_gateway("telegram")
-    relay = InboxOutboxRelay(config_dir=config_dir)
+    relay = InboxOutboxRelay(config_dir=config_dir, signing_key=signing_key)
     bridge = TelegramCoreBridge(gateway=gateway, relay=relay, response_timeout=response_timeout)
 
     console.print("[dim]Telegram gateway active. Press Ctrl+C to stop.[/dim]")
@@ -2640,6 +2735,7 @@ def gateway_signal_run(
     _ensure_armorer_core()
     config_dir = Path.home() / ".armorer"
     cm = ConfigManager()
+    signing_key = cm.get_key("ARMORER_TASK_SIGNING_KEY")
     endpoint = cm.get_key("SIGNAL_ENDPOINT") or "http://127.0.0.1:8085"
     account = cm.get_key("SIGNAL_ACCOUNT")
     if not account:
@@ -2647,7 +2743,7 @@ def gateway_signal_run(
         raise typer.Exit(1)
 
     gateway = create_messaging_gateway("signal", endpoint=endpoint, account=account)
-    relay = InboxOutboxRelay(config_dir=config_dir)
+    relay = InboxOutboxRelay(config_dir=config_dir, signing_key=signing_key)
     bridge = SignalCoreBridge(gateway=gateway, relay=relay, response_timeout=response_timeout)
 
     console.print("[dim]Signal gateway active. Press Ctrl+C to stop.[/dim]")
@@ -2655,6 +2751,78 @@ def gateway_signal_run(
         bridge.run_forever(receive_timeout=receive_timeout, max_messages=max_messages)
     except KeyboardInterrupt:
         console.print("[dim]Signal gateway stopped.[/dim]")
+
+
+@otel_app.command("setup")
+def gateway_otel_setup(
+    port: int = typer.Option(4318, help="Host port for OTLP/HTTP ingestion."),
+    image: str = typer.Option("otel/opentelemetry-collector-contrib:0.120.0", help="Collector image."),
+):
+    """Start local OTEL collector bridge and write events to ~/.armorer/otel_events."""
+    if os.path.exists("/.dockerenv"):
+        console.print("[yellow]OTEL bridge setup should be run from host, not inside container.[/yellow]")
+        raise typer.Exit(1)
+
+    cm = ConfigManager()
+    cm.set_key("ARMORER_OTEL_COLLECTOR_ENABLED", "true")
+    cm.set_key("ARMORER_OTEL_COLLECTOR_PORT", str(port))
+    cm.set_key("ARMORER_OTEL_COLLECTOR_IMAGE", image)
+
+    config_dir = Path.home() / ".armorer"
+    cfg_path = _write_otel_collector_config(config_dir)
+    events_dir = config_dir / "otel_events"
+    name = "armorer-otel-collector"
+
+    subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+    run_cmd = [
+        "docker", "run", "-d",
+        "--name", name,
+        "--restart", "unless-stopped",
+        "--user", "0:0",
+        "-p", f"127.0.0.1:{port}:4318",
+        "-v", f"{cfg_path}:/etc/otelcol-contrib/config.yaml:ro",
+        "-v", f"{events_dir}:/var/lib/armorer-otel",
+        image,
+        "--config=/etc/otelcol-contrib/config.yaml",
+    ]
+    result = subprocess.run(run_cmd, capture_output=True, text=True)
+    if result.returncode != 0:
+        console.print(f"[red]Failed to start OTEL bridge: {(result.stderr or result.stdout).strip()}[/red]")
+        raise typer.Exit(1)
+
+    endpoint = f"http://127.0.0.1:{port}"
+    cm.set_key("ARMORER_OTEL_ENDPOINT", endpoint)
+    console.print("[green]✓ OTEL collector bridge started.[/green]")
+    console.print(f"[dim]Endpoint: {endpoint} | Events: {events_dir}[/dim]")
+
+
+@otel_app.command("status")
+def gateway_otel_status():
+    """Show OTEL collector bridge status."""
+    name = "armorer-otel-collector"
+    result = subprocess.run(
+        ["docker", "ps", "-a", "--filter", f"name={name}", "--format", "{{.Names}}\t{{.Status}}"],
+        capture_output=True,
+        text=True,
+    )
+    lines = [ln for ln in (result.stdout or "").splitlines() if ln.strip()]
+    if not lines:
+        console.print("[yellow]OTEL bridge not installed/running.[/yellow]")
+        return
+    for ln in lines:
+        console.print(ln)
+    events_dir = Path.home() / ".armorer" / "otel_events"
+    if events_dir.exists():
+        files = sorted(events_dir.glob("*.jsonl"))
+        console.print(f"[dim]Event files: {len(files)} in {events_dir}[/dim]")
+
+
+@otel_app.command("logs")
+def gateway_otel_logs(
+    tail: int = typer.Option(100, help="Number of log lines."),
+):
+    """Tail OTEL collector bridge logs."""
+    subprocess.run(["docker", "logs", "--tail", str(max(1, tail)), "-f", "armorer-otel-collector"])
 
 @core_app.command("status")
 def core_status():

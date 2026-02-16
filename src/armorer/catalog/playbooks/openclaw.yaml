@@ -1,6 +1,7 @@
 id: openclaw
 repo_url: https://github.com/openclaw/openclaw.git
 compose_subdir: .
+monitoring_mode: hybrid
 monitor_targets:
   # OpenClaw stores runtime sessions under config/agents/... in this installer layout.
   - config/agents/**/sessions/**/*.json
@@ -53,5 +54,13 @@ setup:
         fi; done'
       cwd: .
     - label: Build local image
-      command: docker build -t openclaw:local .
+      command: >-
+        bash -lc 'set -euo pipefail;
+        if [ -n "${OPENCLAW_IMAGE:-}" ] && [ "${OPENCLAW_IMAGE##*:}" != "local" ]; then
+          echo "[Armorer] OPENCLAW_IMAGE is set to ${OPENCLAW_IMAGE}; skipping local build.";
+          exit 0;
+        fi;
+        export DOCKER_BUILDKIT=1 BUILDKIT_PROGRESS=plain;
+        echo "[Armorer] Building openclaw:local (this can take a while on first run)...";
+        timeout 1800s docker buildx build --load --progress=plain -t openclaw:local .'
       cwd: .
