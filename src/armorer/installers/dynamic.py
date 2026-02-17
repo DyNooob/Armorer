@@ -1146,15 +1146,14 @@ class DynamicInstaller(BaseInstaller):
         repo_url = playbook.repo_url
 
         self.install_dir.parent.mkdir(parents=True, exist_ok=True)
-        if self.install_dir.exists() and any(self.install_dir.iterdir()):
+        if self.install_dir.exists() and (self.install_dir / ".git").exists():
             # Best-effort update for existing clones.
-            if (self.install_dir / ".git").exists():
-                self._run_with_live_logs(
-                    ["git", "pull", "--ff-only"],
-                    cwd=self.install_dir,
-                    label=f"Updating known repo for {self.app_name}",
-                    check=False,
-                )
+            self._run_with_live_logs(
+                ["git", "pull", "--ff-only"],
+                cwd=self.install_dir,
+                label=f"Updating known repo for {self.app_name}",
+                check=False,
+            )
             # Honor known compose subdir if present.
             compose_dir = (self.install_dir / playbook.compose_subdir).resolve()
             if compose_dir.exists():
@@ -1164,6 +1163,13 @@ class DynamicInstaller(BaseInstaller):
                 if best:
                     self._compose_dir = best.parent
             return
+
+        if self.install_dir.exists() and not (self.install_dir / ".git").exists():
+            import shutil
+            try:
+                shutil.rmtree(self.install_dir)
+            except Exception:
+                pass
 
         if self.install_dir.exists() and not any(self.install_dir.iterdir()):
             self.install_dir.rmdir()

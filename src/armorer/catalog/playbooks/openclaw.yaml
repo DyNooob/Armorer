@@ -51,8 +51,14 @@ setup:
         bash -lc 'set -euo pipefail;
         IMG="ghcr.io/openclaw/openclaw:main";
         if [ ! -f .env ]; then
-          echo "[Armorer] Missing .env; expected previous step to copy it." >&2;
-          exit 1;
+          if [ -f .env.example ]; then
+            cp .env.example .env;
+            echo "[Armorer] Created .env from .env.example.";
+          else
+            echo "OPENCLAW_IMAGE=${IMG}" > .env;
+            echo "[Armorer] Created new .env with default image.";
+            exit 0;
+          fi;
         fi;
         if grep -qE "^[[:space:]]*OPENCLAW_IMAGE=" .env; then
           echo "[Armorer] OPENCLAW_IMAGE already set in .env; leaving as-is.";
@@ -81,5 +87,5 @@ setup:
         fi;
         export DOCKER_BUILDKIT=1 BUILDKIT_PROGRESS=plain;
         echo "[Armorer] Building openclaw:local (this can take a while on first run)...";
-        timeout 1800s docker buildx build --load --progress=plain -t openclaw:local .'
+        docker buildx build --load --progress=plain -t openclaw:local .'
       cwd: .
