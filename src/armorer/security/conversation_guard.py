@@ -283,6 +283,22 @@ class ConversationGuard:
     def inspect_output(self, text: str) -> GuardInspection:
         return self._inspect_text(text=text, is_output=True)
 
+    def inspect_operator(self, text: str) -> GuardInspection:
+        """Inspection for operator-to-Armorer chat.
+
+        Armorer monitors managed agents (runtime logs/OTEL) via LLM Guard, but operator chat with Armorer
+        should not be blocked or escalated by the guard. We still apply regex redaction so secrets are not
+        persisted in the conversation history.
+        """
+        original = str(text or "")
+        sanitized = self._regex_redact(original)
+        return GuardInspection(
+            sanitized_text=sanitized,
+            suspicious=False,
+            reasons=[],
+            confidence=0.0,
+        )
+
     def _inspect_text(self, text: str, is_output: bool) -> GuardInspection:
         original = str(text or "")
         suspicious = False

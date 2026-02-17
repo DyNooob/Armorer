@@ -382,6 +382,10 @@ class ArmorerCoreHandler(FileSystemEventHandler):
         meta = task.get("metadata", {}) if isinstance(task.get("metadata"), dict) else {}
         return self.guard.conversation_id(source=source, metadata=meta)
 
+    def _guard_scan_operator_enabled(self) -> bool:
+        raw = str(self.config_manager.get_key("ARMORER_GUARD_SCAN_OPERATOR") or "false").strip().lower()
+        return raw not in {"0", "false", "off", "no"}
+
     def _handle_guard_command(self, prompt: str) -> str:
         raw = (prompt or "").strip()
         if not raw.startswith("/guard "):
@@ -724,7 +728,10 @@ class ArmorerCoreHandler(FileSystemEventHandler):
                 return
 
             # 1.2 Guard inspection and redaction on inbound text.
-            in_scan = self.guard.inspect_input(prompt)
+            if source in {"cli", "telegram", "signal"} and not self._guard_scan_operator_enabled():
+                in_scan = self.guard.inspect_operator(prompt)
+            else:
+                in_scan = self.guard.inspect_input(prompt)
             self.guard.append_history(conversation_id=conversation_id, role="user", text=prompt, inspection=in_scan)
             meta = task.get("metadata", {}) if isinstance(task.get("metadata"), dict) else {}
             alert_chat = self.config_manager.get_key("TELEGRAM_ALERT_CHAT_ID") or str(meta.get("channel_id", ""))
@@ -737,19 +744,23 @@ class ArmorerCoreHandler(FileSystemEventHandler):
                     reasons=in_scan.reasons,
                     confidence=in_scan.confidence,
                 )
-            should_block, block_reason = self.guard.should_block_input(in_scan)
-            if should_block:
-                result_path = self.outbox / f"{task_id}.json"
-                payload = {"message": block_reason or "Blocked by guard policy."}
-                with open(result_path, "w") as f:
-                    json.dump({"id": task_id, "response": json.dumps(payload), "timestamp": time.time()}, f, indent=4)
-                self.last_processed[str(task_path)] = time.time()
-                os.remove(task_path)
-                self._audit("task_blocked_guard", task_id=task_id, reason=block_reason, conversation_id=conversation_id)
-                logger.warning("Task blocked by guard input policy for %s", conversation_id)
-                return
+            control_note = None
+            effective_prompt = in_scan.sanitized_text
+            blocked = False
+            if not (source in {"cli", "telegram", "signal"} and not self._guard_scan_operator_enabled()):
+                should_block, block_reason = self.guard.should_block_input(in_scan)
+                if should_block:
+                    result_path = self.outbox / f"{task_id}.json"
+                    payload = {"message": block_reason or "Blocked by guard policy."}
+                    with open(result_path, "w") as f:
+                        json.dump({"id": task_id, "response": json.dumps(payload), "timestamp": time.time()}, f, indent=4)
+                    self.last_processed[str(task_path)] = time.time()
+                    os.remove(task_path)
+                    self._audit("task_blocked_guard", task_id=task_id, reason=block_reason, conversation_id=conversation_id)
+                    logger.warning("Task blocked by guard input policy for %s", conversation_id)
+                    return
 
-            blocked, effective_prompt, control_note = self.guard.apply_controls(conversation_id, in_scan.sanitized_text)
+                blocked, effective_prompt, control_note = self.guard.apply_controls(conversation_id, in_scan.sanitized_text)
             if blocked:
                 result_path = self.outbox / f"{task_id}.json"
                 payload = {"message": control_note or "Blocked by guard policy."}
@@ -856,7 +867,10 @@ class ArmorerCoreHandler(FileSystemEventHandler):
                 payload["message"] = f"{control_note}\n\n{payload.get('message', '')}".strip()
 
             # Guard inspection and redaction on model output before sending to clients.
-            out_scan = self.guard.inspect_output(payload.get("message", ""))
+            if source in {"cli", "telegram", "signal"} and not self._guard_scan_operator_enabled():
+                out_scan = self.guard.inspect_operator(payload.get("message", ""))
+            else:
+                out_scan = self.guard.inspect_output(payload.get("message", ""))
             payload["message"] = out_scan.sanitized_text
             self.guard.append_history(
                 conversation_id=conversation_id,
