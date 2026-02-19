@@ -46,6 +46,70 @@ setup:
     - from: .env.example
       to: .env
   commands:
+    - label: "Security preflight: tighten local secret file permissions"
+      command: >-
+        bash -lc 'set -euo pipefail;
+        for f in .env .env.local; do
+          if [ -f "$f" ]; then
+            chmod 600 "$f" || true;
+            echo "[Armorer] Enforced 600 permissions on $f";
+          fi;
+        done'
+      cwd: .
+    - label: "Security preflight: warn on unpinned container images"
+      command: >-
+        bash -lc 'set -euo pipefail;
+        compose_file="";
+        if [ -f docker-compose.yml ]; then compose_file="docker-compose.yml"; fi;
+        if [ -z "$compose_file" ] && [ -f docker-compose.yaml ]; then compose_file="docker-compose.yaml"; fi;
+        if [ -z "$compose_file" ]; then
+          echo "[Armorer] No compose file found for image pin check.";
+          exit 0;
+        fi;
+        if grep -nE "^[[:space:]]*image:[[:space:]]*[^#]+$" "$compose_file" | grep -v "@sha256:" >/tmp/armorer_unpinned_images.txt; then
+          echo "[Armorer] Warning: compose images without digest pinning detected. Prefer image@sha256:<digest> for supply-chain safety.";
+          cat /tmp/armorer_unpinned_images.txt || true;
+        else
+          echo "[Armorer] Compose image references appear digest-pinned.";
+        fi'
+      cwd: .
+    - label: "Security preflight: warn on risky compose privileges"
+      command: >-
+        bash -lc 'set -euo pipefail;
+        compose_file="";
+        if [ -f docker-compose.yml ]; then compose_file="docker-compose.yml"; fi;
+        if [ -z "$compose_file" ] && [ -f docker-compose.yaml ]; then compose_file="docker-compose.yaml"; fi;
+        if [ -z "$compose_file" ]; then
+          echo "[Armorer] No compose file found for privilege checks.";
+          exit 0;
+        fi;
+        if grep -nE "privileged:[[:space:]]*true|network_mode:[[:space:]]*host|pid:[[:space:]]*host|cap_add:" "$compose_file" >/tmp/armorer_risky_compose_flags.txt; then
+          echo "[Armorer] Warning: high-risk compose flags detected (review before production):";
+          cat /tmp/armorer_risky_compose_flags.txt || true;
+        else
+          echo "[Armorer] No obvious high-risk compose flags detected.";
+        fi'
+      cwd: .
+    - label: "Security preflight: optional external skill scanner hook"
+      command: >-
+        bash -lc 'set -euo pipefail;
+        if [ -z "${ARMORER_SKILL_SCANNER_CMD:-}" ]; then
+          echo "[Armorer] ARMORER_SKILL_SCANNER_CMD not set; skipping external skill scan hook.";
+          echo "[Armorer] Example: ARMORER_SKILL_SCANNER_CMD=\"python /path/scanner.py --path\"";
+          exit 0;
+        fi;
+        scanned=0;
+        for d in ${ARMORER_SKILL_SCAN_PATHS:-skills .openclaw/skills}; do
+          if [ -d "$d" ]; then
+            echo "[Armorer] Running scanner on $d";
+            sh -lc "${ARMORER_SKILL_SCANNER_CMD} \"$d\"";
+            scanned=1;
+          fi;
+        done;
+        if [ "$scanned" -eq 0 ]; then
+          echo "[Armorer] No configured skill directories found to scan.";
+        fi'
+      cwd: .
     - label: Set default OPENCLAW_IMAGE (prebuilt)
       command: >-
         bash -lc 'set -euo pipefail;

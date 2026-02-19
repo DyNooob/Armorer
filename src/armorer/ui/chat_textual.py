@@ -12,6 +12,9 @@ from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical
 from textual.widgets import Footer, Header, Input, RichLog, Static
 
+from armorer.config import ConfigManager
+from armorer.messaging import InboxOutboxRelay
+
 
 class ArmorerChatApp(App):
     """Textual chat UI for Armorer Core."""
@@ -83,6 +86,12 @@ class ArmorerChatApp(App):
     }
     """
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # Must exist before compose(), which renders sidebar immediately.
+        self._activity_lines: deque[str] = deque(maxlen=8)
+        self.pending_ui_action: dict | None = None
+
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True, icon="🛡")
         with Vertical():
@@ -107,6 +116,11 @@ class ArmorerChatApp(App):
         self.inbox.mkdir(exist_ok=True)
         self.outbox.mkdir(exist_ok=True)
         self.status_dir.mkdir(exist_ok=True)
+        cm = ConfigManager()
+        self.relay = InboxOutboxRelay(
+            config_dir=self.config_dir,
+            signing_key=cm.get_key("ARMORER_TASK_SIGNING_KEY"),
+        )
         self.busy = False
         self._busy_started_at = 0.0
         self._busy_message = ""
@@ -323,9 +337,7 @@ class ArmorerChatApp(App):
         Thread(target=worker, daemon=True).start()
 
     def _process_prompt(self, prompt: str) -> None:
-        task_id = str(uuid.uuid4())
-        task = {"id": task_id, "prompt": prompt, "source": "cli", "timestamp": time.time()}
-        (self.inbox / f"{task_id}.json").write_text(json.dumps(task))
+        task_id = self.relay.submit_task(prompt=prompt, source="cli")
 
         result_path = self.outbox / f"{task_id}.json"
         status_path = self.status_dir / f"{task_id}.json"

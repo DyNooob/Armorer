@@ -150,6 +150,7 @@ class TelegramCoreBridge:
         self._pending_confirmations: dict[str, dict[str, Any]] = {}
         self._admin_user_ids: set[str] = set()
         self._admin_chat_ids: set[str] = set()
+        self._allow_unconfigured_admins = False
         self._rate_limit_count = 15
         self._rate_limit_window_s = 60
         self._confirm_ttl_s = 60
@@ -188,6 +189,12 @@ class TelegramCoreBridge:
         self._admin_chat_ids = self._csv_set(admin_chats)
         if alert_chat:
             self._admin_chat_ids.add(str(alert_chat).strip())
+        open_mode = (
+            self.config.get_key("ARMORER_TELEGRAM_ALLOW_UNCONFIGURED_ADMINS")
+            or self.config.get_key("ARMORER_GATEWAY_ALLOW_UNCONFIGURED_ADMINS")
+            or "false"
+        )
+        self._allow_unconfigured_admins = str(open_mode).strip().lower() in {"1", "true", "on", "yes"}
 
         try:
             self._rate_limit_count = max(1, int(self.config.get_key("ARMORER_TELEGRAM_RATE_LIMIT_COUNT") or "15"))
@@ -229,9 +236,9 @@ class TelegramCoreBridge:
             self._save_confirmations()
 
     def _is_admin(self, user_id: str, channel_id: str) -> bool:
-        # If no allowlist configured at all, keep compatibility but log as insecure.
+        # Secure-by-default: require explicit allowlist unless explicitly opened.
         if not self._admin_user_ids and not self._admin_chat_ids:
-            return True
+            return self._allow_unconfigured_admins
         return (user_id in self._admin_user_ids) or (channel_id in self._admin_chat_ids)
 
     def _check_rate_limit(self, user_id: str) -> bool:
@@ -373,7 +380,14 @@ class TelegramCoreBridge:
             return None
         if not self._is_admin(event.user_id, event.channel_id):
             self._audit("authz_denied", channel_id=event.channel_id, user_id=event.user_id)
-            return self.gateway.send_message(event.channel_id, "Access denied. Your user/chat is not in Armorer admin allowlist.", reply_to=event.message_id)
+            return self.gateway.send_message(
+                event.channel_id,
+                (
+                    "Access denied. Configure ARMORER_TELEGRAM_ADMIN_USER_IDS/CHAT_IDS "
+                    "or explicitly enable ARMORER_TELEGRAM_ALLOW_UNCONFIGURED_ADMINS=true."
+                ),
+                reply_to=event.message_id,
+            )
         if not self._check_rate_limit(event.user_id):
             self._audit("rate_limited", channel_id=event.channel_id, user_id=event.user_id)
             return self.gateway.send_message(
@@ -530,9 +544,167 @@ class SignalCoreBridge:
         self.gateway = gateway
         self.relay = relay
         self.response_timeout = response_timeout
+        self.config = ConfigManager()
         self.state_file = state_file or (relay.config_dir / "signal_gateway_state.json")
         self._recent_event_ids: deque[str] = deque(maxlen=1024)
+        self._audit_file = relay.config_dir / "security_audit.jsonl"
+        self._pending_confirmations_file = relay.config_dir / "signal_pending_confirmations.json"
+        self._rate_limit_events: dict[str, deque[float]] = {}
+        self._pending_confirmations: dict[str, dict[str, Any]] = {}
+        self._admin_user_ids: set[str] = set()
+        self._admin_chat_ids: set[str] = set()
+        self._allow_unconfigured_admins = False
+        self._rate_limit_count = 15
+        self._rate_limit_window_s = 60
+        self._confirm_ttl_s = 60
         self._load_state()
+        self._load_security_policy()
+        self._load_confirmations()
+
+    @staticmethod
+    def _csv_set(raw: Optional[str]) -> set[str]:
+        if not raw:
+            return set()
+        return {x.strip() for x in str(raw).split(",") if x.strip()}
+
+    def _audit(self, event: str, **details: Any) -> None:
+        row = {"ts": time.time(), "provider": "signal", "event": event, "details": details}
+        try:
+            self._audit_file.parent.mkdir(parents=True, exist_ok=True)
+            with open(self._audit_file, "a") as f:
+                f.write(json.dumps(row, sort_keys=True) + "\n")
+        except Exception as exc:
+            logger.warning("Failed writing security audit event: %s", exc)
+
+    def _load_security_policy(self) -> None:
+        admin_users = (
+            self.config.get_key("ARMORER_SIGNAL_ADMIN_USER_IDS")
+            or self.config.get_key("ARMORER_ADMIN_USER_IDS")
+            or ""
+        )
+        admin_chats = (
+            self.config.get_key("ARMORER_SIGNAL_ADMIN_CHAT_IDS")
+            or self.config.get_key("ARMORER_ADMIN_CHAT_IDS")
+            or ""
+        )
+        self._admin_user_ids = self._csv_set(admin_users)
+        self._admin_chat_ids = self._csv_set(admin_chats)
+        open_mode = (
+            self.config.get_key("ARMORER_SIGNAL_ALLOW_UNCONFIGURED_ADMINS")
+            or self.config.get_key("ARMORER_GATEWAY_ALLOW_UNCONFIGURED_ADMINS")
+            or "false"
+        )
+        self._allow_unconfigured_admins = str(open_mode).strip().lower() in {"1", "true", "on", "yes"}
+
+        try:
+            self._rate_limit_count = max(1, int(self.config.get_key("ARMORER_SIGNAL_RATE_LIMIT_COUNT") or "15"))
+        except Exception:
+            self._rate_limit_count = 15
+        try:
+            self._rate_limit_window_s = max(10, int(self.config.get_key("ARMORER_SIGNAL_RATE_LIMIT_WINDOW_S") or "60"))
+        except Exception:
+            self._rate_limit_window_s = 60
+        try:
+            self._confirm_ttl_s = max(15, int(self.config.get_key("ARMORER_CONFIRM_TTL_S") or "60"))
+        except Exception:
+            self._confirm_ttl_s = 60
+
+    def _load_confirmations(self) -> None:
+        try:
+            if self._pending_confirmations_file.exists():
+                raw = json.loads(self._pending_confirmations_file.read_text())
+                if isinstance(raw, dict):
+                    self._pending_confirmations = raw
+        except Exception as exc:
+            logger.warning("Failed loading pending Signal confirmations: %s", exc)
+            self._pending_confirmations = {}
+        self._expire_confirmations()
+
+    def _save_confirmations(self) -> None:
+        try:
+            self._pending_confirmations_file.parent.mkdir(parents=True, exist_ok=True)
+            self._pending_confirmations_file.write_text(json.dumps(self._pending_confirmations, sort_keys=True))
+        except Exception as exc:
+            logger.warning("Failed saving pending Signal confirmations: %s", exc)
+
+    def _expire_confirmations(self) -> None:
+        now = time.time()
+        expired = [tok for tok, row in self._pending_confirmations.items() if float(row.get("expires_at", 0)) < now]
+        for tok in expired:
+            self._pending_confirmations.pop(tok, None)
+        if expired:
+            self._save_confirmations()
+
+    def _is_admin(self, user_id: str, channel_id: str) -> bool:
+        if not self._admin_user_ids and not self._admin_chat_ids:
+            return self._allow_unconfigured_admins
+        return (user_id in self._admin_user_ids) or (channel_id in self._admin_chat_ids)
+
+    def _check_rate_limit(self, user_id: str) -> bool:
+        now = time.time()
+        bucket = self._rate_limit_events.setdefault(user_id, deque())
+        while bucket and (now - bucket[0]) > self._rate_limit_window_s:
+            bucket.popleft()
+        if len(bucket) >= self._rate_limit_count:
+            return False
+        bucket.append(now)
+        return True
+
+    @staticmethod
+    def _requires_confirmation(prompt: str) -> bool:
+        return TelegramCoreBridge._requires_confirmation(prompt)
+
+    def _issue_confirmation(self, channel_id: str, user_id: str, prompt: str) -> dict[str, Any]:
+        self._expire_confirmations()
+        token = uuid.uuid4().hex[:8]
+        self._pending_confirmations[token] = {
+            "channel_id": channel_id,
+            "user_id": user_id,
+            "prompt": prompt,
+            "created_at": time.time(),
+            "expires_at": time.time() + self._confirm_ttl_s,
+        }
+        self._save_confirmations()
+        self._audit("confirmation_issued", channel_id=channel_id, user_id=user_id, token=token)
+        return self.gateway.send_message(
+            channel_id,
+            (
+                "High-risk action detected.\n"
+                f"Reply with `/confirm {token}` within {self._confirm_ttl_s}s to proceed."
+            ),
+        )
+
+    def _handle_confirm_command(self, channel_id: str, user_id: str, text: str) -> Optional[dict[str, Any]]:
+        t = str(text or "").strip()
+        if not t.lower().startswith("/confirm "):
+            return None
+        parts = t.split(None, 1)
+        token = parts[1].strip() if len(parts) > 1 else ""
+        row = self._pending_confirmations.get(token)
+        if not row:
+            return self.gateway.send_message(channel_id, "Invalid or expired confirmation token.")
+        if str(row.get("channel_id")) != str(channel_id) or str(row.get("user_id")) != str(user_id):
+            self._audit("confirmation_denied_mismatch", channel_id=channel_id, user_id=user_id, token=token)
+            return self.gateway.send_message(channel_id, "Token does not match this user/chat.")
+        if float(row.get("expires_at", 0)) < time.time():
+            self._pending_confirmations.pop(token, None)
+            self._save_confirmations()
+            return self.gateway.send_message(channel_id, "Confirmation token expired.")
+        prompt = str(row.get("prompt", "")).strip()
+        self._pending_confirmations.pop(token, None)
+        self._save_confirmations()
+        self._audit("confirmation_approved", channel_id=channel_id, user_id=user_id, token=token)
+        metadata = {
+            "provider": "signal",
+            "event_id": "",
+            "channel_id": channel_id,
+            "user_id": user_id,
+            "message_id": None,
+        }
+        task_id = self.relay.submit_task(prompt=prompt, source="signal", metadata=metadata)
+        result = self.relay.wait_for_response(task_id, timeout=self.response_timeout)
+        reply_text = result.get("message") or "No response generated."
+        return self.gateway.send_message(channel_id, reply_text)
 
     def _load_state(self) -> None:
         try:
@@ -564,6 +736,35 @@ class SignalCoreBridge:
             return None
         if event.event_id and event.event_id in self._recent_event_ids:
             return None
+        if not self._is_admin(event.user_id, event.channel_id):
+            self._audit("authz_denied", channel_id=event.channel_id, user_id=event.user_id)
+            return self.gateway.send_message(
+                event.channel_id,
+                (
+                    "Access denied. Configure ARMORER_SIGNAL_ADMIN_USER_IDS/CHAT_IDS "
+                    "or explicitly enable ARMORER_SIGNAL_ALLOW_UNCONFIGURED_ADMINS=true."
+                ),
+            )
+        if not self._check_rate_limit(event.user_id):
+            self._audit("rate_limited", channel_id=event.channel_id, user_id=event.user_id)
+            return self.gateway.send_message(
+                event.channel_id,
+                f"Rate limit exceeded. Max {self._rate_limit_count} requests/{self._rate_limit_window_s}s.",
+            )
+
+        confirmed = self._handle_confirm_command(
+            channel_id=event.channel_id,
+            user_id=event.user_id,
+            text=event.text,
+        )
+        if confirmed is not None:
+            return confirmed
+        if self._requires_confirmation(event.text):
+            return self._issue_confirmation(
+                channel_id=event.channel_id,
+                user_id=event.user_id,
+                prompt=event.text,
+            )
 
         metadata = {
             "provider": "signal",

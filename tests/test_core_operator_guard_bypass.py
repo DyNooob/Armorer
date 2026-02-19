@@ -7,6 +7,7 @@ from armorer.registry import AppRegistry
 
 
 def test_operator_chat_bypasses_llm_guard_scanning(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("ARMORER_REQUIRE_REMOTE_TASK_SIGNATURES", "false")
     config_dir = tmp_path / "armorer"
     config_dir.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(AppRegistry, "REGISTRY_FILE", config_dir / "registry.json")

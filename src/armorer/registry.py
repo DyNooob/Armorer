@@ -2,6 +2,7 @@ from dataclasses import dataclass, asdict, field
 from typing import Dict, List, Optional
 import json
 from pathlib import Path
+import os
 
 @dataclass
 class AppMetadata:
@@ -48,6 +49,27 @@ class AppRegistry:
     def _save_registry(self, data: Dict[str, dict]):
         with open(self.REGISTRY_FILE, "w") as f:
             json.dump(data, f, indent=4)
+
+    def _normalize_install_path(self, install_path: str) -> str:
+        """Translate legacy/container install paths to current host paths when possible."""
+        raw = str(install_path or "").strip()
+        if not raw:
+            return raw
+        # If this already exists, keep as-is.
+        if Path(raw).exists():
+            return raw
+        # Common migration: core stored /app/installed/<name> while CLI runs on host.
+        if raw.startswith("/app/installed/"):
+            rel = raw[len("/app/installed/") :]
+            candidates = []
+            host_root = os.getenv("HOST_PROJECT_ROOT", "").strip()
+            if host_root:
+                candidates.append(str((Path(host_root) / "installed" / rel).resolve()))
+            candidates.append(str((Path.cwd() / "installed" / rel).resolve()))
+            for candidate in candidates:
+                if Path(candidate).exists():
+                    return candidate
+        return raw
 
     def _sync_known_monitor_targets(self):
         """
@@ -126,6 +148,13 @@ class AppRegistry:
             import inspect
             valid_keys = inspect.signature(AppMetadata).parameters.keys()
             filtered_data = {k: v for k, v in data.items() if k in valid_keys}
+            if "install_path" in filtered_data:
+                normalized = self._normalize_install_path(str(filtered_data["install_path"]))
+                if normalized != str(filtered_data["install_path"]):
+                    filtered_data["install_path"] = normalized
+                    data["install_path"] = normalized
+                    registry[name] = data
+                    self._save_registry(registry)
             return AppMetadata(**filtered_data)
         return None
 
@@ -136,9 +165,18 @@ class AppRegistry:
         valid_keys = inspect.signature(AppMetadata).parameters.keys()
         
         apps = []
+        changed = False
         for data in registry.values():
             filtered_data = {k: v for k, v in data.items() if k in valid_keys}
+            if "install_path" in filtered_data:
+                normalized = self._normalize_install_path(str(filtered_data["install_path"]))
+                if normalized != str(filtered_data["install_path"]):
+                    filtered_data["install_path"] = normalized
+                    data["install_path"] = normalized
+                    changed = True
             apps.append(AppMetadata(**filtered_data))
+        if changed:
+            self._save_registry(registry)
         return apps
 
     def remove_app(self, name: str):

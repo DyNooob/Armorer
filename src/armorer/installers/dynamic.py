@@ -64,6 +64,13 @@ _DISK_FULL_PATTERNS = (
     "enospc",
     "errno 28",
 )
+_DOCKER_STORAGE_IO_PATTERNS = (
+    "metadata_v2.db: input/output error",
+    "desktop-containerd",
+    "containerd.content.v1.content",
+    "failed to solve: internal: error committing",
+    "unable to sync directory '/var/lib/dpkg/updates': input/output error",
+)
 
 
 def _looks_like_host_disk_full(err_text: str) -> bool:
@@ -87,6 +94,30 @@ def _render_host_disk_full_panel(context: str, err_text: str) -> None:
         + (str(err_text or "").strip()[-700:] or "(no output)")
     )
     console.print(Panel(msg, title="Disk Full", border_style="red"))
+
+
+def _looks_like_docker_storage_io_error(err_text: str) -> bool:
+    t = " ".join(str(err_text or "").lower().split())
+    if any(p in t for p in _DOCKER_STORAGE_IO_PATTERNS):
+        return True
+    return "input/output error" in t and any(
+        marker in t for marker in ("docker", "buildkit", "containerd", "/var/lib/desktop-containerd")
+    )
+
+
+def _render_docker_storage_fault_panel(context: str, err_text: str) -> None:
+    msg = (
+        "[bold red]Docker storage I/O failure detected.[/bold red]\n\n"
+        f"[bold]Context:[/bold] {context}\n\n"
+        "This is a host Docker/desktop-containerd fault, not an app compose bug.\n\n"
+        "[bold]Fix:[/bold]\n"
+        "1) Restart Docker Desktop\n"
+        "2) Run `docker system prune -af` and `docker builder prune -af`\n"
+        "3) If it persists, reset Docker data or check disk health/available space\n\n"
+        "[bold]Raw error (tail):[/bold]\n"
+        + (str(err_text or "").strip()[-700:] or "(no output)")
+    )
+    console.print(Panel(msg, title="Docker Storage Fault", border_style="red"))
 
 
 def _load_dotenv_kv(path: Path) -> dict:
@@ -546,6 +577,8 @@ class DynamicInstaller(BaseInstaller):
         res = self._run_with_live_logs(cmd, cwd=cwd, label=label, check=False, env=env)
         if res.returncode != 0 and _looks_like_host_disk_full(res.stdout or ""):
             _render_host_disk_full_panel(label, res.stdout or "")
+        elif res.returncode != 0 and _looks_like_docker_storage_io_error(res.stdout or ""):
+            _render_docker_storage_fault_panel(label, res.stdout or "")
         return res
 
     def _normalize_compose_yaml(self, content: str) -> str:
@@ -737,7 +770,19 @@ class DynamicInstaller(BaseInstaller):
         Returns ``_compose_dir`` for platform repos whose compose lives
         in a subdirectory, otherwise falls back to ``install_dir``.
         """
-        return self._compose_dir or self.install_dir
+        base = self._compose_dir or self.install_dir
+        # Docker-out-of-Docker path translation:
+        # compose runs inside Armorer core container but controls host daemon via docker.sock.
+        # Relative bind mounts must resolve against a host path, not /app/... container path.
+        if os.path.exists("/.dockerenv"):
+            host_root = os.getenv("HOST_PROJECT_ROOT", "").strip()
+            base_s = str(base)
+            if host_root and base_s.startswith("/app/"):
+                rel = base_s[len("/app/") :]
+                translated = Path(host_root) / rel
+                if translated.exists():
+                    return translated
+        return base
 
     def install(self):
         _step_header(self.app_name)
@@ -1277,6 +1322,8 @@ class DynamicInstaller(BaseInstaller):
                     else:
                         if _looks_like_host_disk_full(res.stdout or ""):
                             _render_host_disk_full_panel(step_label, res.stdout or "")
+                        if _looks_like_docker_storage_io_error(res.stdout or ""):
+                            _render_docker_storage_fault_panel(step_label, res.stdout or "")
                         _step_fail(step_label, "failed")
 
         console.print()
@@ -1642,6 +1689,8 @@ class DynamicInstaller(BaseInstaller):
 
         live_panel = _LiveLogPanel("Armorer Live", enabled=bool(self.options.get("live_ui", True)))
         live_panel.start()
+        last_config_error_sig = ""
+        repeated_config_error_count = 0
         try:
             for attempt in range(1, max_attempts + 1):
                 self._image_policy_failures = []
@@ -1657,13 +1706,29 @@ class DynamicInstaller(BaseInstaller):
                     text=True,
                 )
                 if config_check.returncode != 0:
+                    err_sig = ((config_check.stderr or "") + "\n" + (config_check.stdout or "")).strip()
+                    if err_sig == last_config_error_sig:
+                        repeated_config_error_count += 1
+                    else:
+                        last_config_error_sig = err_sig
+                        repeated_config_error_count = 1
                     console.print("  [yellow]⚠  Configuration invalid. Armorer is fixing...[/yellow]")
                     live_panel.add_line("Configuration invalid, running auto-repair.")
+                    if repeated_config_error_count >= 4:
+                        console.print(
+                            "  [red]✗ Configuration stayed invalid after repeated repair attempts.[/red]"
+                        )
+                        if err_sig:
+                            console.print(f"  [dim]{err_sig.splitlines()[0]}[/dim]")
+                        raise typer.Exit(1)
                     self._diagnose_and_repair(
                         f"CRITICAL: 'docker compose config' failed. You MUST fix the YAML syntax or variables.\n\nERROR:\n{config_check.stderr}\n{config_check.stdout}",
                         history,
                     )
                     continue
+                else:
+                    last_config_error_sig = ""
+                    repeated_config_error_count = 0
 
                 # 1. Attempt Deployment
                 console.print(f"\n[bold cyan]  ⠿ {label} — Launching...[/bold cyan]")
@@ -1694,6 +1759,9 @@ class DynamicInstaller(BaseInstaller):
                     if _looks_like_host_disk_full(combined_output):
                         _render_host_disk_full_panel(f"{label} (docker compose up)", "\n".join(output_buffer))
                         raise typer.Exit(1)
+                    if _looks_like_docker_storage_io_error(combined_output):
+                        _render_docker_storage_fault_panel(f"{label} (docker compose up)", "\n".join(output_buffer))
+                        raise typer.Exit(1)
                     if "no service selected" in combined_output:
                         profiles = self._collect_compose_profiles()
                         if profiles:
@@ -1721,6 +1789,9 @@ class DynamicInstaller(BaseInstaller):
                     error_context = (full_capture.stderr or "") + "\n" + (full_capture.stdout or "") + "\n" + "\n".join(output_buffer)
                     if _looks_like_host_disk_full(error_context):
                         _render_host_disk_full_panel(f"{label} (docker compose up)", error_context)
+                        raise typer.Exit(1)
+                    if _looks_like_docker_storage_io_error(error_context):
+                        _render_docker_storage_fault_panel(f"{label} (docker compose up)", error_context)
                         raise typer.Exit(1)
 
                     console.print(f"  [yellow]⚠  {label} — Deployment failed. Investigating...[/yellow]")
@@ -2240,6 +2311,24 @@ class DynamicInstaller(BaseInstaller):
             services = data.get("services", {})
             if not isinstance(services, dict):
                 return content
+            
+            def _dedupe_tokens(values: Any, case_insensitive: bool = True) -> list:
+                if values is None:
+                    return []
+                if not isinstance(values, list):
+                    values = [values]
+                out: list = []
+                seen: set[str] = set()
+                for raw in values:
+                    token = str(raw).strip()
+                    if not token:
+                        continue
+                    key = token.lower() if case_insensitive else token
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    out.append(token)
+                return out
 
             for svc_name, svc in services.items():
                 if not isinstance(svc, dict):
@@ -2260,6 +2349,15 @@ class DynamicInstaller(BaseInstaller):
                 has_runtime_def = bool(svc.get("image") or svc.get("build"))
                 is_extends_wrapper = has_extends and not has_runtime_def
 
+                # For compose extends wrappers, harden the concrete base service instead.
+                # Injecting security fields here duplicates merged values after `compose config`.
+                if is_extends_wrapper:
+                    if self.profile.network_policy.name == "NONE":
+                        svc["network_mode"] = "none"
+                    elif self.profile.network_policy.name == "WHITELIST":
+                        svc.setdefault("networks", ["armorer_scoped"])
+                    continue
+
                 image_expr = str(svc.get("image", "")).strip()
                 if image_expr:
                     secured_image, issue = self._secure_image_ref(image_expr)
@@ -2271,32 +2369,42 @@ class DynamicInstaller(BaseInstaller):
 
                 image = image_expr.lower()
                 is_stateful = any(x in image for x in ["postgres", "mysql", "mariadb", "redis", "mongo", "rabbitmq", "qdrant", "weaviate"])
+                name_l = (svc_name or "").lower()
+                infra_sensitive = any(
+                    tok in name_l or tok in image
+                    for tok in [
+                        "db", "postgres", "mysql", "mariadb", "mongo", "redis", "rabbitmq",
+                        "supabase", "kong", "auth", "studio", "meta", "storage", "imgproxy", "clamav",
+                    ]
+                )
 
-                # Always enforce these non-invasive defaults.
-                sec_opt = svc.get("security_opt") or []
-                if "no-new-privileges:true" not in sec_opt:
-                    sec_opt.append("no-new-privileges:true")
-                svc["security_opt"] = sec_opt
-                cap_drop = svc.get("cap_drop") or []
-                if "ALL" not in [str(c).upper() for c in cap_drop]:
-                    cap_drop.append("ALL")
-                svc["cap_drop"] = cap_drop
+                # Apply runtime restrictions broadly, but avoid breaking infra/stateful bootstraps.
+                if not infra_sensitive:
+                    sec_opt = _dedupe_tokens(svc.get("security_opt"), case_insensitive=True)
+                    if "no-new-privileges:true" not in sec_opt:
+                        sec_opt.append("no-new-privileges:true")
+                    sec_opt = _dedupe_tokens(sec_opt, case_insensitive=True)
+                    svc["security_opt"] = sec_opt
+                    cap_drop = _dedupe_tokens(svc.get("cap_drop"), case_insensitive=True)
+                    if "ALL" not in [str(c).upper() for c in cap_drop]:
+                        cap_drop.append("ALL")
+                    cap_drop = _dedupe_tokens(cap_drop, case_insensitive=True)
+                    svc["cap_drop"] = cap_drop
                 svc["privileged"] = False
-
-                # Avoid destructive overrides on extends wrappers; they inherit from child compose files.
-                if is_extends_wrapper:
-                    if self.profile.network_policy.name == "NONE":
-                        svc["network_mode"] = "none"
-                    elif self.profile.network_policy.name == "WHITELIST":
-                        svc.setdefault("networks", ["armorer_scoped"])
-                    continue
 
                 has_named_or_bind_volume = bool(svc.get("volumes"))
                 if svc.get("read_only") is None:
                     svc["read_only"] = self._should_force_read_only(svc_name, svc, image, is_stateful, has_named_or_bind_volume)
 
-                if "user" not in svc and not is_stateful:
-                    svc["user"] = "1000:1000"
+                should_force_non_root = self._should_force_non_root_user(svc_name, svc, image, is_stateful)
+                existing_user = str(svc.get("user", "")).strip()
+                if should_force_non_root:
+                    if "user" not in svc:
+                        svc["user"] = "1000:1000"
+                else:
+                    # Remove previously auto-injected user on update/install retries.
+                    if existing_user == "1000:1000":
+                        svc.pop("user", None)
                 if "tmpfs" not in svc:
                     svc["tmpfs"] = ["/tmp"]
 
@@ -2342,6 +2450,8 @@ class DynamicInstaller(BaseInstaller):
         write_sensitive = ("kong", "clamav", "supabase", "rabbitmq", "postgres", "redis")
         if any(token in name for token in write_sensitive) or any(token in image for token in write_sensitive):
             return False
+        if any(token in name for token in ("migrate", "init", "setup", "seed", "job")):
+            return False
 
         entry_cmd = " ".join(str(x) for x in (svc.get("entrypoint") or [])) if isinstance(svc.get("entrypoint"), list) else str(svc.get("entrypoint") or "")
         run_cmd = " ".join(str(x) for x in (svc.get("command") or [])) if isinstance(svc.get("command"), list) else str(svc.get("command") or "")
@@ -2353,6 +2463,45 @@ class DynamicInstaller(BaseInstaller):
         if has_named_or_bind_volume:
             return False
 
+        return True
+
+    def _should_force_non_root_user(
+        self,
+        svc_name: str,
+        svc: Dict[str, Any],
+        image: str,
+        is_stateful: bool,
+    ) -> bool:
+        # Stateful services and common infra stacks often need startup chown/chmod.
+        if is_stateful:
+            return False
+        name = (svc_name or "").lower()
+        infra_sensitive = (
+            "db", "postgres", "mysql", "mariadb", "mongo", "redis", "rabbitmq",
+            "supabase", "kong", "auth", "studio", "meta", "storage", "imgproxy", "clamav",
+        )
+        if any(token in name for token in infra_sensitive):
+            return False
+        if any(token in name for token in ("migrate", "init", "setup", "seed", "job")):
+            return False
+        if any(token in image for token in infra_sensitive):
+            return False
+
+        # Bind-mounted source trees frequently require host UID/GID semantics.
+        volumes = svc.get("volumes") or []
+        for vol in volumes:
+            if isinstance(vol, dict) and str(vol.get("type", "")).lower() == "bind":
+                return False
+            if isinstance(vol, str):
+                lhs = vol.split(":", 1)[0].strip()
+                if lhs.startswith("/") or lhs.startswith("./") or lhs.startswith("../") or lhs.startswith("~"):
+                    return False
+
+        entry_cmd = " ".join(str(x) for x in (svc.get("entrypoint") or [])) if isinstance(svc.get("entrypoint"), list) else str(svc.get("entrypoint") or "")
+        run_cmd = " ".join(str(x) for x in (svc.get("command") or [])) if isinstance(svc.get("command"), list) else str(svc.get("command") or "")
+        full_cmd = f"{entry_cmd} {run_cmd}".lower()
+        if any(tok in full_cmd for tok in ["chmod ", "chown ", "initdb", "postgres ", "mysqld", "rabbitmq-server"]):
+            return False
         return True
 
     def _is_disallowed_docker_socket_mount(self, volume: Any) -> bool:

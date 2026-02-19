@@ -10,7 +10,7 @@ runner = CliRunner()
 @patch("armorer.scanner.VulnerabilityScanner")
 @patch("armorer.main.ConfigManager", create=True)
 @patch("armorer.main.AppRegistry", create=True)
-@patch("questionary.confirm")
+@patch("armorer.main._ui_confirm")
 def test_install_skip_scan(mock_confirm, mock_registry, mock_config, mock_scanner, mock_installer, mock_run):
     """Test that 'armorer install --skip-scan' works without NameError."""
     # Setup mocks
@@ -37,7 +37,7 @@ def test_install_skip_scan(mock_confirm, mock_registry, mock_config, mock_scanne
 @patch("armorer.scanner.VulnerabilityScanner")
 @patch("armorer.main.ConfigManager", create=True)
 @patch("armorer.main.AppRegistry", create=True)
-@patch("questionary.confirm")
+@patch("armorer.main._ui_confirm")
 def test_install_interactive_no_scan(mock_confirm, mock_registry, mock_config, mock_scanner, mock_installer, mock_run):
     """Test that answering 'No' to scan prompt works without NameError."""
     # Setup mocks
@@ -47,7 +47,7 @@ def test_install_interactive_no_scan(mock_confirm, mock_registry, mock_config, m
     mock_installer_instance.app_name = "test-agent"
     
     # Mock confirm to say 'No' to scan
-    mock_confirm.return_value.ask.return_value = False
+    mock_confirm.return_value = False
     
     # Run command (interactive mode)
     result = runner.invoke(app, ["install", "https://github.com/user/repo.git"])

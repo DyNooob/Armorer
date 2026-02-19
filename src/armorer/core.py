@@ -90,6 +90,10 @@ class ArmorerCoreHandler(FileSystemEventHandler):
         self._audit_file = self.config_dir / "security_audit.jsonl"
         self._task_signing_key = str(self.config_manager.get_key("ARMORER_TASK_SIGNING_KEY") or "").strip()
         self._last_backlog_alert_ts = 0.0
+        self._pending_decisions_file = self.config_dir / "pending_decisions.json"
+        self._pending_decisions = self._load_pending_decisions()
+        self._conversation_focus_file = self.config_dir / "conversation_focus.json"
+        self._conversation_focus = self._load_conversation_focus()
         self.otel_events_dir = self.config_dir / "otel_events"
         self.otel_events_dir.mkdir(parents=True, exist_ok=True)
         self._otel_offsets_file = self.config_dir / "otel_offsets.json"
@@ -115,7 +119,15 @@ class ArmorerCoreHandler(FileSystemEventHandler):
         return hmac.new(self._task_signing_key.encode("utf-8"), body, hashlib.sha256).hexdigest()
 
     def _verify_task_signature(self, task: dict) -> tuple[bool, str]:
+        source = str(task.get("source") or "").strip().lower()
+        require_all = str(self.config_manager.get_key("ARMORER_REQUIRE_TASK_SIGNATURES") or "false").strip().lower() in {"1", "true", "on", "yes"}
+        require_remote = str(self.config_manager.get_key("ARMORER_REQUIRE_REMOTE_TASK_SIGNATURES") or "true").strip().lower() in {"1", "true", "on", "yes"}
+
         if not self._task_signing_key:
+            if require_all:
+                return False, "signing_required_but_not_configured"
+            if require_remote and source in {"telegram", "signal"}:
+                return False, "remote_signing_required_but_not_configured"
             return True, "disabled"
         supplied = str(task.get("signature") or "").strip()
         if not supplied:
@@ -124,6 +136,814 @@ class ArmorerCoreHandler(FileSystemEventHandler):
         if not hmac.compare_digest(supplied, expected):
             return False, "invalid_signature"
         return True, "ok"
+
+    def _load_pending_decisions(self) -> dict[str, dict]:
+        if not self._pending_decisions_file.exists():
+            return {}
+        try:
+            raw = json.loads(self._pending_decisions_file.read_text())
+            if isinstance(raw, dict):
+                return {str(k): v for k, v in raw.items() if isinstance(v, dict)}
+        except Exception:
+            pass
+        return {}
+
+    def _load_conversation_focus(self) -> dict[str, dict]:
+        if not self._conversation_focus_file.exists():
+            return {}
+        try:
+            raw = json.loads(self._conversation_focus_file.read_text())
+            if isinstance(raw, dict):
+                out: dict[str, dict] = {}
+                for k, v in raw.items():
+                    if isinstance(v, dict):
+                        out[str(k)] = v
+                return out
+        except Exception:
+            pass
+        return {}
+
+    def _save_pending_decisions(self) -> None:
+        try:
+            self._pending_decisions_file.write_text(json.dumps(self._pending_decisions, sort_keys=True))
+        except Exception as e:
+            logger.debug("Failed to persist pending decisions: %s", e)
+
+    def _save_conversation_focus(self) -> None:
+        try:
+            self._conversation_focus_file.write_text(json.dumps(self._conversation_focus, sort_keys=True))
+        except Exception as e:
+            logger.debug("Failed to persist conversation focus: %s", e)
+
+    def _set_pending_decision(self, conversation_id: str, payload: dict) -> None:
+        self._pending_decisions[conversation_id] = payload
+        self._save_pending_decisions()
+
+    def _clear_pending_decision(self, conversation_id: str) -> None:
+        if conversation_id in self._pending_decisions:
+            self._pending_decisions.pop(conversation_id, None)
+            self._save_pending_decisions()
+
+    def _set_focus(self, conversation_id: str, mode: str, target: str = "") -> None:
+        self._conversation_focus[conversation_id] = {
+            "mode": mode,
+            "target": str(target or "").strip(),
+            "updated_at": time.time(),
+        }
+        self._save_conversation_focus()
+
+    def _clear_focus(self, conversation_id: str) -> None:
+        if conversation_id in self._conversation_focus:
+            self._conversation_focus.pop(conversation_id, None)
+            self._save_conversation_focus()
+
+    def _get_focus(self, conversation_id: str) -> dict:
+        row = self._conversation_focus.get(conversation_id, {})
+        return row if isinstance(row, dict) else {}
+
+    @staticmethod
+    def _normalize_prompt(text: str) -> str:
+        return " ".join(str(text or "").split()).strip()
+
+    def _extract_reply_value(self, prompt: str) -> str:
+        raw = str(prompt or "").strip()
+        low = raw.lower()
+        prefixes = ("ui confirmation:", "ui selection:", "ui input:")
+        for p in prefixes:
+            if low.startswith(p):
+                return raw[len(p):].strip()
+        return raw
+
+    def _is_yes(self, text: str) -> bool:
+        return str(text or "").strip().lower() in {"y", "yes", "true", "1", "ok", "confirm"}
+
+    def _is_no(self, text: str) -> bool:
+        return str(text or "").strip().lower() in {"n", "no", "false", "0", "cancel"}
+
+    def _risk_label_for_prompt(self, prompt: str) -> str:
+        p = str(prompt or "").lower()
+        risky = [
+            (r"\buninstall\b", "uninstall"),
+            (r"\binstall\b", "install"),
+            (r"\b(stop|shutdown)\b", "stop"),
+            (r"\brestart\b", "restart"),
+            (r"\brun\b", "run"),
+            (r"\b(shell|execute command|run command)\b", "command execution"),
+            (r"\b(docker compose down|rm -rf)\b", "destructive command"),
+            (r"\b(update|rotate|change).*(token|key|secret|password)\b", "credential change"),
+        ]
+        for pattern, label in risky:
+            if re.search(pattern, p):
+                return label
+        return ""
+
+    def _find_referenced_apps(self, prompt: str, app_names: list[str]) -> list[str]:
+        p = str(prompt or "").lower()
+        out: list[str] = []
+        for name in app_names:
+            n = str(name or "").strip()
+            if not n:
+                continue
+            if re.search(rf"\b{re.escape(n.lower())}\b", p):
+                out.append(n)
+        return out
+
+    def _extract_focus_target(self, prompt: str) -> str:
+        p = str(prompt or "").lower()
+        candidates = [a.name for a in self.registry.list_apps() if str(a.name).strip()]
+        # Include common assistant identifiers even when not currently installed.
+        candidates.extend(["openclaw", "autogpt", "clawbot"])
+        for name in candidates:
+            n = str(name or "").strip()
+            if not n:
+                continue
+            if re.search(rf"\b{re.escape(n.lower())}\b", p):
+                return n
+        return ""
+
+    @staticmethod
+    def _is_assistant_setup_config_related(prompt: str) -> bool:
+        p = str(prompt or "").strip().lower()
+        if not p:
+            return False
+        if p.startswith(("ui input:", "ui selection:", "ui confirmation:")):
+            return True
+
+        assistant_terms = (
+            "assistant", "agent", "openclaw", "autogpt", "clawbot",
+            "telegram", "signal", "gateway", "playbook",
+        )
+        topic_terms = (
+            "setup", "set up", "configure", "config", "install", "onboard",
+            "deploy", "run", "start", "stop", "restart", "status", "health",
+            "doctor", "token", "chat id", "user id", "env", "model",
+            "hardening", "security", "scan",
+        )
+        has_assistant = any(t in p for t in assistant_terms)
+        has_topic = any(t in p for t in topic_terms)
+        return has_assistant and has_topic
+
+    def _focus_mode_preflight(self, conversation_id: str, prompt: str) -> tuple[str, dict | None]:
+        raw_prompt = str(prompt or "").strip()
+        if not raw_prompt:
+            return raw_prompt, None
+
+        pending = self._pending_decisions.get(conversation_id, {})
+        pending_type = str(pending.get("type") or "").strip()
+        response = self._extract_reply_value(raw_prompt)
+
+        if pending_type == "focus_switch_confirm":
+            if self._is_yes(response):
+                original = str(pending.get("original_prompt") or "")
+                self._clear_pending_decision(conversation_id)
+                self._clear_focus(conversation_id)
+                return original or raw_prompt, None
+            if self._is_no(response):
+                self._clear_pending_decision(conversation_id)
+                focus = self._get_focus(conversation_id)
+                target = str(focus.get("target") or "assistant setup")
+                return "", {
+                    "message": (
+                        f"Keeping focus on assistant setup/configuration ({target}). "
+                        "Ask setup/config questions or say `switch topic`."
+                    )
+                }
+            return "", {
+                "message": "Reply `yes` to switch topic or `no` to stay focused on assistant setup/configuration.",
+                "ui_action": {
+                    "type": "confirm",
+                    "message": "Switch away from assistant setup/configuration mode?",
+                    "default": False,
+                },
+            }
+
+        lowered = raw_prompt.lower()
+        if lowered in {"switch topic", "exit focus", "focus off"}:
+            self._set_pending_decision(
+                conversation_id,
+                {"type": "focus_switch_confirm", "created_at": time.time(), "original_prompt": ""},
+            )
+            return "", {
+                "message": "Switch away from assistant setup/configuration mode?",
+                "ui_action": {
+                    "type": "confirm",
+                    "message": "Switch topic?",
+                    "default": False,
+                },
+            }
+
+        focus = self._get_focus(conversation_id)
+        if not focus:
+            if self._is_assistant_setup_config_related(raw_prompt):
+                target = self._extract_focus_target(raw_prompt)
+                self._set_focus(conversation_id, mode="assistant_setup_config", target=target)
+            return raw_prompt, None
+
+        if str(focus.get("mode") or "") != "assistant_setup_config":
+            return raw_prompt, None
+
+        if self._is_assistant_setup_config_related(raw_prompt):
+            target = self._extract_focus_target(raw_prompt)
+            if target:
+                self._set_focus(conversation_id, mode="assistant_setup_config", target=target)
+            return raw_prompt, None
+
+        target = str(focus.get("target") or "the current assistant")
+        self._set_pending_decision(
+            conversation_id,
+            {
+                "type": "focus_switch_confirm",
+                "created_at": time.time(),
+                "original_prompt": raw_prompt,
+            },
+        )
+        return "", {
+            "message": (
+                f"This conversation is focused on assistant setup/configuration ({target}). "
+                "Do you want to switch topic?"
+            ),
+            "ui_action": {
+                "type": "confirm",
+                "message": "Switch topic?",
+                "default": False,
+            },
+        }
+
+    def _secure_decision_preflight(self, conversation_id: str, prompt: str) -> tuple[str, dict | None]:
+        raw_prompt = str(prompt or "").strip()
+        if not raw_prompt:
+            return raw_prompt, None
+
+        # Avoid repeated loops after explicit confirmation/selection.
+        confirmed_prefix = "[SECURE_DECISION_CONFIRMED]"
+        if raw_prompt.startswith(confirmed_prefix):
+            return raw_prompt[len(confirmed_prefix):].strip(), None
+
+        pending = self._pending_decisions.get(conversation_id, {})
+        if isinstance(pending, dict) and pending:
+            pending_type = str(pending.get("type") or "").strip()
+            response = self._extract_reply_value(raw_prompt)
+            if pending_type == "confirm_high_risk":
+                if self._is_yes(response):
+                    original = str(pending.get("original_prompt") or "")
+                    self._clear_pending_decision(conversation_id)
+                    return f"{confirmed_prefix}\n{original}".strip(), None
+                if self._is_no(response):
+                    self._clear_pending_decision(conversation_id)
+                    return "", {"message": "Cancelled. No high-risk action was executed."}
+                return "", {
+                    "message": "Confirmation required. Reply `yes` to proceed or `no` to cancel.",
+                    "ui_action": {
+                        "type": "confirm",
+                        "message": "Proceed with this high-risk action?",
+                        "default": False,
+                    },
+                }
+
+            if pending_type == "select_target":
+                options = [str(x) for x in pending.get("options", []) if str(x).strip()]
+                selected = ""
+                for opt in options:
+                    if response.lower() == opt.lower():
+                        selected = opt
+                        break
+                if not selected and response.isdigit():
+                    idx = int(response) - 1
+                    if 0 <= idx < len(options):
+                        selected = options[idx]
+
+                if selected:
+                    original = str(pending.get("original_prompt") or "")
+                    self._clear_pending_decision(conversation_id)
+                    enriched = (
+                        f"{confirmed_prefix}\n{original}\n\n"
+                        f"Target assistant selected by operator: {selected}"
+                    )
+                    return enriched, None
+                msg = "I need a target assistant before proceeding. Reply with one of: " + ", ".join(options)
+                return "", {"message": msg, "ui_action": {"type": "select", "message": "Which assistant should this apply to?", "options": options}}
+
+        risk_label = self._risk_label_for_prompt(raw_prompt)
+        if not risk_label:
+            return raw_prompt, None
+
+        app_names = [a.name for a in self.registry.list_apps() if str(a.name).strip()]
+        referenced = self._find_referenced_apps(raw_prompt, app_names)
+
+        if app_names and not referenced:
+            self._set_pending_decision(
+                conversation_id,
+                {
+                    "type": "select_target",
+                    "created_at": time.time(),
+                    "original_prompt": raw_prompt,
+                    "options": app_names[:12],
+                },
+            )
+            return "", {
+                "message": (
+                    f"This looks like a high-risk `{risk_label}` request, but the target assistant is unclear. "
+                    "Choose the assistant before I continue."
+                ),
+                "ui_action": {
+                    "type": "select",
+                    "message": "Which assistant should this apply to?",
+                    "options": app_names[:12],
+                },
+            }
+
+        self._set_pending_decision(
+            conversation_id,
+            {
+                "type": "confirm_high_risk",
+                "created_at": time.time(),
+                "original_prompt": raw_prompt,
+                "risk_label": risk_label,
+            },
+        )
+        return "", {
+            "message": (
+                f"High-risk `{risk_label}` action detected. Confirm to proceed or reply `no` to cancel."
+            ),
+            "ui_action": {
+                "type": "confirm",
+                "message": f"Proceed with high-risk action: {self._normalize_prompt(raw_prompt)[:120]}",
+                "default": False,
+            },
+        }
+
+    @staticmethod
+    def _looks_like_telegram_setup_request(prompt: str) -> bool:
+        p = str(prompt or "").strip().lower()
+        if "telegram" not in p:
+            return False
+        setup_terms = ("setup", "set up", "configure", "config", "integration", "connect", "enable", "bot")
+        return any(term in p for term in setup_terms)
+
+    @staticmethod
+    def _parse_csv_values(text: str) -> list[str]:
+        vals: list[str] = []
+        for raw in str(text or "").split(","):
+            token = raw.strip()
+            if token and token not in vals:
+                vals.append(token)
+        return vals
+
+    @staticmethod
+    def _looks_like_question(text: str) -> bool:
+        t = str(text or "").strip().lower()
+        if not t:
+            return False
+        if "?" in t:
+            return True
+        starters = ("how ", "what ", "where ", "which ", "why ", "can i ", "do i ")
+        return t.startswith(starters)
+
+    @staticmethod
+    def _is_telegram_setup_question(text: str) -> bool:
+        t = str(text or "").strip().lower()
+        if not t:
+            return False
+        hints = (
+            "telegram",
+            "botfather",
+            "bot token",
+            "token",
+            "admin",
+            "user id",
+            "chat id",
+            "alert chat",
+            "allowlist",
+            "getupdates",
+        )
+        return any(h in t for h in hints)
+
+    @staticmethod
+    def _is_clearly_unrelated_to_telegram_setup(text: str) -> bool:
+        t = str(text or "").strip().lower()
+        if not t:
+            return False
+        unrelated_hints = (
+            "openclaw",
+            "autogpt",
+            "clawbot",
+            "installed agent",
+            "installed agents",
+            "what agents",
+            "running",
+            "status",
+            "security scan",
+            "threat model",
+            "docker logs",
+        )
+        return any(h in t for h in unrelated_hints)
+
+    @staticmethod
+    def _is_valid_telegram_id(token: str) -> bool:
+        # Telegram user/chat IDs are numeric. Groups/channels are often negative
+        # and supergroups/channels typically look like -100xxxxxxxxxx.
+        return bool(re.fullmatch(r"-?\d{5,20}", str(token or "").strip()))
+
+    def _parse_telegram_admin_ids(self, text: str) -> tuple[list[str], list[str]]:
+        valid: list[str] = []
+        invalid: list[str] = []
+        for token in self._parse_csv_values(text):
+            if self._is_valid_telegram_id(token):
+                if token not in valid:
+                    valid.append(token)
+            else:
+                invalid.append(token)
+        return valid, invalid
+
+    def _handle_telegram_setup_flow(self, source: str, conversation_id: str, prompt: str) -> tuple[str, dict | None]:
+        raw_prompt = str(prompt or "").strip()
+        reply = self._extract_reply_value(raw_prompt)
+        pending = self._pending_decisions.get(conversation_id, {})
+        pending_type = str(pending.get("type") or "").strip()
+        is_setup_intent = self._looks_like_telegram_setup_request(raw_prompt)
+        cancel_words = {"cancel", "abort", "stop", "nevermind", "never mind"}
+        skip_words = {"skip", "none", "n/a", "na", "-"}
+        has_ui_prefix = str(raw_prompt).strip().lower().startswith(("ui input:", "ui selection:", "ui confirmation:"))
+
+        # Do not let setup state hijack unrelated conversation turns.
+        # Continue setup only on explicit UI follow-ups, explicit setup prompts, or explicit cancel.
+        if pending_type.startswith("telegram_setup_"):
+            low_reply = str(reply or "").strip().lower()
+            if not (has_ui_prefix or is_setup_intent or low_reply in cancel_words):
+                return raw_prompt, None
+
+        token = str(self.config_manager.get_key("TELEGRAM_BOT_TOKEN") or "").strip()
+        admins_users = str(self.config_manager.get_key("ARMORER_TELEGRAM_ADMIN_USER_IDS") or "").strip()
+        admins_chats = str(self.config_manager.get_key("ARMORER_TELEGRAM_ADMIN_CHAT_IDS") or "").strip()
+        allow_unconfigured = str(
+            self.config_manager.get_key("ARMORER_TELEGRAM_ALLOW_UNCONFIGURED_ADMINS")
+            or self.config_manager.get_key("ARMORER_GATEWAY_ALLOW_UNCONFIGURED_ADMINS")
+            or "false"
+        ).strip().lower() in {"1", "true", "on", "yes"}
+
+        if pending_type == "telegram_setup_token":
+            if reply.lower() in cancel_words:
+                self._clear_pending_decision(conversation_id)
+                return "", {"message": "Cancelled Telegram setup."}
+            if self._looks_like_question(reply) and self._is_clearly_unrelated_to_telegram_setup(reply):
+                # Let unrelated questions be answered normally while keeping setup state.
+                return reply, None
+            if self._looks_like_question(reply):
+                self._set_pending_decision(
+                    conversation_id,
+                    {"type": "telegram_setup_token", "created_at": time.time()},
+                )
+                return "", {
+                    "message": (
+                        "Create a bot via @BotFather in Telegram:\n"
+                        "1. Send `/newbot`\n"
+                        "2. Choose name + username\n"
+                        "3. Copy the token in format `<digits>:<secret>`\n"
+                        "Then paste it here."
+                    ),
+                    "ui_action": {
+                        "type": "text",
+                        "message": "Paste TELEGRAM_BOT_TOKEN",
+                    },
+                }
+            if len(reply) < 20 or ":" not in reply:
+                self._set_pending_decision(
+                    conversation_id,
+                    {"type": "telegram_setup_token", "created_at": time.time()},
+                )
+                return "", {
+                    "message": (
+                        "I need a valid Telegram bot token (typically `<digits>:<secret>`). "
+                        "Reply with the token or `cancel`."
+                    ),
+                    "ui_action": {
+                        "type": "text",
+                        "message": "Paste TELEGRAM_BOT_TOKEN",
+                    },
+                }
+            self.config_manager.set_key("TELEGRAM_BOT_TOKEN", reply)
+            self._set_pending_decision(
+                conversation_id,
+                {"type": "telegram_setup_admins", "created_at": time.time()},
+            )
+            return "", {
+                "message": (
+                    "Saved TELEGRAM_BOT_TOKEN securely. "
+                    "Now provide allowed Telegram admin identifiers as comma-separated values "
+                    "(user IDs and/or chat IDs). Reply `skip` to allow unconfigured admins (less secure)."
+                ),
+                "ui_action": {
+                    "type": "text",
+                    "message": "Enter admin user/chat IDs (comma-separated)",
+                },
+            }
+
+        if pending_type == "telegram_setup_admins":
+            if reply.lower() in cancel_words:
+                self._clear_pending_decision(conversation_id)
+                return "", {"message": "Cancelled Telegram setup."}
+            if self._looks_like_question(reply) and self._is_clearly_unrelated_to_telegram_setup(reply):
+                # Let unrelated questions be answered normally while keeping setup state.
+                return reply, None
+            if reply.lower() in skip_words:
+                self._set_pending_decision(
+                    conversation_id,
+                    {"type": "telegram_setup_open_mode_confirm", "created_at": time.time()},
+                )
+                return "", {
+                    "message": (
+                        "No admin allowlist provided. This reduces security because any chat could issue commands. "
+                        "Confirm only if this is a temporary bootstrap step."
+                    ),
+                    "ui_action": {
+                        "type": "confirm",
+                        "message": "Allow unconfigured Telegram admins temporarily?",
+                        "default": False,
+                    },
+                }
+            if self._looks_like_question(reply):
+                self._set_pending_decision(
+                    conversation_id,
+                    {"type": "telegram_setup_admins", "created_at": time.time()},
+                )
+                return "", {
+                    "message": (
+                        "You can get these from Telegram updates once the bot receives a message.\n"
+                        "Quick method:\n"
+                        "1. Message your bot from the account/chat you want to allow.\n"
+                        "2. Open: https://api.telegram.org/bot<YOUR_TOKEN>/getUpdates\n"
+                        "3. Use `from.id` (user ID) and `chat.id` (chat ID).\n"
+                        "Then paste IDs as comma-separated numbers (example: `123456789,-1001234567890`)."
+                    ),
+                    "ui_action": {
+                        "type": "text",
+                        "message": "Enter admin user/chat IDs (comma-separated)",
+                    },
+                }
+
+            ids, invalid = self._parse_telegram_admin_ids(reply)
+            if not ids or invalid:
+                self._set_pending_decision(
+                    conversation_id,
+                    {"type": "telegram_setup_admins", "created_at": time.time()},
+                )
+                invalid_note = f" Invalid values: {', '.join(invalid[:5])}." if invalid else ""
+                return "", {
+                    "message": (
+                        "Please provide numeric Telegram user/chat IDs, comma-separated."
+                        f"{invalid_note} Example: `123456789,-1001234567890`."
+                    ),
+                    "ui_action": {
+                        "type": "text",
+                        "message": "Enter admin user/chat IDs (comma-separated)",
+                    },
+                }
+            csv = ",".join(ids)
+            self.config_manager.set_key("ARMORER_TELEGRAM_ADMIN_USER_IDS", csv)
+            self.config_manager.set_key("ARMORER_TELEGRAM_ADMIN_CHAT_IDS", csv)
+            self.config_manager.set_key("ARMORER_TELEGRAM_ALLOW_UNCONFIGURED_ADMINS", "false")
+            self._set_pending_decision(
+                conversation_id,
+                {"type": "telegram_setup_alert_chat", "created_at": time.time()},
+            )
+            return "", {
+                "message": (
+                    "Saved Telegram admin allowlist. "
+                    "Optional: provide TELEGRAM_ALERT_CHAT_ID for guard alerts, or reply `skip`."
+                ),
+                "ui_action": {
+                    "type": "text",
+                    "message": "Enter TELEGRAM_ALERT_CHAT_ID (or `skip`)",
+                },
+            }
+
+        if pending_type == "telegram_setup_open_mode_confirm":
+            if self._looks_like_question(reply) and self._is_clearly_unrelated_to_telegram_setup(reply):
+                return reply, None
+            if self._is_no(reply):
+                self._set_pending_decision(
+                    conversation_id,
+                    {"type": "telegram_setup_admins", "created_at": time.time()},
+                )
+                return "", {
+                    "message": "Understood. Provide admin user/chat IDs so we keep secure defaults.",
+                    "ui_action": {
+                        "type": "text",
+                        "message": "Enter admin user/chat IDs (comma-separated)",
+                    },
+                }
+            if not self._is_yes(reply):
+                self._set_pending_decision(
+                    conversation_id,
+                    {"type": "telegram_setup_open_mode_confirm", "created_at": time.time()},
+                )
+                return "", {
+                    "message": "Reply `yes` to allow unconfigured admins temporarily, or `no` to provide allowlist IDs.",
+                    "ui_action": {
+                        "type": "confirm",
+                        "message": "Allow unconfigured Telegram admins temporarily?",
+                        "default": False,
+                    },
+                }
+            self.config_manager.set_key("ARMORER_TELEGRAM_ALLOW_UNCONFIGURED_ADMINS", "true")
+            self._set_pending_decision(
+                conversation_id,
+                {"type": "telegram_setup_alert_chat", "created_at": time.time()},
+            )
+            return "", {
+                "message": "Temporary open-admin mode enabled. Optional: provide TELEGRAM_ALERT_CHAT_ID, or reply `skip`.",
+                "ui_action": {
+                    "type": "text",
+                    "message": "Enter TELEGRAM_ALERT_CHAT_ID (or `skip`)",
+                },
+            }
+
+        if pending_type == "telegram_setup_alert_chat":
+            if reply.lower() in cancel_words:
+                self._clear_pending_decision(conversation_id)
+                return "", {"message": "Cancelled Telegram setup."}
+            if self._looks_like_question(reply) and self._is_clearly_unrelated_to_telegram_setup(reply):
+                # Let unrelated questions be answered normally while keeping setup state.
+                return reply, None
+            if self._looks_like_question(reply):
+                self._set_pending_decision(
+                    conversation_id,
+                    {"type": "telegram_setup_alert_chat", "created_at": time.time()},
+                )
+                return "", {
+                    "message": (
+                        "`TELEGRAM_ALERT_CHAT_ID` is where guard/security alerts are sent. "
+                        "Use your private chat ID or an ops group chat ID, or reply `skip`."
+                    ),
+                    "ui_action": {
+                        "type": "text",
+                        "message": "Enter TELEGRAM_ALERT_CHAT_ID (or `skip`)",
+                    },
+                }
+            if reply.lower() not in skip_words and reply:
+                self.config_manager.set_key("TELEGRAM_ALERT_CHAT_ID", reply)
+            self.config_manager.set_key("ARMORER_GATEWAY_TELEGRAM_ENABLED", "true")
+            self._clear_pending_decision(conversation_id)
+            msg = "Telegram configuration saved. Gateway can now be started."
+            if source == "cli":
+                return "", {
+                    "message": msg,
+                    "ui_action": {
+                        "type": "interactive_command",
+                        "command": "armorer gateway telegram",
+                        "reason": "Starts Telegram long-polling gateway in this terminal.",
+                    },
+                }
+            return "", {
+                "message": (
+                    f"{msg}\nRun `armorer gateway telegram` on the host to begin message polling."
+                )
+            }
+
+        if not is_setup_intent:
+            return raw_prompt, None
+
+        if not token:
+            self._set_pending_decision(
+                conversation_id,
+                {"type": "telegram_setup_token", "created_at": time.time()},
+            )
+            return "", {
+                "message": (
+                    "I can configure Telegram for Armorer-managed assistants. "
+                    "First I need your Telegram bot token."
+                ),
+                "ui_action": {
+                    "type": "text",
+                    "message": "Paste TELEGRAM_BOT_TOKEN",
+                },
+            }
+
+        if not (admins_users or admins_chats or allow_unconfigured):
+            self._set_pending_decision(
+                conversation_id,
+                {"type": "telegram_setup_admins", "created_at": time.time()},
+            )
+            return "", {
+                "message": (
+                    "Telegram token is already configured. "
+                    "Now provide admin user/chat IDs to enforce secure access control."
+                ),
+                "ui_action": {
+                    "type": "text",
+                    "message": "Enter admin user/chat IDs (comma-separated)",
+                },
+            }
+
+        self._set_pending_decision(
+            conversation_id,
+            {"type": "telegram_setup_alert_chat", "created_at": time.time()},
+        )
+        return "", {
+            "message": (
+                "Telegram token and access policy are already configured. "
+                "Optional: set TELEGRAM_ALERT_CHAT_ID, or reply `skip` to start gateway now."
+            ),
+            "ui_action": {
+                "type": "text",
+                "message": "Enter TELEGRAM_ALERT_CHAT_ID (or `skip`)",
+            },
+        }
+
+    @staticmethod
+    def _looks_like_agent_setup_request(prompt: str) -> bool:
+        p = str(prompt or "").strip().lower()
+        if not p:
+            return False
+        if re.search(r"\b(status|list|show|what(?:'s| is)?|which)\b", p) and re.search(r"\bagent", p):
+            return False
+        setup_match = bool(
+            re.search(r"\b(install|setup|configure|onboard|provision|deploy)\b", p)
+            or ("set up" in p)
+        )
+        agent_terms = ("agent", "assistant", "autogpt", "openclaw", "clawbot", "github.com/")
+        return setup_match and any(t in p for t in agent_terms)
+
+    def _setup_security_preflight(self, conversation_id: str, prompt: str) -> tuple[str, dict | None]:
+        raw_prompt = str(prompt or "").strip()
+        if not raw_prompt:
+            return raw_prompt, None
+
+        pending = self._pending_decisions.get(conversation_id, {})
+        pending_type = str(pending.get("type") or "").strip()
+        reply = self._extract_reply_value(raw_prompt)
+        cancel_words = {"cancel", "abort", "stop", "nevermind", "never mind"}
+
+        if raw_prompt.startswith("[SECURE_SETUP_PROFILE="):
+            return raw_prompt, None
+
+        if pending_type == "setup_security_profile":
+            if str(reply).strip().lower() in cancel_words:
+                self._clear_pending_decision(conversation_id)
+                return "", {"message": "Cancelled secure setup planning."}
+
+            choices = {
+                "1": "strict",
+                "2": "balanced",
+                "3": "flexible",
+                "strict": "strict",
+                "balanced": "balanced",
+                "flexible": "flexible",
+            }
+            profile = choices.get(str(reply).strip().lower())
+            if not profile:
+                self._set_pending_decision(
+                    conversation_id,
+                    {"type": "setup_security_profile", "created_at": time.time(), "original_prompt": str(pending.get("original_prompt") or raw_prompt)},
+                )
+                return "", {
+                    "message": (
+                        "Select a secure setup profile:\n"
+                        "1) strict (recommended)\n"
+                        "2) balanced\n"
+                        "3) flexible"
+                    ),
+                    "ui_action": {
+                        "type": "select",
+                        "message": "Choose setup security profile",
+                        "options": ["strict", "balanced", "flexible"],
+                    },
+                }
+
+            original = str(pending.get("original_prompt") or "")
+            self._clear_pending_decision(conversation_id)
+            enriched = (
+                f"[SECURE_SETUP_PROFILE={profile}]\n"
+                "Apply this profile while setting up the assistant:\n"
+                "- strict: localhost-only exposure by default, explicit allowlists, no unconfigured admins, vault-only secrets.\n"
+                "- balanced: secure defaults with explicit operator confirmation for exceptions.\n"
+                "- flexible: prioritize compatibility but still request confirmation for high-risk changes.\n\n"
+                f"{original or raw_prompt}"
+            )
+            return enriched, None
+
+        if not self._looks_like_agent_setup_request(raw_prompt):
+            return raw_prompt, None
+
+        self._set_pending_decision(
+            conversation_id,
+            {
+                "type": "setup_security_profile",
+                "created_at": time.time(),
+                "original_prompt": raw_prompt,
+            },
+        )
+        return "", {
+            "message": (
+                "Before I configure a third-party assistant, choose a setup security profile "
+                "so decisions match your risk tolerance."
+            ),
+            "ui_action": {
+                "type": "select",
+                "message": "Choose setup security profile",
+                "options": ["strict", "balanced", "flexible"],
+            },
+        }
 
     def _send_guard_notification(self, chat_id: str, text: str, reply_markup: dict | None = None) -> None:
         try:
@@ -726,6 +1546,64 @@ class ArmorerCoreHandler(FileSystemEventHandler):
                 logger.info(f"✅ CORE: Guard command processed for task '{task_id}'.")
                 self._audit("task_completed_guard_command", task_id=task_id, source=source)
                 return
+
+            # 1.15 Secure decision preflight: ask clarifying/security questions before risky actions.
+            focus_prompt, focus_payload = self._focus_mode_preflight(
+                conversation_id=conversation_id,
+                prompt=prompt,
+            )
+            if focus_payload is not None:
+                result_path = self.outbox / f"{task_id}.json"
+                with open(result_path, "w") as f:
+                    json.dump({"id": task_id, "response": json.dumps(focus_payload), "timestamp": time.time()}, f, indent=4)
+                self.last_processed[str(task_path)] = time.time()
+                os.remove(task_path)
+                self._audit("task_paused_focus_mode", task_id=task_id, source=source, conversation_id=conversation_id)
+                return
+            prompt = focus_prompt
+
+            # 1.16 Setup flow preflight.
+            setup_prompt, setup_payload = self._handle_telegram_setup_flow(
+                source=source,
+                conversation_id=conversation_id,
+                prompt=prompt,
+            )
+            if setup_payload is not None:
+                result_path = self.outbox / f"{task_id}.json"
+                with open(result_path, "w") as f:
+                    json.dump({"id": task_id, "response": json.dumps(setup_payload), "timestamp": time.time()}, f, indent=4)
+                self.last_processed[str(task_path)] = time.time()
+                os.remove(task_path)
+                self._audit("task_handled_setup_flow", task_id=task_id, source=source, conversation_id=conversation_id)
+                return
+            prompt = setup_prompt
+
+            # 1.17 Secure setup profile preflight.
+            setup_sec_prompt, setup_sec_payload = self._setup_security_preflight(
+                conversation_id=conversation_id,
+                prompt=prompt,
+            )
+            if setup_sec_payload is not None:
+                result_path = self.outbox / f"{task_id}.json"
+                with open(result_path, "w") as f:
+                    json.dump({"id": task_id, "response": json.dumps(setup_sec_payload), "timestamp": time.time()}, f, indent=4)
+                self.last_processed[str(task_path)] = time.time()
+                os.remove(task_path)
+                self._audit("task_paused_setup_security_profile", task_id=task_id, source=source, conversation_id=conversation_id)
+                return
+            prompt = setup_sec_prompt
+
+            # 1.18 Secure decision preflight: ask clarifying/security questions before risky actions.
+            preflight_prompt, preflight_payload = self._secure_decision_preflight(conversation_id=conversation_id, prompt=prompt)
+            if preflight_payload is not None:
+                result_path = self.outbox / f"{task_id}.json"
+                with open(result_path, "w") as f:
+                    json.dump({"id": task_id, "response": json.dumps(preflight_payload), "timestamp": time.time()}, f, indent=4)
+                self.last_processed[str(task_path)] = time.time()
+                os.remove(task_path)
+                self._audit("task_paused_secure_decision", task_id=task_id, source=source, conversation_id=conversation_id)
+                return
+            prompt = preflight_prompt
 
             # 1.2 Guard inspection and redaction on inbound text.
             if source in {"cli", "telegram", "signal"} and not self._guard_scan_operator_enabled():

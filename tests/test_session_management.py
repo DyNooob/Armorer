@@ -8,6 +8,7 @@ from pathlib import Path
 from armorer.installers.dynamic import DynamicInstaller
 from armorer.agent import BaseAgent
 from armorer.profiles import RiskProfile, NetworkPolicy, FilesystemPolicy
+from armorer.installers.schemas import DeploymentPlan
 
 class TestSessionManagement(unittest.TestCase):
 
@@ -23,8 +24,11 @@ class TestSessionManagement(unittest.TestCase):
         mock_search_class.return_value = mock_search
         
         mock_agent_instance = MagicMock()
-        # Mock run to return valid JSON so loops don't retry forever
-        mock_agent_instance.run.return_value = '{"docker-compose": "version: \'3\'", "run_commands": []}'
+        # Mock run to return valid DeploymentPlan so loops don't retry forever
+        mock_agent_instance.run.return_value = DeploymentPlan(
+            docker_compose="version: '3'",
+            intent_checklist=[]
+        )
         # Mock call to return valid JSON fix
         mock_agent_instance.side_effect = lambda **kwargs: '{"diagnosis": "fixed", "fix_type": "skip"}' 
         # Wait, BaseAgent is callable, so instance() calls __call__
@@ -73,7 +77,8 @@ class TestSessionManagement(unittest.TestCase):
         )
         mock_agent_instance.run.assert_called_with(
             user_input=ANY,
-            silent=True
+            silent=True,
+            structured_output_model=DeploymentPlan
         )
 
     def test_base_agent_init_sets_persistent_agent(self):

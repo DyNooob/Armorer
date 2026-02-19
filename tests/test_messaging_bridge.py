@@ -41,6 +41,7 @@ def test_telegram_core_bridge_process_update():
     gateway = MagicMock()
     relay = MagicMock()
     bridge = TelegramCoreBridge(gateway=gateway, relay=relay, response_timeout=30)
+    bridge._allow_unconfigured_admins = True
     bridge._admin_user_ids = set()
     bridge._admin_chat_ids = set()
 
@@ -73,6 +74,7 @@ def test_telegram_core_bridge_run_once_advances_offset(tmp_path: Path):
         response_timeout=30,
         state_file=tmp_path / "telegram_gateway_state.json",
     )
+    bridge._allow_unconfigured_admins = True
     bridge._admin_user_ids = set()
     bridge._admin_chat_ids = set()
 
@@ -90,6 +92,7 @@ def test_telegram_core_bridge_persists_offset_and_dedup(tmp_path: Path):
     relay = MagicMock()
     relay.config_dir = tmp_path
     bridge = TelegramCoreBridge(gateway=gateway, relay=relay, response_timeout=30)
+    bridge._allow_unconfigured_admins = True
     bridge._admin_user_ids = set()
     bridge._admin_chat_ids = set()
     bridge.process_update = MagicMock(return_value={"ok": True})  # type: ignore[method-assign]
@@ -113,6 +116,7 @@ def test_telegram_core_bridge_callback_action_routes_to_core():
     gateway = MagicMock()
     relay = MagicMock()
     bridge = TelegramCoreBridge(gateway=gateway, relay=relay, response_timeout=30)
+    bridge._allow_unconfigured_admins = True
     bridge._admin_user_ids = set()
     bridge._admin_chat_ids = set()
     relay.submit_task.return_value = "task-cb"
@@ -181,6 +185,7 @@ def test_signal_core_bridge_process_and_dedup(tmp_path: Path):
     relay = MagicMock()
     relay.config_dir = tmp_path
     bridge = SignalCoreBridge(gateway=gateway, relay=relay, response_timeout=30)
+    bridge._allow_unconfigured_admins = True
 
     event = MagicMock()
     event.text = "hello"
@@ -197,3 +202,73 @@ def test_signal_core_bridge_process_and_dedup(tmp_path: Path):
     out2 = bridge.process_event({"envelope": {}})
     assert out1 == {"ok": True}
     assert out2 is None
+
+
+def test_signal_core_bridge_blocks_non_admin(tmp_path: Path):
+    gateway = MagicMock()
+    relay = MagicMock()
+    relay.config_dir = tmp_path
+    bridge = SignalCoreBridge(gateway=gateway, relay=relay, response_timeout=30)
+    bridge._allow_unconfigured_admins = False
+    bridge._admin_user_ids = {"+15550009999"}
+    bridge._admin_chat_ids = set()
+
+    event = MagicMock()
+    event.text = "status"
+    event.event_id = "evt-1"
+    event.channel_id = "+15550001111"
+    event.user_id = "+15550001111"
+    event.message_id = "171000"
+    gateway.normalize_event.return_value = event
+    gateway.send_message.return_value = {"ok": True}
+
+    out = bridge.process_event({"envelope": {}})
+    assert out == {"ok": True}
+    relay.submit_task.assert_not_called()
+
+
+def test_signal_core_bridge_requires_confirmation_for_dangerous_prompt(tmp_path: Path):
+    gateway = MagicMock()
+    relay = MagicMock()
+    relay.config_dir = tmp_path
+    bridge = SignalCoreBridge(gateway=gateway, relay=relay, response_timeout=30)
+    bridge._allow_unconfigured_admins = True
+    bridge._admin_user_ids = set()
+    bridge._admin_chat_ids = set()
+
+    event = MagicMock()
+    event.text = "please shutdown openclaw"
+    event.event_id = "evt-1"
+    event.channel_id = "+15550001111"
+    event.user_id = "+15550001111"
+    event.message_id = "171000"
+    gateway.normalize_event.return_value = event
+    gateway.send_message.return_value = {"ok": True}
+
+    out = bridge.process_event({"envelope": {}})
+    assert out == {"ok": True}
+    relay.submit_task.assert_not_called()
+
+    assert bridge._pending_confirmations
+
+
+def test_telegram_core_bridge_secure_default_blocks_without_allowlist():
+    gateway = MagicMock()
+    relay = MagicMock()
+    bridge = TelegramCoreBridge(gateway=gateway, relay=relay, response_timeout=30)
+    bridge._allow_unconfigured_admins = False
+    bridge._admin_user_ids = set()
+    bridge._admin_chat_ids = set()
+
+    event = MagicMock()
+    event.text = "status"
+    event.event_id = "1001"
+    event.channel_id = "777"
+    event.user_id = "9911"
+    event.message_id = "42"
+    gateway.normalize_event.return_value = event
+    gateway.send_message.return_value = {"ok": True}
+
+    out = bridge.process_update({"update_id": 1001})
+    assert out == {"ok": True}
+    relay.submit_task.assert_not_called()

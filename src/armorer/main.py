@@ -413,6 +413,10 @@ def _ensure_armorer_core():
             "-e", f"TELEGRAM_ALERT_CHAT_ID={config_manager.get_key('TELEGRAM_ALERT_CHAT_ID') or ''}",
             "-e", "BYPASS_TOOL_CONSENT=true",
         ]
+        # Mirror host project path inside the core container so docker-compose can
+        # run with host-resolvable working directories when using host docker.sock.
+        if os.path.isabs(host_root):
+            cmd.extend(["-v", f"{host_root}:{host_root}:rw"])
 
         
         # Pass OLLAMA_BASE_URL if it exists
@@ -491,6 +495,11 @@ def chat():
     outbox = config_dir / "outbox"
     inbox.mkdir(exist_ok=True)
     outbox.mkdir(exist_ok=True)
+    cm = ConfigManager()
+    relay = InboxOutboxRelay(
+        config_dir=config_dir,
+        signing_key=cm.get_key("ARMORER_TASK_SIGNING_KEY"),
+    )
 
     while True:
         try:
@@ -499,11 +508,7 @@ def chat():
             if user_input is None or user_input.lower() in ["exit", "quit", "bye"]: break
             if not user_input.strip(): continue
                 
-            task_id = str(uuid.uuid4())
-            task = {"id": task_id, "prompt": user_input, "source": "cli", "timestamp": time.time()}
-            
-            with open(inbox / f"{task_id}.json", "w") as f:
-                json.dump(task, f)
+            task_id = relay.submit_task(prompt=user_input, source="cli")
             
             with console.status("[bold cyan]🛡️  Armorer is thinking...") as status:
                 # Poll for result and status updates
@@ -567,9 +572,7 @@ def chat():
                             console.print("👤 You: Yes")
                             
                             # Auto-submit confirmation task
-                            task_id = str(uuid.uuid4())
-                            task = {"id": task_id, "prompt": "Yes", "source": "cli", "timestamp": time.time()}
-                            with open(inbox / f"{task_id}.json", "w") as f: json.dump(task, f)
+                            task_id = relay.submit_task(prompt="Yes", source="cli")
                             
                             # RE-ENTER WAIT LOOP (Simple recursion)
                             with console.status("[bold cyan]🛡️  Armorer is working...") as status:
@@ -721,6 +724,219 @@ def _signature_default_action(signature: str) -> Optional[Dict[str, Any]]:
     if signature == "redis_dependency_exited_zero":
         return {"kind": "compose_down", "args": [], "label": "Clean stale compose state"}
     return None
+
+
+def _extract_port_conflict(error_text: str) -> Optional[int]:
+    t = str(error_text or "")
+    m = re.search(r"Bind for 0\.0\.0\.0:(\d+)\s+failed:\s+port is already allocated", t, re.IGNORECASE)
+    if m:
+        try:
+            return int(m.group(1))
+        except Exception:
+            return None
+    return None
+
+
+def _containers_using_port(port: int) -> List[str]:
+    try:
+        res = subprocess.run(
+            ["docker", "ps", "--filter", f"publish={int(port)}", "--format", "{{.Names}}"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        names = [ln.strip() for ln in (res.stdout or "").splitlines() if ln.strip()]
+        return names
+    except Exception:
+        return []
+
+
+def _docker_published_ports() -> set[int]:
+    ports: set[int] = set()
+    try:
+        res = subprocess.run(
+            ["docker", "ps", "--format", "{{.Ports}}"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        for line in (res.stdout or "").splitlines():
+            for m in re.finditer(r":(\d+)->", line):
+                try:
+                    ports.add(int(m.group(1)))
+                except Exception:
+                    continue
+    except Exception:
+        return ports
+    return ports
+
+
+def _next_free_port(start: int, used: set[int]) -> int:
+    p = int(start)
+    for _ in range(2000):
+        if p not in used:
+            return p
+        p += 1
+    return int(start)
+
+
+def _upsert_env_values(env_path: Path, updates: Dict[str, str]) -> None:
+    lines: list[str] = []
+    existing: dict[str, str] = {}
+    if env_path.exists():
+        lines = env_path.read_text().splitlines()
+        for line in lines:
+            if "=" in line and not line.strip().startswith("#"):
+                k, _ = line.split("=", 1)
+                existing[k.strip()] = line
+    else:
+        env_path.parent.mkdir(parents=True, exist_ok=True)
+
+    for key, value in updates.items():
+        new_line = f"{key}={value}"
+        if key in existing:
+            for i, line in enumerate(lines):
+                if line.startswith(f"{key}="):
+                    lines[i] = new_line
+                    break
+        else:
+            lines.append(new_line)
+    env_path.write_text("\n".join(lines).strip() + "\n")
+
+
+def _resolve_host_port_token(token: str, env: Dict[str, str]) -> tuple[Optional[int], Optional[str]]:
+    t = str(token or "").strip()
+    if not t:
+        return None, None
+    m = re.search(r"\$\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?::-\s*([^}]+))?\s*\}", t)
+    if m:
+        var = m.group(1)
+        default = str(m.group(2) or "").strip()
+        raw = str(env.get(var) or os.getenv(var) or default or "").strip()
+        try:
+            return int(raw), var
+        except Exception:
+            return None, var
+    try:
+        return int(t), None
+    except Exception:
+        return None, None
+
+
+def _parse_host_port_from_string_port(spec: str, env: Dict[str, str]) -> tuple[Optional[int], Optional[str], Optional[int]]:
+    s = str(spec or "").strip()
+    if not s:
+        return None, None, None
+    core = s.split("/", 1)[0]
+    parts: List[str] = []
+    buf: List[str] = []
+    brace_depth = 0
+    i = 0
+    while i < len(core):
+        ch = core[i]
+        if ch == "$" and i + 1 < len(core) and core[i + 1] == "{":
+            brace_depth += 1
+            buf.append(ch)
+            i += 1
+            buf.append(core[i])
+        elif ch == "}" and brace_depth > 0:
+            brace_depth -= 1
+            buf.append(ch)
+        elif ch == ":" and brace_depth == 0:
+            parts.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(ch)
+        i += 1
+    parts.append("".join(buf).strip())
+    if len(parts) < 2:
+        return None, None, None
+    host_idx = len(parts) - 2
+    host_token = parts[host_idx]
+    host_port, var_name = _resolve_host_port_token(host_token, env)
+    return host_port, var_name, host_idx
+
+
+def _auto_remap_conflicting_ports(install_dir: Path, target_port: Optional[int] = None) -> Dict[int, int]:
+    compose_path = install_dir / "docker-compose.yml"
+    if not compose_path.exists():
+        compose_path = install_dir / "docker-compose.yaml"
+    if not compose_path.exists():
+        return {}
+
+    try:
+        data = yaml.safe_load(compose_path.read_text()) or {}
+    except Exception:
+        return {}
+    services = data.get("services", {})
+    if not isinstance(services, dict):
+        return {}
+
+    env_path = install_dir / ".env"
+    env_map: Dict[str, str] = {}
+    if env_path.exists():
+        try:
+            from dotenv import dotenv_values
+            env_map = {k: str(v) for k, v in (dotenv_values(env_path) or {}).items() if k}
+        except Exception:
+            env_map = {}
+
+    used = _docker_published_ports()
+    updates: Dict[str, str] = {}
+    remaps: Dict[int, int] = {}
+    compose_changed = False
+
+    for svc in services.values():
+        if not isinstance(svc, dict):
+            continue
+        ports = svc.get("ports")
+        if not isinstance(ports, list):
+            continue
+        new_ports: List[Any] = []
+        for entry in ports:
+            updated_entry = entry
+            if isinstance(entry, str):
+                host_port, var_name, host_idx = _parse_host_port_from_string_port(entry, env_map)
+                if host_port is not None and (target_port is None or host_port == target_port) and host_port in used:
+                    new_host = _next_free_port(host_port + 1000, used)
+                    used.add(new_host)
+                    remaps[host_port] = new_host
+                    if var_name:
+                        updates[var_name] = str(new_host)
+                        env_map[var_name] = str(new_host)
+                    elif host_idx is not None:
+                        core = str(entry).split("/", 1)[0]
+                        suffix = ""
+                        if "/" in str(entry):
+                            suffix = "/" + str(entry).split("/", 1)[1]
+                        parts = [p.strip() for p in core.split(":")]
+                        parts[host_idx] = str(new_host)
+                        updated_entry = ":".join(parts) + suffix
+                        compose_changed = True
+                new_ports.append(updated_entry)
+            elif isinstance(entry, dict):
+                published = entry.get("published")
+                host_port, var_name = _resolve_host_port_token(str(published or ""), env_map)
+                if host_port is not None and (target_port is None or host_port == target_port) and host_port in used:
+                    new_host = _next_free_port(host_port + 1000, used)
+                    used.add(new_host)
+                    remaps[host_port] = new_host
+                    if var_name:
+                        updates[var_name] = str(new_host)
+                        env_map[var_name] = str(new_host)
+                    else:
+                        entry["published"] = new_host
+                        compose_changed = True
+                new_ports.append(entry)
+            else:
+                new_ports.append(entry)
+        svc["ports"] = new_ports
+
+    if updates:
+        _upsert_env_values(env_path, updates)
+    if compose_changed:
+        compose_path.write_text(yaml.dump(data, sort_keys=False))
+    return remaps
 
 
 def _record_repair_memory(
@@ -1458,7 +1674,11 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
             console.print(f"[red]Error: Agent '{agent}' not found.[/red]  Run [bold]armorer list[/bold] to see installed agents.")
             raise typer.Exit(1)
     if not app_meta.run_commands:
-        known_spec = resolve_playbook(agent) or resolve_playbook(str(app_meta.install_path))
+        known_spec = (
+            resolve_playbook(getattr(app_meta, "agent_id", ""))
+            or resolve_playbook(agent)
+            or resolve_playbook(str(app_meta.install_path))
+        )
         if known_spec and getattr(known_spec, "run_commands", None):
             app_meta.run_commands = [
                 {
@@ -1494,7 +1714,6 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
 
         if update_available:
             console.print("\n[bold yellow]✨ New version available![/bold yellow]")
-            import sys
             if not sys.stdin.isatty():
                 console.print("[dim]Skipping update prompt in non-interactive mode.[/dim]")
             elif _ui_confirm(f"Would you like to update {app_meta.name} now?", default=True):
@@ -1591,7 +1810,6 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
             run_env = _build_runtime_env(install_dir)
 
             console.print(f"\n[cyan]▶ Armorer Running Shortcut: docker compose run --rm {service_name} {' '.join(run_args)}[/cyan]")
-            import sys
             subprocess.run(
                 ["docker", "compose", "run", "--rm", "--service-ports", service_name] + run_args,
                 cwd=install_dir, env=run_env,
@@ -1614,7 +1832,11 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
     repair_budget = 3
     _ensure_armorer_core()
     _apply_learned_repairs_before_run(agent, install_dir)
-    known_spec = resolve_playbook(agent) or resolve_playbook(str(app_meta.install_path))
+    known_spec = (
+        resolve_playbook(getattr(app_meta, "agent_id", ""))
+        or resolve_playbook(agent)
+        or resolve_playbook(str(app_meta.install_path))
+    )
     while True:
         if run_mode == "background" or run_mode == "headless":
             # If in Docker, we need to translate relative volume paths back to host paths
@@ -1689,6 +1911,29 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
                     break
                 console.print(f"[yellow]Runtime instability detected:[/yellow]\n{instability}")
             else:
+                combined_err = ((result.stderr or "") + "\n" + (result.stdout or "")).strip()
+                conflict_port = _extract_port_conflict(combined_err)
+                if conflict_port:
+                    holders = _containers_using_port(conflict_port)
+                    do_auto_remap = True
+                    if sys.stdin.isatty() and holders:
+                        should_remap = _ui_confirm(
+                            f"Port {conflict_port} is in use. Auto-remap this instance to free ports and retry?",
+                            default=False,
+                        )
+                        do_auto_remap = bool(should_remap)
+                    if do_auto_remap:
+                        remaps = _auto_remap_conflicting_ports(install_dir, target_port=conflict_port)
+                        if remaps:
+                            msg = ", ".join(f"{old}->{new}" for old, new in sorted(remaps.items()))
+                            console.print(f"[yellow]Auto-remapped ports for {agent}: {msg}. Retrying...[/yellow]")
+                            continue
+                    holder_note = f" (used by: {', '.join(holders)})" if holders else ""
+                    console.print(
+                        f"[red]Port conflict[/red]: {conflict_port}{holder_note}. "
+                        f"Stop conflicting stack(s) or change service ports for [bold]{agent}[/bold]."
+                    )
+                    raise typer.Exit(1)
                 console.print(f"[yellow]docker compose up failed:[/yellow] {(result.stderr or '').strip()[:300]}")
 
             if repair_budget > 0 and _attempt_agentic_run_repair(
