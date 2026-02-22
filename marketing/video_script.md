@@ -8,12 +8,14 @@
 **Cast:** Two cofounders (Cofounder A = the eager hacker, Cofounder B = the security-minded one)
 **Tagline:** *"Armorer - The Ollama of AI Agents. Security built in."*
 
-**Production Notes (Seedance 2):**
+**Production Notes (Seedance 2 / Kling v2.6):**
 - Each scene is a tight 8-12 second clip at 1080p
-- Use image-to-video mode with reference photos of cofounders for character consistency
-- Seedance multi-shot support: try generating Scenes 2+3 and 5+6 as combined clips
+- **Character consistency:** shoot reference photos of both cofounders, generate hero frames in Flux/SDXL, then use I2V mode for all character scenes
+- **T2V only for Scenes 1 and 5** (no characters, pure montage/VFX)
+- **I2V for Scenes 2, 3, 4, 6, 7** (feed the reference frame to lock in appearance)
 - Add audio/music/SFX in post-production for precise comedic timing
-- Every second counts - no dead air, no filler
+- Composite screen recordings onto laptop/phone screens in post
+- See `scene_prompts.md` for character bible, setting bible, reference frame prompts, and full production-ready prompts
 
 ---
 
