@@ -10,12 +10,14 @@
 
 **Production Notes (Seedance 2 / Kling v2.6):**
 - Each scene is a tight 8-12 second clip at 1080p
-- **Character consistency:** shoot reference photos of both cofounders, generate hero frames in Flux/SDXL, then use I2V mode for all character scenes
+- **Step 1:** Provide real photos of Founder A and Founder B
+- **Step 2:** Generate storyboard sketches first (16 sketches, prompts in `scene_prompts.md`)
+- **Step 3:** Use sketches + founder photos as input for I2V video generation
 - **T2V only for Scenes 1 and 5** (no characters, pure montage/VFX)
-- **I2V for Scenes 2, 3, 4, 6, 7** (feed the reference frame to lock in appearance)
+- **I2V for Scenes 2, 3, 4, 6, 7** (feed sketch + photo to lock in appearance and composition)
 - Add audio/music/SFX in post-production for precise comedic timing
 - Composite screen recordings onto laptop/phone screens in post
-- See `scene_prompts.md` for character bible, setting bible, reference frame prompts, and full production-ready prompts
+- See `scene_prompts.md` for all sketch prompts, video prompts, and production workflow
 
 ---
 
