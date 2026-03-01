@@ -1284,6 +1284,8 @@ def _ensure_runtime_local_images(install_dir: Path) -> None:
 
 def _build_runtime_env(install_dir: Path) -> Dict[str, str]:
     run_env = os.environ.copy()
+    run_env.setdefault("UID", str(os.getuid()))
+    run_env.setdefault("GID", str(os.getgid()))
     if not os.path.exists("/.dockerenv"):
         return run_env
     from dotenv import dotenv_values
@@ -1294,6 +1296,147 @@ def _build_runtime_env(install_dir: Path) -> Dict[str, str]:
             host_p = _resolve_install_path(str(abs_p), to_host=True)
             run_env[key] = str(host_p)
     return run_env
+
+
+def _runtime_security_approval_path(install_dir: Path) -> Path:
+    return install_dir / ".armorer" / "runtime-security-approvals.json"
+
+
+def _load_runtime_security_approvals(install_dir: Path) -> Dict[str, bool]:
+    approval_path = _runtime_security_approval_path(install_dir)
+    if not approval_path.exists():
+        return {}
+    try:
+        data = json.loads(approval_path.read_text())
+        if isinstance(data, dict):
+            return {str(k): bool(v) for k, v in data.items()}
+    except Exception:
+        return {}
+    return {}
+
+
+def _save_runtime_security_approvals(install_dir: Path, approvals: Dict[str, bool]) -> None:
+    approval_path = _runtime_security_approval_path(install_dir)
+    try:
+        approval_path.parent.mkdir(parents=True, exist_ok=True)
+        approval_path.write_text(json.dumps(approvals, indent=2) + "\n")
+    except Exception:
+        pass
+
+
+def _detect_runtime_security_changes(compose_dir: Path) -> List[Dict[str, str]]:
+    compose_path = compose_dir / "docker-compose.yml"
+    if not compose_path.exists():
+        compose_path = compose_dir / "docker-compose.yaml"
+    if not compose_path.exists():
+        return []
+    try:
+        data = yaml.safe_load(compose_path.read_text()) or {}
+    except Exception:
+        return []
+    services = data.get("services", {})
+    if not isinstance(services, dict):
+        return []
+
+    findings: Dict[str, Dict[str, str]] = {}
+
+    def add_change(change_id: str, summary: str, reason: str) -> None:
+        findings.setdefault(change_id, {"id": change_id, "summary": summary, "reason": reason})
+
+    for svc_name, svc in services.items():
+        if not isinstance(svc, dict):
+            continue
+        volumes = svc.get("volumes") or []
+        if not isinstance(volumes, list):
+            volumes = [volumes]
+        for vol in volumes:
+            raw = ""
+            if isinstance(vol, str):
+                raw = vol
+            elif isinstance(vol, dict):
+                raw = str(vol.get("source") or "")
+            if "/var/run/docker.sock" in raw:
+                add_change(
+                    "docker_socket",
+                    "Docker socket access",
+                    f"Service '{svc_name}' mounts the host Docker socket and can control host containers.",
+                )
+
+        if bool(svc.get("privileged")):
+            add_change(
+                "privileged",
+                "Privileged container",
+                f"Service '{svc_name}' requests privileged mode and broad kernel/device access.",
+            )
+
+        if str(svc.get("network_mode") or "").strip().lower() == "host":
+            add_change(
+                "host_network",
+                "Host network access",
+                f"Service '{svc_name}' uses host networking and bypasses network isolation.",
+            )
+
+        if str(svc.get("pid") or "").strip().lower() == "host":
+            add_change(
+                "host_pid",
+                "Host PID namespace",
+                f"Service '{svc_name}' shares the host PID namespace.",
+            )
+
+        cap_add = svc.get("cap_add") or []
+        if isinstance(cap_add, str):
+            cap_add = [cap_add]
+        if cap_add:
+            caps = ", ".join(str(c) for c in cap_add)
+            add_change(
+                "extra_capabilities",
+                "Extra Linux capabilities",
+                f"Service '{svc_name}' adds Linux capabilities: {caps}.",
+            )
+
+    return list(findings.values())
+
+
+def _ensure_runtime_security_approvals(
+    agent: str,
+    install_dir: Path,
+    compose_dir: Path,
+    requested: Optional[List[str]] = None,
+) -> None:
+    changes = _detect_runtime_security_changes(compose_dir)
+    if not changes:
+        return
+
+    approvals = _load_runtime_security_approvals(install_dir)
+    requested_set = {str(item).strip() for item in (requested or []) if str(item).strip()}
+
+    missing = [change for change in changes if not approvals.get(change["id"]) and change["id"] not in requested_set]
+    if not missing:
+        if requested_set:
+            for change in changes:
+                if change["id"] in requested_set:
+                    approvals[change["id"]] = True
+            _save_runtime_security_approvals(install_dir, approvals)
+        return
+
+    if sys.stdin.isatty():
+        console.print("[yellow]Runtime security approval required:[/yellow]")
+        for change in missing:
+            console.print(f"- [bold]{change['summary']}[/bold]: {change['reason']}")
+        if not _ui_confirm(f"Approve these security changes for '{agent}' and continue?", default=False):
+            raise typer.Exit(1)
+        for change in missing:
+            approvals[change["id"]] = True
+        _save_runtime_security_approvals(install_dir, approvals)
+        console.print("[dim]Recorded runtime security approvals for this installation.[/dim]")
+        return
+
+    required = " ".join(f"--approve-security-change {change['id']}" for change in missing)
+    console.print("[red]Runtime security approval required before starting this agent.[/red]")
+    for change in missing:
+        console.print(f"- [bold]{change['summary']}[/bold]: {change['reason']}")
+    console.print(f"[dim]Retry with: armorer run {agent} {required}[/dim]")
+    raise typer.Exit(1)
 
 
 def _looks_like_placeholder(value: str) -> bool:
@@ -1700,7 +1843,17 @@ def _extract_run_cli_overrides(ctx_args: List[str]) -> tuple[List[str], Optional
 
 
 @app.command(context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
-def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str] = None):
+def run(
+    ctx: typer.Context,
+    agent: str,
+    change: bool = False,
+    mode: Optional[str] = None,
+    approve_security_change: Optional[List[str]] = typer.Option(
+        None,
+        "--approve-security-change",
+        help="Approve a required runtime security change for this installation.",
+    ),
+):
     load_dotenv(override=True); _check_notifications()
     passthrough_args, mode_override, change_override = _extract_run_cli_overrides(list(ctx.args))
     if mode_override and not mode:
@@ -1798,6 +1951,7 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
     if not compose_file.exists() and not (compose_dir / "docker-compose.yaml").exists():
         console.print(f"[red]Error: No docker-compose file found in:[/red] {compose_dir}")
         raise typer.Exit(1)
+    _ensure_runtime_security_approvals(agent, install_dir, compose_dir, approve_security_change)
     
     if not run_mode:
         # Smart detection based on cached knowledge

@@ -20,6 +20,22 @@ setup:
     - from: docker-compose.override.yml.example
       to: docker-compose.override.yml
   commands:
+    - label: "Preflight: Seed host UID/GID for compose"
+      command: >-
+        bash -lc 'uid_val="$(id -u)";
+        gid_val="$(id -g)";
+        touch .env;
+        if grep -qE "^[[:space:]]*UID=" .env; then
+          sed -i "s/^[[:space:]]*UID=.*/UID=${uid_val}/" .env;
+        else
+          printf "\nUID=%s\n" "${uid_val}" >> .env;
+        fi;
+        if grep -qE "^[[:space:]]*GID=" .env; then
+          sed -i "s/^[[:space:]]*GID=.*/GID=${gid_val}/" .env;
+        else
+          printf "GID=%s\n" "${gid_val}" >> .env;
+        fi'
+      cwd: .
     - label: "Preflight: Check LibreChat default port"
       command: >-
         bash -lc 'PORT_VAL="${PORT:-3080}";
