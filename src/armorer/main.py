@@ -337,7 +337,7 @@ def _ensure_armorer_core():
     # 1. Check if running and healthy
     if not is_dev:
         result = subprocess.run(["docker", "ps", "--filter", f"name={core_name}", "--format", "{{.Status}}"], capture_output=True, text=True)
-        if core_name in result.stdout and "Up" in result.stdout:
+        if result.returncode == 0 and result.stdout.strip() and "Up" in result.stdout:
             _ensure_otel_bridge_autostart()
             _ensure_telegram_gateway_autostart()
             return
@@ -1830,8 +1830,21 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
             registry.add_app(app_meta)
     
     repair_budget = 3
-    _ensure_armorer_core()
-    _apply_learned_repairs_before_run(agent, install_dir)
+    core_available = True
+    if run_mode in {"background", "headless"}:
+        core_available = False
+        console.print("[dim]Skipping Armorer Core startup for background/headless run.[/dim]")
+    else:
+        try:
+            _ensure_armorer_core()
+        except SystemExit:
+            core_available = False
+            console.print("[yellow]Warning: Armorer Core unavailable; continuing without autonomous repair features.[/yellow]")
+        except Exception as e:
+            core_available = False
+            console.print(f"[yellow]Warning: Armorer Core startup failed ({e}); continuing without autonomous repair features.[/yellow]")
+    if core_available:
+        _apply_learned_repairs_before_run(agent, install_dir)
     known_spec = (
         resolve_playbook(getattr(app_meta, "agent_id", ""))
         or resolve_playbook(agent)

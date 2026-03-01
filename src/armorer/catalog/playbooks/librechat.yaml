@@ -1,0 +1,34 @@
+id: librechat
+repo_url: https://github.com/danny-avila/LibreChat.git
+compose_subdir: .
+monitoring_mode: hybrid
+allow_mutable_images:
+  - ghcr.io/danny-avila/librechat-dev:latest
+  - ghcr.io/danny-avila/librechat-rag-api-dev-lite:latest
+monitor_targets:
+  - uploads/**
+  - logs/**
+run:
+  startup_services: []
+setup:
+  env_copies:
+    - from: .env.example
+      to: .env
+    - from: librechat.example.yaml
+      to: librechat.yaml
+    - from: docker-compose.override.yml.example
+      to: docker-compose.override.yml
+  commands:
+    - label: "Preflight: Check LibreChat default port"
+      command: >-
+        bash -lc 'PORT_VAL="${PORT:-3080}";
+        if [ -f .env ]; then
+          file_port="$(grep -E "^[[:space:]]*PORT=" .env | tail -n 1 | cut -d= -f2- | sed "s/[[:space:]]//g; s/\"//g; s/'\''//g" || true)";
+          if [ -n "${file_port:-}" ]; then PORT_VAL="$file_port"; fi;
+        fi;
+        if docker ps --format "{{.Ports}}" | grep -q "0.0.0.0:${PORT_VAL}->"; then
+          echo "[Armorer] Port ${PORT_VAL} is already in use.";
+        else
+          echo "[Armorer] Port ${PORT_VAL} appears available.";
+        fi'
+      cwd: .

@@ -473,6 +473,7 @@ class DynamicInstaller(BaseInstaller):
         self._image_policy_failures: list[str] = []
         self._image_digest_cache: dict[str, Optional[str]] = {}
         self._compose_cmd_cache: Optional[list[str]] = None
+        self._active_playbook = None
 
     def _compose_cmd(self) -> list[str]:
         """Return the available compose command as argv prefix.
@@ -1188,6 +1189,7 @@ class DynamicInstaller(BaseInstaller):
         playbook = resolve_playbook(self.app_name)
         if not playbook:
             return
+        self._active_playbook = playbook
         repo_url = playbook.repo_url
 
         self.install_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -1263,9 +1265,12 @@ class DynamicInstaller(BaseInstaller):
         _step_done(label)
 
         if self.options.get("run_after_install", True):
+            pb_for_start = self._active_playbook or resolve_playbook(self.app_name)
+            if pb_for_start and not (pb_for_start.startup_services or []):
+                console.print("  [dim]No startup services declared in playbook; skipping auto-start after install.[/dim]")
             if self._is_profile_only_compose():
                 console.print("  [dim]Profile-only compose detected; skipping background stabilization.[/dim]")
-            else:
+            elif not (pb_for_start and not (pb_for_start.startup_services or [])):
                 self._start_and_stabilize()
 
         # Post-install menu
@@ -1675,6 +1680,11 @@ class DynamicInstaller(BaseInstaller):
         """
         Autonomous loop to deploy and stabilize the service.
         """
+        known_spec = self._active_playbook or resolve_playbook(self.app_name)
+        if known_spec and not (known_spec.startup_services or []):
+            console.print("  [dim]No startup services declared in playbook; skipping background stabilization.[/dim]")
+            return
+
         label = f"Deploying {self.app_name}"
         history = []
 
@@ -1735,6 +1745,8 @@ class DynamicInstaller(BaseInstaller):
                 live_panel.set_header("Launching containers")
 
                 launch_cmd = self._compose_cmd() + ["up", "-d", "--remove-orphans"]
+                if known_spec and known_spec.startup_services:
+                    launch_cmd.extend(known_spec.startup_services)
                 process = subprocess.Popen(
                     launch_cmd,
                     cwd=self._docker_compose_cwd,
@@ -1770,6 +1782,8 @@ class DynamicInstaller(BaseInstaller):
                             for prof in profiles:
                                 profile_cmd.extend(["--profile", prof])
                             profile_cmd.extend(["up", "-d", "--remove-orphans"])
+                            if known_spec and known_spec.startup_services:
+                                profile_cmd.extend(known_spec.startup_services)
                             prof_res = subprocess.run(
                                 profile_cmd,
                                 cwd=self._docker_compose_cwd,
@@ -2067,26 +2081,52 @@ class DynamicInstaller(BaseInstaller):
     # ── Internal helpers ─────────────────────────────────────────────────────
 
     def _harden_all_compose_files(self):
-        patterns = ["docker-compose*.yml", "docker-compose*.yaml", "compose*.yml", "compose*.yaml"]
-        seen: set[Path] = set()
-        for pattern in patterns:
-            for compose_path in self.install_dir.rglob(pattern):
-                if not compose_path.is_file() or compose_path in seen:
-                    continue
-                seen.add(compose_path)
-                try:
-                    original = compose_path.read_text()
-                    hardened = self._harden_compose_yaml(original)
-                    if hardened != original:
-                        compose_path.write_text(hardened)
-                except Exception:
-                    continue
+        # Prefer hardening the active compose manifest(s) in the selected compose cwd.
+        # Some upstream repos ship many optional example compose files with intentionally
+        # mutable images that are not part of the default deployment path.
+        candidates: list[Path] = []
+        active_dir = self._docker_compose_cwd
+        for name in ("docker-compose.yml", "docker-compose.yaml"):
+            p = active_dir / name
+            if p.is_file():
+                candidates.append(p)
+
+        # Fallback for generic planner installs where compose may be generated elsewhere.
+        if not candidates:
+            patterns = ["docker-compose*.yml", "docker-compose*.yaml", "compose*.yml", "compose*.yaml"]
+            seen: set[Path] = set()
+            for pattern in patterns:
+                for compose_path in self.install_dir.rglob(pattern):
+                    if compose_path.is_file() and compose_path not in seen:
+                        seen.add(compose_path)
+                        candidates.append(compose_path)
+
+        for compose_path in candidates:
+            try:
+                original = compose_path.read_text()
+                hardened = self._harden_compose_yaml(original)
+                if hardened != original:
+                    compose_path.write_text(hardened)
+            except Exception:
+                continue
 
     def _assert_image_policy(self):
         if not self._image_policy_failures:
             return
+        failures = list(self._image_policy_failures)
+        pb = self._active_playbook or resolve_playbook(self.app_name)
+        allow_patterns = [str(p).strip() for p in (getattr(pb, "allow_mutable_images", []) or []) if str(p).strip()]
+        if allow_patterns:
+            filtered = []
+            for failure in failures:
+                if any(pat in failure for pat in allow_patterns):
+                    continue
+                filtered.append(failure)
+            failures = filtered
+        if not failures:
+            return
         _step_fail("Image policy", "Found insecure/unpinned mutable image references.")
-        for failure in self._image_policy_failures:
+        for failure in failures:
             console.print(f"  [red]- {failure}[/red]")
         console.print("  [dim]Use digest-pinned images (repo@sha256:...) or local :local images.[/dim]")
         raise typer.Exit(code=1)

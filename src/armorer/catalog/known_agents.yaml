@@ -17,6 +17,49 @@ agents:
       - https://github.com/openclaw/openclaw
     playbook: openclaw
 
+  - id: openhands
+    aliases:
+      - openhands
+      - OpenHands
+      - opendevin
+      - OpenDevin
+      - OpenHands/OpenHands
+      - All-Hands-AI/OpenHands
+      - https://github.com/OpenHands/OpenHands.git
+      - https://github.com/OpenHands/OpenHands
+      - https://github.com/All-Hands-AI/OpenHands.git
+      - https://github.com/All-Hands-AI/OpenHands
+    playbook: openhands
+
+  - id: open-webui
+    aliases:
+      - open-webui
+      - Open WebUI
+      - OpenWebUI
+      - open-webui/open-webui
+      - https://github.com/open-webui/open-webui.git
+      - https://github.com/open-webui/open-webui
+    playbook: open-webui
+
+  - id: librechat
+    aliases:
+      - librechat
+      - LibreChat
+      - danny-avila/LibreChat
+      - https://github.com/danny-avila/LibreChat.git
+      - https://github.com/danny-avila/LibreChat
+    playbook: librechat
+
+  - id: anythingllm
+    aliases:
+      - anythingllm
+      - AnythingLLM
+      - anything-llm
+      - Mintplex-Labs/anything-llm
+      - https://github.com/Mintplex-Labs/anything-llm.git
+      - https://github.com/Mintplex-Labs/anything-llm
+    playbook: anythingllm
+
   - id: flowise
     aliases:
       - flowise

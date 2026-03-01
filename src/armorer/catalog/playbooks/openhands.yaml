@@ -1,0 +1,25 @@
+id: openhands
+repo_url: https://github.com/OpenHands/OpenHands.git
+compose_subdir: .
+monitoring_mode: hybrid
+allow_mutable_images:
+  - openhands:latest
+monitor_targets:
+  - workspace/**
+run:
+  startup_services: []
+setup:
+  env_copies: []
+  commands:
+    - label: "Security preflight: warn about Docker socket + workspace mount"
+      command: >-
+        bash -lc 'set -euo pipefail;
+        echo "[Armorer] OpenHands docker-compose mounts /var/run/docker.sock and a writable workspace by default.";
+        echo "[Armorer] Treat this as high-risk; run only on an isolated host/project directory.";'
+      cwd: .
+    - label: "Preflight: Check OpenHands default port"
+      command: >-
+        bash -lc 'if docker ps --format "{{.Ports}}" | grep -q "0.0.0.0:3000->"; then
+        echo "[Armorer] Port 3000 is already in use; stop the conflicting service before running OpenHands.";
+        else echo "[Armorer] Port 3000 appears available."; fi'
+      cwd: .

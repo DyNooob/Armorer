@@ -1,0 +1,38 @@
+id: open-webui
+repo_url: https://github.com/open-webui/open-webui.git
+compose_subdir: .
+monitoring_mode: hybrid
+run:
+  startup_services: []
+setup:
+  env_copies:
+    - from: .env.example
+      to: .env
+  commands:
+    - label: "Use prebuilt Open WebUI image (skip local compose build)"
+      command: >-
+        bash -lc 'set -euo pipefail;
+        f="";
+        [ -f docker-compose.yaml ] && f="docker-compose.yaml";
+        [ -z "$f" ] && [ -f docker-compose.yml ] && f="docker-compose.yml";
+        [ -z "$f" ] && exit 0;
+        cp "$f" "$f.armorer.bak";
+        awk "
+          BEGIN {in_open=0; in_build=0}
+          /^  open-webui:$/ {in_open=1; print; next}
+          in_open && /^  [^[:space:]].*:/ {in_open=0}
+          in_open && /^    build:$/ {in_build=1; next}
+          in_open && in_build && /^    image:/ {in_build=0; print; next}
+          in_open && in_build {next}
+          {print}
+        " "$f.armorer.bak" > "$f";
+        echo "[Armorer] Patched $f to prefer prebuilt Open WebUI image (no local build block)."'
+      cwd: .
+    - label: "Preflight: Check Open WebUI/Ollama ports"
+      command: >-
+        bash -lc 'for p in 3000 11434; do
+        if docker ps --format "{{.Ports}}" | grep -q "0.0.0.0:${p}->"; then
+          echo "[Armorer] Port ${p} is already in use.";
+        fi;
+        done'
+      cwd: .

@@ -1,0 +1,28 @@
+id: anythingllm
+repo_url: https://github.com/Mintplex-Labs/anything-llm.git
+compose_subdir: docker
+monitoring_mode: hybrid
+monitor_targets:
+  - ../server/storage/**
+  - ../collector/hotdir/**
+  - ../collector/outputs/**
+run:
+  startup_services: []
+setup:
+  env_copies:
+    - from: .env.example
+      to: .env
+  commands:
+    - label: "Security preflight: warn about SYS_ADMIN capability"
+      command: >-
+        bash -lc 'echo "[Armorer] AnythingLLM official docker compose requests cap_add: SYS_ADMIN.";
+        echo "[Armorer] Review this capability before production use."'
+      cwd: .
+    - label: "Preflight: Check AnythingLLM default port"
+      command: >-
+        bash -lc 'if docker ps --format "{{.Ports}}" | grep -q "0.0.0.0:3001->"; then
+          echo "[Armorer] Port 3001 is already in use.";
+        else
+          echo "[Armorer] Port 3001 appears available.";
+        fi'
+      cwd: .
