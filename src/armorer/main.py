@@ -1066,6 +1066,22 @@ def _detect_stack_instability(install_dir: Path) -> Optional[str]:
     return None
 
 
+def _defined_compose_services(install_dir: Path) -> List[str]:
+    compose_path = install_dir / "docker-compose.yml"
+    if not compose_path.exists():
+        compose_path = install_dir / "docker-compose.yaml"
+    if not compose_path.exists():
+        return []
+    try:
+        data = yaml.safe_load(compose_path.read_text()) or {}
+        services = data.get("services", {})
+        if not isinstance(services, dict):
+            return []
+        return [str(name) for name in services.keys()]
+    except Exception:
+        return []
+
+
 def _collect_compose_profiles(install_dir: Path) -> List[str]:
     compose_path = install_dir / "docker-compose.yml"
     if not compose_path.exists():
@@ -1752,6 +1768,7 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
         or resolve_playbook(agent)
         or resolve_playbook(str(app_meta.install_path))
     )
+    startup_timeout = max(30, int(getattr(known_spec, "startup_timeout_seconds", 120) or 120))
     compose_dir = install_dir
     if known_spec and getattr(known_spec, "compose_subdir", ""):
         candidate = (install_dir / known_spec.compose_subdir).resolve()
@@ -1916,6 +1933,7 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
             up_cmd = ["docker", "compose", "up", "-d"]
             if known_spec and known_spec.startup_services:
                 up_cmd.extend(known_spec.startup_services)
+            timed_out = False
             try:
                 result = subprocess.run(
                     up_cmd,
@@ -1923,12 +1941,18 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
                     env=run_env,
                     capture_output=True,
                     text=True,
-                    timeout=120,
+                    timeout=startup_timeout,
                 )
             except subprocess.TimeoutExpired:
                 # Some compose projects can wait on long health/migration chains.
-                # If core services are already running, continue to stabilization checks.
-                result = subprocess.CompletedProcess(up_cmd, 0, "", "compose up timed out after 120s")
+                # Treat timeout as provisional failure unless services actually appear.
+                timed_out = True
+                result = subprocess.CompletedProcess(
+                    up_cmd,
+                    124,
+                    "",
+                    f"compose up timed out after {startup_timeout}s",
+                )
             if result.returncode != 0 and "no service selected" in ((result.stderr or "") + "\n" + (result.stdout or "")).lower():
                 profiles = _collect_compose_profiles(compose_dir)
                 if profiles:
@@ -1945,10 +1969,16 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
                             env=run_env,
                             capture_output=True,
                             text=True,
-                            timeout=120,
+                            timeout=startup_timeout,
                         )
                     except subprocess.TimeoutExpired:
-                        result = subprocess.CompletedProcess(profile_cmd, 0, "", "compose up with profiles timed out after 120s")
+                        timed_out = True
+                        result = subprocess.CompletedProcess(
+                            profile_cmd,
+                            124,
+                            "",
+                            f"compose up with profiles timed out after {startup_timeout}s",
+                        )
                     if result.returncode == 0:
                         console.print(f"[dim]Started with compose profiles: {', '.join(profiles)}[/dim]")
             if result.returncode == 0:
@@ -1972,6 +2002,23 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
                     break
                 console.print(f"[yellow]Runtime instability detected:[/yellow]\n{instability}")
             else:
+                if timed_out:
+                    instability = _detect_stack_instability(compose_dir)
+                    if not instability:
+                        console.print(
+                            Panel(
+                                f"Agent [bold]{agent}[/bold] active in background.",
+                                border_style="green",
+                            )
+                        )
+                        break
+                    defined = _defined_compose_services(compose_dir)
+                    defined_note = f" Defined services: {', '.join(defined)}." if defined else ""
+                    console.print(
+                        "[yellow]docker compose up timed out[/yellow]: "
+                        f"{(result.stderr or '').strip() or 'startup exceeded 120s.'}"
+                        f"\n{instability}{defined_note}"
+                    )
                 combined_err = ((result.stderr or "") + "\n" + (result.stdout or "")).strip()
                 conflict_port = _extract_port_conflict(combined_err)
                 if conflict_port:
@@ -1995,7 +2042,11 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
                         f"Stop conflicting stack(s) or change service ports for [bold]{agent}[/bold]."
                     )
                     raise typer.Exit(1)
-                console.print(f"[yellow]docker compose up failed:[/yellow] {(result.stderr or '').strip()[:300]}")
+                if not timed_out:
+                    detail = (result.stderr or result.stdout or "").strip()
+                    if not detail:
+                        detail = "compose exited without diagnostic output"
+                    console.print(f"[yellow]docker compose up failed:[/yellow] {detail[:600]}")
 
             if repair_budget > 0 and _attempt_agentic_run_repair(
                 agent=agent,
@@ -2234,6 +2285,8 @@ def install(
         install_dir = _resolve_install_path(compose_cwd)
         if _is_profile_only_compose(install_dir):
             console.print(Panel(f"Agent [bold]{app_name}[/bold] is ready (profile-only compose).", border_style="green"))
+        elif not getattr(installer, "_did_autostart_after_install", False):
+            console.print(Panel(f"Agent [bold]{app_name}[/bold] is installed and ready to run.", border_style="green"))
         else:
             console.print(Panel(f"Agent [bold]{app_name}[/bold] is running in the background.", border_style="green"))
     else:

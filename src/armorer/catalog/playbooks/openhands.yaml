@@ -7,6 +7,7 @@ monitor_targets:
 run:
   startup_services:
     - openhands
+  startup_timeout_seconds: 900
 setup:
   env_copies: []
   commands:

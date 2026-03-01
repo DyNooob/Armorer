@@ -10,6 +10,7 @@ monitor_targets:
   - logs/**
 run:
   startup_services: []
+  startup_timeout_seconds: 900
 setup:
   env_copies:
     - from: .env.example

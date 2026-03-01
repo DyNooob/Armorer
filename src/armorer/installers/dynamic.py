@@ -1288,6 +1288,7 @@ class DynamicInstaller(BaseInstaller):
     # ── Shared post-plan steps ───────────────────────────────────────────────
 
     def _run_post_plan(self, plan: Dict[str, Any], is_git: bool = False):
+        self._did_autostart_after_install = False
         label = "Preparing files"
         with _step_start(label):
             self._prepare_files(plan)
@@ -1317,6 +1318,7 @@ class DynamicInstaller(BaseInstaller):
                 console.print("  [dim]Profile-only compose detected; skipping background stabilization.[/dim]")
             elif not (pb_for_start and not (pb_for_start.startup_services or [])):
                 self._start_and_stabilize()
+                self._did_autostart_after_install = True
 
         # Post-install menu
         if run_commands and self.options.get("confirm", True):

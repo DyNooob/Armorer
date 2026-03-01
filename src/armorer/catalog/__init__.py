@@ -40,6 +40,7 @@ class AgentPlaybook:
     repo_url: str
     compose_subdir: str = "."
     startup_services: List[str] = field(default_factory=list)
+    startup_timeout_seconds: int = 120
     monitor_targets: List[str] = field(default_factory=list)
     monitoring_mode: str = "hybrid"
     allow_mutable_images: List[str] = field(default_factory=list)
@@ -119,6 +120,7 @@ def _load_playbook(name: str) -> Optional[AgentPlaybook]:
         repo_url=str(raw.get("repo_url", "")).strip(),
         compose_subdir=str(raw.get("compose_subdir", ".")).strip() or ".",
         startup_services=[str(s) for s in run.get("startup_services", []) if s],
+        startup_timeout_seconds=int(run.get("startup_timeout_seconds", 120) or 120),
         monitor_targets=[str(t) for t in raw.get("monitor_targets", []) if t],
         monitoring_mode=str(raw.get("monitoring_mode", "hybrid")).strip().lower() or "hybrid",
         allow_mutable_images=[str(x) for x in raw.get("allow_mutable_images", []) if x],
@@ -159,6 +161,7 @@ def resolve_playbook(name_or_url: str) -> Optional[AgentPlaybook]:
             repo_url=spec.repo_url,
             compose_subdir=spec.compose_subdir,
             startup_services=spec.startup_services or [],
+            startup_timeout_seconds=120,
             monitor_targets=[],
             monitoring_mode="hybrid",
         )
