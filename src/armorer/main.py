@@ -1647,9 +1647,43 @@ def _pick_interactive_service(
     return str(choice)
 
 
+def _extract_run_cli_overrides(ctx_args: List[str]) -> tuple[List[str], Optional[str], bool]:
+    """
+    Recover known run flags from ctx.args when Typer leaves them in the
+    passthrough arg list because this command also accepts arbitrary extra args.
+    """
+    cleaned_args: List[str] = []
+    mode_override: Optional[str] = None
+    change_override = False
+    i = 0
+    while i < len(ctx_args):
+        arg = ctx_args[i]
+        if arg == "--mode" and i + 1 < len(ctx_args):
+            mode_override = ctx_args[i + 1]
+            i += 2
+            continue
+        if arg.startswith("--mode="):
+            mode_override = arg.split("=", 1)[1]
+            i += 1
+            continue
+        if arg == "--change":
+            change_override = True
+            i += 1
+            continue
+        cleaned_args.append(arg)
+        i += 1
+    return cleaned_args, mode_override, change_override
+
+
 @app.command(context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
 def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str] = None):
     load_dotenv(override=True); _check_notifications()
+    passthrough_args, mode_override, change_override = _extract_run_cli_overrides(list(ctx.args))
+    if mode_override and not mode:
+        mode = mode_override
+    if change_override:
+        change = True
+    ctx.args = passthrough_args
     config_manager = ConfigManager()
     registry = AppRegistry()
     app_meta = registry.get_app(agent)
@@ -1702,8 +1736,22 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
         console.print("[dim]The agent may have been moved or deleted. You can uninstall and reinstall it.[/dim]")
         raise typer.Exit(1)
 
+    # Use provided mode if any, else use saved preference, else ask
+    run_mode = mode or (None if change else app_meta.run_preference)
+
+    known_spec = (
+        resolve_playbook(getattr(app_meta, "agent_id", ""))
+        or resolve_playbook(agent)
+        or resolve_playbook(str(app_meta.install_path))
+    )
+    compose_dir = install_dir
+    if known_spec and getattr(known_spec, "compose_subdir", ""):
+        candidate = (install_dir / known_spec.compose_subdir).resolve()
+        if candidate.exists():
+            compose_dir = candidate
+
     # Check for updates (if git repo with upstream tracking)
-    if (install_dir / ".git").exists():
+    if (install_dir / ".git").exists() and run_mode not in {"background", "headless"}:
         update_available = False
         try:
             if not _recent_install_skip_update(app_meta, install_dir):
@@ -1721,13 +1769,10 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
                 subprocess.run(["git", "pull", "--ff-only"], cwd=install_dir)
                 console.print("[green]✓ Updated successfully.[/green]\n")
 
-    compose_file = install_dir / "docker-compose.yml"
-    if not compose_file.exists() and not (install_dir / "docker-compose.yaml").exists():
-        console.print(f"[red]Error: No docker-compose file found in:[/red] {install_dir}")
+    compose_file = compose_dir / "docker-compose.yml"
+    if not compose_file.exists() and not (compose_dir / "docker-compose.yaml").exists():
+        console.print(f"[red]Error: No docker-compose file found in:[/red] {compose_dir}")
         raise typer.Exit(1)
-
-    # Use provided mode if any, else use saved preference, else ask
-    run_mode = mode or (None if change else app_meta.run_preference)
     
     if not run_mode:
         # Smart detection based on cached knowledge
@@ -1812,7 +1857,7 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
             console.print(f"\n[cyan]▶ Armorer Running Shortcut: docker compose run --rm {service_name} {' '.join(run_args)}[/cyan]")
             subprocess.run(
                 ["docker", "compose", "run", "--rm", "--service-ports", service_name] + run_args,
-                cwd=install_dir, env=run_env,
+                cwd=compose_dir, env=run_env,
                 stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr
             )
             return # Exit after running shortcut
@@ -1820,7 +1865,7 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
         if mode_choice == "action::custom":
             run_mode = "interactive"
         elif mode_choice == "action::stop":
-            subprocess.run(["docker", "compose", "down"], cwd=install_dir)
+            subprocess.run(["docker", "compose", "down"], cwd=compose_dir)
             return
         else:
             run_mode = "interactive"
@@ -1845,11 +1890,6 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
             console.print(f"[yellow]Warning: Armorer Core startup failed ({e}); continuing without autonomous repair features.[/yellow]")
     if core_available:
         _apply_learned_repairs_before_run(agent, install_dir)
-    known_spec = (
-        resolve_playbook(getattr(app_meta, "agent_id", ""))
-        or resolve_playbook(agent)
-        or resolve_playbook(str(app_meta.install_path))
-    )
     while True:
         if run_mode == "background" or run_mode == "headless":
             # If in Docker, we need to translate relative volume paths back to host paths
@@ -1871,7 +1911,7 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
             try:
                 result = subprocess.run(
                     up_cmd,
-                    cwd=install_dir,
+                    cwd=compose_dir,
                     env=run_env,
                     capture_output=True,
                     text=True,
@@ -1882,7 +1922,7 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
                 # If core services are already running, continue to stabilization checks.
                 result = subprocess.CompletedProcess(up_cmd, 0, "", "compose up timed out after 120s")
             if result.returncode != 0 and "no service selected" in ((result.stderr or "") + "\n" + (result.stdout or "")).lower():
-                profiles = _collect_compose_profiles(install_dir)
+                profiles = _collect_compose_profiles(compose_dir)
                 if profiles:
                     profile_cmd = ["docker", "compose"]
                     for prof in profiles:
@@ -1893,7 +1933,7 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
                     try:
                         result = subprocess.run(
                             profile_cmd,
-                            cwd=install_dir,
+                            cwd=compose_dir,
                             env=run_env,
                             capture_output=True,
                             text=True,
@@ -1904,7 +1944,7 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
                     if result.returncode == 0:
                         console.print(f"[dim]Started with compose profiles: {', '.join(profiles)}[/dim]")
             if result.returncode == 0:
-                if _is_profile_only_compose(install_dir):
+                if _is_profile_only_compose(compose_dir):
                     console.print(
                         Panel(
                             f"Agent [bold]{agent}[/bold] is ready (profile-only compose; run on-demand commands).",
@@ -1915,7 +1955,7 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
                 instability = None
                 # Give services a small stabilization window before declaring success
                 for _ in range(4):
-                    instability = _detect_stack_instability(install_dir)
+                    instability = _detect_stack_instability(compose_dir)
                     if not instability:
                         break
                     time.sleep(3)
@@ -1988,16 +2028,16 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
                     console.print(f"\n[cyan]▶ Armorer Running Shortcut: docker compose run --rm {service_name} {' '.join(run_args)}[/cyan]")
                     subprocess.run(
                         ["docker", "compose", "run", "--rm", "--service-ports", service_name] + run_args,
-                        cwd=install_dir, env=run_env,
+                        cwd=compose_dir, env=run_env,
                         stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr
                     )
                     return
 
             # 2. Standard interactive flow (if no shortcut selected)
             import yaml
-            compose_path = install_dir / "docker-compose.yml"
+            compose_path = compose_dir / "docker-compose.yml"
             if not compose_path.exists():
-                compose_path = install_dir / "docker-compose.yaml"
+                compose_path = compose_dir / "docker-compose.yaml"
             with open(compose_path) as f:
                 compose_data = yaml.safe_load(f)
             services_data = compose_data.get("services", {})
@@ -2011,18 +2051,18 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
             # Stop any background containers first to avoid port conflicts
             running = subprocess.run(
                 ["docker", "compose", "ps", "-q"],
-                cwd=install_dir, capture_output=True, text=True,
+                cwd=compose_dir, capture_output=True, text=True,
             )
             if running.stdout.strip():
                 console.print("[dim]Stopping background services to free ports...[/dim]")
-                subprocess.run(["docker", "compose", "down"], cwd=install_dir,
+                subprocess.run(["docker", "compose", "down"], cwd=compose_dir,
                                capture_output=True)
 
             _prefill_from_vault_checklist(agent, install_dir, "custom", ctx.args)
             run_env = _build_runtime_env(install_dir)
             result = subprocess.run(
                 ["docker", "compose", "run", "--rm", "--service-ports", service_name] + ctx.args,
-                cwd=install_dir, env=run_env,
+                cwd=compose_dir, env=run_env,
                 stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr
             )
             if result.returncode == 0:

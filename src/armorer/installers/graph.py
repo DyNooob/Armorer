@@ -111,11 +111,14 @@ class InstallerGraph:
                 "Return only the DeploymentPlan schema."
             )
             for _ in range(3):
-                candidate = base_agent.execute(
-                    self.builder.compose_planner_agent,
-                    user_input=planner_prompt,
-                    structured_output_model=DeploymentPlan,
-                )
+                try:
+                    candidate = base_agent.execute(
+                        self.builder.compose_planner_agent,
+                        user_input=planner_prompt,
+                        structured_output_model=DeploymentPlan,
+                    )
+                except Exception:
+                    candidate = None
                 if isinstance(candidate, dict):
                     candidate = DeploymentPlan(**candidate)
                 if isinstance(candidate, DeploymentPlan) and self.builder._is_valid_plan(candidate):
@@ -136,15 +139,18 @@ class InstallerGraph:
 
             # 3) Hardening reviewer
             _activity_box("Armorer Activity", "Reviewing and hardening deployment configuration.")
-            reviewed_plan = base_agent.execute(
-                self.builder.hardening_reviewer_agent,
-                user_input=(
-                    "Review this DeploymentPlan for security and output a corrected DeploymentPlan.\n"
-                    f"docker_compose:\n{plan.docker_compose}\n"
-                    f"intent_checklist:{plan.intent_checklist}\n"
-                ),
-                structured_output_model=DeploymentPlan,
-            )
+            try:
+                reviewed_plan = base_agent.execute(
+                    self.builder.hardening_reviewer_agent,
+                    user_input=(
+                        "Review this DeploymentPlan for security and output a corrected DeploymentPlan.\n"
+                        f"docker_compose:\n{plan.docker_compose}\n"
+                        f"intent_checklist:{plan.intent_checklist}\n"
+                    ),
+                    structured_output_model=DeploymentPlan,
+                )
+            except Exception:
+                reviewed_plan = plan
             if isinstance(reviewed_plan, dict):
                 reviewed_plan = DeploymentPlan(**reviewed_plan)
             if isinstance(reviewed_plan, DeploymentPlan):
@@ -480,6 +486,8 @@ class InstallerGraphBuilder:
 
     def _should_use_repo_plan_directly(self) -> bool:
         # Deterministic fast path for repositories that already ship compose stacks.
+        if getattr(self.installer_instance, "_active_playbook", None):
+            return True
         markers = [
             self.installer_instance.install_dir / "docker-compose.yml",
             self.installer_instance.install_dir / "docker-compose.yaml",

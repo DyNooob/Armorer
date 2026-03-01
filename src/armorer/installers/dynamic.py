@@ -1201,6 +1201,7 @@ class DynamicInstaller(BaseInstaller):
                 label=f"Updating known repo for {self.app_name}",
                 check=False,
             )
+            self._prime_known_repo_playbook(playbook)
             # Honor known compose subdir if present.
             compose_dir = (self.install_dir / playbook.compose_subdir).resolve()
             if compose_dir.exists():
@@ -1229,6 +1230,7 @@ class DynamicInstaller(BaseInstaller):
         )
         if res.returncode == 0:
             _step_done(label)
+            self._prime_known_repo_playbook(playbook)
             compose_dir = (self.install_dir / playbook.compose_subdir).resolve()
             if compose_dir.exists():
                 self._compose_dir = compose_dir
@@ -1238,6 +1240,49 @@ class DynamicInstaller(BaseInstaller):
                     self._compose_dir = best.parent
         else:
             _step_fail(label, "clone failed; falling back to generic planner")
+
+    def _prime_known_repo_playbook(self, playbook):
+        """Run deterministic setup early when a known repo needs prep before compose discovery."""
+        compose_dir = (self.install_dir / playbook.compose_subdir).resolve()
+        if compose_dir.exists():
+            self._compose_dir = compose_dir
+
+        steps = []
+        for pair in getattr(playbook, "env_copies", []) or []:
+            src_rel = pair.get("from", "")
+            dst_rel = pair.get("to", "")
+            if not src_rel or not dst_rel:
+                continue
+            src = compose_dir / src_rel
+            dst = compose_dir / dst_rel
+            if src.exists() and not dst.exists():
+                steps.append({
+                    "type": "env_copy",
+                    "label": f"Copy {src_rel} -> {dst_rel}",
+                    "source": str(src),
+                    "target": str(dst),
+                })
+
+        for cmd in getattr(playbook, "commands", []) or []:
+            cmd_cwd = compose_dir if cmd.cwd == "." else (self.install_dir / cmd.cwd).resolve()
+            if not Path(cmd_cwd).exists():
+                continue
+            steps.append({
+                "type": "command",
+                "label": cmd.label,
+                "command": cmd.command,
+                "cwd": str(cmd_cwd),
+            })
+
+        if steps:
+            console.print(f"  [dim]Preparing known repo for {self.app_name} before plan inference.[/dim]")
+            self._execute_setup_sequence(steps)
+
+        try:
+            if compose_dir.exists():
+                self._compose_dir = compose_dir
+        except Exception:
+            pass
 
 
     # ── Shared post-plan steps ───────────────────────────────────────────────
