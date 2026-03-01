@@ -684,7 +684,10 @@ def _handle_run_failure(service_name: str, install_dir: Path, extra_args: list) 
 
 def _repair_memory_path() -> Path:
     p = Path.home() / ".armorer" / "repair_memory.json"
-    p.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        pass
     return p
 
 
@@ -702,7 +705,12 @@ def _load_repair_memory() -> Dict[str, Any]:
 
 
 def _save_repair_memory(memory: Dict[str, Any]) -> None:
-    _repair_memory_path().write_text(json.dumps(memory, indent=2))
+    try:
+        _repair_memory_path().write_text(json.dumps(memory, indent=2))
+    except Exception:
+        # Repair memory is best-effort telemetry; runtime should continue even if
+        # the operator home directory is not writable in the current environment.
+        pass
 
 
 def _extract_error_signature(error_text: str) -> str:
