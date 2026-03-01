@@ -1,0 +1,42 @@
+id: influencerpy
+repo_url: https://github.com/cristianleoo/InfluencerPy.git
+compose_subdir: .
+monitoring_mode: hybrid
+monitor_targets:
+  - src/**/*.py
+  - pyproject.toml
+  - docker-compose.yml
+  - .influencerpy/.env
+  - Dockerfile
+run:
+  startup_services: []
+  startup_timeout_seconds: 300
+  commands:
+    - label: Open Dashboard
+      service: influencerpy
+      command: dashboard
+      category: run
+      description: Show the Mission Control Dashboard.
+    - label: Bot System
+      service: influencerpy
+      command: bot
+      category: run
+      description: Run Telegram bot and scheduler.
+    - label: Configure
+      service: influencerpy
+      command: configure
+      category: setup
+      description: Update settings and credentials.
+setup:
+  env_copies: []
+  commands:
+    - label: Prepare InfluencerPy config directory
+      command: >-
+        bash -lc 'mkdir -p .influencerpy/logs;
+        [ -f .influencerpy/.env ] || touch .influencerpy/.env'
+      cwd: .
+    - label: "Preflight: note interactive startup model"
+      command: >-
+        bash -lc 'echo "[Armorer] InfluencerPy runs as an interactive CLI inside Docker.";
+        echo "[Armorer] Use Armorer run shortcuts for dashboard, bot, or configure."'
+      cwd: .
