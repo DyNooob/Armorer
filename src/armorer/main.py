@@ -1038,7 +1038,7 @@ def _is_expected_zero_exit(service_name: str, exit_code: int) -> bool:
         return True
     if exit_code != 0:
         return False
-    expected = ("migrate", "init", "setup", "seed", "job", "cli")
+    expected = ("migrate", "init", "setup", "seed", "job", "cli", "deps", "bootstrap", "prepare")
     return any(tok in name for tok in expected)
 
 
