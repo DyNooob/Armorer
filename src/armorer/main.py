@@ -1954,6 +1954,12 @@ def run(
     _ensure_runtime_security_approvals(agent, install_dir, compose_dir, approve_security_change)
     
     if not run_mode:
+        # In headless contexts, honor passthrough commands directly and avoid
+        # prompting with interactive action menus.
+        if ctx.args and not sys.stdin.isatty():
+            run_mode = "interactive"
+
+    if not run_mode:
         # Smart detection based on cached knowledge
         choices = []
         default_choice = None
@@ -2215,7 +2221,7 @@ def run(
             raise typer.Exit(result.returncode if result.returncode != 0 else 1)
         else:
             # 1. Offer cached shortcuts if available
-            if app_meta.run_commands:
+            if app_meta.run_commands and sys.stdin.isatty():
                 console.print(Panel(
                     "[bold cyan]🚀 Command Shortcuts[/bold cyan]\n"
                     "Armorer found these pre-defined commands for this agent.",
