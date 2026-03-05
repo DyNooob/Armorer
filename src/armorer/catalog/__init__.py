@@ -43,6 +43,7 @@ class AgentPlaybook:
     startup_timeout_seconds: int = 120
     monitor_targets: List[str] = field(default_factory=list)
     monitoring_mode: str = "hybrid"
+    update_channel: str = "stable"  # stable|edge
     allow_mutable_images: List[str] = field(default_factory=list)
     env_copies: List[Dict[str, str]] = field(default_factory=list)
     commands: List[PlaybookCommand] = field(default_factory=list)
@@ -123,6 +124,7 @@ def _load_playbook(name: str) -> Optional[AgentPlaybook]:
         startup_timeout_seconds=int(run.get("startup_timeout_seconds", 120) or 120),
         monitor_targets=[str(t) for t in raw.get("monitor_targets", []) if t],
         monitoring_mode=str(raw.get("monitoring_mode", "hybrid")).strip().lower() or "hybrid",
+        update_channel=str(raw.get("update_channel", "stable")).strip().lower() or "stable",
         allow_mutable_images=[str(x) for x in raw.get("allow_mutable_images", []) if x],
         env_copies=[{"from": str(x.get("from", "")), "to": str(x.get("to", ""))} for x in (setup.get("env_copies", []) if isinstance(setup.get("env_copies"), list) else []) if isinstance(x, dict)],
         commands=cmd_objs,
@@ -164,5 +166,6 @@ def resolve_playbook(name_or_url: str) -> Optional[AgentPlaybook]:
             startup_timeout_seconds=120,
             monitor_targets=[],
             monitoring_mode="hybrid",
+            update_channel="stable",
         )
     return None

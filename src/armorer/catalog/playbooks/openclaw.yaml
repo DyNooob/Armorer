@@ -2,6 +2,7 @@ id: openclaw
 repo_url: https://github.com/openclaw/openclaw.git
 compose_subdir: .
 monitoring_mode: hybrid
+update_channel: stable
 monitor_targets:
   # OpenClaw stores runtime sessions under config/agents/... in this installer layout.
   - config/agents/**/sessions/**/*.json
@@ -21,11 +22,11 @@ run:
       command: configure
       category: setup
       description: Run interactive setup wizard.
-    - label: Onboard
+    - label: Gateway
       service: openclaw-cli
-      command: onboard
-      category: setup
-      description: Run onboarding helpers.
+      command: gateway
+      category: run
+      description: Launch OpenClaw gateway command directly.
     - label: Gateway status
       service: openclaw-cli
       command: status
@@ -130,6 +131,49 @@ setup:
         fi;
         echo "OPENCLAW_IMAGE=${IMG}" >> .env;
         echo "[Armorer] Set OPENCLAW_IMAGE=${IMG} in .env to use prebuilt image (skips local build)."'
+      cwd: .
+    - label: "Security preflight: enforce gateway secure defaults"
+      command: >-
+        bash -lc 'set -euo pipefail;
+        if [ ! -f .env ]; then
+          touch .env;
+        fi;
+        if ! grep -qE "^[[:space:]]*OPENCLAW_GATEWAY_BIND=" .env; then
+          echo "OPENCLAW_GATEWAY_BIND=loopback" >> .env;
+          echo "[Armorer] Set OPENCLAW_GATEWAY_BIND=loopback (secure default).";
+        fi;
+        token="$(grep -E "^[[:space:]]*OPENCLAW_GATEWAY_TOKEN=" .env | tail -n 1 | cut -d= -f2- | sed -e "s/^[[:space:]]*//" -e "s/[[:space:]]*$//" || true)";
+        if [ -z "${token}" ] || [ "${token}" = "change-me-to-a-long-random-token" ]; then
+          if command -v openssl >/dev/null 2>&1; then
+            new_token="$(openssl rand -hex 32)";
+          else
+            new_token="$(python3 -c "import secrets; print(secrets.token_hex(32))")";
+          fi;
+          if grep -qE "^[[:space:]]*OPENCLAW_GATEWAY_TOKEN=" .env; then
+            sed -i "s|^[[:space:]]*OPENCLAW_GATEWAY_TOKEN=.*|OPENCLAW_GATEWAY_TOKEN=${new_token}|" .env;
+          else
+            echo "OPENCLAW_GATEWAY_TOKEN=${new_token}" >> .env;
+          fi;
+          echo "[Armorer] Generated OPENCLAW_GATEWAY_TOKEN for gateway auth.";
+        fi;'
+      cwd: .
+    - label: "Preflight: configure control-ui allowed origins when gateway bind is non-loopback"
+      command: >-
+        bash -lc 'set -euo pipefail;
+        bind="$(grep -E "^[[:space:]]*OPENCLAW_GATEWAY_BIND=" .env | tail -n 1 | cut -d= -f2- | sed -e "s/^[[:space:]]*//" -e "s/[[:space:]]*$//" || true)";
+        port="$(grep -E "^[[:space:]]*OPENCLAW_GATEWAY_PORT=" .env | tail -n 1 | cut -d= -f2- | sed -e "s/^[[:space:]]*//" -e "s/[[:space:]]*$//" || true)";
+        if [ -z "${bind}" ]; then bind="loopback"; fi;
+        if [ -z "${port}" ]; then port="18789"; fi;
+        if [ "${bind}" = "loopback" ]; then
+          echo "[Armorer] OPENCLAW_GATEWAY_BIND=loopback; control-ui allowedOrigins preflight not required.";
+          exit 0;
+        fi;
+        mkdir -p .openclaw;
+        cfg=".openclaw/openclaw.json";
+        if [ ! -f "${cfg}" ]; then
+          echo "{}" > "${cfg}";
+        fi;
+        python3 -c "import json,pathlib,sys;cfg=pathlib.Path(sys.argv[1]);port=sys.argv[2];data={};\ntry:data=json.loads(cfg.read_text(encoding='utf-8') or '{}')\nexcept Exception:pass\ngw=data.setdefault('gateway',{});ui=gw.setdefault('controlUi',{});orig=ui.get('allowedOrigins');changed=(not isinstance(orig,list) or not orig);ui['allowedOrigins']=orig if not changed else [f'http://127.0.0.1:{port}'];\n(cfg.write_text(json.dumps(data,indent=2)+'\\n',encoding='utf-8'),print('[Armorer] Seeded gateway.controlUi.allowedOrigins in .openclaw/openclaw.json')) if changed else print('[Armorer] gateway.controlUi.allowedOrigins already present; leaving unchanged.')" \"${cfg}\" \"${port}\"'
       cwd: .
     - label: "Preflight: Check gateway ports"
       command: >-

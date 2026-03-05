@@ -1053,6 +1053,7 @@ class DynamicInstaller(BaseInstaller):
                 continue
             out.append(
                 {
+                    "_armorer_source": "playbook",
                     "label": cmd.label,
                     "service": cmd.service,
                     "command": cmd.command,
@@ -1393,6 +1394,9 @@ class DynamicInstaller(BaseInstaller):
             service = cmd_data.get("service")
             command_str = cmd_data.get("command", "")
             if not command_str: continue
+            if cmd_data.get("_armorer_source") == "playbook":
+                verified.append(cmd_data)
+                continue
 
             cmd_binary = command_str.split()[0]
             label_l = str(cmd_data.get("label", "")).lower()
