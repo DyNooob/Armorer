@@ -1833,6 +1833,72 @@ def _is_setup_run_command(cmd: Dict[str, Any]) -> bool:
     return any(k in f"{label} {command}" for k in ("setup", "onboard", "configure", "init", "wizard", "migrate"))
 
 
+def _is_openclaw_gateway_action(agent: str, cmd_meta: Dict[str, Any], run_args: List[str]) -> bool:
+    if _infer_agent_id(agent) != "openclaw":
+        return False
+    label = str(cmd_meta.get("label", "") or "").strip().lower()
+    command = str(cmd_meta.get("command", "") or "").strip().lower()
+    first_arg = str(run_args[0] if run_args else "").strip().lower()
+    return ("gateway" in label) or first_arg == "gateway" or command.startswith("gateway")
+
+
+def _handle_openclaw_gateway_interrupt(
+    compose_dir: Path,
+    startup_timeout: int,
+) -> None:
+    console.print("\n[yellow]Gateway run interrupted.[/yellow]")
+    if not sys.stdin.isatty():
+        console.print("[dim]Run `armorer stop openclaw` to stop services explicitly.[/dim]")
+        return
+    keep_running = _ui_confirm(
+        "Keep OpenClaw gateway running in background?",
+        default=True,
+    )
+    if keep_running:
+        ok = _ensure_startup_services_ready(
+            compose_dir,
+            ["openclaw-gateway"],
+            timeout_seconds=min(startup_timeout, 180),
+        )
+        if ok:
+            console.print("[green]✓ OpenClaw gateway is running in background.[/green]")
+        else:
+            console.print("[yellow]Gateway was not confirmed ready in background.[/yellow]")
+    console.print("[dim]To stop it intentionally: `armorer stop openclaw`[/dim]")
+
+
+def _maybe_offer_openclaw_gateway_background(
+    agent: str,
+    cmd_meta: Dict[str, Any],
+    run_args: List[str],
+    rc: int,
+    compose_dir: Path,
+    startup_timeout: int,
+) -> bool:
+    if not _is_openclaw_gateway_action(agent, cmd_meta, run_args):
+        return False
+    if rc not in (0, 130, 137):
+        return False
+    if not sys.stdin.isatty():
+        return False
+    keep_running = _ui_confirm(
+        "Keep OpenClaw gateway running in background? Use `armorer stop openclaw` to stop it.",
+        default=True,
+    )
+    if keep_running:
+        ok = _ensure_startup_services_ready(
+            compose_dir,
+            ["openclaw-gateway"],
+            timeout_seconds=min(startup_timeout, 180),
+        )
+        if ok:
+            console.print("[green]✓ OpenClaw gateway is running in background.[/green]")
+        else:
+            console.print("[yellow]Gateway was not confirmed ready in background.[/yellow]")
+    console.print("[dim]To stop it intentionally: `armorer stop openclaw`[/dim]")
+    return True
+
+
 def _maybe_apply_openclaw_setup_defaults(
     agent: str,
     setup_label: str,
@@ -2611,17 +2677,25 @@ def run(
             console.print(
                 f"\n[cyan]▶ Armorer Running Shortcut: docker compose run --rm {service_name} {' '.join(run_args)}[/cyan]"
             )
-            result = subprocess.run(
-                ["docker", "compose", "run", "--rm", "--service-ports", service_name] + run_args,
-                cwd=compose_dir,
-                env=run_env,
-                stdin=sys.stdin,
-                stdout=sys.stdout,
-                stderr=sys.stderr,
-            )
-            if result.returncode == 0:
+            try:
+                result = subprocess.run(
+                    ["docker", "compose", "run", "--rm", "--service-ports", service_name] + run_args,
+                    cwd=compose_dir,
+                    env=run_env,
+                    stdin=sys.stdin,
+                    stdout=sys.stdout,
+                    stderr=sys.stderr,
+                )
+                rc = int(result.returncode)
+            except KeyboardInterrupt:
+                rc = 130
+            if _maybe_offer_openclaw_gateway_background(
+                agent, shortcut_match, run_args, rc, compose_dir, startup_timeout
+            ):
+                raise typer.Exit(0)
+            if rc == 0:
                 _maybe_apply_openclaw_setup_defaults(agent, shortcut_match.get("label", ""), compose_dir, run_env)
-            raise typer.Exit(result.returncode)
+            raise typer.Exit(rc)
     
     if not run_mode:
         # Smart detection based on cached knowledge
@@ -2716,12 +2790,21 @@ def run(
             run_env = _build_runtime_env(install_dir)
 
             console.print(f"\n[cyan]▶ Armorer Running Shortcut: docker compose run --rm {service_name} {' '.join(run_args)}[/cyan]")
-            subprocess.run(
-                ["docker", "compose", "run", "--rm", "--service-ports", service_name] + run_args,
-                cwd=compose_dir, env=run_env,
-                stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr
-            )
-            _maybe_apply_openclaw_setup_defaults(agent, cmd_data.get("label", ""), compose_dir, run_env)
+            try:
+                result = subprocess.run(
+                    ["docker", "compose", "run", "--rm", "--service-ports", service_name] + run_args,
+                    cwd=compose_dir, env=run_env,
+                    stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr
+                )
+                rc = int(result.returncode)
+            except KeyboardInterrupt:
+                rc = 130
+            if _maybe_offer_openclaw_gateway_background(
+                agent, cmd_data, run_args, rc, compose_dir, startup_timeout
+            ):
+                return
+            if rc == 0:
+                _maybe_apply_openclaw_setup_defaults(agent, cmd_data.get("label", ""), compose_dir, run_env)
             return # Exit after running shortcut
 
         if mode_choice == "action::custom":
@@ -2945,12 +3028,21 @@ def run(
                     
                     # Execute the shortcut
                     console.print(f"\n[cyan]▶ Armorer Running Shortcut: docker compose run --rm {service_name} {' '.join(run_args)}[/cyan]")
-                    subprocess.run(
-                        ["docker", "compose", "run", "--rm", "--service-ports", service_name] + run_args,
-                        cwd=compose_dir, env=run_env,
-                        stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr
-                    )
-                    _maybe_apply_openclaw_setup_defaults(agent, cmd_data.get("label", ""), compose_dir, run_env)
+                    try:
+                        result = subprocess.run(
+                            ["docker", "compose", "run", "--rm", "--service-ports", service_name] + run_args,
+                            cwd=compose_dir, env=run_env,
+                            stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr
+                        )
+                        rc = int(result.returncode)
+                    except KeyboardInterrupt:
+                        rc = 130
+                    if _maybe_offer_openclaw_gateway_background(
+                        agent, cmd_data, run_args, rc, compose_dir, startup_timeout
+                    ):
+                        return
+                    if rc == 0:
+                        _maybe_apply_openclaw_setup_defaults(agent, cmd_data.get("label", ""), compose_dir, run_env)
                     return
 
             # 2. Standard interactive flow (if no shortcut selected)

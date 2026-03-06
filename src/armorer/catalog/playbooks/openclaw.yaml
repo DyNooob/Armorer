@@ -192,6 +192,8 @@ setup:
           echo "[Armorer] Telegram token not configured; skipping Telegram network preflight.";
           exit 0;
         fi;
+        docker compose run --rm -T openclaw-cli config set channels.telegram.enabled true >/dev/null 2>&1 || true;
+        echo "[Armorer] Ensured channels.telegram.enabled=true (token configured).";
         probe() {
           docker compose run --rm -T openclaw-cli node -e "const https=require(\"https\");const req=https.request(\"https://api.telegram.org\",{method:\"HEAD\",timeout:8000},(res)=>{if((res.statusCode||0)>=200&&(res.statusCode||0)<500){process.exit(0);}console.error(\"status\",res.statusCode);process.exit(1);});req.on(\"error\",(e)=>{console.error(e&&e.message?e.message:String(e));process.exit(1);});req.on(\"timeout\",()=>{req.destroy(new Error(\"timeout\"));process.exit(1);});req.end();" >/dev/null 2>&1;
         };
@@ -211,8 +213,7 @@ setup:
           exit 0;
         fi;
         echo "[Armorer] Warning: Telegram API still unreachable from OpenClaw container.";
-        docker compose run --rm -T openclaw-cli config set channels.telegram.enabled false >/dev/null 2>&1 || true;
-        echo "[Armorer] Disabled channels.telegram.enabled to avoid startup retry loops until network is fixed.";
+        echo "[Armorer] Telegram remains enabled because a token is configured.";
         echo "[Armorer] Mitigation: set OPENCLAW_TELEGRAM_PROXY (for example socks5://user:pass@proxy-host:1080) and rerun setup.";
         echo "[Armorer] Also verify host/container DNS and outbound HTTPS to api.telegram.org."'
       cwd: .
