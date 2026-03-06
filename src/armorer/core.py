@@ -1326,6 +1326,15 @@ class ArmorerCoreHandler(FileSystemEventHandler):
         chat_id = self.config_manager.get_key("TELEGRAM_ALERT_CHAT_ID")
         if not chat_id:
             return
+        try:
+            alert_threshold = float(
+                self.config_manager.get_key("ARMORER_AGENT_GUARD_ALERT_THRESHOLD") or "0.70"
+            )
+        except Exception:
+            alert_threshold = 0.70
+        alert_threshold = min(max(alert_threshold, 0.0), 1.0)
+        if confidence < alert_threshold:
+            return
 
         def _severity_label(score: float) -> str:
             if score >= 0.85:

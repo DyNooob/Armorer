@@ -111,6 +111,26 @@ setup:
           echo "[Armorer] No configured skill directories found to scan.";
         fi'
       cwd: .
+    - label: "Tooling preflight: install Homebrew in OpenClaw container state"
+      command: >-
+        bash -lc 'set -euo pipefail;
+        docker compose run --rm -T --entrypoint bash openclaw-cli -lc "
+        set -euo pipefail;
+        PREFIX=/home/node/.openclaw/.linuxbrew;
+        BREW_BIN=\${PREFIX}/bin/brew;
+        if [ ! -x \"\${BREW_BIN}\" ]; then
+          mkdir -p \"\${PREFIX}\";
+          if [ ! -d \"\${PREFIX}/Homebrew/.git\" ]; then
+            git clone --depth=1 https://github.com/Homebrew/brew \"\${PREFIX}/Homebrew\";
+          fi;
+          mkdir -p \"\${PREFIX}/bin\";
+          ln -sf ../Homebrew/bin/brew \"\${BREW_BIN}\";
+        fi;
+        \"\${BREW_BIN}\" --version >/dev/null;
+        echo \"[Armorer] Homebrew ready at \${BREW_BIN}\";
+        "
+        '
+      cwd: .
     - label: Set default OPENCLAW_IMAGE (prebuilt)
       command: >-
         bash -lc 'set -euo pipefail;
