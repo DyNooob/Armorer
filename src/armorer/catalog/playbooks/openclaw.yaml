@@ -123,7 +123,7 @@ setup:
         export OPENCLAW_WORKSPACE_DIR="${OPENCLAW_WORKSPACE_DIR:-$PWD/.openclaw/workspace}";
         mkdir -p "${OPENCLAW_CONFIG_DIR}" "${OPENCLAW_WORKSPACE_DIR}";
         chmod u+rwx "${OPENCLAW_CONFIG_DIR}" "${OPENCLAW_WORKSPACE_DIR}" 2>/dev/null || true;
-        OPENCLAW_IMAGE="${OPENCLAW_IMAGE}" docker compose run --rm -T --user node --entrypoint bash openclaw-cli -lc "
+        OPENCLAW_IMAGE="${OPENCLAW_IMAGE}" docker compose run --rm -T --no-deps --user node --entrypoint bash openclaw-gateway -lc "
         set -euo pipefail;
         choose_prefix() {
           for base in /home/node /home/node/.cache /var/tmp /tmp; do
