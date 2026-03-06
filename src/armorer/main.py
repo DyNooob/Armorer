@@ -11,6 +11,7 @@ import questionary
 import datetime
 import uuid
 import time
+import secrets
 from pathlib import Path
 from typing import List, Optional, Dict, Any
 from rich.console import Console
@@ -236,6 +237,40 @@ def _is_pid_alive(pid: int) -> bool:
     except Exception:
         return False
 
+def _ensure_host_core_process() -> bool:
+    """Ensure a host Python Armorer core process is running."""
+    config_dir = Path.home() / ".armorer"
+    config_dir.mkdir(parents=True, exist_ok=True)
+    pid_file = config_dir / "core-host.pid"
+    log_file = config_dir / "core-host.log"
+
+    if pid_file.exists():
+        try:
+            pid = int(pid_file.read_text().strip() or "0")
+        except Exception:
+            pid = 0
+        if _is_pid_alive(pid):
+            return True
+        try:
+            pid_file.unlink()
+        except Exception:
+            pass
+
+    env = os.environ.copy()
+    env.setdefault("PYTHONPATH", str(Path.cwd() / "src"))
+    with open(log_file, "a") as logh:
+        proc = subprocess.Popen(
+            [sys.executable, "src/armorer/core.py"],
+            stdout=logh,
+            stderr=logh,
+            stdin=subprocess.DEVNULL,
+            env=env,
+            start_new_session=True,
+            cwd=str(Path.cwd()),
+        )
+    pid_file.write_text(str(proc.pid))
+    return True
+
 def _ensure_telegram_gateway_autostart():
     """Start Telegram gateway in the background when configured."""
     if os.path.exists("/.dockerenv"):
@@ -386,7 +421,19 @@ def _ensure_armorer_core():
     # In DEV mode, we always recreate to ensure code changes are picked up
     is_dev = os.getenv("ARMORER_DEV") == "1"
     
-    # 1. Check if running and healthy
+    # 1. Check if host fallback process is already alive
+    host_pid = Path.home() / ".armorer" / "core-host.pid"
+    if host_pid.exists():
+        try:
+            host_core_pid = int(host_pid.read_text().strip() or "0")
+        except Exception:
+            host_core_pid = 0
+        if _is_pid_alive(host_core_pid):
+            _ensure_otel_bridge_autostart()
+            _ensure_telegram_gateway_autostart()
+            return
+
+    # 2. Check if containerized core is running and healthy
     if not is_dev:
         result = subprocess.run(["docker", "ps", "--filter", f"name={core_name}", "--format", "{{.Status}}"], capture_output=True, text=True)
         if result.returncode == 0 and result.stdout.strip() and "Up" in result.stdout:
@@ -394,7 +441,7 @@ def _ensure_armorer_core():
             _ensure_telegram_gateway_autostart()
             return
 
-    # 2. Recreate or Start
+    # 3. Recreate or Start
     subprocess.run(["docker", "rm", "-f", core_name], capture_output=True)
 
     # 3. Launch/Recreate NEW Core
@@ -418,10 +465,13 @@ def _ensure_armorer_core():
             cwd=project_root,
         )
         if build_result.returncode != 0:
-            console.print("[bold red]❌ Docker build failed. Check output above.[/bold red]")
-            raise SystemExit(1)
-    else:
-        # Image exists — rebuild quietly to pick up any code changes
+            console.print("[yellow]⚠ Docker image build failed. Falling back to host core process.[/yellow]")
+            _ensure_host_core_process()
+            _ensure_otel_bridge_autostart()
+            _ensure_telegram_gateway_autostart()
+            return
+    elif is_dev:
+        # In explicit DEV mode, rebuild to pick up local code changes.
         with console.status("[bold cyan]Updating Armorer image..."):
             build_result = subprocess.run(
                 ["docker", "build", "-t", "armorer-cli", "."],
@@ -429,9 +479,13 @@ def _ensure_armorer_core():
                 capture_output=True,
             )
             if build_result.returncode != 0:
-                console.print("[bold red]❌ Docker build failed:[/bold red]")
-                console.print(build_result.stderr.decode() if build_result.stderr else "Unknown error")
-                raise SystemExit(1)
+                console.print("[yellow]⚠ Docker image rebuild failed. Falling back to host core process.[/yellow]")
+                _ensure_host_core_process()
+                _ensure_otel_bridge_autostart()
+                _ensure_telegram_gateway_autostart()
+                return
+    else:
+        console.print("[dim]Reusing existing armorer-cli image.[/dim]")
     
     # Detect host Docker API version to prevent incompatibility errors
     docker_version = "1.41" # Safe default
@@ -490,11 +544,22 @@ def _ensure_armorer_core():
 
 
 
-        run_result = subprocess.run(cmd, capture_output=True)
+        try:
+            run_result = subprocess.run(cmd, capture_output=True, timeout=25)
+        except subprocess.TimeoutExpired:
+            console.print("[yellow]⚠ Core container startup timed out. Falling back to host core process.[/yellow]")
+            _ensure_host_core_process()
+            _ensure_otel_bridge_autostart()
+            _ensure_telegram_gateway_autostart()
+            return
         if run_result.returncode != 0:
-            console.print("[bold red]❌ Failed to start Core container:[/bold red]")
-            console.print(run_result.stderr.decode() if run_result.stderr else "Unknown error")
-            raise SystemExit(1)
+            console.print("[yellow]⚠ Failed to start core container. Falling back to host core process.[/yellow]")
+            err = run_result.stderr.decode() if run_result.stderr else (run_result.stdout.decode() if run_result.stdout else "Unknown error")
+            console.print(f"[dim]{err.strip()}[/dim]")
+            _ensure_host_core_process()
+            _ensure_otel_bridge_autostart()
+            _ensure_telegram_gateway_autostart()
+            return
         console.print("[dim]🛡️  Armorer Core Service is active.[/dim]")
     _ensure_otel_bridge_autostart()
     _ensure_telegram_gateway_autostart()
@@ -1921,6 +1986,138 @@ def _maybe_apply_openclaw_setup_defaults(
                 console.print(f"[yellow]Telegram pairing approval failed:[/yellow] {detail[:600]}")
 
 
+def _reconcile_openclaw_gateway_token(
+    compose_dir: Path,
+    run_env: Dict[str, str],
+) -> None:
+    """Keep OPENCLAW_GATEWAY_TOKEN and gateway.auth.token in sync."""
+    env_path = compose_dir / ".env"
+    compose_yml = compose_dir / "docker-compose.yml"
+    compose_yaml = compose_dir / "docker-compose.yaml"
+    if not compose_yml.exists() and not compose_yaml.exists():
+        return
+
+    if env_path.exists():
+        try:
+            raw_lines = env_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+            cleaned: List[str] = []
+            changed = False
+            for line in raw_lines:
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#"):
+                    cleaned.append(line)
+                    continue
+                if re.match(r"^\s*[A-Za-z_][A-Za-z0-9_]*\s*=.*$", line):
+                    cleaned.append(line)
+                    continue
+                cleaned.append(f"# [armorer-sanitized-invalid-env-line] {stripped}")
+                changed = True
+            if changed:
+                env_path.write_text("\n".join(cleaned).rstrip() + "\n", encoding="utf-8")
+                console.print("[yellow]Sanitized malformed lines in OpenClaw .env before token reconciliation.[/yellow]")
+        except Exception:
+            pass
+    probe = subprocess.run(
+        ["docker", "compose", "config", "-q"],
+        cwd=compose_dir,
+        env=run_env,
+        capture_output=True,
+        text=True,
+    )
+    if probe.returncode != 0:
+        return
+
+    def _valid_token(value: str) -> bool:
+        text = str(value or "").strip()
+        return bool(re.match(r"^[A-Za-z0-9._:-]{16,}$", text))
+
+    def _extract_token(raw: str) -> str:
+        lines = [x.strip() for x in str(raw or "").splitlines() if x and str(x).strip()]
+        for line in reversed(lines):
+            if _valid_token(line):
+                return line
+        return ""
+
+    def _cfg_get(path: str) -> str:
+        res = subprocess.run(
+            ["docker", "compose", "run", "--rm", "-T", "openclaw-cli", "config", "get", path],
+            cwd=compose_dir,
+            env=run_env,
+            capture_output=True,
+            text=True,
+        )
+        return ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
+
+    def _cfg_set(path: str, value: str, strict_json: bool = False) -> bool:
+        cmd = ["docker", "compose", "run", "--rm", "-T", "openclaw-cli", "config", "set", path, value]
+        if strict_json:
+            cmd.append("--strict-json")
+        res = subprocess.run(
+            cmd,
+            cwd=compose_dir,
+            env=run_env,
+            capture_output=True,
+            text=True,
+        )
+        return res.returncode == 0
+
+    def _update_env_var(path: Path, key: str, value: str) -> bool:
+        if not path.exists():
+            return False
+        raw_lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+        out_lines: List[str] = []
+        replaced = False
+        for line in raw_lines:
+            if re.match(rf"^\s*{re.escape(key)}\s*=", line):
+                out_lines.append(f"{key}={value}")
+                replaced = True
+            else:
+                out_lines.append(line)
+        if not replaced:
+            out_lines.append(f"{key}={value}")
+        path.write_text("\n".join(out_lines).rstrip() + "\n", encoding="utf-8")
+        return True
+
+    env_token = ""
+    try:
+        for line in env_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if re.match(r"^\s*OPENCLAW_GATEWAY_TOKEN\s*=", line):
+                env_token = line.split("=", 1)[1].strip().strip('"').strip("'")
+        if not _valid_token(env_token):
+            env_token = ""
+    except Exception:
+        env_token = ""
+
+    cfg_token = _extract_token(_cfg_get("gateway.auth.token"))
+    mode_raw = _cfg_get("gateway.auth.mode")
+    mode = ""
+    for line in reversed([x.strip().lower() for x in str(mode_raw).splitlines() if x and str(x).strip()]):
+        if line in {"token", "password", "none"}:
+            mode = line
+            break
+
+    chosen = ""
+    if _valid_token(cfg_token):
+        chosen = cfg_token
+    elif _valid_token(env_token):
+        chosen = env_token
+    else:
+        chosen = secrets.token_hex(32)
+
+    changed = False
+    if mode != "token":
+        changed = _cfg_set("gateway.auth.mode", "token") or changed
+    if cfg_token != chosen:
+        changed = _cfg_set("gateway.auth.token", chosen) or changed
+
+    if env_path.exists() and env_token != chosen:
+        changed = _update_env_var(env_path, "OPENCLAW_GATEWAY_TOKEN", chosen) or changed
+
+    run_env["OPENCLAW_GATEWAY_TOKEN"] = chosen
+    if changed:
+        console.print("[dim]OpenClaw gateway token reconciled (env + config).[/dim]")
+
+
 def _ensure_openclaw_gateway_allowed_origins(compose_dir: Path) -> None:
     """Prevent OpenClaw gateway restart loops on non-loopback bind by seeding allowedOrigins."""
     env_values: Dict[str, str] = {}
@@ -2379,6 +2576,11 @@ def run(
     if not compose_file.exists() and not (compose_dir / "docker-compose.yaml").exists():
         console.print(f"[red]Error: No docker-compose file found in:[/red] {compose_dir}")
         raise typer.Exit(1)
+    if _infer_agent_id(agent) == "openclaw":
+        try:
+            _reconcile_openclaw_gateway_token(compose_dir, _build_runtime_env(install_dir))
+        except Exception:
+            console.print("[yellow]Warning: could not reconcile OpenClaw gateway token automatically.[/yellow]")
     _ensure_runtime_security_approvals(agent, install_dir, compose_dir, approve_security_change)
 
     # Direct subcommand mode: allow `armorer run <agent> <command...>` without forcing menu flow.
@@ -2428,6 +2630,7 @@ def run(
         ui_width = max(60, min(console.width - 6, 108))
         
         onboarding_value = None
+        setup_recommended_value = None
         choice_to_command: Dict[str, Dict[str, Any]] = {}
         # 1. If we have verified run commands (e.g. "Setup Wizard", "Onboard"), offer them
         if app_meta.run_commands:
@@ -2443,6 +2646,8 @@ def run(
                 choice_to_command[choice_value] = cmd
                 if "onboard" in label.lower() and onboarding_value is None:
                     onboarding_value = choice_value
+                if tag == "setup" and setup_recommended_value is None:
+                    setup_recommended_value = choice_value
             choices.append(Separator("Other"))
 
         # Always provide explicit utility actions
@@ -2473,12 +2678,16 @@ def run(
         default_choice = "action::custom"
         if onboarding_value:
             default_choice = onboarding_value
+        elif setup_recommended_value:
+            default_choice = setup_recommended_value
 
         console.print(f"\n[dim]Tip: You can also run custom commands directly: [bold]armorer run {agent} -- <command>[/bold][/dim]")
-        if onboarding_value:
-            onboard_cmd = choice_to_command.get(onboarding_value, {})
-            onboard_desc = _describe_run_command(onboard_cmd) if onboard_cmd else "Run onboarding helpers."
-            console.print(f"[dim]Recommended: [bold]Onboard[/bold] · {onboard_desc}[/dim]")
+        recommended_value = onboarding_value or setup_recommended_value
+        if recommended_value:
+            rec_cmd = choice_to_command.get(recommended_value, {})
+            rec_label = str(rec_cmd.get("label", "Setup")).strip() or "Setup"
+            rec_desc = _describe_run_command(rec_cmd) if rec_cmd else "Run setup helpers."
+            console.print(f"[dim]Recommended: [bold]{rec_label}[/bold] · {rec_desc}[/dim]")
 
         mode_choice = _ui_select(
             f"Select action for {agent}:",
@@ -3666,12 +3875,21 @@ def gateway_telegram(
     Run Telegram long-polling gateway and route messages through Armorer Core.
     """
     load_dotenv(override=True)
+    # Prevent duplicate long-pollers: this command itself is the gateway process.
+    os.environ["ARMORER_DISABLE_GATEWAY_AUTOSTART"] = "1"
     _ensure_armorer_core()
     config_dir = Path.home() / ".armorer"
     cm = ConfigManager()
     signing_key = cm.get_key("ARMORER_TASK_SIGNING_KEY")
+    bot_token = cm.get_key("TELEGRAM_BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
+    if not bot_token:
+        console.print(
+            "[red]Missing Telegram bot token.[/red] Set `TELEGRAM_BOT_TOKEN` via `armorer setup` "
+            "or export it in your environment."
+        )
+        raise typer.Exit(1)
 
-    gateway = create_messaging_gateway("telegram")
+    gateway = create_messaging_gateway("telegram", bot_token=bot_token)
     relay = InboxOutboxRelay(config_dir=config_dir, signing_key=signing_key)
     bridge = TelegramCoreBridge(gateway=gateway, relay=relay, response_timeout=response_timeout)
 
