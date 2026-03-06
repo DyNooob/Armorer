@@ -126,7 +126,7 @@ setup:
         OPENCLAW_IMAGE="${OPENCLAW_IMAGE}" docker compose run --rm -T --user node --entrypoint bash openclaw-cli -lc "
         set -euo pipefail;
         choose_prefix() {
-          for base in /home/node/.openclaw /home/node/.cache /var/tmp /tmp; do
+          for base in /home/node /home/node/.cache /var/tmp /tmp; do
             if [ ! -d \"\${base}\" ]; then
               mkdir -p \"\${base}\" 2>/dev/null || true;
             fi;
@@ -148,8 +148,8 @@ setup:
           echo \"[Armorer] Homebrew preflight: no writable+executable location available; skipping Homebrew install.\";
           exit 0;
         fi;
-        if [ \"\${PREFIX}\" != \"/home/node/.openclaw/.linuxbrew\" ]; then
-          echo \"[Armorer] Homebrew preflight: /home/node/.openclaw unavailable; using \${PREFIX}.\";
+        if [ \"\${PREFIX}\" != \"/home/node/.linuxbrew\" ]; then
+          echo \"[Armorer] Homebrew preflight: /home/node unavailable; using \${PREFIX}.\";
         fi;
         BREW_BIN=\${PREFIX}/bin/brew;
         if [ ! -x \"\${BREW_BIN}\" ]; then
