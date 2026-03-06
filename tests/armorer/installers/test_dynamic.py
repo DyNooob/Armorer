@@ -2,7 +2,11 @@ import pytest
 import subprocess
 from unittest.mock import MagicMock, patch
 from pathlib import Path
-from armorer.installers.dynamic import DynamicInstaller, _looks_like_docker_storage_io_error
+from armorer.installers.dynamic import (
+    DynamicInstaller,
+    _looks_like_docker_storage_io_error,
+    _looks_like_docker_desktop_mount_denied,
+)
 from armorer.profiles import RiskProfile, NetworkPolicy, FilesystemPolicy
 
 @pytest.fixture
@@ -77,6 +81,14 @@ services:
 def test_detects_docker_storage_io_errors():
     err = "failed to solve: Internal: error committing ... metadata_v2.db: input/output error"
     assert _looks_like_docker_storage_io_error(err) is True
+
+
+def test_detects_docker_desktop_mount_denied_errors():
+    err = (
+        "Error response from daemon: Mounts denied: "
+        "The path /app/installed/openclaw/.openclaw is not shared from the host and is not known to Docker."
+    )
+    assert _looks_like_docker_desktop_mount_denied(err) is True
 
 
 def test_harden_compose_yaml_keeps_db_without_forced_non_root_user(mock_profile):

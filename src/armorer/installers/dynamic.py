@@ -120,6 +120,26 @@ def _render_docker_storage_fault_panel(context: str, err_text: str) -> None:
     console.print(Panel(msg, title="Docker Storage Fault", border_style="red"))
 
 
+def _looks_like_docker_desktop_mount_denied(err_text: str) -> bool:
+    t = " ".join(str(err_text or "").lower().split())
+    return "mounts denied" in t and "not shared from the host" in t
+
+
+def _render_mount_denied_panel(context: str, err_text: str) -> None:
+    msg = (
+        "[bold red]Docker Desktop rejected a bind mount path.[/bold red]\n\n"
+        f"[bold]Context:[/bold] {context}\n\n"
+        "Armorer is running inside its sandbox container, but Docker Desktop only accepts host-visible paths.\n"
+        "A compose variable or preflight command resolved a mount source to `/app/...`, which exists only inside the sandbox.\n\n"
+        "[bold]Fix:[/bold]\n"
+        "1) Convert bind-mount source paths back to host paths before calling Docker\n"
+        "2) Retry the install\n\n"
+        "[bold]Raw error (tail):[/bold]\n"
+        + (str(err_text or "").strip()[-700:] or "(no output)")
+    )
+    console.print(Panel(msg, title="Mount Denied", border_style="red"))
+
+
 def _load_dotenv_kv(path: Path) -> dict:
     """Parse a simple KEY=VALUE .env file (no interpolation)."""
     out: dict[str, str] = {}
@@ -785,6 +805,45 @@ class DynamicInstaller(BaseInstaller):
                     return translated
         return base
 
+    def _host_visible_path(self, path: Path) -> Path:
+        """Translate sandbox paths under /app back to the host project root."""
+        p = Path(path)
+        if not os.path.exists("/.dockerenv"):
+            return p
+        host_root = os.getenv("HOST_PROJECT_ROOT", "").strip()
+        path_str = str(p)
+        if host_root and path_str.startswith("/app/"):
+            rel = p.relative_to("/app")
+            return Path(host_root) / rel
+        return p
+
+    def _compose_runtime_env(self) -> Dict[str, str]:
+        """Build env for docker compose so bind mounts always use host-visible paths."""
+        env = os.environ.copy()
+        env.setdefault("UID", str(os.getuid()))
+        env.setdefault("GID", str(os.getgid()))
+
+        compose_dir = self._docker_compose_cwd
+        env_path = compose_dir / ".env"
+        env_vars = _load_dotenv_kv(env_path)
+
+        for key, val in env_vars.items():
+            raw = str(val or "").strip()
+            if not raw:
+                continue
+            if raw.startswith("./") or raw.startswith("../"):
+                env[key] = str((compose_dir / raw).resolve())
+                continue
+            if raw.startswith("/"):
+                env[key] = str(self._host_visible_path(Path(raw)))
+
+        for key in ("OPENCLAW_CONFIG_DIR", "OPENCLAW_WORKSPACE_DIR"):
+            cur = str(env.get(key) or "").strip()
+            if cur.startswith("/app/"):
+                env[key] = str(self._host_visible_path(Path(cur)))
+
+        return env
+
     def install(self):
         _step_header(self.app_name)
         self._acquire_install_lock()
@@ -969,7 +1028,8 @@ class DynamicInstaller(BaseInstaller):
                         "target": str(dst),
                     })
             for cmd in playbook.commands:
-                cmd_cwd = compose_dir if cmd.cwd == "." else (self.install_dir / cmd.cwd)
+                raw_cmd_cwd = compose_dir if cmd.cwd == "." else (self.install_dir / cmd.cwd)
+                cmd_cwd = self._host_visible_path(raw_cmd_cwd)
                 if not cmd_cwd.exists():
                     continue
                 steps.append({
@@ -1754,6 +1814,7 @@ class DynamicInstaller(BaseInstaller):
         repeated_config_error_count = 0
         try:
             for attempt in range(1, max_attempts + 1):
+                runtime_env = self._compose_runtime_env()
                 self._image_policy_failures = []
                 self._harden_all_compose_files()
                 self._assert_image_policy()
@@ -1763,6 +1824,7 @@ class DynamicInstaller(BaseInstaller):
                 config_check = subprocess.run(
                     self._compose_cmd() + ["config"],
                     cwd=self._docker_compose_cwd,
+                    env=runtime_env,
                     capture_output=True,
                     text=True,
                 )
@@ -1801,6 +1863,7 @@ class DynamicInstaller(BaseInstaller):
                 process = subprocess.Popen(
                     launch_cmd,
                     cwd=self._docker_compose_cwd,
+                    env=runtime_env,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
                     text=True,
@@ -1818,12 +1881,16 @@ class DynamicInstaller(BaseInstaller):
                 process.wait()
 
                 if process.returncode != 0:
+                    full_output = "\n".join(output_buffer)
                     combined_output = "\n".join(output_buffer).lower()
                     if _looks_like_host_disk_full(combined_output):
                         _render_host_disk_full_panel(f"{label} (docker compose up)", "\n".join(output_buffer))
                         raise typer.Exit(1)
                     if _looks_like_docker_storage_io_error(combined_output):
                         _render_docker_storage_fault_panel(f"{label} (docker compose up)", "\n".join(output_buffer))
+                        raise typer.Exit(1)
+                    if _looks_like_docker_desktop_mount_denied(full_output):
+                        _render_mount_denied_panel(f"{label} (docker compose up)", full_output)
                         raise typer.Exit(1)
                     if "no service selected" in combined_output:
                         profiles = self._collect_compose_profiles()
@@ -1838,6 +1905,7 @@ class DynamicInstaller(BaseInstaller):
                             prof_res = subprocess.run(
                                 profile_cmd,
                                 cwd=self._docker_compose_cwd,
+                                env=runtime_env,
                                 capture_output=True,
                                 text=True,
                             )
@@ -1848,6 +1916,7 @@ class DynamicInstaller(BaseInstaller):
                     full_capture = subprocess.run(
                         self._compose_cmd() + ["up", "-d"],
                         cwd=self._docker_compose_cwd,
+                        env=runtime_env,
                         capture_output=True,
                         text=True,
                     )
@@ -1857,6 +1926,9 @@ class DynamicInstaller(BaseInstaller):
                         raise typer.Exit(1)
                     if _looks_like_docker_storage_io_error(error_context):
                         _render_docker_storage_fault_panel(f"{label} (docker compose up)", error_context)
+                        raise typer.Exit(1)
+                    if _looks_like_docker_desktop_mount_denied(error_context):
+                        _render_mount_denied_panel(f"{label} (docker compose up)", error_context)
                         raise typer.Exit(1)
 
                     console.print(f"  [yellow]⚠  {label} — Deployment failed. Investigating...[/yellow]")
@@ -2647,7 +2719,7 @@ class DynamicInstaller(BaseInstaller):
                         # Resolve variables if any
                         resolved = re.sub(r'\$\{[^:}]+:-([^}]+)\}', r'\1', host_part)
                         if resolved.startswith("./") or resolved.startswith("../"):
-                            dir_path = (self.install_dir / resolved).resolve()
+                            dir_path = (self._docker_compose_cwd / resolved).resolve()
                             if not dir_path.exists():
                                 dir_path.mkdir(parents=True, exist_ok=True)
                             # Ensure writable for Docker Desktop mount bridge.

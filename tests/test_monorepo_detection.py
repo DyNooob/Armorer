@@ -187,6 +187,43 @@ def test_detect_setup_sequence_in_compose_dir(tmp_path):
     assert len(steps) >= 2  # env_copy + makefile
 
 
+def test_detect_setup_sequence_translates_playbook_command_cwd_to_host(tmp_path, monkeypatch):
+    """Playbook command cwd should use the host-visible compose directory in sandbox mode."""
+    host_compose = tmp_path / "installed" / "openclaw"
+    host_compose.mkdir(parents=True)
+
+    inst = _make_installer(tmp_path)
+    inst.app_name = "openclaw"
+    inst.install_dir = Path("/app/installed/openclaw")
+
+    monkeypatch.setenv("HOST_PROJECT_ROOT", str(tmp_path))
+    monkeypatch.setattr("os.path.exists", lambda p: True if p == "/.dockerenv" else Path(p).exists())
+
+    steps = inst._detect_setup_sequence()
+    command_steps = [s for s in steps if s["type"] == "command"]
+    assert command_steps
+    assert all(s["cwd"] == str(host_compose) for s in command_steps)
+
+
+def test_compose_runtime_env_translates_relative_paths_to_host(tmp_path, monkeypatch):
+    host_compose = tmp_path / "installed" / "openclaw"
+    host_compose.mkdir(parents=True)
+    (host_compose / ".env").write_text(
+        "OPENCLAW_CONFIG_DIR=./.openclaw\n"
+        "OPENCLAW_WORKSPACE_DIR=./workspace\n"
+    )
+
+    inst = _make_installer(tmp_path)
+    inst.install_dir = Path("/app/installed/openclaw")
+
+    monkeypatch.setenv("HOST_PROJECT_ROOT", str(tmp_path))
+    monkeypatch.setattr("os.path.exists", lambda p: True if p == "/.dockerenv" else Path(p).exists())
+
+    env = inst._compose_runtime_env()
+    assert env["OPENCLAW_CONFIG_DIR"] == str((host_compose / ".openclaw").resolve())
+    assert env["OPENCLAW_WORKSPACE_DIR"] == str((host_compose / "workspace").resolve())
+
+
 def test_detect_setup_sequence_finds_setup_scripts(tmp_path):
     """Should detect setup.sh and similar scripts."""
     inst = _make_installer(tmp_path)
