@@ -114,6 +114,9 @@ setup:
     - label: "Tooling preflight: install Homebrew in OpenClaw container state"
       command: >-
         bash -lc 'set -euo pipefail;
+        export OPENCLAW_CONFIG_DIR="${OPENCLAW_CONFIG_DIR:-$PWD/.openclaw}";
+        export OPENCLAW_WORKSPACE_DIR="${OPENCLAW_WORKSPACE_DIR:-$PWD/.openclaw/workspace}";
+        mkdir -p "${OPENCLAW_CONFIG_DIR}" "${OPENCLAW_WORKSPACE_DIR}";
         docker compose run --rm -T --entrypoint bash openclaw-cli -lc "
         set -euo pipefail;
         PREFIX=/home/node/.openclaw/.linuxbrew;
@@ -189,6 +192,9 @@ setup:
     - label: "Security preflight: synchronize gateway auth token into OpenClaw config"
       command: >-
         bash -lc 'set -euo pipefail;
+        export OPENCLAW_CONFIG_DIR="${OPENCLAW_CONFIG_DIR:-$PWD/.openclaw}";
+        export OPENCLAW_WORKSPACE_DIR="${OPENCLAW_WORKSPACE_DIR:-$PWD/.openclaw/workspace}";
+        mkdir -p "${OPENCLAW_CONFIG_DIR}" "${OPENCLAW_WORKSPACE_DIR}";
         if [ ! -f .env ]; then touch .env; fi;
         token="$(grep -E "^[[:space:]]*OPENCLAW_GATEWAY_TOKEN=" .env | tail -n 1 | cut -d= -f2- | sed -e "s/^[[:space:]]*//" -e "s/[[:space:]]*$//" -e "s/^\\\"//" -e "s/\\\"$//" -e "s/^\\x27//" -e "s/\\x27$//" || true)";
         valid_token=1;
@@ -224,6 +230,9 @@ setup:
     - label: "Network preflight: harden Telegram connectivity for polling mode"
       command: >-
         bash -lc 'set -euo pipefail;
+        export OPENCLAW_CONFIG_DIR="${OPENCLAW_CONFIG_DIR:-$PWD/.openclaw}";
+        export OPENCLAW_WORKSPACE_DIR="${OPENCLAW_WORKSPACE_DIR:-$PWD/.openclaw/workspace}";
+        mkdir -p "${OPENCLAW_CONFIG_DIR}" "${OPENCLAW_WORKSPACE_DIR}";
         if [ ! -f .env ]; then touch .env; fi;
         tg_env="$(grep -E "^[[:space:]]*TELEGRAM_BOT_TOKEN=" .env | tail -n 1 | cut -d= -f2- | sed -e "s/^[[:space:]]*//" -e "s/[[:space:]]*$//" -e "s/^\\\"//" -e "s/\\\"$//" -e "s/^\\x27//" -e "s/\\x27$//" || true)";
         tg_cfg="$(docker compose run --rm -T openclaw-cli config get channels.telegram.botToken 2>/dev/null | tail -n 1 | sed -e "s/^[[:space:]]*//" -e "s/[[:space:]]*$//" || true)";
@@ -272,7 +281,7 @@ setup:
         if [ ! -f "${cfg}" ]; then
           echo "{}" > "${cfg}";
         fi;
-        python3 -c "import json,pathlib,sys;cfg=pathlib.Path(sys.argv[1]);port=sys.argv[2];data={};\ntry:data=json.loads(cfg.read_text(encoding='utf-8') or '{}')\nexcept Exception:pass\ngw=data.setdefault('gateway',{});ui=gw.setdefault('controlUi',{});orig=ui.get('allowedOrigins');changed=(not isinstance(orig,list) or not orig);ui['allowedOrigins']=orig if not changed else [f'http://127.0.0.1:{port}'];\n(cfg.write_text(json.dumps(data,indent=2)+'\\n',encoding='utf-8'),print('[Armorer] Seeded gateway.controlUi.allowedOrigins in .openclaw/openclaw.json')) if changed else print('[Armorer] gateway.controlUi.allowedOrigins already present; leaving unchanged.')" \"${cfg}\" \"${port}\"'
+        python3 -c "import json,pathlib,sys;cfg=pathlib.Path(sys.argv[1]);port=sys.argv[2];data={};\ntry:data=json.loads(cfg.read_text(encoding=\"utf-8\") or \"{}\")\nexcept Exception:pass\ngw=data.setdefault(\"gateway\",{});ui=gw.setdefault(\"controlUi\",{});orig=ui.get(\"allowedOrigins\");changed=(not isinstance(orig,list) or not orig);ui[\"allowedOrigins\"]=orig if not changed else [f\"http://127.0.0.1:{port}\"];\n(cfg.write_text(json.dumps(data,indent=2)+\"\\n\",encoding=\"utf-8\"),print(\"[Armorer] Seeded gateway.controlUi.allowedOrigins in .openclaw/openclaw.json\")) if changed else print(\"[Armorer] gateway.controlUi.allowedOrigins already present; leaving unchanged.\")" \"${cfg}\" \"${port}\"'
       cwd: .
     - label: "Preflight: Check gateway ports"
       command: >-
