@@ -1251,6 +1251,7 @@ def _ensure_startup_services_ready(
     install_dir: Path,
     startup_services: List[str],
     timeout_seconds: int = 90,
+    runtime_env: Optional[Dict[str, str]] = None,
 ) -> bool:
     services = [s for s in (startup_services or []) if s]
     if not services:
@@ -1258,6 +1259,7 @@ def _ensure_startup_services_ready(
     up = subprocess.run(
         ["docker", "compose", "up", "-d"] + services,
         cwd=install_dir,
+        env=runtime_env,
         capture_output=True,
         text=True,
     )
@@ -1285,11 +1287,16 @@ def _ensure_startup_services_ready(
                 break
             state = str(row.get("State", "")).lower()
             health = str(row.get("Health", "")).lower()
+            status_text = str(row.get("Status", "")).lower()
             if "restarting" in state or "exited" in state:
                 all_ready = False
                 break
             # If a healthcheck exists, wait for healthy rather than starting.
             if health and health != "healthy":
+                all_ready = False
+                break
+            # Some compose versions only expose health state in Status text.
+            if "health:" in status_text and "healthy" not in status_text:
                 all_ready = False
                 break
             if "running" not in state and "up" not in str(row.get("Status", "")).lower():
@@ -1319,6 +1326,56 @@ def _should_ensure_prereq_services(
     if selected and selected in services:
         return False
     return True
+
+
+def _openclaw_gateway_exec_override(
+    agent: str,
+    service_name: Optional[str],
+    run_args: List[str],
+) -> Optional[List[str]]:
+    """Route selected OpenClaw CLI checks through the running gateway container."""
+    if _infer_agent_id(agent) != "openclaw":
+        return None
+    if str(service_name or "").strip() != "openclaw-cli":
+        return None
+    if not run_args:
+        return None
+    head = str(run_args[0]).strip().lower()
+    if head not in {"status", "doctor", "health", "gateway"}:
+        return None
+    return ["docker", "compose", "exec", "-T", "openclaw-gateway", "node", "dist/index.js"] + run_args
+
+
+def _wait_openclaw_gateway_reachable(
+    compose_dir: Path,
+    run_env: Dict[str, str],
+    timeout_seconds: int = 60,
+) -> bool:
+    deadline = time.time() + max(10, int(timeout_seconds))
+    probe_cmd = [
+        "docker",
+        "compose",
+        "exec",
+        "-T",
+        "openclaw-gateway",
+        "node",
+        "dist/index.js",
+        "gateway",
+        "probe",
+    ]
+    while time.time() < deadline:
+        res = subprocess.run(
+            probe_cmd,
+            cwd=compose_dir,
+            env=run_env,
+            capture_output=True,
+            text=True,
+        )
+        out = ((res.stdout or "") + "\n" + (res.stderr or "")).lower()
+        if "reachable: yes" in out:
+            return True
+        time.sleep(2)
+    return False
 
 
 def _collect_compose_profiles(install_dir: Path) -> List[str]:
@@ -1562,6 +1619,12 @@ def _build_runtime_env(install_dir: Path) -> Dict[str, str]:
             abs_p = (install_dir / val).resolve()
             host_p = _resolve_install_path(str(abs_p), to_host=True)
             run_env[key] = str(host_p)
+    # Defensive remap: if any compose path variable still points to /app inside sandbox,
+    # force conversion back to host absolute path.
+    for key in ("OPENCLAW_CONFIG_DIR", "OPENCLAW_WORKSPACE_DIR"):
+        cur = str(run_env.get(key) or "").strip()
+        if cur.startswith("/app/"):
+            run_env[key] = str(_resolve_install_path(cur, to_host=True))
     return run_env
 
 
@@ -1883,10 +1946,12 @@ def _handle_openclaw_gateway_interrupt(
         default=True,
     )
     if keep_running:
+        run_env = _build_runtime_env(compose_dir)
         ok = _ensure_startup_services_ready(
             compose_dir,
             ["openclaw-gateway"],
             timeout_seconds=min(startup_timeout, 180),
+            runtime_env=run_env,
         )
         if ok:
             console.print("[green]✓ OpenClaw gateway is running in background.[/green]")
@@ -1914,10 +1979,12 @@ def _maybe_offer_openclaw_gateway_background(
         default=True,
     )
     if keep_running:
+        run_env = _build_runtime_env(compose_dir)
         ok = _ensure_startup_services_ready(
             compose_dir,
             ["openclaw-gateway"],
             timeout_seconds=min(startup_timeout, 180),
+            runtime_env=run_env,
         )
         if ok:
             console.print("[green]✓ OpenClaw gateway is running in background.[/green]")
@@ -2071,6 +2138,7 @@ def _maybe_apply_openclaw_setup_defaults(
                         compose_dir,
                         ["openclaw-gateway"],
                         timeout_seconds=120,
+                        runtime_env=run_env,
                     ):
                         console.print("[green]✓ OpenClaw gateway is up. You can chat from Telegram now.[/green]")
                     else:
@@ -2111,16 +2179,6 @@ def _reconcile_openclaw_gateway_token(
                 console.print("[yellow]Sanitized malformed lines in OpenClaw .env before token reconciliation.[/yellow]")
         except Exception:
             pass
-    probe = subprocess.run(
-        ["docker", "compose", "config", "-q"],
-        cwd=compose_dir,
-        env=run_env,
-        capture_output=True,
-        text=True,
-    )
-    if probe.returncode != 0:
-        return
-
     def _valid_token(value: str) -> bool:
         text = str(value or "").strip()
         if not re.match(r"^[A-Za-z0-9._:-]{16,}$", text):
@@ -2136,36 +2194,6 @@ def _reconcile_openclaw_gateway_token(
             "dummy",
         )
         return not any(marker in lowered for marker in blocked_markers)
-
-    def _extract_token(raw: str) -> str:
-        lines = [x.strip() for x in str(raw or "").splitlines() if x and str(x).strip()]
-        for line in reversed(lines):
-            if _valid_token(line):
-                return line
-        return ""
-
-    def _cfg_get(path: str) -> str:
-        res = subprocess.run(
-            ["docker", "compose", "run", "--rm", "-T", "openclaw-cli", "config", "get", path],
-            cwd=compose_dir,
-            env=run_env,
-            capture_output=True,
-            text=True,
-        )
-        return ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
-
-    def _cfg_set(path: str, value: str, strict_json: bool = False) -> bool:
-        cmd = ["docker", "compose", "run", "--rm", "-T", "openclaw-cli", "config", "set", path, value]
-        if strict_json:
-            cmd.append("--strict-json")
-        res = subprocess.run(
-            cmd,
-            cwd=compose_dir,
-            env=run_env,
-            capture_output=True,
-            text=True,
-        )
-        return res.returncode == 0
 
     def _update_env_var(path: Path, key: str, value: str) -> bool:
         if not path.exists():
@@ -2194,13 +2222,24 @@ def _reconcile_openclaw_gateway_token(
     except Exception:
         env_token = ""
 
-    cfg_token = _extract_token(_cfg_get("gateway.auth.token"))
-    mode_raw = _cfg_get("gateway.auth.mode")
+    cfg_path = compose_dir / ".openclaw" / "openclaw.json"
+    cfg_data: Dict[str, Any] = {}
+    cfg_token = ""
     mode = ""
-    for line in reversed([x.strip().lower() for x in str(mode_raw).splitlines() if x and str(x).strip()]):
-        if line in {"token", "password", "none"}:
-            mode = line
-            break
+    try:
+        if cfg_path.exists():
+            loaded = json.loads(cfg_path.read_text(encoding="utf-8", errors="ignore") or "{}")
+            if isinstance(loaded, dict):
+                cfg_data = loaded
+    except Exception:
+        cfg_data = {}
+    gateway_cfg = cfg_data.get("gateway", {}) if isinstance(cfg_data.get("gateway"), dict) else {}
+    auth_cfg = gateway_cfg.get("auth", {}) if isinstance(gateway_cfg.get("auth"), dict) else {}
+    remote_cfg = gateway_cfg.get("remote", {}) if isinstance(gateway_cfg.get("remote"), dict) else {}
+    maybe_cfg_token = str(auth_cfg.get("token") or "").strip()
+    if _valid_token(maybe_cfg_token):
+        cfg_token = maybe_cfg_token
+    mode = str(auth_cfg.get("mode") or "").strip().lower()
 
     chosen = ""
     if _valid_token(cfg_token):
@@ -2211,12 +2250,33 @@ def _reconcile_openclaw_gateway_token(
         chosen = secrets.token_hex(32)
 
     changed = False
+    if not isinstance(gateway_cfg, dict):
+        gateway_cfg = {}
+    if not isinstance(auth_cfg, dict):
+        auth_cfg = {}
+    if not isinstance(remote_cfg, dict):
+        remote_cfg = {}
+    if str(gateway_cfg.get("mode") or "").strip().lower() != "local":
+        gateway_cfg["mode"] = "local"
+        changed = True
     if mode != "token":
-        changed = _cfg_set("gateway.auth.mode", "token") or changed
-    if cfg_token != chosen:
-        changed = _cfg_set("gateway.auth.token", chosen) or changed
-    # Keep remote token aligned too; some OpenClaw client paths resolve this first.
-    changed = _cfg_set("gateway.remote.token", chosen) or changed
+        auth_cfg["mode"] = "token"
+        changed = True
+    if str(auth_cfg.get("token") or "").strip() != chosen:
+        auth_cfg["token"] = chosen
+        changed = True
+    if str(remote_cfg.get("token") or "").strip() != chosen:
+        remote_cfg["token"] = chosen
+        changed = True
+    gateway_cfg["auth"] = auth_cfg
+    gateway_cfg["remote"] = remote_cfg
+    cfg_data["gateway"] = gateway_cfg
+    if changed:
+        try:
+            cfg_path.parent.mkdir(parents=True, exist_ok=True)
+            cfg_path.write_text(json.dumps(cfg_data, indent=2) + "\n", encoding="utf-8")
+        except Exception:
+            pass
 
     if env_path.exists() and env_token != chosen:
         changed = _update_env_var(env_path, "OPENCLAW_GATEWAY_TOKEN", chosen) or changed
@@ -2224,6 +2284,77 @@ def _reconcile_openclaw_gateway_token(
     run_env["OPENCLAW_GATEWAY_TOKEN"] = chosen
     if changed:
         console.print("[dim]OpenClaw gateway token reconciled (env + config).[/dim]")
+
+
+def _ensure_openclaw_runtime_defaults(
+    compose_dir: Path,
+    run_env: Dict[str, str],
+) -> None:
+    env_path = compose_dir / ".env"
+    image_default = "ghcr.io/openclaw/openclaw:main"
+    image = str(run_env.get("OPENCLAW_IMAGE") or "").strip()
+    if not image and env_path.exists():
+        try:
+            for line in env_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if re.match(r"^\s*OPENCLAW_IMAGE\s*=", line):
+                    image = line.split("=", 1)[1].strip().strip('"').strip("'")
+        except Exception:
+            image = ""
+    if not image or image == "openclaw:local":
+        image = image_default
+        if env_path.exists():
+            try:
+                lines = env_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+                out: List[str] = []
+                replaced = False
+                for line in lines:
+                    if re.match(r"^\s*OPENCLAW_IMAGE\s*=", line):
+                        out.append(f"OPENCLAW_IMAGE={image}")
+                        replaced = True
+                    else:
+                        out.append(line)
+                if not replaced:
+                    out.append(f"OPENCLAW_IMAGE={image}")
+                env_path.write_text("\n".join(out).rstrip() + "\n", encoding="utf-8")
+            except Exception:
+                pass
+    run_env["OPENCLAW_IMAGE"] = image
+
+    def _valid_token(value: str) -> bool:
+        text = str(value or "").strip()
+        return bool(re.match(r"^[A-Za-z0-9._:-]{16,}$", text))
+
+    cfg_token = ""
+    cfg_path = compose_dir / ".openclaw" / "openclaw.json"
+    try:
+        if cfg_path.exists():
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8", errors="ignore") or "{}")
+            if isinstance(cfg, dict):
+                gateway = cfg.get("gateway", {}) if isinstance(cfg.get("gateway"), dict) else {}
+                auth = gateway.get("auth", {}) if isinstance(gateway.get("auth"), dict) else {}
+                token = str(auth.get("token") or "").strip()
+                if _valid_token(token):
+                    cfg_token = token
+    except Exception:
+        cfg_token = ""
+
+    if cfg_token and env_path.exists():
+        try:
+            lines = env_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+            out: List[str] = []
+            replaced = False
+            for line in lines:
+                if re.match(r"^\s*OPENCLAW_GATEWAY_TOKEN\s*=", line):
+                    out.append(f"OPENCLAW_GATEWAY_TOKEN={cfg_token}")
+                    replaced = True
+                else:
+                    out.append(line)
+            if not replaced:
+                out.append(f"OPENCLAW_GATEWAY_TOKEN={cfg_token}")
+            env_path.write_text("\n".join(out).rstrip() + "\n", encoding="utf-8")
+        except Exception:
+            pass
+        run_env["OPENCLAW_GATEWAY_TOKEN"] = cfg_token
 
 
 def _ensure_openclaw_gateway_allowed_origins(compose_dir: Path) -> None:
@@ -2685,8 +2816,10 @@ def run(
         console.print(f"[red]Error: No docker-compose file found in:[/red] {compose_dir}")
         raise typer.Exit(1)
     if _infer_agent_id(agent) == "openclaw":
+        openclaw_run_env = _build_runtime_env(install_dir)
+        _ensure_openclaw_runtime_defaults(compose_dir, openclaw_run_env)
         try:
-            _reconcile_openclaw_gateway_token(compose_dir, _build_runtime_env(install_dir))
+            _reconcile_openclaw_gateway_token(compose_dir, openclaw_run_env)
         except Exception:
             console.print("[yellow]Warning: could not reconcile OpenClaw gateway token automatically.[/yellow]")
     _ensure_runtime_security_approvals(agent, install_dir, compose_dir, approve_security_change)
@@ -2716,15 +2849,27 @@ def run(
             else:
                 configured = str(shortcut_match.get("command", "")).strip().split()
                 run_args = configured + list(ctx.args[1:])
+            run_env = _build_runtime_env(install_dir)
             prereq_services = list(getattr(known_spec, "startup_services", []) or [])
             ensured_prereqs = False
             if _should_ensure_prereq_services(prereq_services, service_name):
                 console.print(f"[dim]Ensuring prerequisite services are ready: {', '.join(prereq_services)}[/dim]")
-                if not _ensure_startup_services_ready(compose_dir, prereq_services, timeout_seconds=min(startup_timeout, 180)):
+                if not _ensure_startup_services_ready(
+                    compose_dir,
+                    prereq_services,
+                    timeout_seconds=min(startup_timeout, 180),
+                    runtime_env=run_env,
+                ):
                     raise typer.Exit(1)
                 ensured_prereqs = True
+            if (
+                ensured_prereqs
+                and _infer_agent_id(agent) == "openclaw"
+                and str(service_name or "").strip() in {"openclaw-cli", "openclaw-gateway"}
+            ):
+                if not _wait_openclaw_gateway_reachable(compose_dir, run_env, timeout_seconds=min(startup_timeout, 120)):
+                    console.print("[yellow]OpenClaw gateway did not report reachable in time; continuing anyway.[/yellow]")
             _prefill_from_vault_checklist(agent, install_dir, shortcut_match.get("label", ""), run_args)
-            run_env = _build_runtime_env(install_dir)
             console.print(
                 f"\n[cyan]▶ Armorer Running Shortcut: docker compose run --rm {service_name} {' '.join(run_args)}[/cyan]"
             )
@@ -2732,6 +2877,12 @@ def run(
             if ensured_prereqs:
                 run_cmd.append("--no-deps")
             run_cmd.extend([service_name] + run_args)
+            exec_override = _openclaw_gateway_exec_override(agent, service_name, run_args) if ensured_prereqs else None
+            if exec_override:
+                run_cmd = exec_override
+                console.print(
+                    f"[dim]Using gateway exec path for OpenClaw: {' '.join(run_cmd)}[/dim]"
+                )
             try:
                 result = subprocess.run(
                     run_cmd,
@@ -2835,22 +2986,40 @@ def run(
             
             service_name = cmd_data.get("service")
             run_args = cmd_data.get("command", "").split()
+            run_env = _build_runtime_env(install_dir)
             prereq_services = list(getattr(known_spec, "startup_services", []) or [])
             ensured_prereqs = False
             if _should_ensure_prereq_services(prereq_services, service_name):
                 console.print(f"[dim]Ensuring prerequisite services are ready: {', '.join(prereq_services)}[/dim]")
-                if not _ensure_startup_services_ready(compose_dir, prereq_services, timeout_seconds=min(startup_timeout, 180)):
+                if not _ensure_startup_services_ready(
+                    compose_dir,
+                    prereq_services,
+                    timeout_seconds=min(startup_timeout, 180),
+                    runtime_env=run_env,
+                ):
                     raise typer.Exit(1)
                 ensured_prereqs = True
+            if (
+                ensured_prereqs
+                and _infer_agent_id(agent) == "openclaw"
+                and str(service_name or "").strip() in {"openclaw-cli", "openclaw-gateway"}
+            ):
+                if not _wait_openclaw_gateway_reachable(compose_dir, run_env, timeout_seconds=min(startup_timeout, 120)):
+                    console.print("[yellow]OpenClaw gateway did not report reachable in time; continuing anyway.[/yellow]")
             
             _prefill_from_vault_checklist(agent, install_dir, cmd_data.get("label", ""), run_args)
-            run_env = _build_runtime_env(install_dir)
 
             console.print(f"\n[cyan]▶ Armorer Running Shortcut: docker compose run --rm {service_name} {' '.join(run_args)}[/cyan]")
             run_cmd = ["docker", "compose", "run", "--rm", "--service-ports"]
             if ensured_prereqs:
                 run_cmd.append("--no-deps")
             run_cmd.extend([service_name] + run_args)
+            exec_override = _openclaw_gateway_exec_override(agent, service_name, run_args) if ensured_prereqs else None
+            if exec_override:
+                run_cmd = exec_override
+                console.print(
+                    f"[dim]Using gateway exec path for OpenClaw: {' '.join(run_cmd)}[/dim]"
+                )
             try:
                 result = subprocess.run(
                     run_cmd,
@@ -3079,15 +3248,27 @@ def run(
                     service_name = cmd_data.get("service")
                     # Replace command if arguments provided, or use cached
                     run_args = ctx.args if ctx.args else cmd_data.get("command", "").split()
+                    run_env = _build_runtime_env(install_dir)
                     prereq_services = list(getattr(known_spec, "startup_services", []) or [])
                     ensured_prereqs = False
                     if _should_ensure_prereq_services(prereq_services, service_name):
                         console.print(f"[dim]Ensuring prerequisite services are ready: {', '.join(prereq_services)}[/dim]")
-                        if not _ensure_startup_services_ready(compose_dir, prereq_services, timeout_seconds=min(startup_timeout, 180)):
+                        if not _ensure_startup_services_ready(
+                            compose_dir,
+                            prereq_services,
+                            timeout_seconds=min(startup_timeout, 180),
+                            runtime_env=run_env,
+                        ):
                             raise typer.Exit(1)
                         ensured_prereqs = True
+                    if (
+                        ensured_prereqs
+                        and _infer_agent_id(agent) == "openclaw"
+                        and str(service_name or "").strip() in {"openclaw-cli", "openclaw-gateway"}
+                    ):
+                        if not _wait_openclaw_gateway_reachable(compose_dir, run_env, timeout_seconds=min(startup_timeout, 120)):
+                            console.print("[yellow]OpenClaw gateway did not report reachable in time; continuing anyway.[/yellow]")
                     _prefill_from_vault_checklist(agent, install_dir, cmd_data.get("label", ""), run_args)
-                    run_env = _build_runtime_env(install_dir)
                     
                     # Execute the shortcut
                     console.print(f"\n[cyan]▶ Armorer Running Shortcut: docker compose run --rm {service_name} {' '.join(run_args)}[/cyan]")
@@ -3095,6 +3276,12 @@ def run(
                     if ensured_prereqs:
                         run_cmd.append("--no-deps")
                     run_cmd.extend([service_name] + run_args)
+                    exec_override = _openclaw_gateway_exec_override(agent, service_name, run_args) if ensured_prereqs else None
+                    if exec_override:
+                        run_cmd = exec_override
+                        console.print(
+                            f"[dim]Using gateway exec path for OpenClaw: {' '.join(run_cmd)}[/dim]"
+                        )
                     try:
                         result = subprocess.run(
                             run_cmd,
