@@ -2717,18 +2717,24 @@ def run(
                 configured = str(shortcut_match.get("command", "")).strip().split()
                 run_args = configured + list(ctx.args[1:])
             prereq_services = list(getattr(known_spec, "startup_services", []) or [])
+            ensured_prereqs = False
             if _should_ensure_prereq_services(prereq_services, service_name):
                 console.print(f"[dim]Ensuring prerequisite services are ready: {', '.join(prereq_services)}[/dim]")
                 if not _ensure_startup_services_ready(compose_dir, prereq_services, timeout_seconds=min(startup_timeout, 180)):
                     raise typer.Exit(1)
+                ensured_prereqs = True
             _prefill_from_vault_checklist(agent, install_dir, shortcut_match.get("label", ""), run_args)
             run_env = _build_runtime_env(install_dir)
             console.print(
                 f"\n[cyan]▶ Armorer Running Shortcut: docker compose run --rm {service_name} {' '.join(run_args)}[/cyan]"
             )
+            run_cmd = ["docker", "compose", "run", "--rm", "--service-ports"]
+            if ensured_prereqs:
+                run_cmd.append("--no-deps")
+            run_cmd.extend([service_name] + run_args)
             try:
                 result = subprocess.run(
-                    ["docker", "compose", "run", "--rm", "--service-ports", service_name] + run_args,
+                    run_cmd,
                     cwd=compose_dir,
                     env=run_env,
                     stdin=sys.stdin,
@@ -2830,18 +2836,24 @@ def run(
             service_name = cmd_data.get("service")
             run_args = cmd_data.get("command", "").split()
             prereq_services = list(getattr(known_spec, "startup_services", []) or [])
+            ensured_prereqs = False
             if _should_ensure_prereq_services(prereq_services, service_name):
                 console.print(f"[dim]Ensuring prerequisite services are ready: {', '.join(prereq_services)}[/dim]")
                 if not _ensure_startup_services_ready(compose_dir, prereq_services, timeout_seconds=min(startup_timeout, 180)):
                     raise typer.Exit(1)
+                ensured_prereqs = True
             
             _prefill_from_vault_checklist(agent, install_dir, cmd_data.get("label", ""), run_args)
             run_env = _build_runtime_env(install_dir)
 
             console.print(f"\n[cyan]▶ Armorer Running Shortcut: docker compose run --rm {service_name} {' '.join(run_args)}[/cyan]")
+            run_cmd = ["docker", "compose", "run", "--rm", "--service-ports"]
+            if ensured_prereqs:
+                run_cmd.append("--no-deps")
+            run_cmd.extend([service_name] + run_args)
             try:
                 result = subprocess.run(
-                    ["docker", "compose", "run", "--rm", "--service-ports", service_name] + run_args,
+                    run_cmd,
                     cwd=compose_dir, env=run_env,
                     stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr
                 )
@@ -3068,18 +3080,24 @@ def run(
                     # Replace command if arguments provided, or use cached
                     run_args = ctx.args if ctx.args else cmd_data.get("command", "").split()
                     prereq_services = list(getattr(known_spec, "startup_services", []) or [])
+                    ensured_prereqs = False
                     if _should_ensure_prereq_services(prereq_services, service_name):
                         console.print(f"[dim]Ensuring prerequisite services are ready: {', '.join(prereq_services)}[/dim]")
                         if not _ensure_startup_services_ready(compose_dir, prereq_services, timeout_seconds=min(startup_timeout, 180)):
                             raise typer.Exit(1)
+                        ensured_prereqs = True
                     _prefill_from_vault_checklist(agent, install_dir, cmd_data.get("label", ""), run_args)
                     run_env = _build_runtime_env(install_dir)
                     
                     # Execute the shortcut
                     console.print(f"\n[cyan]▶ Armorer Running Shortcut: docker compose run --rm {service_name} {' '.join(run_args)}[/cyan]")
+                    run_cmd = ["docker", "compose", "run", "--rm", "--service-ports"]
+                    if ensured_prereqs:
+                        run_cmd.append("--no-deps")
+                    run_cmd.extend([service_name] + run_args)
                     try:
                         result = subprocess.run(
-                            ["docker", "compose", "run", "--rm", "--service-ports", service_name] + run_args,
+                            run_cmd,
                             cwd=compose_dir, env=run_env,
                             stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr
                         )
