@@ -182,6 +182,17 @@ def _resolve_install_path(path: str, to_host: bool = False) -> Path:
     """
     p = Path(path)
     if not os.path.exists('/.dockerenv'):
+        raw = str(p)
+        # Recover stale container-style registry paths when running on host.
+        if raw.startswith("/app/installed/"):
+            tail = raw.split("/app/installed/", 1)[1]
+            candidates = [
+                Path.cwd() / "installed" / tail,
+                Path.home() / "workplace" / "SecureNeural" / "Armorer" / "installed" / tail,
+            ]
+            for cand in candidates:
+                if cand.exists():
+                    return cand
         return p
 
     host_root = os.getenv("HOST_PROJECT_ROOT")
