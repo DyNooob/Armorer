@@ -2095,7 +2095,19 @@ def _reconcile_openclaw_gateway_token(
 
     def _valid_token(value: str) -> bool:
         text = str(value or "").strip()
-        return bool(re.match(r"^[A-Za-z0-9._:-]{16,}$", text))
+        if not re.match(r"^[A-Za-z0-9._:-]{16,}$", text):
+            return False
+        lowered = text.lower()
+        blocked_markers = (
+            "redacted",
+            "change-me",
+            "changeme",
+            "replace-me",
+            "placeholder",
+            "example",
+            "dummy",
+        )
+        return not any(marker in lowered for marker in blocked_markers)
 
     def _extract_token(raw: str) -> str:
         lines = [x.strip() for x in str(raw or "").splitlines() if x and str(x).strip()]
@@ -2175,6 +2187,8 @@ def _reconcile_openclaw_gateway_token(
         changed = _cfg_set("gateway.auth.mode", "token") or changed
     if cfg_token != chosen:
         changed = _cfg_set("gateway.auth.token", chosen) or changed
+    # Keep remote token aligned too; some OpenClaw client paths resolve this first.
+    changed = _cfg_set("gateway.remote.token", chosen) or changed
 
     if env_path.exists() and env_token != chosen:
         changed = _update_env_var(env_path, "OPENCLAW_GATEWAY_TOKEN", chosen) or changed

@@ -143,7 +143,16 @@ setup:
           echo "[Armorer] Set OPENCLAW_GATEWAY_BIND=loopback (secure default).";
         fi;
         token="$(grep -E "^[[:space:]]*OPENCLAW_GATEWAY_TOKEN=" .env | tail -n 1 | cut -d= -f2- | sed -e "s/^[[:space:]]*//" -e "s/[[:space:]]*$//" || true)";
-        if [ -z "${token}" ] || [ "${token}" = "change-me-to-a-long-random-token" ]; then
+        valid_token=1;
+        if [ -z "${token}" ]; then valid_token=0; fi;
+        if ! printf "%s" "${token}" | grep -Eq "^[A-Za-z0-9._:-]{16,}$"; then valid_token=0; fi;
+        lower_token="$(printf "%s" "${token}" | tr "[:upper:]" "[:lower:]")";
+        for marker in redacted change-me changeme replace-me placeholder example dummy; do
+          case "${lower_token}" in
+            *"${marker}"*) valid_token=0 ;;
+          esac;
+        done;
+        if [ "${valid_token}" -ne 1 ]; then
           if command -v openssl >/dev/null 2>&1; then
             new_token="$(openssl rand -hex 32)";
           else
@@ -162,7 +171,16 @@ setup:
         bash -lc 'set -euo pipefail;
         if [ ! -f .env ]; then touch .env; fi;
         token="$(grep -E "^[[:space:]]*OPENCLAW_GATEWAY_TOKEN=" .env | tail -n 1 | cut -d= -f2- | sed -e "s/^[[:space:]]*//" -e "s/[[:space:]]*$//" -e "s/^\\\"//" -e "s/\\\"$//" -e "s/^\\x27//" -e "s/\\x27$//" || true)";
-        if [ -z "${token}" ] || ! printf "%s" "${token}" | grep -Eq "^[A-Za-z0-9._:-]{16,}$"; then
+        valid_token=1;
+        if [ -z "${token}" ]; then valid_token=0; fi;
+        if ! printf "%s" "${token}" | grep -Eq "^[A-Za-z0-9._:-]{16,}$"; then valid_token=0; fi;
+        lower_token="$(printf "%s" "${token}" | tr "[:upper:]" "[:lower:]")";
+        for marker in redacted change-me changeme replace-me placeholder example dummy; do
+          case "${lower_token}" in
+            *"${marker}"*) valid_token=0 ;;
+          esac;
+        done;
+        if [ "${valid_token}" -ne 1 ]; then
           if command -v openssl >/dev/null 2>&1; then
             token="$(openssl rand -hex 32)";
           else
@@ -176,10 +194,11 @@ setup:
           echo "[Armorer] Refreshed OPENCLAW_GATEWAY_TOKEN in .env.";
         fi;
         if docker compose run --rm -T openclaw-cli config set gateway.auth.mode token >/dev/null 2>&1 \
-          && docker compose run --rm -T openclaw-cli config set gateway.auth.token "${token}" >/dev/null 2>&1; then
-          echo "[Armorer] Synchronized gateway.auth.token from OPENCLAW_GATEWAY_TOKEN.";
+          && docker compose run --rm -T openclaw-cli config set gateway.auth.token "${token}" >/dev/null 2>&1 \
+          && docker compose run --rm -T openclaw-cli config set gateway.remote.token "${token}" >/dev/null 2>&1; then
+          echo "[Armorer] Synchronized gateway auth/remote tokens from OPENCLAW_GATEWAY_TOKEN.";
         else
-          echo "[Armorer] Warning: could not sync gateway.auth.token during setup preflight; runtime will reconcile on run.";
+          echo "[Armorer] Warning: could not sync gateway tokens during setup preflight; runtime will reconcile on run.";
         fi;'
       cwd: .
     - label: "Network preflight: harden Telegram connectivity for polling mode"
