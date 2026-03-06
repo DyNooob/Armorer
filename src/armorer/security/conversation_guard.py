@@ -327,7 +327,6 @@ class ConversationGuard:
         if heuristic_reasons:
             suspicious = True
             reasons = sorted(set(reasons + heuristic_reasons))
-            confidence = max(confidence, 0.6)
 
         return GuardInspection(
             sanitized_text=sanitized,

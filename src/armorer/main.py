@@ -13,7 +13,7 @@ import uuid
 import time
 import secrets
 from pathlib import Path
-from typing import List, Optional, Dict, Any
+from typing import List, Optional, Dict, Any, Tuple
 from rich.console import Console
 from rich.rule import Rule
 from rich.panel import Panel
@@ -4015,17 +4015,30 @@ def config():
                     signatures = guard.available_scanners(scanner_type)
                     scanner_cfg = settings.get(scanner_key, {})
                     scanner_cfg = scanner_cfg if isinstance(scanner_cfg, dict) else {}
-                    names = sorted(signatures.keys())
+                    unsupported = {"Anonymize", "Deanonymize"}
+                    hidden = sorted([n for n in signatures.keys() if n in unsupported])
+                    names = sorted([n for n in signatures.keys() if n not in unsupported])
                     if not names:
                         console.print(f"[yellow]No {scanner_type} scanners discovered.[/yellow]")
                         continue
+                    if hidden:
+                        console.print(
+                            f"[dim]Hidden unsupported scanners for this UI: {', '.join(hidden)}[/dim]"
+                        )
 
                     current_enabled = {
                         n for n, cfg in scanner_cfg.items() if isinstance(cfg, dict) and bool(cfg.get("enabled"))
                     }
+
+                    def _plain_sig(sig: str, max_len: int = 88) -> str:
+                        text = " ".join(str(sig or "").split())
+                        if len(text) <= max_len:
+                            return text
+                        return text[: max_len - 1].rstrip() + "…"
+
                     q_choices = [
                         questionary.Choice(
-                            title=f"{name}  [dim]{signatures.get(name, '(unknown)')}[/dim]",
+                            title=f"{name}  ({_plain_sig(signatures.get(name, '(unknown)'))})",
                             value=name,
                             checked=name in current_enabled,
                         )
@@ -4040,6 +4053,100 @@ def config():
 
                     selected_set = set(selected)
                     new_cfg: dict[str, Any] = {}
+                    cancelled = False
+
+                    scanner_presets: Dict[str, List[Tuple[str, str, Dict[str, Any]]]] = {
+                        "PromptInjection": [
+                            ("Recommended", "Balanced detection with scanner defaults.", {}),
+                            ("Strict", "Catch more attacks (higher sensitivity).", {"threshold": 0.85}),
+                            ("Conservative", "Fewer false positives.", {"threshold": 0.95}),
+                        ],
+                        "Secrets": [
+                            ("Recommended", "Redact all detected secrets.", {}),
+                            ("Mask only", "Mask secret substrings while preserving shape.", {"redact_mode": "mask"}),
+                        ],
+                        "TokenLimit": [
+                            ("Recommended", "Limit to 8192 tokens per message.", {"limit": 8192}),
+                            ("Tight", "Limit to 4096 tokens.", {"limit": 4096}),
+                            ("Large", "Limit to 16384 tokens.", {"limit": 16384}),
+                        ],
+                        "Toxicity": [
+                            ("Recommended", "Balanced toxicity filtering.", {}),
+                            ("Strict", "Stronger filtering.", {"threshold": 0.4}),
+                            ("Conservative", "Filter only high toxicity.", {"threshold": 0.8}),
+                        ],
+                        "Sensitive": [
+                            ("Recommended", "Detect sensitive entities using defaults.", {}),
+                            ("Strict", "Flag more potential sensitive entities.", {"threshold": 0.35}),
+                            ("Conservative", "Flag only stronger sensitive matches.", {"threshold": 0.7}),
+                        ],
+                        "Regex": [
+                            ("Recommended", "No custom patterns yet.", {}),
+                            (
+                                "Example blocklist",
+                                "Example patterns for token-like strings.",
+                                {"patterns": ["(?i)api[_-]?key\\s*[:=]\\s*[A-Za-z0-9_-]{16,}"], "is_blocked": True},
+                            ),
+                        ],
+                    }
+
+                    def _kwargs_choice(
+                        scanner_name: str, existing_kwargs: Dict[str, Any]
+                    ) -> Optional[Dict[str, Any]]:
+                        presets = scanner_presets.get(scanner_name, [])
+                        choices: List[questionary.Choice] = []
+                        if existing_kwargs:
+                            choices.append(
+                                questionary.Choice(
+                                    title=f"Keep current ({json.dumps(existing_kwargs, separators=(',', ':'))})",
+                                    value=("keep", existing_kwargs),
+                                )
+                            )
+                        for label, desc, payload in presets:
+                            preview = json.dumps(payload, separators=(",", ":"))
+                            choices.append(
+                                questionary.Choice(
+                                    title=f"{label}: {desc}  {preview}",
+                                    value=("preset", payload),
+                                )
+                            )
+                        choices.append(
+                            questionary.Choice(
+                                title="Custom JSON (advanced)",
+                                value=("custom", None),
+                            )
+                        )
+                        choice = questionary.select(
+                            f"{scanner_name}: choose kwargs preset",
+                            choices=choices,
+                        ).ask()
+                        if choice is None:
+                            return None
+                        mode, payload = choice
+                        if mode in {"keep", "preset"}:
+                            return dict(payload)
+                        raw = questionary.text(
+                            f"{scanner_name} kwargs JSON object.\n"
+                            "Accepted value types: string, number, boolean, array, object.\n"
+                            'Example: {"threshold":0.9} or {"limit":8192}',
+                            default=json.dumps(existing_kwargs, separators=(",", ":")),
+                        ).ask()
+                        if raw is None:
+                            return None
+                        text = raw.strip()
+                        if not text:
+                            return dict(existing_kwargs)
+                        try:
+                            parsed = json.loads(text)
+                            if not isinstance(parsed, dict):
+                                raise ValueError("must be a JSON object")
+                            return parsed
+                        except Exception as e:
+                            console.print(
+                                f"[yellow]⚠ Invalid JSON for {scanner_name} kwargs ({e}); keeping previous kwargs.[/yellow]"
+                            )
+                            return dict(existing_kwargs)
+
                     for name in names:
                         prev = scanner_cfg.get(name, {})
                         prev = prev if isinstance(prev, dict) else {}
@@ -4047,25 +4154,17 @@ def config():
                         kwargs_obj = kwargs_obj if isinstance(kwargs_obj, dict) else {}
 
                         if name in selected_set:
-                            default_kwargs = json.dumps(kwargs_obj, separators=(",", ":"))
-                            kwargs_raw = questionary.text(
-                                f"{name} kwargs as JSON (leave blank to keep current):",
-                                default=default_kwargs,
-                            ).ask()
-                            parsed_kwargs = kwargs_obj
-                            if kwargs_raw is not None and kwargs_raw.strip():
-                                try:
-                                    parsed = json.loads(kwargs_raw.strip())
-                                    if not isinstance(parsed, dict):
-                                        raise ValueError("kwargs JSON must be an object")
-                                    parsed_kwargs = parsed
-                                except Exception as e:
-                                    console.print(
-                                        f"[yellow]⚠ Invalid JSON for {name} kwargs ({e}); keeping previous kwargs.[/yellow]"
-                                    )
-                            new_cfg[name] = {"enabled": True, "kwargs": parsed_kwargs}
+                            selected_kwargs = _kwargs_choice(name, kwargs_obj)
+                            if selected_kwargs is None:
+                                cancelled = True
+                                break
+                            new_cfg[name] = {"enabled": True, "kwargs": selected_kwargs}
                         else:
                             new_cfg[name] = {"enabled": False, "kwargs": kwargs_obj}
+
+                    if cancelled:
+                        console.print("[yellow]Scanner update canceled; no changes were saved.[/yellow]")
+                        continue
 
                     settings[scanner_key] = new_cfg
                     guard.save_guard_settings(settings)

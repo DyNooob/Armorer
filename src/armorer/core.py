@@ -1333,6 +1333,8 @@ class ArmorerCoreHandler(FileSystemEventHandler):
         except Exception:
             alert_threshold = 0.70
         alert_threshold = min(max(alert_threshold, 0.0), 1.0)
+        # Never emit runtime guard Telegram alerts below 0.70 confidence.
+        alert_threshold = max(alert_threshold, 0.70)
         if confidence < alert_threshold:
             return
 
