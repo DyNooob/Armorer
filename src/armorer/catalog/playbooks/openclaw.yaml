@@ -114,12 +114,43 @@ setup:
     - label: "Tooling preflight: install Homebrew in OpenClaw container state"
       command: >-
         bash -lc 'set -euo pipefail;
+        export OPENCLAW_IMAGE="${OPENCLAW_IMAGE:-ghcr.io/openclaw/openclaw:main}";
+        if [ "${OPENCLAW_IMAGE}" = "openclaw:local" ]; then
+          OPENCLAW_IMAGE="ghcr.io/openclaw/openclaw:main";
+          echo "[Armorer] Replacing OPENCLAW_IMAGE=openclaw:local with ${OPENCLAW_IMAGE} for setup preflight.";
+        fi;
         export OPENCLAW_CONFIG_DIR="${OPENCLAW_CONFIG_DIR:-$PWD/.openclaw}";
         export OPENCLAW_WORKSPACE_DIR="${OPENCLAW_WORKSPACE_DIR:-$PWD/.openclaw/workspace}";
         mkdir -p "${OPENCLAW_CONFIG_DIR}" "${OPENCLAW_WORKSPACE_DIR}";
-        docker compose run --rm -T --entrypoint bash openclaw-cli -lc "
+        chmod u+rwx "${OPENCLAW_CONFIG_DIR}" "${OPENCLAW_WORKSPACE_DIR}" 2>/dev/null || true;
+        OPENCLAW_IMAGE="${OPENCLAW_IMAGE}" docker compose run --rm -T --user node --entrypoint bash openclaw-cli -lc "
         set -euo pipefail;
-        PREFIX=/home/node/.openclaw/.linuxbrew;
+        choose_prefix() {
+          for base in /home/node/.openclaw /home/node/.cache /var/tmp /tmp; do
+            if [ ! -d \"\${base}\" ]; then
+              mkdir -p \"\${base}\" 2>/dev/null || true;
+            fi;
+            if [ ! -w \"\${base}\" ]; then
+              continue;
+            fi;
+            probe=\"\${base}/.armorer_exec_probe.sh\";
+            if (echo \"#!/usr/bin/env bash\" > \"\${probe}\" && echo \"exit 0\" >> \"\${probe}\" && chmod +x \"\${probe}\") 2>/dev/null && \"\${probe}\" >/dev/null 2>&1; then
+              rm -f \"\${probe}\" 2>/dev/null || true;
+              echo \"\${base}/.linuxbrew\";
+              return 0;
+            fi;
+            rm -f \"\${probe}\" 2>/dev/null || true;
+          done;
+          return 1;
+        };
+        PREFIX=\"\$(choose_prefix || true)\";
+        if [ -z \"\${PREFIX}\" ]; then
+          echo \"[Armorer] Homebrew preflight: no writable+executable location available; skipping Homebrew install.\";
+          exit 0;
+        fi;
+        if [ \"\${PREFIX}\" != \"/home/node/.openclaw/.linuxbrew\" ]; then
+          echo \"[Armorer] Homebrew preflight: /home/node/.openclaw unavailable; using \${PREFIX}.\";
+        fi;
         BREW_BIN=\${PREFIX}/bin/brew;
         if [ ! -x \"\${BREW_BIN}\" ]; then
           mkdir -p \"\${PREFIX}\";
@@ -149,6 +180,11 @@ setup:
           fi;
         fi;
         if grep -qE "^[[:space:]]*OPENCLAW_IMAGE=" .env; then
+          if grep -qE "^[[:space:]]*OPENCLAW_IMAGE=[[:space:]]*openclaw:local([[:space:]]*)$" .env; then
+            sed -i "s|^[[:space:]]*OPENCLAW_IMAGE=.*$|OPENCLAW_IMAGE=${IMG}|" .env;
+            echo "[Armorer] Replaced OPENCLAW_IMAGE=openclaw:local with ${IMG}.";
+            exit 0;
+          fi;
           echo "[Armorer] OPENCLAW_IMAGE already set in .env; leaving as-is.";
           exit 0;
         fi;
