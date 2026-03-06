@@ -1288,7 +1288,8 @@ def _ensure_startup_services_ready(
             if "restarting" in state or "exited" in state:
                 all_ready = False
                 break
-            if health and health not in {"healthy", "starting"}:
+            # If a healthcheck exists, wait for healthy rather than starting.
+            if health and health != "healthy":
                 all_ready = False
                 break
             if "running" not in state and "up" not in str(row.get("Status", "")).lower():
@@ -1865,7 +1866,8 @@ def _is_openclaw_gateway_action(agent: str, cmd_meta: Dict[str, Any], run_args: 
     label = str(cmd_meta.get("label", "") or "").strip().lower()
     command = str(cmd_meta.get("command", "") or "").strip().lower()
     first_arg = str(run_args[0] if run_args else "").strip().lower()
-    return ("gateway" in label) or first_arg == "gateway" or command.startswith("gateway")
+    command_head = command.split()[0] if command else ""
+    return label == "gateway" or first_arg == "gateway" or command_head == "gateway"
 
 
 def _handle_openclaw_gateway_interrupt(
