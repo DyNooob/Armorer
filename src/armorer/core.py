@@ -1326,11 +1326,39 @@ class ArmorerCoreHandler(FileSystemEventHandler):
         chat_id = self.config_manager.get_key("TELEGRAM_ALERT_CHAT_ID")
         if not chat_id:
             return
-        cleaned = snippet.replace("\n", " ").strip()
-        if len(cleaned) > 240:
-            cleaned = cleaned[:240] + "..."
+
+        def _severity_label(score: float) -> str:
+            if score >= 0.85:
+                return "CRITICAL"
+            if score >= 0.70:
+                return "HIGH"
+            if score >= 0.50:
+                return "MEDIUM"
+            return "LOW"
+
+        def _pretty_rule(raw: str) -> str:
+            text = str(raw or "").strip()
+            if not text:
+                return "unknown"
+            if ":" in text:
+                text = text.split(":", 1)[1].strip() or text
+            return text
+
+        redacted = self.guard._regex_redact(str(snippet or ""))
+        cleaned = " ".join(redacted.split()).strip()
+        if len(cleaned) > 180:
+            cleaned = cleaned[:180].rstrip() + "..."
         flags = self.guard.summarize_flags(reasons)
         reason_items = reasons[:8] if reasons else ["unknown"]
+        top_reason = _pretty_rule(reason_items[0])
+        severity = _severity_label(confidence)
+        file_name = Path(file_path).name
+        benign_hint = ""
+        if file_name == "sessions.json" and confidence < 0.7:
+            benign_hint = (
+                "This came from session metadata; false positives can happen. "
+                "Run a scan before taking disruptive action."
+            )
 
         header = "*AGENT RUNTIME GUARD ALERT*"
         msg = "\n".join(
@@ -1338,16 +1366,20 @@ class ArmorerCoreHandler(FileSystemEventHandler):
                 header,
                 f"*Agent:* `{escape_markdown_v2(app_name)}`",
                 f"*File:* `{escape_markdown_v2(Path(file_path).name)}`",
-                f"*Flagged:* {escape_markdown_v2(', '.join(flags) if flags else 'Suspicious behavior')}",
-                f"*Confidence:* `{escape_markdown_v2(f'{confidence:.2f}')}`",
-                "*Matched rules:*",
-                *(f"\\- `{escape_markdown_v2(r)}`" for r in reason_items),
-                f"*Snippet:* `{escape_markdown_v2(cleaned)}`",
+                f"*Severity:* `{escape_markdown_v2(severity)}` \\(confidence `{escape_markdown_v2(f'{confidence:.2f}')}`\\)",
+                f"*What happened:* {escape_markdown_v2(', '.join(flags) if flags else 'Suspicious behavior detected in runtime output')}",
+                f"*Top signal:* `{escape_markdown_v2(top_reason)}` \\({len(reason_items)} rule(s) matched\\)",
+                f"*Context preview:* `{escape_markdown_v2(cleaned or '<empty>')}`",
+                *(["*Note:* " + escape_markdown_v2(benign_hint)] if benign_hint else []),
                 "",
-                "*Actions:*",
-                f"`/guard agent-steer {escape_markdown_v2(app_name)} <instruction>`",
+                "*Recommended actions:*",
+                f"`/guard agent-scan {escape_markdown_v2(app_name)}`",
+                f"`/guard agent-autosteer {escape_markdown_v2(app_name)}`",
                 f"`/guard agent-shutdown {escape_markdown_v2(app_name)}`",
-                f"`/guard agent-resume {escape_markdown_v2(app_name)}`",
+                f"`/guard agent-resume {escape_markdown_v2(app_name)}` \\(if previously paused\\)",
+                "",
+                "*Custom steer:*",
+                f"`/guard agent-steer {escape_markdown_v2(app_name)} <instruction>`",
             ]
         )
         reply_markup = {

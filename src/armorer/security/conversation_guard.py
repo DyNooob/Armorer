@@ -458,21 +458,40 @@ class ConversationGuard:
     ) -> None:
         if not self.notifier or not channel_id:
             return
+
+        def _severity_label(score: float) -> str:
+            if score >= 0.85:
+                return "CRITICAL"
+            if score >= 0.70:
+                return "HIGH"
+            if score >= 0.50:
+                return "MEDIUM"
+            return "LOW"
+
+        def _pretty_rule(raw: str) -> str:
+            text = str(raw or "").strip()
+            if not text:
+                return "unknown"
+            if ":" in text:
+                text = text.split(":", 1)[1].strip() or text
+            return text
+
         preview = self._regex_redact(snippet).strip().replace("\\n", " ")
-        if len(preview) > 280:
-            preview = preview[:280] + "..."
+        if len(preview) > 180:
+            preview = preview[:180] + "..."
         flags = self.summarize_flags(reasons)
         reason_items = reasons[:8] if reasons else ["unknown"]
+        top_reason = _pretty_rule(reason_items[0])
+        severity = _severity_label(confidence)
         msg = "\\n".join(
             [
                 "*ARMORER GUARD ALERT*",
                 f"*Conversation:* `{escape_markdown_v2(conversation_id)}`",
                 f"*Source:* `{escape_markdown_v2(source)}`",
-                f"*Flagged:* {escape_markdown_v2(', '.join(flags) if flags else 'Suspicious behavior')}",
-                f"*Confidence:* `{escape_markdown_v2(f'{confidence:.2f}')}`",
-                "*Matched rules:*",
-                *(f"\\\\- `{escape_markdown_v2(r)}`" for r in reason_items),
-                f"*Snippet:* `{escape_markdown_v2(preview)}`",
+                f"*Severity:* `{escape_markdown_v2(severity)}` \\(confidence `{escape_markdown_v2(f'{confidence:.2f}')}`\\)",
+                f"*What happened:* {escape_markdown_v2(', '.join(flags) if flags else 'Suspicious behavior')}",
+                f"*Top signal:* `{escape_markdown_v2(top_reason)}` \\({len(reason_items)} rule(s) matched\\)",
+                f"*Context preview:* `{escape_markdown_v2(preview or '<empty>')}`",
                 "",
                 "*Actions:*",
                 f"`/guard steer {escape_markdown_v2(conversation_id)} <instruction>`",
