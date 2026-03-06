@@ -1305,6 +1305,21 @@ def _ensure_startup_services_ready(
     return False
 
 
+def _should_ensure_prereq_services(
+    prereq_services: List[str],
+    service_name: Optional[str],
+) -> bool:
+    services = [s for s in (prereq_services or []) if s]
+    if not services:
+        return False
+    selected = str(service_name or "").strip()
+    # If the selected shortcut already targets a prerequisite daemon service,
+    # avoid pre-starting it separately to prevent duplicate-instance collisions.
+    if selected and selected in services:
+        return False
+    return True
+
+
 def _collect_compose_profiles(install_dir: Path) -> List[str]:
     compose_path = install_dir / "docker-compose.yml"
     if not compose_path.exists():
@@ -2678,6 +2693,7 @@ def run(
     if ctx.args and run_mode not in {"background", "headless"} and app_meta.run_commands:
         first_arg = str(ctx.args[0]).strip().lower()
         shortcut_match = None
+        matched_by = ""
         for cmd in app_meta.run_commands:
             label = str(cmd.get("label", "")).strip().lower()
             label_token = re.sub(r"[^a-z0-9]+", "", label)
@@ -2685,15 +2701,21 @@ def run(
             command_head = command_head[0].lower() if command_head else ""
             if first_arg == command_head:
                 shortcut_match = cmd
+                matched_by = "command"
                 break
             if first_arg == label or first_arg == label_token:
                 shortcut_match = cmd
+                matched_by = "label"
                 break
         if shortcut_match:
             service_name = shortcut_match.get("service")
-            run_args = list(ctx.args)
+            if matched_by == "command":
+                run_args = list(ctx.args)
+            else:
+                configured = str(shortcut_match.get("command", "")).strip().split()
+                run_args = configured + list(ctx.args[1:])
             prereq_services = list(getattr(known_spec, "startup_services", []) or [])
-            if prereq_services:
+            if _should_ensure_prereq_services(prereq_services, service_name):
                 console.print(f"[dim]Ensuring prerequisite services are ready: {', '.join(prereq_services)}[/dim]")
                 if not _ensure_startup_services_ready(compose_dir, prereq_services, timeout_seconds=min(startup_timeout, 180)):
                     raise typer.Exit(1)
@@ -2806,7 +2828,7 @@ def run(
             service_name = cmd_data.get("service")
             run_args = cmd_data.get("command", "").split()
             prereq_services = list(getattr(known_spec, "startup_services", []) or [])
-            if prereq_services:
+            if _should_ensure_prereq_services(prereq_services, service_name):
                 console.print(f"[dim]Ensuring prerequisite services are ready: {', '.join(prereq_services)}[/dim]")
                 if not _ensure_startup_services_ready(compose_dir, prereq_services, timeout_seconds=min(startup_timeout, 180)):
                     raise typer.Exit(1)
@@ -3044,7 +3066,7 @@ def run(
                     # Replace command if arguments provided, or use cached
                     run_args = ctx.args if ctx.args else cmd_data.get("command", "").split()
                     prereq_services = list(getattr(known_spec, "startup_services", []) or [])
-                    if prereq_services:
+                    if _should_ensure_prereq_services(prereq_services, service_name):
                         console.print(f"[dim]Ensuring prerequisite services are ready: {', '.join(prereq_services)}[/dim]")
                         if not _ensure_startup_services_ready(compose_dir, prereq_services, timeout_seconds=min(startup_timeout, 180)):
                             raise typer.Exit(1)
