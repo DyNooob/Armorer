@@ -209,3 +209,5 @@ __marimo__/
 # Armorer
 installed/
 .armorer/
+training_data/
+.armorer_data/

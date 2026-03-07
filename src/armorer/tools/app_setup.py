@@ -11,7 +11,9 @@ from armorer.apps.openclaw import (
     bind_openclaw_channels,
     check_openclaw_skill,
     discover_openclaw_skills,
+    ensure_openclaw_skill_runtime_dependencies,
     load_openclaw_instance_config,
+    runtime_openclaw_bin_exists,
     verify_openclaw_channels,
 )
 from armorer.apps.openclaw.credential_help import CREDENTIAL_HELP
@@ -103,7 +105,11 @@ def _list_skill_metadata(install_dir: Path, cfg: ConfigManager, staged_secrets: 
 
     skills: List[Dict[str, Any]] = []
     for skill in discover_openclaw_skills(install_dir):
-        check = check_openclaw_skill(skill, env_lookup=env_lookup)
+        check = check_openclaw_skill(
+            skill,
+            env_lookup=env_lookup,
+            bin_lookup=lambda name: runtime_openclaw_bin_exists(install_dir, name),
+        )
         skills.append(
             {
                 "key": skill.key,
@@ -149,16 +155,24 @@ def _prepare_skill_settings(
     ready_skills: List[str] = []
     skill_settings: Dict[str, Dict[str, Any]] = {}
     warnings: List[str] = []
+    selected_skill_objs = [catalog[name] for name in selected_skills if name in catalog]
 
     def env_lookup(name: str) -> Optional[str]:
         return staged_secrets.get(name) or cfg.find_vault_key(name) or cfg.get_key(name)
+
+    runtime_result = ensure_openclaw_skill_runtime_dependencies(install_dir, selected_skill_objs)
+    warnings.extend(runtime_result.get("warnings", []))
 
     for skill_name in selected_skills:
         skill = catalog.get(skill_name)
         if not skill:
             warnings.append(f"Unknown skill '{skill_name}' was skipped.")
             continue
-        result = check_openclaw_skill(skill, env_lookup=env_lookup)
+        result = check_openclaw_skill(
+            skill,
+            env_lookup=env_lookup,
+            bin_lookup=lambda name: runtime_openclaw_bin_exists(install_dir, name),
+        )
         if not result.ready:
             parts: List[str] = []
             if result.missing_env:
@@ -220,17 +234,104 @@ def get_openclaw_setup_context(agent: str) -> Dict[str, Any]:
             "help": _credential_hint(env_key),
         }
 
+    provider_env = _PROVIDER_ENV_KEYS.get(current.primary_provider, "")
+    current_provider_key_present = bool(provider_env and (cfg.find_vault_key(provider_env) or cfg.get_key(provider_env)))
+    channel_state = {
+        channel: {
+            "enabled": channel in current.enabled_channels,
+            "required_keys": list(_CHANNEL_ENV_KEYS.get(channel, [])),
+            "present_keys": [
+                key_name
+                for key_name in _CHANNEL_ENV_KEYS.get(channel, [])
+                if cfg.find_vault_key(key_name) or cfg.get_key(key_name)
+            ],
+            "missing_keys": [
+                key_name
+                for key_name in _CHANNEL_ENV_KEYS.get(channel, [])
+                if not (cfg.find_vault_key(key_name) or cfg.get_key(key_name))
+            ],
+        }
+        for channel in _CHANNEL_CHOICES
+    }
+    web_env = _WEB_ENV_KEYS.get(current.web_search_provider, "")
+    web_key_present = bool(web_env and (cfg.find_vault_key(web_env) or cfg.get_key(web_env)))
+    next_questions: List[str] = []
+    if current.primary_provider:
+        next_questions.append(
+            f"Confirm whether to keep provider '{current.primary_provider}' or switch to one of: {', '.join(_PROVIDER_CHOICES)}."
+        )
+    else:
+        next_questions.append(f"Ask which provider to use: {', '.join(_PROVIDER_CHOICES)}.")
+    if current.default_model:
+        next_questions.append(
+            f"Confirm whether to keep model '{current.default_model}' or replace it with an exact model id."
+        )
+    else:
+        next_questions.append("Ask for the exact model id after the provider is chosen.")
+    if provider_env:
+        if current_provider_key_present:
+            next_questions.append(f"Tell the user {provider_env} is already set and ask whether to keep it.")
+        else:
+            next_questions.append(f"Ask for {provider_env} and explain where to get it.")
+    if current.enabled_channels:
+        for channel in current.enabled_channels:
+            missing = channel_state.get(channel, {}).get("missing_keys", [])
+            if missing:
+                next_questions.append(
+                    f"Tell the user channel '{channel}' is enabled but missing credentials: {', '.join(missing)}."
+                )
+            else:
+                next_questions.append(
+                    f"Tell the user channel '{channel}' is already configured and its required credentials are present."
+                )
+    if current.web_search_provider and current.web_search_provider != "disabled":
+        if web_key_present:
+            next_questions.append(
+                f"Tell the user web search provider '{current.web_search_provider}' is already configured and its credential is present."
+            )
+        elif web_env:
+            next_questions.append(
+                f"Tell the user web search provider '{current.web_search_provider}' is selected but {web_env} is missing."
+            )
+
     return {
         "ok": True,
         "agent": agent,
         "current_config": asdict(current),
+        "state_summary": {
+            "provider": current.primary_provider,
+            "model": current.default_model,
+            "provider_credential_key": provider_env,
+            "provider_credential_present": current_provider_key_present,
+            "provider_recommended_default_model": _default_model(current.primary_provider),
+            "enabled_channels": list(current.enabled_channels),
+            "channel_state": channel_state,
+            "web_search_provider": current.web_search_provider,
+            "web_search_credential_key": web_env,
+            "web_search_credential_present": web_key_present,
+            "enabled_skills": list(current.enabled_skills),
+        },
         "options": {
             "providers": list(_PROVIDER_CHOICES),
+            "provider_default_models": {provider: _default_model(provider) for provider in _PROVIDER_CHOICES},
             "web_search_providers": list(_WEB_CHOICES),
             "channels": list(_CHANNEL_CHOICES),
             "skills": _list_skill_metadata(install_dir, cfg),
         },
         "credentials": required_credentials,
+        "setup_kb": {
+            "model_setup_requires": ["primary_provider", "default_model", provider_env or "provider_api_key"],
+            "channel_requirements": {
+                channel: list(keys)
+                for channel, keys in _CHANNEL_ENV_KEYS.items()
+            },
+            "ask_order": {
+                "models": ["provider", "exact_model_id", "matching_api_key"],
+                "channels": ["confirm_channel", "missing_tokens_only", "bind_and_verify"],
+                "web_search": ["provider", "matching_api_key"],
+            },
+            "next_questions": next_questions,
+        },
         "message": (
             f"OpenClaw setup context for '{agent}'. "
             f"Current provider: {current.primary_provider}. Current model: {current.default_model}."

@@ -25,6 +25,35 @@ _CHANNEL_ENV_KEYS = {
 }
 
 
+def _qualified_model(provider: str, model: str) -> str:
+    provider = str(provider or "").strip()
+    model = str(model or "").strip()
+    if not provider:
+        return model
+    if "/" in model:
+        return model
+    return f"{provider}/{model}"
+
+
+def _split_qualified_model(value: str) -> tuple[str, str]:
+    text = str(value or "").strip()
+    if "/" not in text:
+        return "", text
+    provider, model = text.split("/", 1)
+    return provider.strip(), model.strip()
+
+
+def _normalize_ollama_runtime_url(value: str) -> str:
+    url = str(value or "").strip() or "http://localhost:11434/v1/"
+    while url.endswith("/"):
+        url = url[:-1]
+    if url.endswith("/v1"):
+        url = url[:-3]
+    url = url.replace("://localhost", "://host.docker.internal")
+    url = url.replace("://127.0.0.1", "://host.docker.internal")
+    return url
+
+
 @dataclass
 class OpenClawInstanceConfig:
     access_mode: str = "local"
@@ -123,11 +152,29 @@ def load_openclaw_instance_config(install_dir: Path, app_state: Dict[str, Any] |
                 enabled_channels.append(channel)
 
     armorer_cfg = data.get("armorer", {}) if isinstance(data.get("armorer"), dict) else {}
+    agent_cfg = data.get("agent", {}) if isinstance(data.get("agent"), dict) else {}
+    agents_cfg = data.get("agents", {}) if isinstance(data.get("agents"), dict) else {}
+    defaults_cfg = agents_cfg.get("defaults", {}) if isinstance(agents_cfg.get("defaults"), dict) else {}
+    defaults_model = defaults_cfg.get("model")
     skills_cfg = data.get("skills", {}) if isinstance(data.get("skills"), dict) else {}
     skill_entries = skills_cfg.get("entries", {}) if isinstance(skills_cfg.get("entries"), dict) else {}
     tools_cfg = data.get("tools", {}) if isinstance(data.get("tools"), dict) else {}
     web_cfg = tools_cfg.get("web", {}) if isinstance(tools_cfg.get("web"), dict) else {}
     web_search_cfg = web_cfg.get("search", {}) if isinstance(web_cfg.get("search"), dict) else {}
+    configured_model = ""
+    if isinstance(agent_cfg.get("model"), str):
+        configured_model = str(agent_cfg.get("model") or "").strip()
+    elif isinstance(defaults_model, str):
+        configured_model = str(defaults_model or "").strip()
+    elif isinstance(defaults_model, dict):
+        configured_model = str(defaults_model.get("primary") or "").strip()
+    if configured_model:
+        configured_provider, configured_model_id = _split_qualified_model(configured_model)
+        if configured_provider:
+            primary_provider = configured_provider
+        if configured_model_id:
+            default_model = configured_model_id
+
     if web_search_provider == "disabled" and isinstance(armorer_cfg.get("webSearchProvider"), str):
         web_search_provider = str(armorer_cfg.get("webSearchProvider") or "disabled")
     if web_search_provider == "disabled" and web_search_cfg:
@@ -184,8 +231,13 @@ def apply_openclaw_instance_config(
     if provider_key and secrets_map.get(provider_key):
         env[provider_key] = secrets_map[provider_key]
 
-    if config.primary_provider == "ollama" and secrets_map.get("OLLAMA_BASE_URL"):
-        env["OLLAMA_BASE_URL"] = secrets_map["OLLAMA_BASE_URL"]
+    env["MODEL_PROVIDER"] = config.primary_provider
+    env["Armorer_MODEL"] = config.default_model
+
+    if config.primary_provider == "ollama":
+        if secrets_map.get("OLLAMA_BASE_URL"):
+            env["OLLAMA_BASE_URL"] = secrets_map["OLLAMA_BASE_URL"]
+        env.setdefault("OLLAMA_API_KEY", "ollama-local")
 
     for channel in config.enabled_channels:
         for key in _CHANNEL_ENV_KEYS.get(channel, []):
@@ -204,6 +256,27 @@ def apply_openclaw_instance_config(
         gateway["trustedProxies"] = config.trusted_proxies
     else:
         gateway.pop("trustedProxies", None)
+
+    data.pop("agent", None)
+    agents = data.setdefault("agents", {})
+    defaults = agents.setdefault("defaults", {})
+    defaults["model"] = {"primary": _qualified_model(config.primary_provider, config.default_model)}
+
+    models = data.setdefault("models", {})
+    providers = models.setdefault("providers", {})
+    if config.primary_provider == "ollama":
+        ollama_provider = providers.setdefault("ollama", {})
+        ollama_provider["baseUrl"] = _normalize_ollama_runtime_url(
+            secrets_map.get("OLLAMA_BASE_URL") or env.get("OLLAMA_BASE_URL") or ""
+        )
+        ollama_provider["api"] = "ollama"
+        ollama_provider["apiKey"] = env.get("OLLAMA_API_KEY", "ollama-local")
+        ollama_provider["models"] = [
+            {
+                "id": config.default_model,
+                "name": config.default_model,
+            }
+        ]
 
     skills = data.setdefault("skills", {})
     entries = skills.setdefault("entries", {})

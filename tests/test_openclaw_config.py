@@ -165,25 +165,21 @@ def test_ensure_openclaw_instance_ports_avoids_docker_published_ports(
 
 
 def test_port_is_bindable_tolerates_missing_ipv6_loopback(monkeypatch):
-    real_socket = socket.socket
-
     class IPv6MissingSocket:
         def __init__(self, family, *args, **kwargs):
             self._family = family
-            self._sock = None if family == socket.AF_INET6 else real_socket(family, *args, **kwargs)
+            self._closed = False
 
         def setsockopt(self, *args, **kwargs):
-            if self._sock is not None:
-                self._sock.setsockopt(*args, **kwargs)
+            return None
 
         def bind(self, address):
             if self._family == socket.AF_INET6:
                 raise OSError("Address family not supported by protocol")
-            self._sock.bind(address)
+            return None
 
         def close(self):
-            if self._sock is not None:
-                self._sock.close()
+            self._closed = True
 
     monkeypatch.setattr("armorer.openclaw_config.socket.socket", IPv6MissingSocket)
 

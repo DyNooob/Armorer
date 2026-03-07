@@ -19,6 +19,7 @@ from agents import Agent, OpenAIChatCompletionsModel, Runner, function_tool, set
 from armorer.agent_sdk import tool
 from armorer.profiles import NetworkPolicy
 from armorer.security.policy import PolicyGuard, get_policy_guard, policy_scope
+from armorer.training_data import record_training_trace
 from armorer.tools.interaction import ask_selection
 from armorer.tools.knowledge import get_knowledge_topic, list_knowledge_topics, search_knowledge
 from armorer.tools.search import google_search, is_available as is_search_available
@@ -160,12 +161,305 @@ def _extract_json(text: str) -> Optional[dict]:
     return None
 
 
+_BACKGROUND_JOB_TOOLS = {
+    "start_install_agent_job",
+    "start_run_agent_job",
+    "start_uninstall_agent_job",
+}
+
+
+def _coerce_mapping(value: Any) -> Optional[dict]:
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str):
+        return _extract_json(value)
+    return None
+
+
+def _extract_response_payload(res: Any) -> dict:
+    final = getattr(res, "final_output", None)
+    if isinstance(final, dict):
+        payload = dict(final)
+        payload["message"] = str(payload.get("message", "") or "").strip()
+        return payload
+
+    text = str(final or "").strip()
+    if text:
+        parsed = _coerce_mapping(text)
+        if isinstance(parsed, dict):
+            payload = dict(parsed)
+            payload["message"] = str(payload.get("message", "") or "").strip()
+            return payload
+        return {"message": text}
+
+    fallback = _extract_text_from_run_result(res)
+    return {"message": fallback}
+
+
+def _extract_text_from_run_result(res: Any) -> str:
+    final = getattr(res, "final_output", None)
+    text = str(final or "").strip()
+    if text:
+        parsed = _extract_json(text)
+        if isinstance(parsed, dict):
+            nested = str(parsed.get("message", "") or "").strip()
+            if nested:
+                return nested
+        else:
+            return text
+
+    # Fallback for runs where final_output is unexpectedly empty but the
+    # underlying raw responses still contain assistant text.
+    for response in reversed(getattr(res, "raw_responses", []) or []):
+        for item in getattr(response, "output", []) or []:
+            if getattr(item, "type", None) != "message":
+                continue
+            parts = []
+            for content in getattr(item, "content", []) or []:
+                part = getattr(content, "text", None)
+                if part:
+                    parts.append(str(part))
+            combined = "".join(parts).strip()
+            if combined:
+                return combined
+
+    return ""
+
+
+def _input_to_history(user_input: str | list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if isinstance(user_input, str):
+        return [{"role": "user", "content": user_input}]
+    return list(user_input)
+
+
+def _latest_user_text(user_input: str | list[dict[str, Any]]) -> str:
+    if isinstance(user_input, str):
+        return user_input
+    for message in reversed(user_input):
+        if str(message.get("role", "")).strip().lower() != "user":
+            continue
+        content = message.get("content", "")
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            parts = []
+            for item in content:
+                if isinstance(item, dict):
+                    text = item.get("text")
+                    if text:
+                        parts.append(str(text))
+            return "".join(parts)
+    return ""
+
+
+def _is_lightweight_conversation(user_input: str | list[dict[str, Any]]) -> bool:
+    text = str(_latest_user_text(user_input) or "").strip().lower()
+    if not text:
+        return False
+    simple = {
+        "hi", "hello", "hey", "yo", "sup",
+        "thanks", "thank you", "ok", "okay",
+        "good morning", "good afternoon", "good evening",
+        "how are you", "who are you",
+    }
+    if text in simple:
+        return True
+    if len(text.split()) <= 4 and re.fullmatch(r"[a-zA-Z ?!'.]+", text):
+        return text.endswith("?") or text in simple
+    return False
+
+
+def _build_self_retry_input(res: Any, attempt: int) -> list[dict[str, Any]]:
+    history = res.to_input_list()
+    if attempt == 1:
+        correction = (
+            "Your previous attempt did not produce a usable final answer. "
+            "Failure: empty or malformed final message. "
+            "Answer the user's actual question directly now. "
+            "Use tools if needed. Do not describe your internal tools, orchestration, or capabilities unless the user explicitly asked about them. "
+            "Do not return JSON unless explicitly asked."
+        )
+    elif attempt == 2:
+        correction = (
+            "Your previous retry still did not produce a usable final answer. "
+            "This is a correction pass. "
+            "If the question depends on system state, inspect it with tools and answer from observed results. "
+            "Do not answer from your role description, available tool names, or generic capabilities. "
+            "Respond concisely and directly to the user's request."
+        )
+    else:
+        correction = (
+            "Final correction attempt. "
+            "You must provide a direct user-facing answer now. "
+            "If needed, call the relevant tools again and then summarize the observed result in plain language. "
+            "Do not output an empty message. "
+            "Do not discuss internal orchestration."
+        )
+    history.append(
+        {
+            "role": "user",
+            "content": correction,
+        }
+    )
+    return history
+
+
+def _build_tool_error_retry_input(
+    user_input: str | list[dict[str, Any]],
+    error_message: str,
+    attempt: int,
+) -> list[dict[str, Any]]:
+    history = _input_to_history(user_input)
+    extra_guidance = ""
+    lowered = str(error_message or "").lower()
+    if "tool job_response not found" in lowered or "tool track_job not found" in lowered:
+        extra_guidance = (
+            " `track_job` is not a callable tool. "
+            "It must be returned inside your final JSON as `ui_action`, alongside a non-empty `message`. "
+            "Never call `job_response`, `track_job`, `ui_action`, or `message` as tools. "
+            "If you already started a background job, stop calling tools and respond with JSON like "
+            '{"message":"Installing openclaw...","ui_action":{"type":"track_job","job_id":"<job_id>","message":"Installing openclaw..."}}.'
+        )
+    history.append(
+        {
+            "role": "user",
+            "content": (
+                f"Your previous attempt failed with this tool error: {error_message}. "
+                f"Retry attempt {attempt}. "
+                "Only use tools that are actually available in this session. "
+                "Do not invent tool names. "
+                "If this task does not require tools, answer directly. "
+                "If it does require tools, choose from the registered tools only."
+                f"{extra_guidance}"
+            ),
+        }
+    )
+    return history
+
+
+def _build_lightweight_chat_retry_input(user_input: str | list[dict[str, Any]]) -> list[dict[str, Any]]:
+    history = _input_to_history(user_input)
+    history.append(
+        {
+            "role": "user",
+            "content": (
+                "This is lightweight conversation. "
+                "Answer directly and naturally. "
+                "Do not inspect system state, do not use tools, and do not describe your capabilities unless asked."
+            ),
+        }
+    )
+    return history
+
+
+def _model_retry_suggestion(provider: str, model_name: str) -> str:
+    if (provider or "").lower() == "ollama":
+        return (
+            f"I retried this request multiple times with `{model_name}` but it still failed to produce a usable final answer. "
+            "Try a stronger model in `armorer config`, or switch temporarily to a hosted model for this task."
+        )
+    return (
+        f"I retried this request multiple times with `{model_name}` but it still failed to produce a usable final answer. "
+        "Try a different model and rerun the request."
+    )
+
+
+def _item_value(item: Any, key: str) -> Any:
+    if isinstance(item, dict):
+        return item.get(key)
+    return getattr(item, key, None)
+
+
+def _extract_tool_events(res: Any) -> list[dict[str, Any]]:
+    events: list[dict[str, Any]] = []
+    call_names: dict[str, str] = {}
+    for item in getattr(res, "new_items", []) or []:
+        raw = _item_value(item, "raw_item")
+        source = raw if isinstance(raw, dict) else (item if isinstance(item, dict) else None)
+        item_type = str(_item_value(item, "type") or "")
+        if item_type in {"tool_call_item", "function_call"}:
+            name = ""
+            call_id = ""
+            if isinstance(source, dict):
+                name = str(source.get("name") or source.get("tool_name") or "")
+                call_id = str(source.get("call_id") or source.get("tool_call_id") or source.get("id") or "")
+                fn = source.get("function")
+                if not name and isinstance(fn, dict):
+                    name = str(fn.get("name") or "")
+            if not name:
+                name = str(_item_value(item, "name") or _item_value(item, "tool_name") or "")
+            if not call_id:
+                call_id = str(_item_value(item, "call_id") or _item_value(item, "tool_call_id") or _item_value(item, "id") or "")
+            if call_id and name:
+                call_names[call_id] = name
+            events.append(
+                {
+                    "type": "tool_call",
+                    "tool": name,
+                    "call_id": call_id,
+                }
+            )
+        elif item_type in {"tool_call_output_item", "function_call_output"}:
+            call_id = str(_item_value(item, "call_id") or _item_value(item, "tool_call_id") or _item_value(item, "id") or "")
+            if not call_id and isinstance(source, dict):
+                call_id = str(source.get("call_id") or source.get("tool_call_id") or source.get("id") or "")
+            output = _item_value(item, "output")
+            if output is None and isinstance(source, dict):
+                output = source.get("output")
+            events.append(
+                {
+                    "type": "tool_output",
+                    "tool": call_names.get(call_id, ""),
+                    "call_id": call_id,
+                    "output": output,
+                }
+            )
+    return events
+
+
+def _extract_background_job_action(tool_events: list[dict[str, Any]]) -> Optional[dict]:
+    for event in reversed(tool_events):
+        if event.get("type") != "tool_output":
+            continue
+        tool_name = str(event.get("tool", "") or "").strip()
+        if tool_name not in _BACKGROUND_JOB_TOOLS:
+            continue
+        payload = _coerce_mapping(event.get("output"))
+        if not isinstance(payload, dict):
+            continue
+        job_id = str(payload.get("job_id", "") or "").strip()
+        if not job_id or payload.get("ok") is False:
+            continue
+        message = str(payload.get("message", "") or "").strip() or "Background job started."
+        return {
+            "type": "track_job",
+            "job_id": job_id,
+            "message": message,
+        }
+    return None
+
+
+def _enrich_payload_with_background_job(payload: dict, tool_events: list[dict[str, Any]]) -> dict:
+    existing = payload.get("ui_action")
+    if isinstance(existing, dict) and str(existing.get("type", "")).strip().lower() == "track_job":
+        return payload
+    action = _extract_background_job_action(tool_events)
+    if not action:
+        return payload
+    enriched = dict(payload)
+    enriched["ui_action"] = action
+    if not str(enriched.get("message", "") or "").strip():
+        enriched["message"] = str(action.get("message", "") or "").strip()
+    return enriched
+
+
 @dataclass
 class ManagedAgent:
     name: str
     system_prompt: str
     tools: List[Any]
     model: OpenAIChatCompletionsModel
+    session_id: str = ""
 
 
 class BaseAgent:
@@ -272,7 +566,7 @@ class BaseAgent:
         model: Any = None,
         structured_output_model: type[BaseModel] | None = None,
     ) -> ManagedAgent:
-        del status_obj, trace_tags, session_manager, session_id
+        del status_obj, trace_tags, session_manager
 
         chosen_model = model if model is not None else self._create_model()
         if isinstance(chosen_model, str):
@@ -303,6 +597,7 @@ class BaseAgent:
             system_prompt=system_prompt,
             tools=self._wrap_tools(tool_fns),
             model=chosen_model,
+            session_id=session_id or "",
         )
 
     def init_agent(
@@ -344,10 +639,26 @@ class BaseAgent:
         ).ask()
         return bool(answer)
 
-    def execute(self, managed_agent: ManagedAgent, user_input: str, structured_output_model: Optional[Any] = None) -> Any:
-        filtered_input, _alerts = self.policy_guard.filter_prompt_injection(str(user_input))
+    def execute(self, managed_agent: ManagedAgent, user_input: str | list[dict[str, Any]], structured_output_model: Optional[Any] = None) -> Any:
+        _alerts = []
+        if isinstance(user_input, str):
+            filtered_input, _alerts = self.policy_guard.filter_prompt_injection(user_input)
+        else:
+            filtered_input = []
+            for msg in user_input:
+                if isinstance(msg, dict) and msg.get("role") == "user" and isinstance(msg.get("content"), str):
+                    f_content, msg_alerts = self.policy_guard.filter_prompt_injection(msg["content"])
+                    filtered_input.append({**msg, "content": f_content})
+                    _alerts.extend(msg_alerts)
+                else:
+                    filtered_input.append(msg)
         last_err: Optional[Exception] = None
         res = None
+        lightweight_mode = bool(not structured_output_model and _is_lightweight_conversation(filtered_input))
+        trace_attempts: list[dict[str, Any]] = []
+        failure_labels: list[str] = []
+        final_response_text = ""
+        outcome = "failed"
 
         # Primary candidate
         candidates: List[ManagedAgent] = [managed_agent]
@@ -364,9 +675,65 @@ class BaseAgent:
 
         for candidate in candidates:
             try:
-                with policy_scope(self.policy_guard):
-                    res = self._run_with_agent(candidate, filtered_input, structured_output_model=structured_output_model)
-                break
+                current_input: str | list[dict[str, Any]] = (
+                    _build_lightweight_chat_retry_input(filtered_input)
+                    if lightweight_mode
+                    else filtered_input
+                )
+                max_attempts = 1 if structured_output_model else (2 if lightweight_mode else 3)
+                for attempt in range(max_attempts):
+                    try:
+                        with policy_scope(self.policy_guard):
+                            res = self._run_with_agent(candidate, current_input, structured_output_model=structured_output_model)
+                    except Exception as e:
+                        last_err = e
+                        err_msg = str(e)
+                        label = "unknown_tool" if "Tool " in err_msg and " not found" in err_msg else "runtime_error"
+                        failure_labels.append(label)
+                        trace_attempts.append(
+                            {
+                                "attempt": attempt + 1,
+                                "input": current_input,
+                                "error": err_msg,
+                                "failure_label": label,
+                                "new_items": [item.to_input_item() for item in getattr(res, "new_items", [])] if res else [],
+                            }
+                        )
+                        if "Tool " in err_msg and " not found" in err_msg and attempt < max_attempts - 1:
+                            current_input = _build_tool_error_retry_input(current_input, err_msg, attempt + 1)
+                            continue
+                        raise
+                    if structured_output_model:
+                        break
+                    tool_events = _extract_tool_events(res)
+                    payload = _enrich_payload_with_background_job(_extract_response_payload(res), tool_events)
+                    extracted = str(payload.get("message", "") or "").strip()
+                    attempt_record = {
+                        "attempt": attempt + 1,
+                        "input": current_input,
+                        "tool_events": tool_events,
+                        "final_output": getattr(res, "final_output", None),
+                        "extracted_text": extracted,
+                        "response_payload": payload,
+                        "new_items": [item.to_input_item() for item in getattr(res, "new_items", [])],
+                    }
+                    if extracted:
+                        trace_attempts.append(attempt_record)
+                        break
+                    if attempt < max_attempts - 1:
+                        attempt_record["failure_label"] = "empty_final"
+                        trace_attempts.append(attempt_record)
+                        failure_labels.append("empty_final")
+                        if lightweight_mode:
+                            current_input = _build_lightweight_chat_retry_input(current_input)
+                        else:
+                            current_input = _build_self_retry_input(res, attempt + 1)
+                    else:
+                        attempt_record["failure_label"] = "empty_final"
+                        trace_attempts.append(attempt_record)
+                        failure_labels.append("empty_final")
+                if structured_output_model or str(_extract_response_payload(res).get("message", "") or "").strip():
+                    break
             except Exception as e:
                 last_err = e
                 continue
@@ -389,23 +756,162 @@ class BaseAgent:
         if structured_output_model:
             final = res.final_output
             if isinstance(final, structured_output_model):
+                self._write_training_trace(
+                    managed_agent,
+                    filtered_input,
+                    lightweight_mode,
+                    trace_attempts,
+                    str(final),
+                    "success",
+                    failure_labels,
+                )
                 return final
             text = str(final)
             parsed = _extract_json(text)
             if parsed:
                 try:
-                    return structured_output_model(**parsed)
+                    structured = structured_output_model(**parsed)
+                    self._write_training_trace(
+                        managed_agent,
+                        filtered_input,
+                        lightweight_mode,
+                        trace_attempts,
+                        text,
+                        "success",
+                        failure_labels,
+                    )
+                    return structured
                 except Exception:
+                    self._write_training_trace(
+                        managed_agent,
+                        filtered_input,
+                        lightweight_mode,
+                        trace_attempts,
+                        text,
+                        "success",
+                        failure_labels,
+                    )
                     return parsed
+            self._write_training_trace(
+                managed_agent,
+                filtered_input,
+                lightweight_mode,
+                trace_attempts,
+                text,
+                "success",
+                failure_labels,
+            )
             return text
-        return str(res.final_output)
+        payload = _enrich_payload_with_background_job(
+            _extract_response_payload(res),
+            _extract_tool_events(res),
+        )
+        extracted = str(payload.get("message", "") or "").strip()
+        if isinstance(payload.get("ui_action"), dict):
+            if not extracted:
+                action_message = str(payload["ui_action"].get("message", "") or "").strip()
+                if action_message:
+                    payload = dict(payload)
+                    payload["message"] = action_message
+                    extracted = action_message
+            final_response_text = extracted or "Background job started."
+            outcome = "success"
+            self._write_training_trace(
+                managed_agent,
+                filtered_input,
+                lightweight_mode,
+                trace_attempts,
+                final_response_text,
+                outcome,
+                failure_labels,
+            )
+            return payload
+        if extracted:
+            final_response_text = extracted
+            outcome = "success"
+            self._write_training_trace(
+                managed_agent,
+                filtered_input,
+                lightweight_mode,
+                trace_attempts,
+                final_response_text,
+                outcome,
+                failure_labels,
+            )
+            if isinstance(payload.get("ui_action"), dict):
+                return payload
+            return extracted
+        final_response_text = _model_retry_suggestion(self.provider, self.model_name)
+        outcome = "model_switch_suggested"
+        failure_labels.append("model_switch_suggested")
+        self._write_training_trace(
+            managed_agent,
+            filtered_input,
+            lightweight_mode,
+            trace_attempts,
+            final_response_text,
+            outcome,
+            failure_labels,
+        )
+        return final_response_text
 
-    def __call__(self, user_input: str) -> str:
+    def _write_training_trace(
+        self,
+        managed_agent: ManagedAgent,
+        user_input: list[dict[str, Any]],
+        lightweight_mode: bool,
+        trace_attempts: list[dict[str, Any]],
+        final_response_text: str,
+        outcome: str,
+        failure_labels: list[str],
+    ) -> None:
+        try:
+            tool_names = [getattr(tool, "name", getattr(tool, "__name__", "")) for tool in managed_agent.tools]
+            trace_id = managed_agent.session_id or f"{managed_agent.name}-{int(time.time() * 1000)}"
+            
+            messages = list(user_input)
+            if trace_attempts:
+                last_attempt = trace_attempts[-1]
+                messages = list(last_attempt.get("input", user_input))
+                new_items = last_attempt.get("new_items", [])
+                
+                # Check if new_items already contains the final text
+                has_final = False
+                for item in reversed(new_items):
+                    if item.get("role") == "assistant" and isinstance(item.get("content"), str) and item.get("content").strip():
+                        has_final = True
+                        break
+                
+                messages.extend(new_items)
+                if not has_final and final_response_text:
+                    messages.append({"role": "assistant", "content": final_response_text})
+            elif final_response_text:
+                messages.append({"role": "assistant", "content": final_response_text})
+
+            record_training_trace(
+                trace_id=trace_id,
+                session_id=managed_agent.session_id or managed_agent.name,
+                messages=messages,
+                provider=self.provider,
+                model=self.model_name,
+                system_prompt=managed_agent.system_prompt,
+                task_type="lightweight_chat" if lightweight_mode else "operational_or_factual",
+                tool_names_exposed=[name for name in tool_names if name],
+                attempts=trace_attempts,
+                final_response=final_response_text,
+                outcome=outcome,
+                failure_labels=failure_labels,
+                guard=self.policy_guard,
+            )
+        except Exception:
+            pass
+
+    def __call__(self, user_input: str | list[dict[str, Any]]) -> str:
         return self.run(user_input)
 
     def run(
         self,
-        user_input: str,
+        user_input: str | list[dict[str, Any]],
         status_obj: Any = None,
         status_file: Optional[Path] = None,
         silent: bool = False,

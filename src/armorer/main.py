@@ -5,6 +5,7 @@ import yaml
 import json
 import hashlib
 import re
+import shlex
 import shutil
 import sys
 import questionary
@@ -33,11 +34,14 @@ from armorer.apps.openclaw import (
     OpenClawInstanceConfig,
     apply_openclaw_instance_config,
     bind_openclaw_channels,
+    ensure_openclaw_skill_runtime_dependencies,
     load_openclaw_instance_config,
+    runtime_openclaw_bin_exists,
     verify_openclaw_channels,
 )
 from armorer.apps.openclaw.skills import OpenClawSkill, check_openclaw_skill, discover_openclaw_skills
 from armorer.apps.openclaw.credential_help import CREDENTIAL_HELP
+from armorer.tools.orchestrator import clear_chat_backlog, clear_job_records
 
 app = typer.Typer(help="🛡️ Armorer: Secure AI Agent Orchestrator", no_args_is_help=True)
 app_mgmt = typer.Typer(help="Configure and manage installed applications.")
@@ -92,11 +96,34 @@ def _env_flag(name: str, default: bool = False) -> bool:
     return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _unwrap_message_text(message: object) -> str:
+    text = str(message or "").strip()
+    if not text:
+        return ""
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            nested = parsed.get("message")
+            if nested is not None:
+                return _unwrap_message_text(nested)
+        if isinstance(parsed, str):
+            return _unwrap_message_text(parsed)
+    except Exception:
+        pass
+    return text
+
+
 def _normalize_slash_commands() -> None:
     if len(sys.argv) < 2:
         return
     if sys.argv[1] == "/chat":
         sys.argv[1] = "chat"
+
+
+def _should_bypass_self_dockerize() -> bool:
+    if len(sys.argv) < 2:
+        return False
+    return sys.argv[1] in {"chat", "/chat", "core"}
 
 def _check_self_dockerize():
     """Run Armorer inside Docker by default when invoked on the host."""
@@ -104,7 +131,7 @@ def _check_self_dockerize():
         return
     if _env_flag("ARMORER_NO_DOCKER", default=False):
         return
-    if len(sys.argv) > 1 and sys.argv[1] in {"chat", "/chat"}:
+    if _should_bypass_self_dockerize():
         return
     if os.getenv("PYTEST_CURRENT_TEST") or "pytest" in sys.modules:
         return
@@ -379,6 +406,7 @@ def _chat_command_impl():
     outbox = config_dir / "outbox"
     inbox.mkdir(exist_ok=True)
     outbox.mkdir(exist_ok=True)
+    chat_session_id = f"cli-{uuid.uuid4()}"
 
     while True:
         try:
@@ -388,7 +416,7 @@ def _chat_command_impl():
             if not user_input.strip(): continue
                 
             task_id = str(uuid.uuid4())
-            task = {"id": task_id, "prompt": user_input, "source": "cli", "timestamp": time.time()}
+            task = {"id": task_id, "session_id": chat_session_id, "prompt": user_input, "source": "cli", "timestamp": time.time()}
             
             with open(inbox / f"{task_id}.json", "w") as f:
                 json.dump(task, f)
@@ -397,10 +425,12 @@ def _chat_command_impl():
                 # Poll for result and status updates
                 result_path = outbox / f"{task_id}.json"
                 status_path = config_dir / "status" / f"{task_id}.json"
+                inbox_path = inbox / f"{task_id}.json"
                 
                 max_wait = 300 # 5 minutes for long operations
                 waited = 0
                 last_status_msg = None
+                warned_slow = False
                 
                 while not result_path.exists() and waited < max_wait:
                     # Check for intermediate status updates from the Core
@@ -413,6 +443,13 @@ def _chat_command_impl():
                                     status.update(current_msg)
                                     last_status_msg = current_msg
                         except: pass
+                    if waited >= 90 and not warned_slow:
+                        warned_slow = True
+                        console.print(f"[yellow]Still waiting for Armorer Core on task `{task_id}`. The request is still active.[/yellow]")
+                    if waited >= 180 and inbox_path.exists():
+                        time.sleep(0.5)
+                        waited += 0.5
+                        continue
                         
                     time.sleep(0.5)
                     waited += 0.5
@@ -425,11 +462,11 @@ def _chat_command_impl():
                     raw_response = result.get("response", "{}")
                     try:
                         resp_data = json.loads(raw_response)
-                        message = resp_data.get("message", "")
+                        message = _unwrap_message_text(resp_data.get("message", ""))
                         requires_confirmation = resp_data.get("requires_confirmation", False)
                         ui_action = resp_data.get("ui_action") if isinstance(resp_data.get("ui_action"), dict) else None
                     except:
-                        message = raw_response
+                        message = _unwrap_message_text(raw_response)
                         requires_confirmation = False
                         ui_action = None
 
@@ -456,7 +493,7 @@ def _chat_command_impl():
                                     console.print(Rule(style="dim black"), width=ui_width)
                                     console.print(f"👤 You: {user_input}")
                                     task_id = str(uuid.uuid4())
-                                    task = {"id": task_id, "prompt": user_input, "source": "cli", "timestamp": time.time()}
+                                    task = {"id": task_id, "session_id": chat_session_id, "prompt": user_input, "source": "cli", "timestamp": time.time()}
                                     with open(inbox / f"{task_id}.json", "w") as f:
                                         json.dump(task, f)
                                     continue
@@ -467,7 +504,7 @@ def _chat_command_impl():
                             console.print(Rule(style="dim black"), width=ui_width)
                             console.print(f"👤 You: {user_input}")
                             task_id = str(uuid.uuid4())
-                            task = {"id": task_id, "prompt": user_input, "source": "cli", "timestamp": time.time()}
+                            task = {"id": task_id, "session_id": chat_session_id, "prompt": user_input, "source": "cli", "timestamp": time.time()}
                             with open(inbox / f"{task_id}.json", "w") as f:
                                 json.dump(task, f)
                             continue
@@ -479,9 +516,52 @@ def _chat_command_impl():
                             console.print(Rule(style="dim black"), width=ui_width)
                             console.print(f"👤 You: {user_input}")
                             task_id = str(uuid.uuid4())
-                            task = {"id": task_id, "prompt": user_input, "source": "cli", "timestamp": time.time()}
+                            task = {"id": task_id, "session_id": chat_session_id, "prompt": user_input, "source": "cli", "timestamp": time.time()}
                             with open(inbox / f"{task_id}.json", "w") as f:
                                 json.dump(task, f)
+                            continue
+                        elif atype == "track_job":
+                            job_id = str(ui_action.get("job_id", "")).strip()
+                            job_message = str(ui_action.get("message", "Background job started.")).strip()
+                            jobs_dir = config_dir / "jobs"
+                            jobs_dir.mkdir(exist_ok=True)
+                            job_path = jobs_dir / f"{job_id}.json"
+                            console.print(f"[cyan]{job_message}[/cyan]")
+                            if job_id:
+                                with console.status(f"[bold cyan]{job_message}") as status:
+                                    waited = 0.0
+                                    last_status_msg = None
+                                    while waited < 1800:
+                                        if job_path.exists():
+                                            try:
+                                                job = json.loads(job_path.read_text())
+                                                try:
+                                                    from armorer.tools.orchestrator import reconcile_job_state
+                                                    job = reconcile_job_state(job_id, data=job, persist=True)
+                                                except Exception:
+                                                    pass
+                                                current_msg = str(job.get("message", "") or "")
+                                                phase = str(job.get("phase", "") or "")
+                                                rendered = f"{phase}: {current_msg}".strip(": ")
+                                                if rendered and rendered != last_status_msg:
+                                                    status.update(rendered)
+                                                    last_status_msg = rendered
+                                                if str(job.get("status", "")).strip() in {"completed", "failed"}:
+                                                    recent = list(job.get("recent_output") or [])
+                                                    console.print()
+                                                    console.print(Panel(
+                                                        Markdown((current_msg or "Background job finished.") + ("\n\n```text\n" + "\n".join(str(x) for x in recent[-8:]) + "\n```" if recent else "")),
+                                                        title="[bold cyan]🛡️  Job Update[/bold cyan]",
+                                                        border_style="cyan",
+                                                        padding=(1, 2)
+                                                    ))
+                                                    console.print()
+                                                    break
+                                            except Exception as e:
+                                                console.print(f"[red]Failed to read job status:[/red] {e}")
+                                                break
+                                        time.sleep(1.0)
+                                        waited += 1.0
                             continue
 
                     
@@ -498,7 +578,7 @@ def _chat_command_impl():
                             
                             # Auto-submit confirmation task
                             task_id = str(uuid.uuid4())
-                            task = {"id": task_id, "prompt": "Yes", "source": "cli", "timestamp": time.time()}
+                            task = {"id": task_id, "session_id": chat_session_id, "prompt": "Yes", "source": "cli", "timestamp": time.time()}
                             with open(inbox / f"{task_id}.json", "w") as f: json.dump(task, f)
                             
                             # RE-ENTER WAIT LOOP (Simple recursion)
@@ -521,10 +601,9 @@ def _chat_command_impl():
                                 
                                 if result_path.exists():
                                     with open(result_path, "r") as f: res = json.load(f)
-                                    # Recursively parse again? Or just print. Just print for now.
                                     final_resp = res.get("response", "")
-                                    # If it's JSON string, extract message
-                                    try: final_resp = json.loads(final_resp).get("message", final_resp)
+                                    try:
+                                        final_resp = _unwrap_message_text(json.loads(final_resp).get("message", final_resp))
                                     except: pass
                                     
                                     os.remove(result_path)
@@ -905,6 +984,19 @@ def _openclaw_default_model(provider: str) -> str:
     }.get(provider, "gpt-4o")
 
 
+def _ollama_model_choices() -> list[str]:
+    return [
+        "llama3",
+        "armorer-qwen3.5-9b",
+        "armorer-qwen-small",
+        "armorer-qwen",
+        "armorer-rnj",
+        "armorer-devstral",
+        "armorer-granite",
+        "Custom",
+    ]
+
+
 def _print_credential_help(key_name: str) -> None:
     info = CREDENTIAL_HELP.get(key_name)
     if not info:
@@ -954,9 +1046,14 @@ def _prepare_openclaw_skills(
     ready_skills: List[str] = []
     new_secrets: Dict[str, str] = {}
     skill_settings: Dict[str, Dict[str, Any]] = {}
+    selected_skill_objs = [skill_catalog[name] for name in selected_skills if name in skill_catalog]
 
     def env_lookup(name: str) -> Optional[str]:
         return staged_secrets.get(name) or new_secrets.get(name) or cfg.find_vault_key(name) or cfg.get_key(name)
+
+    runtime_install = ensure_openclaw_skill_runtime_dependencies(install_dir=Path(app_meta.install_path), selected_skills=selected_skill_objs)
+    for warning in runtime_install.get("warnings", []):
+        console.print(f"[yellow]{warning}[/yellow]")
 
     for skill_name in selected_skills:
         skill = skill_catalog.get(skill_name)
@@ -977,7 +1074,11 @@ def _prepare_openclaw_skills(
                 new_secrets[env_key] = entered
                 cfg.save_to_vault(env_key, entered, description=f"{skill_name} credential for {app_meta.name}")
 
-        result = check_openclaw_skill(skill, env_lookup=env_lookup)
+        result = check_openclaw_skill(
+            skill,
+            env_lookup=env_lookup,
+            bin_lookup=lambda name: runtime_openclaw_bin_exists(Path(app_meta.install_path), name),
+        )
         if result.ready:
             ready_skills.append(skill_name)
             entry: Dict[str, Any] = {"enabled": True}
@@ -1662,6 +1763,87 @@ def _match_run_command(run_commands: List[Dict[str, Any]], extra_args: List[str]
     return None
 
 
+def _is_status_like_command(run_args: List[str]) -> bool:
+    tokens = [str(arg).strip().lower() for arg in (run_args or []) if str(arg).strip()]
+    if not tokens:
+        return False
+    if tokens[0] in {"status", "doctor", "health", "probe"}:
+        return True
+    if len(tokens) >= 2 and tokens[0] in {"gateway", "channels"} and tokens[1] in {"status", "probe"}:
+        return True
+    return False
+
+
+def _compose_service_is_running(install_dir: Path, service_name: str) -> bool:
+    result = subprocess.run(
+        ["docker", "compose", "ps", "--status", "running", "-q", service_name],
+        cwd=install_dir,
+        capture_output=True,
+        text=True,
+    )
+    return bool(result.stdout.strip())
+
+
+def _resolve_exec_delegate_service(
+    install_dir: Path,
+    services_data: Dict[str, Any],
+    service_name: str,
+    run_args: List[str],
+) -> Optional[Dict[str, Any]]:
+    if not _is_status_like_command(run_args):
+        return None
+    svc_cfg = services_data.get(service_name, {})
+    if not isinstance(svc_cfg, dict):
+        return None
+    network_mode = str(svc_cfg.get("network_mode", "") or "").strip()
+    if not network_mode.lower().startswith("service:"):
+        return None
+    delegate = network_mode.split(":", 1)[1].strip()
+    if not delegate or delegate == service_name:
+        return None
+    entrypoint = svc_cfg.get("entrypoint") or []
+    if isinstance(entrypoint, str):
+        entrypoint = shlex.split(entrypoint)
+    if not isinstance(entrypoint, list) or not entrypoint:
+        return None
+    if not _compose_service_is_running(install_dir, delegate):
+        return None
+    return {
+        "service": delegate,
+        "command": [str(token) for token in entrypoint] + list(run_args),
+    }
+
+
+def _run_compose_service_command(
+    install_dir: Path,
+    services_data: Dict[str, Any],
+    service_name: str,
+    run_args: List[str],
+    run_env: Dict[str, str],
+    *,
+    label: str,
+) -> subprocess.CompletedProcess:
+    delegate = _resolve_exec_delegate_service(install_dir, services_data, service_name, run_args)
+    if delegate:
+        cmd = ["docker", "compose", "exec", "-T", delegate["service"]] + delegate["command"]
+        console.print(
+            f"\n[cyan]▶ {label}: docker compose exec -T {delegate['service']} {' '.join(delegate['command'])}[/cyan]"
+        )
+    else:
+        cmd = ["docker", "compose", "run", "--rm", "--service-ports", service_name] + run_args
+        console.print(
+            f"\n[cyan]▶ {label}: docker compose run --rm {service_name} {' '.join(run_args)}[/cyan]"
+        )
+    return subprocess.run(
+        cmd,
+        cwd=install_dir,
+        env=run_env,
+        stdin=sys.stdin,
+        stdout=sys.stdout,
+        stderr=sys.stderr,
+    )
+
+
 def _playbook_run_commands(spec: Any) -> List[Dict[str, Any]]:
     if not spec or not getattr(spec, "run_commands", None):
         return []
@@ -1881,11 +2063,13 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
 
         _prefill_from_vault_checklist(agent, install_dir, command_label, run_args)
         run_env = _build_runtime_env(install_dir)
-        console.print(f"\n[cyan]▶ Armorer Running Direct: docker compose run --rm {service_name} {' '.join(run_args)}[/cyan]")
-        subprocess.run(
-            ["docker", "compose", "run", "--rm", "--service-ports", service_name] + run_args,
-            cwd=install_dir, env=run_env,
-            stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr
+        _run_compose_service_command(
+            install_dir,
+            services_data,
+            service_name,
+            run_args,
+            run_env,
+            label="Armorer Running Direct",
         )
         return
 
@@ -1980,11 +2164,13 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
             _prefill_from_vault_checklist(agent, install_dir, cmd_data.get("label", ""), run_args)
             run_env = _build_runtime_env(install_dir)
 
-            console.print(f"\n[cyan]▶ Armorer Running Shortcut: docker compose run --rm {service_name} {' '.join(run_args)}[/cyan]")
-            subprocess.run(
-                ["docker", "compose", "run", "--rm", "--service-ports", service_name] + run_args,
-                cwd=install_dir, env=run_env,
-                stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr
+            _run_compose_service_command(
+                install_dir,
+                services_data,
+                service_name,
+                run_args,
+                run_env,
+                label="Armorer Running Shortcut",
             )
             return # Exit after running shortcut
 
@@ -2125,11 +2311,13 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
                     run_env = _build_runtime_env(install_dir)
                     
                     # Execute the shortcut
-                    console.print(f"\n[cyan]▶ Armorer Running Shortcut: docker compose run --rm {service_name} {' '.join(run_args)}[/cyan]")
-                    subprocess.run(
-                        ["docker", "compose", "run", "--rm", "--service-ports", service_name] + run_args,
-                        cwd=install_dir, env=run_env,
-                        stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr
+                    _run_compose_service_command(
+                        install_dir,
+                        services_data,
+                        service_name,
+                        run_args,
+                        run_env,
+                        label="Armorer Running Shortcut",
                     )
                     return
 
@@ -2160,10 +2348,13 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
 
             _prefill_from_vault_checklist(agent, install_dir, "custom", ctx.args)
             run_env = _build_runtime_env(install_dir)
-            result = subprocess.run(
-                ["docker", "compose", "run", "--rm", "--service-ports", service_name] + ctx.args,
-                cwd=install_dir, env=run_env,
-                stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr
+            result = _run_compose_service_command(
+                install_dir,
+                services_data,
+                service_name,
+                ctx.args,
+                run_env,
+                label="Armorer Running Interactive",
             )
             if result.returncode == 0:
                 break
@@ -2685,12 +2876,30 @@ def config():
                 "ollama": "llama3",
             }
             default_model = defaults.get(provider, "gpt-4o")
-            model = questionary.text(
-                f"Enter Model ID (default: {default_model}):",
-            ).ask()
-            model = model.strip() if model else ""
-            if not model:
-                model = default_model
+            if provider == "ollama":
+                model_choice = questionary.select(
+                    "Choose Ollama model:",
+                    choices=_ollama_model_choices(),
+                    default=default_model if default_model in _ollama_model_choices() else "llama3",
+                ).ask()
+                if not model_choice:
+                    continue
+                if model_choice == "Custom":
+                    model = questionary.text(
+                        f"Enter Model ID (default: {default_model}):",
+                    ).ask()
+                    model = model.strip() if model else ""
+                    if not model:
+                        model = default_model
+                else:
+                    model = model_choice
+            else:
+                model = questionary.text(
+                    f"Enter Model ID (default: {default_model}):",
+                ).ask()
+                model = model.strip() if model else ""
+                if not model:
+                    model = default_model
             config_manager.set_key("Armorer_MODEL", model)
             
             if provider == "ollama":
@@ -2915,8 +3124,46 @@ def core_logs():
 
 @core_app.command("restart")
 def core_restart():
+    console.print("[dim]Restarting Armorer Core Service...[/dim]")
     subprocess.run(["docker", "rm", "-f", "armorer-core"], capture_output=True)
     _ensure_armorer_core()
+    result = subprocess.run(
+        ["docker", "ps", "--filter", "name=armorer-core", "--format", "{{.Names}}\t{{.Status}}"],
+        capture_output=True,
+        text=True,
+    )
+    status = result.stdout.strip()
+    if status:
+        console.print(f"[green]✓ Restart completed:[/green] {status}")
+    else:
+        console.print("[red]✗ Restart did not start the Armorer Core container.[/red]")
+
+
+@core_app.command("clear-queue")
+def core_clear_queue(
+    include_outbox: bool = typer.Option(True, "--include-outbox/--keep-outbox", help="Also remove old outbox response files."),
+    include_status: bool = typer.Option(True, "--include-status/--keep-status", help="Also remove old status files."),
+):
+    result = clear_chat_backlog(include_outbox=include_outbox, include_status=include_status)
+    console.print(f"[green]✓ {result['message']}[/green]")
+
+
+@core_app.command("clear-jobs")
+def core_clear_jobs(
+    include_finished: bool = typer.Option(True, "--include-finished/--keep-finished", help="Remove completed job records."),
+    include_failed: bool = typer.Option(True, "--include-failed/--keep-failed", help="Remove failed job records."),
+    include_queued: bool = typer.Option(True, "--include-queued/--keep-queued", help="Remove queued job records."),
+    include_running: bool = typer.Option(False, "--include-running/--keep-running", help="Also remove running job records."),
+):
+    result = clear_job_records(
+        include_finished=include_finished,
+        include_failed=include_failed,
+        include_queued=include_queued,
+        include_running=include_running,
+    )
+    console.print(f"[green]✓ {result['message']}[/green]")
+    if result["kept"]:
+        console.print(f"[dim]Kept: {', '.join(result['kept'])}[/dim]")
 
 if __name__ == "__main__":
     app()

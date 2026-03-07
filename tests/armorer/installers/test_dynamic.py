@@ -73,3 +73,85 @@ def test_detect_post_config_sequence_uses_playbook_post_commands(mock_profile):
     step = next(step for step in steps if step["label"] == "Lock down OpenClaw permissions")
     assert "chmod 700 .openclaw" in step["command"]
     assert "chmod 600 .openclaw/openclaw.json" in step["command"]
+
+
+def test_docker_compose_env_translates_container_paths_back_to_host(mock_profile, tmp_path, monkeypatch):
+    installer = DynamicInstaller("openclaw", mock_profile, [], options={"confirm": False})
+    installer.install_dir = Path("/app/installed/openclaw")
+
+    host_root = tmp_path / "project"
+    monkeypatch.setenv("HOST_PROJECT_ROOT", str(host_root))
+    monkeypatch.setattr("armorer.installers.dynamic.os.path.exists", lambda p: p == "/.dockerenv")
+    monkeypatch.setattr(
+        "armorer.installers.dynamic.dotenv_values",
+        lambda path: {
+            "OPENCLAW_CONFIG_DIR": "./.openclaw",
+            "OPENCLAW_WORKSPACE_DIR": "./workspace",
+        },
+    )
+
+    env = installer._docker_compose_env()
+
+    assert env["OPENCLAW_CONFIG_DIR"] == str(host_root / "installed" / "openclaw" / ".openclaw")
+    assert env["OPENCLAW_WORKSPACE_DIR"] == str(host_root / "installed" / "openclaw" / "workspace")
+
+
+@patch("armorer.installers.dynamic.subprocess.run")
+def test_compose_run_uses_translated_env(mock_run, mock_profile, tmp_path, monkeypatch):
+    installer = DynamicInstaller("openclaw", mock_profile, [], options={"confirm": False})
+    installer.install_dir = Path("/app/installed/openclaw")
+
+    host_root = tmp_path / "project"
+    monkeypatch.setenv("HOST_PROJECT_ROOT", str(host_root))
+    monkeypatch.setattr("armorer.installers.dynamic.os.path.exists", lambda p: p == "/.dockerenv")
+    monkeypatch.setattr(
+        "armorer.installers.dynamic.dotenv_values",
+        lambda path: {"OPENCLAW_WORKSPACE_DIR": "./workspace"},
+    )
+    mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+
+    installer._compose_run(["config"], capture_output=True, text=True)
+
+    called_env = mock_run.call_args.kwargs["env"]
+    assert called_env["OPENCLAW_WORKSPACE_DIR"] == str(host_root / "installed" / "openclaw" / "workspace")
+
+
+def test_verify_run_commands_skips_execution_probe_for_interactive_shortcuts(mock_profile):
+    installer = DynamicInstaller("openclaw", mock_profile, [], options={"confirm": False})
+    installer._compose_run = MagicMock()
+
+    commands = [
+        {
+            "label": "Setup (configure)",
+            "service": "openclaw-cli",
+            "command": "configure",
+        }
+    ]
+
+    verified = installer._verify_run_commands(commands)
+
+    assert verified == commands
+    installer._compose_run.assert_not_called()
+
+
+def test_verify_run_commands_keeps_command_when_help_probe_times_out(mock_profile):
+    installer = DynamicInstaller("openclaw", mock_profile, [], options={"confirm": False})
+    installer._compose_run = MagicMock(
+        side_effect=[
+            MagicMock(returncode=1, stdout="", stderr=""),
+            subprocess.TimeoutExpired(cmd=["docker", "compose"], timeout=20),
+        ]
+    )
+
+    commands = [
+        {
+            "label": "Status",
+            "service": "openclaw-cli",
+            "command": "status",
+        }
+    ]
+
+    verified = installer._verify_run_commands(commands)
+
+    assert verified == commands
+    assert installer._compose_run.call_count == 2

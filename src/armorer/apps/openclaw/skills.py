@@ -1,8 +1,11 @@
 import json
+import hashlib
+import shlex
 import shutil
+import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 import yaml
 
@@ -31,7 +34,11 @@ def _normalize_metadata_list(values: object) -> List[str]:
 class OpenClawSkillInstallOption:
     id: str
     label: str
+    kind: str = ""
     bins: List[str] = field(default_factory=list)
+    formula: str = ""
+    package: str = ""
+    module: str = ""
 
 
 @dataclass
@@ -110,7 +117,11 @@ def discover_openclaw_skills(install_dir: Path) -> List[OpenClawSkill]:
                         OpenClawSkillInstallOption(
                             id=str(spec.get("id") or f"option-{idx + 1}"),
                             label=str(spec.get("label") or spec.get("kind") or f"option-{idx + 1}"),
+                            kind=_normalize_metadata_value(spec.get("kind")),
                             bins=_normalize_metadata_list(spec.get("bins", [])),
+                            formula=_normalize_metadata_value(spec.get("formula")),
+                            package=_normalize_metadata_value(spec.get("package")),
+                            module=_normalize_metadata_value(spec.get("module")),
                         )
                     )
             primary_env_raw = openclaw_meta.get("primaryEnv")
@@ -133,16 +144,18 @@ def discover_openclaw_skills(install_dir: Path) -> List[OpenClawSkill]:
 def check_openclaw_skill(
     skill: OpenClawSkill,
     env_lookup: Optional[Callable[[str], Optional[str]]] = None,
+    bin_lookup: Optional[Callable[[str], bool]] = None,
 ) -> OpenClawSkillCheck:
     resolver = env_lookup or (lambda key: None)
+    bin_resolver = bin_lookup or (lambda name: shutil.which(name) is not None)
     required_env = [
         env_name
         for env_name in dict.fromkeys([skill.primary_env, *skill.required_env])
         if env_name
     ]
     missing_env = [env_name for env_name in required_env if env_name and not resolver(env_name)]
-    missing_bins = [bin_name for bin_name in skill.required_bins if shutil.which(bin_name) is None]
-    if skill.any_bins and not any(shutil.which(bin_name) for bin_name in skill.any_bins):
+    missing_bins = [bin_name for bin_name in skill.required_bins if not bin_resolver(bin_name)]
+    if skill.any_bins and not any(bin_resolver(bin_name) for bin_name in skill.any_bins):
         missing_bins.extend(skill.any_bins)
     install_help = [option.label for option in skill.install_options]
     return OpenClawSkillCheck(
@@ -152,3 +165,209 @@ def check_openclaw_skill(
         missing_bins=missing_bins,
         install_help=install_help,
     )
+
+
+def _load_compose_services(install_dir: Path) -> Dict[str, Any]:
+    for name in ("docker-compose.yml", "docker-compose.yaml"):
+        compose_path = install_dir / name
+        if compose_path.exists():
+            data = yaml.safe_load(compose_path.read_text()) or {}
+            services = data.get("services", {})
+            return services if isinstance(services, dict) else {}
+    return {}
+
+
+def _runtime_service_name(install_dir: Path) -> str:
+    services = _load_compose_services(install_dir)
+    for candidate in ("openclaw-gateway", "gateway"):
+        if candidate in services:
+            return candidate
+    return next(iter(services.keys()), "openclaw-gateway")
+
+
+def runtime_openclaw_bin_exists(install_dir: Path, bin_name: str, service_name: Optional[str] = None) -> bool:
+    service = service_name or _runtime_service_name(install_dir)
+    shell_cmd = f"command -v {shlex.quote(bin_name)} >/dev/null 2>&1"
+    ps = subprocess.run(
+        ["docker", "compose", "ps", "--status", "running", "-q", service],
+        cwd=install_dir,
+        capture_output=True,
+        text=True,
+    )
+    if ps.stdout.strip():
+        result = subprocess.run(
+            ["docker", "compose", "exec", "-T", service, "/bin/sh", "-lc", shell_cmd],
+            cwd=install_dir,
+            capture_output=True,
+            text=True,
+        )
+    else:
+        result = subprocess.run(
+            ["docker", "compose", "run", "--rm", "-T", "--entrypoint", "/bin/sh", service, "-lc", shell_cmd],
+            cwd=install_dir,
+            capture_output=True,
+            text=True,
+        )
+    return result.returncode == 0
+
+
+def _select_runtime_install_option(skill: OpenClawSkill) -> Optional[OpenClawSkillInstallOption]:
+    supported_order = ("apt", "npm", "go")
+    for kind in supported_order:
+        for option in skill.install_options:
+            if option.kind == kind:
+                if kind == "apt" and option.package:
+                    return option
+                if kind == "npm" and option.package:
+                    return option
+                if kind == "go" and option.module:
+                    return option
+    return None
+
+
+def _runtime_overlay_paths(install_dir: Path) -> tuple[Path, Path]:
+    armorer_dir = install_dir / ".armorer"
+    return armorer_dir / "openclaw-runtime.Dockerfile", install_dir / "docker-compose.override.yml"
+
+
+def _render_runtime_overlay(
+    base_image: str,
+    image_tag: str,
+    apt_packages: List[str],
+    npm_packages: List[str],
+    go_modules: List[str],
+) -> tuple[str, str]:
+    dockerfile_lines: List[str] = []
+    if go_modules:
+        dockerfile_lines.extend(
+            [
+                "FROM golang:1.24-bookworm AS armorer_go_builder",
+                "ENV CGO_ENABLED=0 GOBIN=/opt/armorer/bin",
+                "RUN mkdir -p /opt/armorer/bin",
+                "RUN " + " && ".join(f"go install {module}" for module in go_modules),
+                "",
+            ]
+        )
+    dockerfile_lines.append(f"FROM {base_image}")
+    if apt_packages:
+        dockerfile_lines.append(
+            "RUN apt-get update && apt-get install -y --no-install-recommends "
+            + " ".join(apt_packages)
+            + " && rm -rf /var/lib/apt/lists/*"
+        )
+    if npm_packages:
+        dockerfile_lines.append("RUN npm install -g " + " ".join(npm_packages))
+    if go_modules:
+        dockerfile_lines.append("COPY --from=armorer_go_builder /opt/armorer/bin/ /usr/local/bin/")
+    dockerfile_text = "\n".join(dockerfile_lines).rstrip() + "\n"
+
+    override = {
+        "services": {
+            "openclaw-gateway": {
+                "build": {
+                    "context": ".",
+                    "dockerfile": ".armorer/openclaw-runtime.Dockerfile",
+                },
+                "image": image_tag,
+            },
+            "openclaw-cli": {
+                "image": image_tag,
+            },
+        }
+    }
+    return dockerfile_text, yaml.safe_dump(override, sort_keys=False)
+
+
+def ensure_openclaw_skill_runtime_dependencies(
+    install_dir: Path,
+    selected_skills: List[OpenClawSkill],
+) -> Dict[str, Any]:
+    selected = [skill for skill in selected_skills if isinstance(skill, OpenClawSkill)]
+    if not selected:
+        return {"installed": [], "warnings": [], "blocked": []}
+
+    missing_runtime: List[OpenClawSkill] = []
+    warnings: List[str] = []
+    blocked: List[str] = []
+    for skill in selected:
+        check = check_openclaw_skill(skill, env_lookup=lambda _name: "present", bin_lookup=lambda name: runtime_openclaw_bin_exists(install_dir, name))
+        if check.missing_bins:
+            missing_runtime.append(skill)
+
+    if not missing_runtime:
+        return {"installed": [], "warnings": [], "blocked": []}
+
+    services = _load_compose_services(install_dir)
+    gateway = services.get("openclaw-gateway", {}) if isinstance(services.get("openclaw-gateway"), dict) else {}
+    base_image = str(gateway.get("image") or "").strip() or "openclaw:local"
+
+    apt_packages: List[str] = []
+    npm_packages: List[str] = []
+    go_modules: List[str] = []
+    installed_labels: List[str] = []
+    for skill in missing_runtime:
+        option = _select_runtime_install_option(skill)
+        if not option:
+            blocked.append(skill.key)
+            warnings.append(
+                f"Skill '{skill.key}' could not be auto-installed in the runtime container; supported runtime installers are apt, npm, and go."
+            )
+            continue
+        if option.kind == "apt" and option.package:
+            apt_packages.append(option.package)
+            installed_labels.append(skill.key)
+        elif option.kind == "npm" and option.package:
+            npm_packages.append(option.package)
+            installed_labels.append(skill.key)
+        elif option.kind == "go" and option.module:
+            go_modules.append(option.module)
+            installed_labels.append(skill.key)
+        else:
+            blocked.append(skill.key)
+            warnings.append(f"Skill '{skill.key}' does not expose a usable runtime installer.")
+
+    if not apt_packages and not npm_packages and not go_modules:
+        return {"installed": [], "warnings": warnings, "blocked": blocked}
+
+    key_parts = [base_image, *sorted(apt_packages), *sorted(npm_packages), *sorted(go_modules)]
+    image_hash = hashlib.sha256("|".join(key_parts).encode()).hexdigest()[:12]
+    image_tag = f"openclaw:armorer-{image_hash}"
+    dockerfile_path, override_path = _runtime_overlay_paths(install_dir)
+    dockerfile_path.parent.mkdir(parents=True, exist_ok=True)
+    dockerfile_text, override_text = _render_runtime_overlay(
+        base_image=base_image,
+        image_tag=image_tag,
+        apt_packages=sorted(set(apt_packages)),
+        npm_packages=sorted(set(npm_packages)),
+        go_modules=sorted(set(go_modules)),
+    )
+    dockerfile_path.write_text(dockerfile_text)
+    override_path.write_text(override_text)
+
+    subprocess.run(
+        ["docker", "build", "-t", image_tag, "-f", str(dockerfile_path.relative_to(install_dir)), "."],
+        cwd=install_dir,
+        check=True,
+    )
+    subprocess.run(
+        ["docker", "compose", "up", "-d", "--force-recreate"],
+        cwd=install_dir,
+        check=True,
+    )
+
+    for skill in selected:
+        check = check_openclaw_skill(skill, env_lookup=lambda _name: "present", bin_lookup=lambda name: runtime_openclaw_bin_exists(install_dir, name))
+        if check.missing_bins and skill.key not in blocked:
+            blocked.append(skill.key)
+            warnings.append(
+                f"Skill '{skill.key}' is still missing runtime binaries after installation: {', '.join(check.missing_bins)}."
+            )
+
+    return {
+        "installed": installed_labels,
+        "warnings": warnings,
+        "blocked": blocked,
+        "image_tag": image_tag,
+        "dockerfile": str(dockerfile_path),
+        "override_file": str(override_path),
+    }

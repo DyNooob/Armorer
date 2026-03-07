@@ -4,7 +4,14 @@ from .config_adapter import (
     load_openclaw_instance_config,
 )
 from .channels import bind_openclaw_channels, verify_openclaw_channels
-from .skills import OpenClawSkill, OpenClawSkillCheck, check_openclaw_skill, discover_openclaw_skills
+from .skills import (
+    OpenClawSkill,
+    OpenClawSkillCheck,
+    check_openclaw_skill,
+    discover_openclaw_skills,
+    ensure_openclaw_skill_runtime_dependencies,
+    runtime_openclaw_bin_exists,
+)
 
 __all__ = [
     "OpenClawInstanceConfig",
@@ -16,4 +23,6 @@ __all__ = [
     "OpenClawSkillCheck",
     "check_openclaw_skill",
     "discover_openclaw_skills",
+    "ensure_openclaw_skill_runtime_dependencies",
+    "runtime_openclaw_bin_exists",
 ]

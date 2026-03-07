@@ -44,6 +44,71 @@ armorer install openclaw
 armorer run openclaw
 ```
 
+## How To Use Armorer
+
+There are three practical ways to operate Armorer.
+
+### 1. Use a Coding Agent Directly Against This Repo
+
+If you are using Codex or Claude Code, they can operate Armorer directly from this repository without going through `armorer chat`.
+
+Repo-local instruction files:
+
+- [AGENTS.md](AGENTS.md)
+- [SKILL.md](SKILL.md)
+
+These files tell a coding agent how to:
+
+- inspect installed apps
+- install and uninstall apps through Armorer
+- run apps through Armorer
+- use Armorer-managed configuration flows
+- inspect jobs, chat logs, and Core behavior
+- verify results instead of assuming success
+
+Typical examples:
+
+```bash
+uv run armorer list
+uv run armorer install openclaw --yes --skip-scan
+uv run armorer run openclaw
+uv run armorer app configure openclaw
+uv run armorer uninstall openclaw --force
+```
+
+This is the best option when you want a coding agent to drive the workflow end-to-end from the repo.
+
+### 2. Use Armorer Chat
+
+Armorer also provides a conversational TUI:
+
+```bash
+uv run armorer chat
+```
+
+Use this when you want Armorer Core to:
+
+- guide installs and setup
+- answer questions while work is in progress
+- track long-running jobs
+- help inspect status, config, and logs
+
+This is useful for interactive operator workflows.
+
+### 3. Use the CLI Directly
+
+You can also skip chat entirely and run the commands yourself:
+
+```bash
+uv run armorer list
+uv run armorer install openclaw
+uv run armorer run openclaw
+uv run armorer app configure openclaw
+uv run armorer uninstall openclaw --force
+```
+
+This is the most direct option when you already know what action you want.
+
 ### Example Workflow
 
 1.  **Launch**: Run `armorer`

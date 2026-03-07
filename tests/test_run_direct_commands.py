@@ -146,6 +146,7 @@ services:
       - "18789:18789"
   openclaw-cli:
     image: openclaw:local
+    network_mode: service:openclaw-gateway
     entrypoint:
       - node
       - dist/index.js
@@ -156,15 +157,17 @@ services:
     registry = MagicMock()
     registry.get_app.return_value = app_meta
     mock_registry_cls.return_value = registry
-    mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+    mock_run.side_effect = [
+        MagicMock(returncode=0, stdout="gateway-container\n", stderr=""),
+        MagicMock(returncode=0, stdout="", stderr=""),
+    ]
 
     result = runner.invoke(app, ["run", "openclaw", "--", "doctor"])
 
     assert result.exit_code == 0
     assert "Bypassing interactive menu" in result.stdout
-    mock_run.assert_called_once()
     args, kwargs = mock_run.call_args
-    assert args[0] == ["docker", "compose", "run", "--rm", "--service-ports", "openclaw-cli", "doctor"]
+    assert args[0] == ["docker", "compose", "exec", "-T", "openclaw-gateway", "node", "dist/index.js", "doctor"]
     assert kwargs["cwd"] == tmp_path
     mock_ui_select.assert_not_called()
 
@@ -298,6 +301,7 @@ services:
     image: openclaw:local
   openclaw-cli:
     image: openclaw:local
+    network_mode: service:openclaw-gateway
     entrypoint:
       - node
       - dist/index.js
@@ -311,6 +315,7 @@ services:
     mock_ui_select.return_value = "use_existing"
     mock_run.side_effect = [
         MagicMock(returncode=0, stdout="container-id\n", stderr=""),
+        MagicMock(returncode=0, stdout="container-id\n", stderr=""),
         MagicMock(returncode=0, stdout="", stderr=""),
     ]
 
@@ -318,8 +323,64 @@ services:
 
     assert result.exit_code == 0
     args, kwargs = mock_run.call_args
+    assert args[0] == ["docker", "compose", "exec", "-T", "openclaw-gateway", "node", "dist/index.js", "status"]
+    assert kwargs["cwd"] == tmp_path
+
+
+@patch("armorer.main._ui_select")
+@patch("armorer.main._prefill_from_vault_checklist")
+@patch("armorer.main._build_runtime_env", return_value={})
+@patch("armorer.main._ensure_runtime_local_images")
+@patch("armorer.main._ensure_runtime_path_env_defaults")
+@patch("armorer.main._check_notifications")
+@patch("armorer.main.load_dotenv")
+@patch("armorer.main.ConfigManager", create=True)
+@patch("armorer.main.AppRegistry", create=True)
+@patch("armorer.main.subprocess.run")
+def test_run_direct_status_falls_back_to_run_when_delegate_not_running(
+    mock_run,
+    mock_registry_cls,
+    mock_config,
+    mock_load_dotenv,
+    mock_check_notifications,
+    mock_runtime_defaults,
+    mock_runtime_images,
+    mock_build_env,
+    mock_prefill,
+    mock_ui_select,
+    tmp_path,
+):
+    compose_path = tmp_path / "docker-compose.yml"
+    compose_path.write_text(
+        """
+services:
+  openclaw-gateway:
+    image: openclaw:local
+  openclaw-cli:
+    image: openclaw:local
+    network_mode: service:openclaw-gateway
+    entrypoint:
+      - node
+      - dist/index.js
+    tty: true
+"""
+    )
+    app_meta = _make_app_meta(str(tmp_path))
+    registry = MagicMock()
+    registry.get_app.return_value = app_meta
+    mock_registry_cls.return_value = registry
+    mock_run.side_effect = [
+        MagicMock(returncode=0, stdout="", stderr=""),
+        MagicMock(returncode=0, stdout="", stderr=""),
+    ]
+
+    result = runner.invoke(app, ["run", "openclaw", "--", "status"])
+
+    assert result.exit_code == 0
+    args, kwargs = mock_run.call_args
     assert args[0] == ["docker", "compose", "run", "--rm", "--service-ports", "openclaw-cli", "status"]
     assert kwargs["cwd"] == tmp_path
+    mock_ui_select.assert_not_called()
 
 
 @patch("armorer.main.install")

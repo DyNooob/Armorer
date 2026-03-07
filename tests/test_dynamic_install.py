@@ -1,30 +1,19 @@
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 import pytest
+from armorer.agent_sdk import Status
 from armorer.installers.dynamic import DynamicInstaller
+from armorer.installers.schemas import ExecutionResult
 from armorer.profiles import RiskProfile, NetworkPolicy, FilesystemPolicy
 from armorer.registry import AppRegistry, AppMetadata
 
 @patch("armorer.knowledge.KnowledgeBase")
-@patch("armorer.installers.dynamic.SearchTool")
-@patch("armorer.installers.dynamic.ArmorerAgent")
+@patch("armorer.installers.dynamic.InstallerGraphBuilder")
 @patch("subprocess.run")
-def test_dynamic_install_flow(mock_subprocess, mock_llm_class, mock_search_class, mock_kb_class, tmp_path):
+def test_dynamic_install_flow(mock_subprocess, mock_builder_class, mock_kb_class, tmp_path):
     mock_kb = MagicMock()
     mock_kb.get.return_value = ""
     mock_kb_class.return_value = mock_kb
-    # Setup Mocks
-    mock_search = MagicMock()
-    mock_search.search.return_value = "Run docker run redis"
-    mock_search_class.return_value = mock_search
-
-    mock_llm = MagicMock()
-    mock_llm.run.side_effect = [
-        "Use official redis image.",  # Research summary
-        '{"docker-compose": "version: \'3\'\\nservices:\\n  redis:\\n    image: redis:alpine\\n", "run_commands": []}',  # Plan (JSON with docker-compose key)
-        '{"env": null, "main": null, "monitor_targets": []}',  # Discovery
-        '[]'  # Run Commands (Empty list)
-    ]
-    mock_llm_class.return_value = mock_llm
 
     # Mock subprocess.run to return successful for docker commands
     def sub_run_side_effect(cmd, **kwargs):
@@ -41,6 +30,44 @@ def test_dynamic_install_flow(mock_subprocess, mock_llm_class, mock_search_class
     
     # Use a temporary registry location
     with patch("armorer.registry.AppRegistry.REGISTRY_FILE", tmp_path / "registry.json"):
+        captured = {}
+
+        def builder_side_effect(*args, **kwargs):
+            installer = kwargs["installer_instance"]
+            captured["installer"] = installer
+            builder = MagicMock()
+
+            def fake_swarm(task):
+                del task
+                installer._prepare_files(
+                    {
+                        "docker-compose": "version: '3'\nservices:\n  redis:\n    image: redis:alpine\n",
+                        "run_commands": [],
+                        "intent_checklist": [],
+                        "use_existing": False,
+                    }
+                )
+                installer._register(is_git=False, run_commands=[])
+                return SimpleNamespace(
+                    status=Status.COMPLETED,
+                    results={
+                        "stabilizer": SimpleNamespace(
+                            result=SimpleNamespace(
+                                structured_output=ExecutionResult(
+                                    success=True,
+                                    message="Provisioning complete",
+                                    access_urls=[],
+                                )
+                            )
+                        )
+                    },
+                )
+
+            builder.build.return_value = fake_swarm
+            return builder
+
+        mock_builder_class.side_effect = builder_side_effect
+
         installer = DynamicInstaller("test-redis", profile, [], options={"confirm": False})
         
         # Override install_dir to tmp_path
@@ -49,8 +76,8 @@ def test_dynamic_install_flow(mock_subprocess, mock_llm_class, mock_search_class
         # Execute
         installer.install()
 
-        # Verify Armorer was utilized for research and planning
-        assert mock_llm.run.called
+        # Verify the graph entrypoint was used
+        assert mock_builder_class.called
         
         # Verify File Creation
         assert (tmp_path / "test-redis" / "docker-compose.yml").exists()

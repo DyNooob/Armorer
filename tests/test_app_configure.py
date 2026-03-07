@@ -43,8 +43,11 @@ def test_apply_openclaw_instance_config_writes_env_and_json(mock_ports, tmp_path
     assert "TELEGRAM_BOT_TOKEN=tg-token" in env_text
     assert "OPENCLAW_GATEWAY_TOKEN=" in env_text
     assert "OPENCLAW_GATEWAY_BIND=lan" in env_text
+    assert "MODEL_PROVIDER=openai" in env_text
+    assert "Armorer_MODEL=gpt-4o" in env_text
     assert data["gateway"]["controlUi"]["allowedOrigins"]
     assert data["gateway"]["trustedProxies"] == ["10.0.0.2"]
+    assert data["agents"]["defaults"]["model"]["primary"] == "openai/gpt-4o"
     assert data["tools"]["web"]["search"]["enabled"] is True
     assert data["tools"]["web"]["search"]["provider"] == "brave"
     assert data["tools"]["web"]["search"]["apiKey"] == "brave-key"
@@ -52,6 +55,42 @@ def test_apply_openclaw_instance_config_writes_env_and_json(mock_ports, tmp_path
     assert data["skills"]["entries"]["filesystem"]["env"]["ROOT_DIR"] == "/tmp"
     assert "armorer" not in data
     assert result["channels_enabled"] == ["telegram"]
+
+
+@patch("armorer.apps.openclaw.config_adapter.ensure_openclaw_instance_ports")
+def test_apply_openclaw_instance_config_writes_ollama_runtime_config(mock_ports, tmp_path):
+    (tmp_path / ".env").write_text("OPENCLAW_CONFIG_DIR=./.openclaw\nOPENCLAW_WORKSPACE_DIR=./workspace\n")
+    cfg = OpenClawInstanceConfig(
+        access_mode="local",
+        primary_provider="ollama",
+        default_model="armorer-qwen3.5-9b",
+        enabled_channels=[],
+        enabled_skills=[],
+        trusted_proxies=[],
+        skill_settings={},
+        web_search_provider="disabled",
+    )
+
+    apply_openclaw_instance_config(
+        tmp_path,
+        cfg,
+        secrets_map={
+            "OLLAMA_BASE_URL": "http://localhost:11434/v1/",
+        },
+    )
+
+    env_text = (tmp_path / ".env").read_text()
+    data = json.loads((tmp_path / ".openclaw" / "openclaw.json").read_text())
+
+    assert "MODEL_PROVIDER=ollama" in env_text
+    assert "Armorer_MODEL=armorer-qwen3.5-9b" in env_text
+    assert "OLLAMA_BASE_URL=http://localhost:11434/v1/" in env_text
+    assert "OLLAMA_API_KEY=ollama-local" in env_text
+    assert data["agents"]["defaults"]["model"]["primary"] == "ollama/armorer-qwen3.5-9b"
+    assert data["models"]["providers"]["ollama"]["baseUrl"] == "http://host.docker.internal:11434"
+    assert data["models"]["providers"]["ollama"]["api"] == "ollama"
+    assert data["models"]["providers"]["ollama"]["apiKey"] == "ollama-local"
+    assert data["models"]["providers"]["ollama"]["models"][0]["id"] == "armorer-qwen3.5-9b"
 
 
 @patch("armorer.main._check_notifications")
@@ -102,11 +141,13 @@ def test_app_configure_updates_registry_for_openclaw(
     registry.add_app.assert_called_once()
 
 
+@patch("armorer.apps.openclaw.config_adapter.ensure_openclaw_instance_ports")
 @patch("armorer.tools.app_setup.ConfigManager")
 @patch("armorer.tools.app_setup.AppRegistry")
 def test_openclaw_chat_tools_context_validate_apply(
     mock_registry_cls,
     mock_cfg_cls,
+    mock_ports,
     tmp_path,
 ):
     install_dir = tmp_path / "openclaw"
@@ -118,6 +159,10 @@ def test_openclaw_chat_tools_context_validate_apply(
     cfg.find_vault_key.return_value = None
     cfg.get_key.return_value = None
     mock_cfg_cls.return_value = cfg
+    mock_ports.return_value = {
+        "OPENCLAW_GATEWAY_PORT": "18789",
+        "OPENCLAW_BRIDGE_PORT": "18790",
+    }
 
     app_meta = SimpleNamespace(
         name="openclaw",
@@ -137,6 +182,9 @@ def test_openclaw_chat_tools_context_validate_apply(
     assert context["ok"] is True
     assert "current_config" in context
     assert "options" in context
+    assert context["state_summary"]["provider"] == "openai"
+    assert "setup_kb" in context
+    assert context["setup_kb"]["next_questions"]
 
     validation = validate_openclaw_selection(
         "openclaw",
