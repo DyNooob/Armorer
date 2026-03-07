@@ -1,0 +1,263 @@
+import json
+import secrets
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List
+
+from armorer.openclaw_config import (
+    derive_openclaw_control_ui_origins,
+    ensure_openclaw_bootstrap_config,
+    ensure_openclaw_instance_ports,
+)
+
+
+_PROVIDER_ENV_KEYS = {
+    "openai": "OPENAI_API_KEY",
+    "anthropic": "ANTHROPIC_API_KEY",
+    "gemini": "GEMINI_API_KEY",
+    "openrouter": "OPENROUTER_API_KEY",
+}
+
+_CHANNEL_ENV_KEYS = {
+    "telegram": ["TELEGRAM_BOT_TOKEN"],
+    "discord": ["DISCORD_BOT_TOKEN"],
+    "slack": ["SLACK_BOT_TOKEN", "SLACK_APP_TOKEN"],
+}
+
+
+@dataclass
+class OpenClawInstanceConfig:
+    access_mode: str = "local"
+    primary_provider: str = "openai"
+    default_model: str = "gpt-4o"
+    enabled_channels: List[str] = field(default_factory=list)
+    enabled_skills: List[str] = field(default_factory=list)
+    trusted_proxies: List[str] = field(default_factory=list)
+    skill_settings: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    web_search_provider: str = "disabled"
+
+
+def _load_env_map(env_path: Path) -> Dict[str, str]:
+    env: Dict[str, str] = {}
+    if not env_path.exists():
+        return env
+    for line in env_path.read_text().splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        env[key.strip()] = value.strip()
+    return env
+
+
+def _save_env_map(env_path: Path, env: Dict[str, str]) -> None:
+    existing_lines = env_path.read_text().splitlines() if env_path.exists() else []
+    output: List[str] = []
+    seen = set()
+    for line in existing_lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in line:
+            output.append(line)
+            continue
+        key, _ = line.split("=", 1)
+        key = key.strip()
+        if key in env:
+            output.append(f"{key}={env[key]}")
+            seen.add(key)
+        else:
+            output.append(line)
+    for key, value in env.items():
+        if key in seen:
+            continue
+        if output and output[-1].strip():
+            output.append("")
+        output.append(f"{key}={value}")
+        seen.add(key)
+    env_path.write_text("\n".join(output).rstrip() + "\n")
+
+
+def _load_json_dict(path: Path) -> Dict[str, Any]:
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text())
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_json_dict(path: Path, data: Dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2) + "\n")
+
+
+def load_openclaw_instance_config(install_dir: Path, app_state: Dict[str, Any] | None = None) -> OpenClawInstanceConfig:
+    env = _load_env_map(install_dir / ".env")
+    data = _load_json_dict(install_dir / ".openclaw" / "openclaw.json")
+    state = app_state or {}
+
+    access_mode = str(state.get("access_mode") or "local")
+    gateway = data.get("gateway", {}) if isinstance(data.get("gateway"), dict) else {}
+    trusted_proxies = gateway.get("trustedProxies", [])
+    if trusted_proxies and access_mode == "local":
+        access_mode = "reverse_proxy"
+    elif env.get("OPENCLAW_GATEWAY_BIND", "").strip().lower() not in {"", "local", "loopback", "127.0.0.1"}:
+        if access_mode == "local":
+            access_mode = "lan"
+
+    primary_provider = str(state.get("primary_provider") or "openai")
+    default_model = str(state.get("default_model") or "gpt-4o")
+    enabled_channels = list(state.get("enabled_channels") or [])
+    enabled_skills = list(state.get("enabled_skills") or [])
+    skill_settings = dict(state.get("skill_settings") or {})
+    web_search_provider = str(state.get("web_search_provider") or "disabled")
+
+    for provider, key in _PROVIDER_ENV_KEYS.items():
+        if env.get(key):
+            primary_provider = str(state.get("primary_provider") or provider)
+            break
+
+    for channel, keys in _CHANNEL_ENV_KEYS.items():
+        if any(env.get(key) for key in keys):
+            if channel not in enabled_channels:
+                enabled_channels.append(channel)
+
+    armorer_cfg = data.get("armorer", {}) if isinstance(data.get("armorer"), dict) else {}
+    skills_cfg = data.get("skills", {}) if isinstance(data.get("skills"), dict) else {}
+    skill_entries = skills_cfg.get("entries", {}) if isinstance(skills_cfg.get("entries"), dict) else {}
+    tools_cfg = data.get("tools", {}) if isinstance(data.get("tools"), dict) else {}
+    web_cfg = tools_cfg.get("web", {}) if isinstance(tools_cfg.get("web"), dict) else {}
+    web_search_cfg = web_cfg.get("search", {}) if isinstance(web_cfg.get("search"), dict) else {}
+    if web_search_provider == "disabled" and isinstance(armorer_cfg.get("webSearchProvider"), str):
+        web_search_provider = str(armorer_cfg.get("webSearchProvider") or "disabled")
+    if web_search_provider == "disabled" and web_search_cfg:
+        if web_search_cfg.get("enabled") is False:
+            web_search_provider = "disabled"
+        else:
+            web_search_provider = str(web_search_cfg.get("provider") or "brave")
+    if not enabled_skills:
+        enabled_skills = [
+            str(skill_key)
+            for skill_key, skill_entry in skill_entries.items()
+            if isinstance(skill_entry, dict) and skill_entry.get("enabled") is not False
+        ]
+    if not skill_settings:
+        for skill_key in enabled_skills:
+            skill_entry = skill_entries.get(skill_key, {})
+            if isinstance(skill_entry, dict):
+                skill_settings[str(skill_key)] = skill_entry
+
+    return OpenClawInstanceConfig(
+        access_mode=access_mode,
+        primary_provider=primary_provider,
+        default_model=default_model,
+        enabled_channels=enabled_channels,
+        enabled_skills=enabled_skills,
+        trusted_proxies=[str(v) for v in trusted_proxies] if isinstance(trusted_proxies, list) else [],
+        skill_settings=skill_settings,
+        web_search_provider=web_search_provider,
+    )
+
+
+def apply_openclaw_instance_config(
+    install_dir: Path,
+    config: OpenClawInstanceConfig,
+    secrets_map: Dict[str, str] | None = None,
+) -> Dict[str, Any]:
+    secrets_map = secrets_map or {}
+    ensure_openclaw_instance_ports(install_dir)
+
+    env_path = install_dir / ".env"
+    env = _load_env_map(env_path)
+    env.setdefault("OPENCLAW_CONFIG_DIR", "./.openclaw")
+    env.setdefault("OPENCLAW_WORKSPACE_DIR", "./workspace")
+    env.setdefault("OPENCLAW_GATEWAY_TOKEN", secrets.token_hex(32))
+
+    bind_by_mode = {
+        "local": "loopback",
+        "lan": "lan",
+        "reverse_proxy": "lan",
+    }
+    env["OPENCLAW_GATEWAY_BIND"] = bind_by_mode.get(config.access_mode, "loopback")
+
+    provider_key = _PROVIDER_ENV_KEYS.get(config.primary_provider)
+    if provider_key and secrets_map.get(provider_key):
+        env[provider_key] = secrets_map[provider_key]
+
+    if config.primary_provider == "ollama" and secrets_map.get("OLLAMA_BASE_URL"):
+        env["OLLAMA_BASE_URL"] = secrets_map["OLLAMA_BASE_URL"]
+
+    for channel in config.enabled_channels:
+        for key in _CHANNEL_ENV_KEYS.get(channel, []):
+            if secrets_map.get(key):
+                env[key] = secrets_map[key]
+
+    _save_env_map(env_path, env)
+
+    config_path = install_dir / ".openclaw" / "openclaw.json"
+    data = _load_json_dict(config_path)
+    gateway = data.setdefault("gateway", {})
+    gateway["mode"] = "local"
+    control_ui = gateway.setdefault("controlUi", {})
+    control_ui["allowedOrigins"] = derive_openclaw_control_ui_origins(install_dir)
+    if config.access_mode == "reverse_proxy" and config.trusted_proxies:
+        gateway["trustedProxies"] = config.trusted_proxies
+    else:
+        gateway.pop("trustedProxies", None)
+
+    skills = data.setdefault("skills", {})
+    entries = skills.setdefault("entries", {})
+    managed_skill_keys = set(config.enabled_skills) | set(config.skill_settings.keys())
+    for skill_key in managed_skill_keys:
+        existing_entry = entries.get(skill_key, {}) if isinstance(entries.get(skill_key), dict) else {}
+        next_entry = dict(existing_entry)
+        next_entry["enabled"] = False
+        if skill_key in config.skill_settings:
+            desired = config.skill_settings[skill_key]
+            next_entry.update(desired)
+            next_entry["enabled"] = True
+        entries[skill_key] = next_entry
+
+    tools = data.setdefault("tools", {})
+    web = tools.setdefault("web", {})
+    search = web.setdefault("search", {})
+    if config.web_search_provider == "disabled":
+        search["enabled"] = False
+        search.pop("provider", None)
+        search.pop("apiKey", None)
+        search.pop("perplexity", None)
+        search.pop("gemini", None)
+        search.pop("grok", None)
+        search.pop("kimi", None)
+    else:
+        search["enabled"] = True
+        search["provider"] = config.web_search_provider
+        if config.web_search_provider == "brave" and secrets_map.get("BRAVE_API_KEY"):
+            search["apiKey"] = secrets_map["BRAVE_API_KEY"]
+        elif config.web_search_provider == "perplexity" and secrets_map.get("PERPLEXITY_API_KEY"):
+            search.setdefault("perplexity", {})["apiKey"] = secrets_map["PERPLEXITY_API_KEY"]
+        elif config.web_search_provider == "gemini" and secrets_map.get("GEMINI_API_KEY"):
+            search.setdefault("gemini", {})["apiKey"] = secrets_map["GEMINI_API_KEY"]
+        elif config.web_search_provider == "grok" and secrets_map.get("XAI_API_KEY"):
+            search.setdefault("grok", {})["apiKey"] = secrets_map["XAI_API_KEY"]
+        elif config.web_search_provider == "kimi":
+            kimi_key = secrets_map.get("KIMI_API_KEY") or secrets_map.get("MOONSHOT_API_KEY")
+            if kimi_key:
+                search.setdefault("kimi", {})["apiKey"] = kimi_key
+
+    data.pop("armorer", None)
+
+    _save_json_dict(config_path, data)
+    ensure_openclaw_bootstrap_config(config_path, install_dir)
+
+    config_dir = install_dir / ".openclaw"
+    config_dir.mkdir(parents=True, exist_ok=True)
+    config_dir.chmod(0o700)
+    config_path.chmod(0o600)
+
+    return {
+        "app_config_state": asdict(config),
+        "managed_files": [".env", ".openclaw/openclaw.json"],
+        "channels_enabled": list(config.enabled_channels),
+        "skills_enabled": list(config.enabled_skills),
+    }

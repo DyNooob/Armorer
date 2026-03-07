@@ -47,6 +47,7 @@ from armorer.tools.search import google_search
 from armorer.agent import BaseAgent as ArmorerAgent
 from armorer.knowledge.hints import load_agent_hints
 from armorer.catalog import resolve_playbook
+from armorer.openclaw_config import ensure_openclaw_bootstrap_config, ensure_openclaw_instance_ports
 
 editor = None
 
@@ -58,6 +59,10 @@ class SearchTool:
         return google_search(query)
 
 console = Console()
+
+
+def _print_error_plain(prefix: str, message: str) -> None:
+    console.print(Text(f"{prefix}{message}", style="red"))
 
 # ── Step Display Helpers ─────────────────────────────────────────────────────
 
@@ -858,6 +863,27 @@ class DynamicInstaller(BaseInstaller):
 
         return steps
 
+    def _detect_post_config_sequence(self) -> list[Dict[str, Any]]:
+        """Deterministic playbook steps that must run after config files exist."""
+        steps: list[Dict[str, Any]] = []
+        compose_dir = self._compose_dir or self.install_dir
+        playbook = resolve_playbook(self.app_name)
+        if not playbook:
+            return steps
+        for cmd in getattr(playbook, "post_commands", []) or []:
+            cmd_cwd = compose_dir if cmd.cwd == "." else (self.install_dir / cmd.cwd)
+            if not cmd_cwd.exists():
+                continue
+            steps.append(
+                {
+                    "type": "command",
+                    "label": cmd.label,
+                    "command": cmd.command,
+                    "cwd": str(cmd_cwd.resolve()),
+                }
+            )
+        return steps
+
     def _playbook_run_commands(self) -> List[Dict[str, str]]:
         """Deterministic run shortcuts declared in agent playbook."""
         playbook = resolve_playbook(self.app_name)
@@ -989,7 +1015,7 @@ class DynamicInstaller(BaseInstaller):
             if exec_result.success:
                  console.print(f"[bold green]✅ {exec_result.message}[/bold green]")
             else:
-                 console.print(f"[bold red]❌ Installation failed: {exec_result.message}[/bold red]")
+                 _print_error_plain("❌ Installation failed: ", str(exec_result.message))
                  raise typer.Exit(1)
 
             
@@ -997,7 +1023,7 @@ class DynamicInstaller(BaseInstaller):
             if "timed out" in str(e):
                  console.print(f"[red]❌ Swarm execution timed out. This usually happens if the agent gets stuck in a loop or the model is unresponsive.[/red]")
             else:
-                 console.print(f"[red]❌ Error during graph execution: {e}[/red]")
+                 _print_error_plain("❌ Error during graph execution: ", str(e))
             raise typer.Exit(1)
 
     def _bootstrap_known_repo(self):
@@ -1063,6 +1089,9 @@ class DynamicInstaller(BaseInstaller):
             self._execute_setup_sequence(setup_steps)
 
         self._maybe_configure_env()
+        post_config_steps = self._detect_post_config_sequence()
+        if post_config_steps:
+            self._execute_setup_sequence(post_config_steps)
 
         # REALITY CHECK: verify both planner and deterministic playbook shortcuts
         all_run_cmds = (plan.get("run_commands", []) or []) + self._playbook_run_commands()
@@ -1498,6 +1527,15 @@ class DynamicInstaller(BaseInstaller):
         try:
             for attempt in range(1, max_attempts + 1):
                 self._image_policy_failures = []
+                if self.app_name == "openclaw":
+                    try:
+                        ensure_openclaw_instance_ports(self._docker_compose_cwd)
+                        ensure_openclaw_bootstrap_config(
+                            self._docker_compose_cwd / ".openclaw" / "openclaw.json",
+                            self._docker_compose_cwd,
+                        )
+                    except Exception:
+                        pass
                 self._harden_all_compose_files()
                 self._assert_image_policy()
                 self._ensure_local_compose_images()
@@ -2885,7 +2923,7 @@ class DynamicInstaller(BaseInstaller):
             # E6: Log full stack trace instead of just the message
             import traceback
             tb = traceback.format_exc()
-            console.print(f"[red]❌ Error in auto-fix generation: {e}[/red]")
+            _print_error_plain("❌ Error in auto-fix generation: ", str(e))
             log_path = Path.home() / ".armorer" / "diagnostics.log"
             log_path.parent.mkdir(parents=True, exist_ok=True)
             with open(log_path, "a") as f:
@@ -3111,6 +3149,12 @@ class DynamicInstaller(BaseInstaller):
             k, v = ln.split("=", 1)
             existing[k.strip()] = v.strip()
 
+        if self.app_name == "openclaw":
+            try:
+                existing = ensure_openclaw_instance_ports(compose_dir)
+            except Exception:
+                pass
+
         # Apply knowledge-driven bootstrap files even when compose file does not exist yet.
         create_files = hints.get("create_files", []) if isinstance(hints, dict) else []
         if isinstance(create_files, list):
@@ -3128,11 +3172,20 @@ class DynamicInstaller(BaseInstaller):
                 try:
                     target = (compose_dir / rendered).resolve() if rendered.startswith(".") else Path(rendered).expanduser()
                     target.parent.mkdir(parents=True, exist_ok=True)
+                    created = False
                     if not target.exists():
                         if isinstance(content, (dict, list)):
                             target.write_text(json.dumps(content, indent=2) + "\n")
                         else:
                             target.write_text(str(content))
+                        created = True
+                    if self.app_name == "openclaw" and target.name == "openclaw.json":
+                        updated = ensure_openclaw_bootstrap_config(target, compose_dir)
+                        if created:
+                            _step_done("Configuring environment", f"created {target.name}")
+                        elif updated:
+                            _step_done("Configuring environment", f"updated {target.name}")
+                    elif created:
                         _step_done("Configuring environment", f"created {target.name}")
                 except Exception:
                     continue
@@ -3210,9 +3263,28 @@ class DynamicInstaller(BaseInstaller):
             pass
         return {"env": ".env", "main": None, "monitor_targets": []}
 
+    def _host_visible_path(self, path: Path) -> Path:
+        """Persist host paths in the registry when Armorer itself runs in Docker."""
+        candidate = Path(path)
+        if not os.path.exists("/.dockerenv"):
+            return candidate
+
+        host_root = os.getenv("HOST_PROJECT_ROOT", "").strip()
+        if not host_root:
+            return candidate
+
+        try:
+            app_root = Path("/app").resolve()
+            resolved = candidate.resolve()
+            if resolved == app_root or app_root in resolved.parents:
+                return Path(host_root) / resolved.relative_to(app_root)
+        except Exception:
+            pass
+        return candidate
+
     def _register(self, is_git: bool = False, run_commands: List[Dict[str, str]] = None):
         discovery = self._discover_config_structure()
-        register_path = self._docker_compose_cwd
+        register_path = self._host_visible_path(self._docker_compose_cwd)
         metadata = AppMetadata(
             name=self.instance_name,
             install_path=str(register_path),

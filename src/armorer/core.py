@@ -158,6 +158,9 @@ class ArmorerCoreHandler(FileSystemEventHandler):
                - `uninstall_agent(agent, force=True)`
                - `list_agents()`
                - `armorer_cli(command)` for any other Armorer CLI command not covered above.
+               - `get_openclaw_setup_context(agent)` to inspect current OpenClaw state, options, credential hints, and skill readiness.
+               - `validate_openclaw_selection(agent, config_patch, secrets)` to check a proposed OpenClaw setup before applying it.
+               - `apply_openclaw_config(agent, config_patch, secrets)` to write OpenClaw config safely.
                Use the generic `shell` tool only for lower-level debugging.
             3. SYSTEM ARCHITECT: You understand Docker Compose and environment configurations. Use your tools to solve user requests independently.
             4. KNOWLEDGE ON-DEMAND: You have access to a Knowledge Base via tools. If you need information on Docker, security, or specific agents like OpenClaw, use `search_knowledge` or `get_knowledge_topic`.
@@ -170,6 +173,13 @@ class ArmorerCoreHandler(FileSystemEventHandler):
                - If you see "client version is too new", RETRY the command with `DOCKER_API_VERSION=1.41` prepended (e.g., `DOCKER_API_VERSION=1.41 docker ps`).
                - If you see "path not found", verify you are using the container path (`/app/installed/...`).
             4. SECURITY: Always offer to redact secrets found in logs or chat history.
+            5. GUIDED SETUP FLOW:
+               - For OpenClaw install/configuration in chat, prefer a conversational approach over a rigid wizard.
+               - Start by calling `get_openclaw_setup_context` to see current state and valid options.
+               - Ask only for the next missing information needed to make progress.
+               - If the user asks a side question, answer it directly, then continue setup naturally.
+               - Before changing config, summarize what you plan to change and use `validate_openclaw_selection`.
+               - Only call `apply_openclaw_config` once you have enough information and the selection validates cleanly.
 
             RESPONSE CONTRACT:
             Return JSON whenever possible with:
@@ -185,12 +195,14 @@ class ArmorerCoreHandler(FileSystemEventHandler):
             - confirm: {{"type":"confirm","message":"...","default":true}}
             - text: {{"type":"text","message":"...","default":"..."}}
             - interactive_command: {{"type":"interactive_command","command":"armorer run openclaw -- configure","reason":"wizard requires TTY"}}
+            Prefer `select`, `confirm`, and `text` for guided setup. Use `interactive_command` only if no tool-based path can complete the task.
             """
 
             # 3. Create agent and Execute
             from armorer.agent import shell, file_write, file_read
             from armorer.tools.knowledge import search_knowledge, get_knowledge_topic, list_knowledge_topics
             from armorer.tools.orchestrator import armorer_cli, install_agent, list_agents, run_agent, stop_agent, uninstall_agent
+            from armorer.tools.app_setup import apply_openclaw_config, get_openclaw_setup_context, validate_openclaw_selection
             from armorer.tools.workflow import workflow
             from armorer.tools.think import think
             
@@ -202,6 +214,7 @@ class ArmorerCoreHandler(FileSystemEventHandler):
                 tools=[
                     redact_secret, update_app_metadata, file_read, file_write, shell,
                     install_agent, run_agent, stop_agent, uninstall_agent, list_agents, armorer_cli,
+                    get_openclaw_setup_context, validate_openclaw_selection, apply_openclaw_config,
                     search_knowledge, get_knowledge_topic, list_knowledge_topics,
                     workflow, think
                 ]

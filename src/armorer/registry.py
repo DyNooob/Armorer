@@ -22,6 +22,10 @@ class AppMetadata:
     capabilities: List[str] = field(default_factory=list) # e.g. ["mcp", "docker"]
     monitor_targets: List[str] = field(default_factory=list) # Files/patterns to monitor (e.g. ["sessions/*.json"])
     run_commands: List[Dict[str, str]] = field(default_factory=list) # e.g. [{"label": "Setup", "service": "cli", "command": "onboard"}]
+    app_config_state: Dict[str, object] = field(default_factory=dict)
+    managed_files: List[str] = field(default_factory=list)
+    channels_enabled: List[str] = field(default_factory=list)
+    skills_enabled: List[str] = field(default_factory=list)
 
 class AppRegistry:
     """Manages the registry of installed applications."""

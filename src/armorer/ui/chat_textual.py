@@ -83,6 +83,19 @@ class ArmorerChatApp(App):
     }
     """
 
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.config_dir = Path.home() / ".armorer"
+        self.inbox = self.config_dir / "inbox"
+        self.outbox = self.config_dir / "outbox"
+        self.status_dir = self.config_dir / "status"
+        self.busy = False
+        self._busy_started_at = 0.0
+        self._busy_message = ""
+        self._spinner_idx = 0
+        self._activity_lines: deque[str] = deque(maxlen=8)
+        self.pending_ui_action: dict | None = None
+
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True, icon="🛡")
         with Vertical():
@@ -100,19 +113,9 @@ class ArmorerChatApp(App):
         yield Footer()
 
     def on_mount(self) -> None:
-        self.config_dir = Path.home() / ".armorer"
-        self.inbox = self.config_dir / "inbox"
-        self.outbox = self.config_dir / "outbox"
-        self.status_dir = self.config_dir / "status"
         self.inbox.mkdir(exist_ok=True)
         self.outbox.mkdir(exist_ok=True)
         self.status_dir.mkdir(exist_ok=True)
-        self.busy = False
-        self._busy_started_at = 0.0
-        self._busy_message = ""
-        self._spinner_idx = 0
-        self._activity_lines: deque[str] = deque(maxlen=8)
-        self.pending_ui_action: dict | None = None
         log = self.query_one("#chatlog", RichLog)
         log.write("[bold #8fd3ff]Welcome to Armorer Chat[/bold #8fd3ff]")
         log.write("[dim]Connected to Armorer Core. Ask for install, run, repair, or hardening tasks.[/dim]\n")
@@ -205,6 +208,16 @@ class ArmorerChatApp(App):
         if text.lower() in {"exit", "quit", "bye"}:
             self.exit()
             return
+        if self.pending_ui_action and self._looks_like_question(text):
+            self._append("user", text)
+            pending_summary = json.dumps(self.pending_ui_action)
+            self._set_busy(True, "Armorer is thinking...")
+            Thread(
+                target=self._process_prompt,
+                args=(f"The user asked a question while this ui_action is pending: {pending_summary}\nQuestion: {text}",),
+                daemon=True,
+            ).start()
+            return
         if self.pending_ui_action:
             self._handle_ui_action_input(text)
             return
@@ -216,6 +229,30 @@ class ArmorerChatApp(App):
         self._append("user", prompt)
         self._set_busy(True, "Armorer is thinking...")
         Thread(target=self._process_prompt, args=(prompt,), daemon=True).start()
+
+    def _looks_like_question(self, text: str) -> bool:
+        lowered = text.strip().lower()
+        if not lowered:
+            return False
+        if lowered.endswith("?"):
+            return True
+        question_starters = (
+            "what ",
+            "why ",
+            "how ",
+            "can ",
+            "could ",
+            "should ",
+            "is ",
+            "are ",
+            "do ",
+            "does ",
+            "where ",
+            "when ",
+            "help ",
+            "explain ",
+        )
+        return lowered.startswith(question_starters)
 
     def _set_pending_action(self, action: dict) -> None:
         self.pending_ui_action = action

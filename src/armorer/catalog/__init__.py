@@ -42,6 +42,7 @@ class AgentPlaybook:
     startup_services: List[str] = field(default_factory=list)
     env_copies: List[Dict[str, str]] = field(default_factory=list)
     commands: List[PlaybookCommand] = field(default_factory=list)
+    post_commands: List[PlaybookCommand] = field(default_factory=list)
     run_commands: List[PlaybookRunCommand] = field(default_factory=list)
 
 
@@ -98,6 +99,17 @@ def _load_playbook(name: str) -> Optional[AgentPlaybook]:
                 cwd=str(c.get("cwd", ".")).strip() or ".",
             )
         )
+    post_cmd_objs: List[PlaybookCommand] = []
+    for c in setup.get("post_commands", []) if isinstance(setup.get("post_commands"), list) else []:
+        if not isinstance(c, dict) or not c.get("command"):
+            continue
+        post_cmd_objs.append(
+            PlaybookCommand(
+                label=str(c.get("label", "post-setup")).strip(),
+                command=str(c.get("command")).strip(),
+                cwd=str(c.get("cwd", ".")).strip() or ".",
+            )
+        )
     run_cmd_objs: List[PlaybookRunCommand] = []
     for c in run.get("commands", []) if isinstance(run.get("commands"), list) else []:
         if not isinstance(c, dict) or not c.get("command") or not c.get("service"):
@@ -118,6 +130,7 @@ def _load_playbook(name: str) -> Optional[AgentPlaybook]:
         startup_services=[str(s) for s in run.get("startup_services", []) if s],
         env_copies=[{"from": str(x.get("from", "")), "to": str(x.get("to", ""))} for x in (setup.get("env_copies", []) if isinstance(setup.get("env_copies"), list) else []) if isinstance(x, dict)],
         commands=cmd_objs,
+        post_commands=post_cmd_objs,
         run_commands=run_cmd_objs,
     )
 

@@ -28,8 +28,20 @@ from armorer.config import ConfigManager
 from armorer.agent import BaseAgent
 from armorer.knowledge.hints import load_agent_hints
 from armorer.catalog import resolve_playbook
+from armorer.openclaw_config import ensure_openclaw_bootstrap_config, ensure_openclaw_instance_ports
+from armorer.apps.openclaw import (
+    OpenClawInstanceConfig,
+    apply_openclaw_instance_config,
+    bind_openclaw_channels,
+    load_openclaw_instance_config,
+    verify_openclaw_channels,
+)
+from armorer.apps.openclaw.skills import OpenClawSkill, check_openclaw_skill, discover_openclaw_skills
+from armorer.apps.openclaw.credential_help import CREDENTIAL_HELP
 
 app = typer.Typer(help="🛡️ Armorer: Secure AI Agent Orchestrator", no_args_is_help=True)
+app_mgmt = typer.Typer(help="Configure and manage installed applications.")
+app.add_typer(app_mgmt, name="app")
 console = Console()
 
 try:
@@ -73,38 +85,67 @@ def _ui_checkbox(message: str, choices: List[Any]):
         return inquirer.checkbox(message=message, choices=choices).execute()
     return questionary.checkbox(message, choices=choices).ask()
 
+def _env_flag(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _normalize_slash_commands() -> None:
+    if len(sys.argv) < 2:
+        return
+    if sys.argv[1] == "/chat":
+        sys.argv[1] = "chat"
+
 def _check_self_dockerize():
-    """If running on host and ARMORER_SANDBOX=1, automatically respawn inside Docker."""
-    if os.path.exists('/.dockerenv') or not os.getenv("ARMORER_SANDBOX"):
+    """Run Armorer inside Docker by default when invoked on the host."""
+    if os.path.exists('/.dockerenv'):
+        return
+    if _env_flag("ARMORER_NO_DOCKER", default=False):
+        return
+    if len(sys.argv) > 1 and sys.argv[1] in {"chat", "/chat"}:
+        return
+    if os.getenv("PYTEST_CURRENT_TEST") or "pytest" in sys.modules:
+        return
+    if shutil.which("docker") is None:
+        console.print("[yellow]Docker is not available. Running Armorer on the host.[/yellow]")
         return
 
-    import sys
     # Arguments to pass through
     args = sys.argv[1:]
     project_root = Path.cwd()
     armorer_config = Path.home() / ".armorer"
     armorer_config.mkdir(exist_ok=True)
+    docker_run_flags = ["run", "--rm"]
+    if sys.stdin.isatty() and sys.stdout.isatty():
+        docker_run_flags.insert(1, "-it")
 
     with console.status("[bold cyan]🛡️  Armorer is entering the sandbox..."):
         subprocess.run(["docker", "build", "-t", "armorer-cli", "."], cwd=project_root, capture_output=True, check=True)
+        docker_api_version = os.getenv("DOCKER_API_VERSION", "1.41")
         cmd = [
-            "docker", "run", "-it", "--rm",
+            "docker", *docker_run_flags,
             "--name", f"armorer-session-{os.getpid()}",
             "-v", "/var/run/docker.sock:/var/run/docker.sock",
-            "-v", f"{project_root}/installed:/app/installed",
+            "-v", f"{project_root}:{project_root}",
             "-v", f"{armorer_config}:/root/.armorer",
-            "-v", f"{project_root}/.env:/app/.env",
+            "-w", str(project_root),
+            "-e", f"PYTHONPATH={project_root / 'src'}",
             "-e", f"HOST_PROJECT_ROOT={project_root}",
             "-e", f"HOST_ARMORER_CONFIG={armorer_config}", # Pass host path to sibling
             "-e", "BYPASS_TOOL_CONSENT=true",
+            "-e", "ARMORER_NO_DOCKER=1",
+            "-e", f"DOCKER_API_VERSION={docker_api_version}",
             "armorer-cli"
         ] + args
         try:
             os.execvp("docker", ["docker"] + cmd[1:])
         except Exception as e:
-            console.print(f"[bold red]Failed to start Dockerized Armorer: {e}[/bold red]")
+            console.print(f"[bold red]Failed to start Dockerized Armorer:[/bold red] {e}", markup=False)
             return
 
+_normalize_slash_commands()
 _check_self_dockerize()
 
 def _print_logo():
@@ -145,6 +186,10 @@ def _resolve_install_path(path: str, to_host: bool = False) -> Path:
     else:
         # Translate HOST -> CONTAINER
         if host_root and str(p).startswith(host_root):
+            # When the host project root is mounted at the same absolute path
+            # inside the Armorer container, keep the host path unchanged.
+            if p.exists():
+                return p
             rel = p.relative_to(host_root)
             return Path("/app") / rel
         
@@ -290,11 +335,8 @@ def _ensure_armorer_core():
         console.print("[dim]🛡️  Armorer Core Service is active.[/dim]")
 
 
-@app.command()
-def chat():
-    """
-    Start an interactive session with the Armorer Core.
-    """
+def _chat_command_impl():
+    """Start an interactive session with the Armorer Core."""
     load_dotenv(override=True)
     _ensure_armorer_core()
     _check_notifications()
@@ -385,9 +427,11 @@ def chat():
                         resp_data = json.loads(raw_response)
                         message = resp_data.get("message", "")
                         requires_confirmation = resp_data.get("requires_confirmation", False)
+                        ui_action = resp_data.get("ui_action") if isinstance(resp_data.get("ui_action"), dict) else None
                     except:
                         message = raw_response
                         requires_confirmation = False
+                        ui_action = None
 
                     os.remove(result_path)
                     
@@ -399,6 +443,46 @@ def chat():
                         padding=(1, 2)
                     ))
                     console.print()
+
+                    if ui_action:
+                        atype = str(ui_action.get("type", "")).strip().lower()
+                        if atype == "select":
+                            options = [str(opt) for opt in ui_action.get("options", [])]
+                            if options:
+                                prompt = str(ui_action.get("message", "Select an option:"))
+                                selected = questionary.select(prompt, choices=options).ask()
+                                if selected:
+                                    user_input = f"UI selection: {selected}"
+                                    console.print(Rule(style="dim black"), width=ui_width)
+                                    console.print(f"👤 You: {user_input}")
+                                    task_id = str(uuid.uuid4())
+                                    task = {"id": task_id, "prompt": user_input, "source": "cli", "timestamp": time.time()}
+                                    with open(inbox / f"{task_id}.json", "w") as f:
+                                        json.dump(task, f)
+                                    continue
+                        elif atype == "confirm":
+                            prompt = str(ui_action.get("message", "Confirm?"))
+                            confirmed = questionary.confirm(prompt, default=bool(ui_action.get("default", True))).ask()
+                            user_input = "UI confirmation: yes" if confirmed else "UI confirmation: no"
+                            console.print(Rule(style="dim black"), width=ui_width)
+                            console.print(f"👤 You: {user_input}")
+                            task_id = str(uuid.uuid4())
+                            task = {"id": task_id, "prompt": user_input, "source": "cli", "timestamp": time.time()}
+                            with open(inbox / f"{task_id}.json", "w") as f:
+                                json.dump(task, f)
+                            continue
+                        elif atype == "text":
+                            prompt = str(ui_action.get("message", "Input required:"))
+                            default_value = str(ui_action.get("default", "") or "")
+                            entered = questionary.text(prompt, default=default_value or None).ask()
+                            user_input = f"UI input: {entered or default_value}"
+                            console.print(Rule(style="dim black"), width=ui_width)
+                            console.print(f"👤 You: {user_input}")
+                            task_id = str(uuid.uuid4())
+                            task = {"id": task_id, "prompt": user_input, "source": "cli", "timestamp": time.time()}
+                            with open(inbox / f"{task_id}.json", "w") as f:
+                                json.dump(task, f)
+                            continue
 
                     
                     # Smart Client: Deterministic trigger
@@ -451,6 +535,22 @@ def chat():
                     console.print("[red]Error: Core Service timed out. Check 'armorer core logs'.[/red]")
             
         except KeyboardInterrupt: break
+
+
+@app.command()
+def chat():
+    """
+    Start an interactive session with the Armorer Core.
+    """
+    _chat_command_impl()
+
+
+@app.command(name="/chat", hidden=True)
+def slash_chat():
+    """
+    Alias for chat.
+    """
+    _chat_command_impl()
 
 def _resolve_setup_cmd(service_name: str, install_dir: Path, setup_parts: list):
     """
@@ -761,6 +861,23 @@ def _instances_for_agent(registry: AppRegistry, agent_key: str) -> List[AppMetad
     return out
 
 
+def _resolve_registered_app(registry: AppRegistry, agent: str) -> Optional[AppMetadata]:
+    app_meta = registry.get_app(agent)
+    if app_meta:
+        return app_meta
+    matches = _instances_for_agent(registry, agent)
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1 and sys.stdin.isatty():
+        selected = _ui_select(
+            f"Multiple '{_infer_agent_id(agent)}' instances found. Select one:",
+            choices=[m.name for m in matches],
+        )
+        if selected:
+            return registry.get_app(selected)
+    return None
+
+
 def _next_instance_alias(registry: AppRegistry, agent_id: str) -> str:
     """Generate next unique alias for an agent family.
 
@@ -776,6 +893,245 @@ def _next_instance_alias(registry: AppRegistry, agent_id: str) -> str:
         if candidate not in existing_names:
             return candidate
         n += 1
+
+
+def _openclaw_default_model(provider: str) -> str:
+    return {
+        "openai": "gpt-4o",
+        "anthropic": "claude-sonnet-4-20250514",
+        "gemini": "gemini-2.0-flash",
+        "openrouter": "qwen/qwen-2.5-coder-32b-instruct",
+        "ollama": "llama3",
+    }.get(provider, "gpt-4o")
+
+
+def _print_credential_help(key_name: str) -> None:
+    info = CREDENTIAL_HELP.get(key_name)
+    if not info:
+        return
+    console.print(
+        Panel(
+            f"[bold]{info['title']}[/bold]\n"
+            f"{info['summary']}\n"
+            f"[dim]Where to get it: {info['where']}[/dim]",
+            border_style="cyan",
+            expand=False,
+        )
+    )
+
+
+def _print_setup_section(title: str, body: str) -> None:
+    console.print(Panel(body, title=title, border_style="blue", expand=False))
+
+
+def _prompt_secret_with_help(
+    cfg: ConfigManager,
+    key_name: str,
+    prompt_label: str | None = None,
+    default: str | None = None,
+    description: str = "",
+) -> str:
+    existing_value = cfg.find_vault_key(key_name) or cfg.get_key(key_name) or ""
+    if not existing_value:
+        _print_credential_help(key_name)
+    return (
+        _ui_text(
+            prompt_label or key_name,
+            default=existing_value or default,
+        )
+        or existing_value
+        or ""
+    )
+
+
+def _prepare_openclaw_skills(
+    app_meta: AppMetadata,
+    cfg: ConfigManager,
+    skill_catalog: Dict[str, OpenClawSkill],
+    selected_skills: List[str],
+    staged_secrets: Dict[str, str],
+) -> tuple[List[str], Dict[str, str], Dict[str, Dict[str, Any]]]:
+    ready_skills: List[str] = []
+    new_secrets: Dict[str, str] = {}
+    skill_settings: Dict[str, Dict[str, Any]] = {}
+
+    def env_lookup(name: str) -> Optional[str]:
+        return staged_secrets.get(name) or new_secrets.get(name) or cfg.find_vault_key(name) or cfg.get_key(name)
+
+    for skill_name in selected_skills:
+        skill = skill_catalog.get(skill_name)
+        if not skill:
+            console.print(f"[yellow]Skipping unknown skill '{skill_name}'.[/yellow]")
+            continue
+
+        required_env = list(dict.fromkeys([skill.primary_env, *skill.required_env]))
+        for env_key in [name for name in required_env if name]:
+            if env_lookup(env_key):
+                continue
+            entered = _prompt_secret_with_help(
+                cfg,
+                env_key,
+                description=f"{skill_name} credential for {app_meta.name}",
+            )
+            if entered:
+                new_secrets[env_key] = entered
+                cfg.save_to_vault(env_key, entered, description=f"{skill_name} credential for {app_meta.name}")
+
+        result = check_openclaw_skill(skill, env_lookup=env_lookup)
+        if result.ready:
+            ready_skills.append(skill_name)
+            entry: Dict[str, Any] = {"enabled": True}
+            if skill.primary_env and env_lookup(skill.primary_env):
+                entry["apiKey"] = env_lookup(skill.primary_env)
+            extra_env = {
+                env_key: env_lookup(env_key)
+                for env_key in skill.required_env
+                if env_lookup(env_key)
+            }
+            if extra_env:
+                entry["env"] = extra_env
+            skill_settings[skill_name] = entry
+            continue
+
+        reason_parts: List[str] = []
+        if result.missing_env:
+            reason_parts.append(f"missing credentials: {', '.join(result.missing_env)}")
+        if result.missing_bins:
+            reason_parts.append(f"missing binaries: {', '.join(result.missing_bins)}")
+        if result.install_help:
+            reason_parts.append(f"available installers: {', '.join(result.install_help)}")
+        reason = " | ".join(reason_parts) if reason_parts else "unknown setup failure"
+        console.print(f"[yellow]Skill '{skill_name}' was not enabled because Armorer could not prepare it: {reason}[/yellow]")
+
+    return ready_skills, new_secrets, skill_settings
+
+
+def _configure_openclaw_instance(app_meta: AppMetadata, install_dir: Path) -> tuple[OpenClawInstanceConfig, Dict[str, str]]:
+    state = app_meta.app_config_state if isinstance(app_meta.app_config_state, dict) else {}
+    current = load_openclaw_instance_config(install_dir, state)
+    cfg = ConfigManager(env_path=str(install_dir / ".env"))
+    access_mode = current.access_mode
+
+    _print_setup_section("Model/Auth", "Choose your main model provider and default model. Armorer keeps gateway settings separate.")
+
+    provider = _ui_select(
+        "Which AI provider do you want to connect first?",
+        choices=["openai", "anthropic", "gemini", "openrouter", "ollama", "Skip for now"],
+        default=current.primary_provider if current.primary_provider in {"openai", "anthropic", "gemini", "openrouter", "ollama"} else None,
+    )
+    if provider == "Skip for now" or not provider:
+        provider = current.primary_provider
+
+    default_model = _openclaw_default_model(provider)
+    model = _ui_text(
+        "Default model to use",
+        default=current.default_model or default_model,
+    ) or current.default_model or default_model
+
+    _print_setup_section("Channels", "Enable the chat connections you want to configure now.")
+    enabled_channels = _ui_checkbox(
+        "Which chat connections do you want to set up now?",
+        choices=["telegram", "discord", "slack"],
+    ) or current.enabled_channels
+
+    _print_setup_section("Web", "OpenClaw can configure web_search separately from the main model provider.")
+    web_provider = _ui_select(
+        "Which web search provider should OpenClaw use?",
+        choices=["disabled", "brave", "perplexity", "gemini", "grok", "kimi"],
+        default=current.web_search_provider if current.web_search_provider in {"disabled", "brave", "perplexity", "gemini", "grok", "kimi"} else "disabled",
+    ) or current.web_search_provider
+
+    openclaw_skills = discover_openclaw_skills(install_dir)
+    skill_catalog = {skill.key: skill for skill in openclaw_skills}
+    _print_setup_section("Skills", "Enable only the OpenClaw-native skills you want available to the agent.")
+    selected_skills = _ui_checkbox(
+        "Which OpenClaw skills should be enabled?",
+        choices=[
+            {"name": f"{skill.key} - {skill.description}", "value": skill.key}
+            for skill in openclaw_skills
+        ],
+    ) or current.enabled_skills
+
+    secrets_to_apply: Dict[str, str] = {}
+    provider_key_name = {
+        "openai": "OPENAI_API_KEY",
+        "anthropic": "ANTHROPIC_API_KEY",
+        "gemini": "GEMINI_API_KEY",
+        "openrouter": "OPENROUTER_API_KEY",
+        "ollama": "OLLAMA_BASE_URL",
+    }.get(provider, "")
+    if provider_key_name:
+        entered = _prompt_secret_with_help(
+            cfg,
+            provider_key_name,
+            prompt_label=f"{provider_key_name if provider != 'ollama' else 'OLLAMA_BASE_URL'} ({'URL' if provider == 'ollama' else 'key'})",
+            default="http://localhost:11434/v1/" if provider == "ollama" else None,
+            description=f"{provider} credential for {app_meta.name}",
+        )
+        if entered:
+            secrets_to_apply[provider_key_name] = entered
+            if provider != "ollama":
+                cfg.save_to_vault(provider_key_name, entered, description=f"{provider} credential for {app_meta.name}")
+
+    channel_prompts = {
+        "telegram": ["TELEGRAM_BOT_TOKEN"],
+        "discord": ["DISCORD_BOT_TOKEN"],
+        "slack": ["SLACK_BOT_TOKEN", "SLACK_APP_TOKEN"],
+    }
+    for channel in enabled_channels:
+        for key in channel_prompts.get(channel, []):
+            entered = _prompt_secret_with_help(
+                cfg,
+                key,
+                prompt_label=key,
+                description=f"{channel} credential for {app_meta.name}",
+            )
+            if entered:
+                secrets_to_apply[key] = entered
+                cfg.save_to_vault(key, entered, description=f"{channel} credential for {app_meta.name}")
+
+    web_provider_key = {
+        "brave": "BRAVE_API_KEY",
+        "perplexity": "PERPLEXITY_API_KEY",
+        "gemini": "GEMINI_API_KEY",
+        "grok": "XAI_API_KEY",
+        "kimi": "MOONSHOT_API_KEY",
+    }.get(web_provider, "")
+    if web_provider_key:
+        entered = _prompt_secret_with_help(
+            cfg,
+            web_provider_key,
+            prompt_label=f"{web_provider_key} (for web_search)",
+            description=f"{web_provider} web search credential for {app_meta.name}",
+        )
+        if entered:
+            secrets_to_apply[web_provider_key] = entered
+            cfg.save_to_vault(web_provider_key, entered, description=f"{web_provider} web credential for {app_meta.name}")
+
+    prepared_skills, skill_secrets, skill_settings = _prepare_openclaw_skills(
+        app_meta,
+        cfg,
+        skill_catalog,
+        list(selected_skills),
+        secrets_to_apply,
+    )
+    secrets_to_apply.update(skill_secrets)
+
+    trusted_proxies: List[str] = list(current.trusted_proxies)
+
+    return (
+        OpenClawInstanceConfig(
+            access_mode=access_mode,
+            primary_provider=provider,
+            default_model=model,
+            enabled_channels=list(enabled_channels),
+            enabled_skills=prepared_skills,
+            trusted_proxies=trusted_proxies,
+            skill_settings=skill_settings,
+            web_search_provider=web_provider,
+        ),
+        secrets_to_apply,
+    )
 
 
 def _ensure_runtime_path_env_defaults(install_dir: Path) -> None:
@@ -810,6 +1166,12 @@ def _ensure_runtime_path_env_defaults(install_dir: Path) -> None:
         k, v = ln.split("=", 1)
         existing[k.strip()] = v.strip()
 
+    if agent_name == "openclaw":
+        try:
+            existing = ensure_openclaw_instance_ports(install_dir)
+        except Exception:
+            pass
+
     added = []
     for key, val in needed.items():
         if existing.get(key):
@@ -842,11 +1204,20 @@ def _ensure_runtime_path_env_defaults(install_dir: Path) -> None:
             try:
                 target = (install_dir / rendered).resolve() if rendered.startswith(".") else Path(rendered).expanduser()
                 target.parent.mkdir(parents=True, exist_ok=True)
+                created = False
                 if not target.exists():
                     if isinstance(content, (dict, list)):
                         target.write_text(json.dumps(content, indent=2) + "\n")
                     else:
                         target.write_text(str(content))
+                    created = True
+                if agent_name == "openclaw" and target.name == "openclaw.json":
+                    updated = ensure_openclaw_bootstrap_config(target, install_dir)
+                    if created:
+                        console.print(f"[dim]Created bootstrap file: {target.name}[/dim]")
+                    elif updated:
+                        console.print(f"[dim]Updated bootstrap file: {target.name}[/dim]")
+                elif created:
                     console.print(f"[dim]Created bootstrap file: {target.name}[/dim]")
             except Exception:
                 continue
@@ -1277,6 +1648,137 @@ def _pick_interactive_service(
     return str(choice)
 
 
+def _match_run_command(run_commands: List[Dict[str, Any]], extra_args: List[str]) -> Optional[Dict[str, Any]]:
+    """Return the best matching cached run command for the provided args."""
+    if not extra_args:
+        return None
+    joined = " ".join(extra_args).strip().lower()
+    first = str(extra_args[0]).strip().lower()
+    for cmd in run_commands:
+        command = str(cmd.get("command", "")).strip().lower()
+        label = str(cmd.get("label", "")).strip().lower()
+        if command == joined or command == first or label == joined:
+            return cmd
+    return None
+
+
+def _playbook_run_commands(spec: Any) -> List[Dict[str, Any]]:
+    if not spec or not getattr(spec, "run_commands", None):
+        return []
+    return [
+        {
+            "label": c.label,
+            "service": c.service,
+            "command": c.command,
+            "category": c.category or "run",
+            "description": c.description or "",
+        }
+        for c in spec.run_commands
+        if c.command and c.service
+    ]
+
+
+def _resolve_openclaw_gateway_action(
+    ctx: typer.Context,
+    registry: AppRegistry,
+    app_meta: AppMetadata,
+    agent: str,
+    install_dir: Path,
+    command_label: str,
+    run_args: List[str],
+) -> Optional[Dict[str, Any]]:
+    if (app_meta.agent_id or _infer_agent_id(agent)) != "openclaw":
+        return None
+    if not run_args or run_args[0] != "gateway":
+        return None
+
+    running = subprocess.run(
+        ["docker", "compose", "ps", "--status", "running", "-q", "openclaw-gateway"],
+        cwd=install_dir,
+        capture_output=True,
+        text=True,
+    )
+    if not running.stdout.strip():
+        return None
+
+    if not sys.stdin.isatty():
+        return {"run_args": ["status"], "command_label": "Status"}
+
+    ui_width = max(60, min(console.width - 6, 108))
+    choice = _ui_select(
+        f"{app_meta.name} is already running. What would you like to do?",
+        choices=[
+            {
+                "name": _format_action_choice_title(
+                    "Use this OpenClaw",
+                    "Open the current OpenClaw and show its status.",
+                    tag="run",
+                    width=ui_width,
+                ),
+                "value": "use_existing",
+            },
+            {
+                "name": _format_action_choice_title(
+                    "Create another OpenClaw",
+                    "Set up a separate OpenClaw with its own ports.",
+                    tag="custom",
+                    width=ui_width,
+                ),
+                "value": "create_new",
+            },
+            {
+                "name": _format_action_choice_title(
+                    "Cancel",
+                    "Go back without changing anything.",
+                    tag="control",
+                    width=ui_width,
+                ),
+                "value": "cancel",
+            },
+        ],
+        default="use_existing",
+    )
+
+    if choice == "use_existing":
+        return {"run_args": ["status"], "command_label": "Status"}
+    if choice == "create_new":
+        agent_id = app_meta.agent_id or _infer_agent_id(agent)
+        default_alias = _next_instance_alias(registry, agent_id)
+        alias = _ui_text("Name for the new OpenClaw:", default=default_alias) or default_alias
+        install(ctx, agent_id, yes=True, skip_scan=True, alias=alias.strip())
+        return {"handled": True}
+    raise typer.Exit(0)
+
+
+def _reconcile_openclaw_channels_on_run(app_meta: AppMetadata, install_dir: Path) -> None:
+    if (app_meta.agent_id or app_meta.name) != "openclaw":
+        return
+    enabled_channels = list(getattr(app_meta, "channels_enabled", []) or [])
+    if not enabled_channels:
+        state = getattr(app_meta, "app_config_state", {}) if isinstance(getattr(app_meta, "app_config_state", {}), dict) else {}
+        enabled_channels = [str(v) for v in state.get("enabled_channels", []) if str(v).strip()]
+    if not enabled_channels:
+        return
+
+    cfg = ConfigManager(env_path=str(install_dir / ".env"))
+    secrets_map: Dict[str, str] = {}
+    channel_keys = {
+        "telegram": ["TELEGRAM_BOT_TOKEN"],
+        "discord": ["DISCORD_BOT_TOKEN"],
+        "slack": ["SLACK_BOT_TOKEN", "SLACK_APP_TOKEN"],
+    }
+    for channel in enabled_channels:
+        for key_name in channel_keys.get(channel, []):
+            value = cfg.find_vault_key(key_name) or cfg.get_key(key_name) or ""
+            if value:
+                secrets_map[key_name] = value
+
+    bind_result = bind_openclaw_channels(install_dir, enabled_channels, secrets_map)
+    verify_result = verify_openclaw_channels(install_dir, enabled_channels)
+    for warning in list(bind_result.get("warnings", [])) + list(verify_result.get("warnings", [])):
+        console.print(f"[yellow]{warning}[/yellow]")
+
+
 @app.command(context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
 def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str] = None):
     load_dotenv(override=True); _check_notifications()
@@ -1303,22 +1805,11 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
         if not app_meta:
             console.print(f"[red]Error: Agent '{agent}' not found.[/red]  Run [bold]armorer list[/bold] to see installed agents.")
             raise typer.Exit(1)
-    if not app_meta.run_commands:
-        known_spec = resolve_playbook(agent) or resolve_playbook(str(app_meta.install_path))
-        if known_spec and getattr(known_spec, "run_commands", None):
-            app_meta.run_commands = [
-                {
-                    "label": c.label,
-                    "service": c.service,
-                    "command": c.command,
-                    "category": c.category or "run",
-                    "description": c.description or "",
-                }
-                for c in known_spec.run_commands
-                if c.command and c.service
-            ]
-            if app_meta.run_commands:
-                registry.add_app(app_meta)
+    known_spec = resolve_playbook(agent) or resolve_playbook(str(app_meta.install_path))
+    playbook_commands = _playbook_run_commands(known_spec)
+    if playbook_commands and app_meta.run_commands != playbook_commands:
+        app_meta.run_commands = playbook_commands
+        registry.add_app(app_meta)
 
     install_dir = _resolve_install_path(app_meta.install_path)
     _ensure_runtime_path_env_defaults(install_dir)
@@ -1327,6 +1818,7 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
         console.print(f"[red]Error: Install path no longer exists:[/red] {install_dir}")
         console.print("[dim]The agent may have been moved or deleted. You can uninstall and reinstall it.[/dim]")
         raise typer.Exit(1)
+    _reconcile_openclaw_channels_on_run(app_meta, install_dir)
 
     # Check for updates (if git repo with upstream tracking)
     if (install_dir / ".git").exists():
@@ -1340,7 +1832,6 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
 
         if update_available:
             console.print("\n[bold yellow]✨ New version available![/bold yellow]")
-            import sys
             if not sys.stdin.isatty():
                 console.print("[dim]Skipping update prompt in non-interactive mode.[/dim]")
             elif _ui_confirm(f"Would you like to update {app_meta.name} now?", default=True):
@@ -1352,6 +1843,51 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
     if not compose_file.exists() and not (install_dir / "docker-compose.yaml").exists():
         console.print(f"[red]Error: No docker-compose file found in:[/red] {install_dir}")
         raise typer.Exit(1)
+
+    if ctx.args and not mode and not change:
+        import yaml
+        with open(compose_file if compose_file.exists() else (install_dir / "docker-compose.yaml")) as f:
+            compose_data = yaml.safe_load(f) or {}
+        services_data = compose_data.get("services", {})
+        services = list(services_data.keys())
+        if not services:
+            console.print("[red]Error: No services found in docker-compose file.[/red]")
+            raise typer.Exit(1)
+
+        cmd_data = _match_run_command(app_meta.run_commands or [], ctx.args)
+        if cmd_data:
+            service_name = cmd_data.get("service")
+            run_args = cmd_data.get("command", "").split()
+            command_label = cmd_data.get("label", "")
+            console.print(
+                f"[dim]Bypassing interactive menu and running shortcut for provided args: {' '.join(ctx.args)}[/dim]"
+            )
+        else:
+            service_name = _pick_interactive_service(services_data, services, ctx.args)
+            run_args = ctx.args
+            command_label = "custom"
+            console.print(
+                f"[dim]Bypassing interactive menu and running custom command: {' '.join(ctx.args)}[/dim]"
+            )
+
+        gateway_resolution = _resolve_openclaw_gateway_action(
+            ctx, registry, app_meta, agent, install_dir, command_label, run_args
+        )
+        if gateway_resolution:
+            if gateway_resolution.get("handled"):
+                return
+            run_args = gateway_resolution.get("run_args", run_args)
+            command_label = gateway_resolution.get("command_label", command_label)
+
+        _prefill_from_vault_checklist(agent, install_dir, command_label, run_args)
+        run_env = _build_runtime_env(install_dir)
+        console.print(f"\n[cyan]▶ Armorer Running Direct: docker compose run --rm {service_name} {' '.join(run_args)}[/cyan]")
+        subprocess.run(
+            ["docker", "compose", "run", "--rm", "--service-ports", service_name] + run_args,
+            cwd=install_dir, env=run_env,
+            stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr
+        )
+        return
 
     # Use provided mode if any, else use saved preference, else ask
     run_mode = mode or (None if change else app_meta.run_preference)
@@ -1432,12 +1968,19 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
             
             service_name = cmd_data.get("service")
             run_args = cmd_data.get("command", "").split()
+
+            gateway_resolution = _resolve_openclaw_gateway_action(
+                ctx, registry, app_meta, agent, install_dir, cmd_data.get("label", ""), run_args
+            )
+            if gateway_resolution:
+                if gateway_resolution.get("handled"):
+                    return
+                run_args = gateway_resolution.get("run_args", run_args)
             
             _prefill_from_vault_checklist(agent, install_dir, cmd_data.get("label", ""), run_args)
             run_env = _build_runtime_env(install_dir)
 
             console.print(f"\n[cyan]▶ Armorer Running Shortcut: docker compose run --rm {service_name} {' '.join(run_args)}[/cyan]")
-            import sys
             subprocess.run(
                 ["docker", "compose", "run", "--rm", "--service-ports", service_name] + run_args,
                 cwd=install_dir, env=run_env,
@@ -1569,6 +2112,15 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
                     service_name = cmd_data.get("service")
                     # Replace command if arguments provided, or use cached
                     run_args = ctx.args if ctx.args else cmd_data.get("command", "").split()
+
+                    gateway_resolution = _resolve_openclaw_gateway_action(
+                        ctx, registry, app_meta, agent, install_dir, cmd_data.get("label", ""), run_args
+                    )
+                    if gateway_resolution:
+                        if gateway_resolution.get("handled"):
+                            return
+                        run_args = gateway_resolution.get("run_args", run_args)
+
                     _prefill_from_vault_checklist(agent, install_dir, cmd_data.get("label", ""), run_args)
                     run_env = _build_runtime_env(install_dir)
                     
@@ -1759,6 +2311,21 @@ def install(
     installer.install()
     app_name = installer.instance_name
 
+    if not yes and _infer_agent_id(agent) == "openclaw" and sys.stdin.isatty():
+        registry = AppRegistry()
+        installed_app = _resolve_registered_app(registry, app_name)
+        if installed_app:
+            install_dir = _resolve_install_path(installed_app.install_path)
+            if install_dir.exists() and _ui_confirm("Set up this OpenClaw in Armorer now?", default=True):
+                config_state, secrets_map = _configure_openclaw_instance(installed_app, install_dir)
+                result = apply_openclaw_instance_config(install_dir, config_state, secrets_map=secrets_map)
+                installed_app.app_config_state = result.get("app_config_state", {})
+                installed_app.managed_files = result.get("managed_files", [])
+                installed_app.channels_enabled = result.get("channels_enabled", [])
+                installed_app.skills_enabled = result.get("skills_enabled", [])
+                installed_app.injected_skills = result.get("skills_enabled", [])
+                registry.add_app(installed_app)
+
     console.print()
     console.print(Panel(
         f"[bold green]✅ {app_name}[/bold green] installed successfully!",
@@ -1775,11 +2342,26 @@ def install(
         else:
             console.print(Panel(f"Agent [bold]{app_name}[/bold] is running in the background.", border_style="green"))
     else:
-        launch = _ui_confirm(
-            f"Would you like to launch {app_name} now?", default=True
-        )
-        if launch:
-            run(ctx, app_name)
+        if _infer_agent_id(agent) == "openclaw":
+            launch = _ui_select(
+                "What would you like to do next?",
+                choices=[
+                    "Open Armorer Chat for guided setup",
+                    f"Launch {app_name} now",
+                    "Nothing for now",
+                ],
+                default="Open Armorer Chat for guided setup",
+            )
+            if launch == "Open Armorer Chat for guided setup":
+                _chat_command_impl()
+            elif launch == f"Launch {app_name} now":
+                run(ctx, app_name)
+        else:
+            launch = _ui_confirm(
+                f"Would you like to launch {app_name} now?", default=True
+            )
+            if launch:
+                run(ctx, app_name)
 
 @app.command(name="list")
 def list_apps():
@@ -2264,6 +2846,56 @@ def config():
             table.add_row("LANGFUSE_BASE_URL", env.get("LANGFUSE_BASE_URL", "https://cloud.langfuse.com"))
                 
             console.print(table)
+
+
+@app_mgmt.command("configure")
+def app_configure(agent: str):
+    """Configure an installed application inside Armorer."""
+    load_dotenv(override=True)
+    _check_notifications()
+
+    registry = AppRegistry()
+    app_meta = _resolve_registered_app(registry, agent)
+    if not app_meta:
+        console.print(f"[red]Error: Agent '{agent}' not found.[/red]  Run [bold]armorer list[/bold] to see installed agents.")
+        raise typer.Exit(1)
+
+    install_dir = _resolve_install_path(app_meta.install_path)
+    if not install_dir.exists():
+        console.print(f"[red]Error: Install path no longer exists:[/red] {install_dir}")
+        raise typer.Exit(1)
+
+    if (app_meta.agent_id or app_meta.name) != "openclaw":
+        console.print(f"[yellow]App-native Armorer configuration is not implemented yet for '{app_meta.name}'.[/yellow]")
+        raise typer.Exit(1)
+
+    config_state, secrets_map = _configure_openclaw_instance(app_meta, install_dir)
+    result = apply_openclaw_instance_config(install_dir, config_state, secrets_map=secrets_map)
+    channel_bind = bind_openclaw_channels(install_dir, list(config_state.enabled_channels), secrets_map)
+    channel_verify = verify_openclaw_channels(install_dir, list(config_state.enabled_channels)) if config_state.enabled_channels else {"statuses": {}, "warnings": []}
+    app_meta.app_config_state = result.get("app_config_state", {})
+    app_meta.managed_files = result.get("managed_files", [])
+    app_meta.channels_enabled = result.get("channels_enabled", [])
+    app_meta.skills_enabled = result.get("skills_enabled", [])
+    app_meta.injected_skills = result.get("skills_enabled", [])
+    registry.add_app(app_meta)
+
+    channel_statuses = channel_verify.get("statuses") or {}
+    channel_summary = ", ".join(
+        f"{channel}={'ok' if details.get('verified') else 'needs attention'}"
+        for channel, details in channel_statuses.items()
+    ) or "none"
+
+    console.print(Panel(
+        f"[bold green]OpenClaw is configured inside Armorer.[/bold green]\n"
+        f"Access: [bold]{config_state.access_mode}[/bold]\n"
+        f"Provider: [bold]{config_state.primary_provider}[/bold]\n"
+        f"Model: [bold]{config_state.default_model}[/bold]\n"
+        f"Channel verification: [bold]{channel_summary}[/bold]",
+        border_style="green",
+    ))
+    for warning in channel_bind.get("warnings", []) + channel_verify.get("warnings", []):
+        console.print(f"[yellow]{warning}[/yellow]")
 
 # --- Core Management ---
 core_app = typer.Typer(help="Manage the Armorer Core Service")

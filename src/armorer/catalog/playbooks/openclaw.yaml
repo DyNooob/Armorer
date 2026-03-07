@@ -5,31 +5,21 @@ run:
   startup_services:
     - openclaw-gateway
   commands:
-    - label: Setup (configure)
+    - label: Config
       service: openclaw-cli
       command: configure
       category: setup
-      description: Run interactive setup wizard.
-    - label: Onboard
+      description: Configure OpenClaw inside its own CLI.
+    - label: Gateway
       service: openclaw-cli
-      command: onboard
-      category: setup
-      description: Run onboarding helpers.
-    - label: Gateway status
-      service: openclaw-cli
-      command: status
+      command: gateway
       category: run
-      description: Check gateway status quickly.
-    - label: Health check
-      service: openclaw-cli
-      command: doctor
-      category: run
-      description: Run OpenClaw health checks.
-    - label: Open TUI
+      description: Use this OpenClaw now or create another one.
+    - label: TUI
       service: openclaw-cli
       command: tui
       category: run
-      description: Launch terminal UI.
+      description: Open the text-based OpenClaw screen.
 setup:
   env_copies:
     - from: .env.example
@@ -44,4 +34,11 @@ setup:
       cwd: .
     - label: Build local image
       command: docker build -t openclaw:local .
+      cwd: .
+  post_commands:
+    - label: Lock down OpenClaw permissions
+      command: >-
+        bash -lc 'mkdir -p .openclaw &&
+        chmod 700 .openclaw &&
+        if [ -f .openclaw/openclaw.json ]; then chmod 600 .openclaw/openclaw.json; fi'
       cwd: .
