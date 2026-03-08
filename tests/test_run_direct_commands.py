@@ -9,6 +9,7 @@ from armorer.main import (
     _ensure_self_docker_image,
     _inspect_named_container,
     _maybe_onboard_proactive_security,
+    _proactive_security_subject,
     _resolve_install_path,
     _resolve_openclaw_gateway_action,
 )
@@ -161,13 +162,19 @@ def test_ensure_armorer_core_forces_rebuild_in_dev_mode(
 
 def test_maybe_onboard_proactive_security_enables_and_runs_telegram_setup(monkeypatch):
     state = {}
+    prompts = []
     cfg = MagicMock()
     cfg.get_key.side_effect = lambda key: state.get(key, "")
     cfg.set_key.side_effect = lambda key, value: state.__setitem__(key, value)
     cfg.find_vault_key.side_effect = lambda key: state.get(key, "") if key == "TELEGRAM_BOT_TOKEN" else None
 
     monkeypatch.setattr("armorer.main.sys.stdin", SimpleNamespace(isatty=lambda: True))
-    monkeypatch.setattr("armorer.main._ui_confirm", lambda *args, **kwargs: True)
+
+    def fake_confirm(message, default=True):
+        prompts.append(message)
+        return True
+
+    monkeypatch.setattr("armorer.main._ui_confirm", fake_confirm)
 
     def fake_configure(_cfg):
         state["TELEGRAM_BOT_TOKEN"] = "123:abc"
@@ -180,6 +187,15 @@ def test_maybe_onboard_proactive_security_enables_and_runs_telegram_setup(monkey
     assert state["ARMORER_PROACTIVE_SECURITY_PROMPTED"] == "true"
     assert state["ARMORER_PROACTIVE_SECURITY_ENABLED"] == "true"
     assert state["TELEGRAM_BOT_TOKEN"] == "123:abc"
+    assert any("openclaw" in msg and "Telegram alerts" in msg for msg in prompts)
+
+
+def test_proactive_security_subject_prefers_explicit_target():
+    assert _proactive_security_subject("install something", target_agent="openclaw-prod") == "openclaw-prod"
+
+
+def test_proactive_security_subject_falls_back_to_trigger():
+    assert _proactive_security_subject("run openclaw") == "openclaw"
 
 
 def test_maybe_onboard_proactive_security_records_decline(monkeypatch):

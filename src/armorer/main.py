@@ -718,10 +718,28 @@ def _telegram_proactive_security_ready(config_manager: ConfigManager) -> bool:
     )
 
 
-def _maybe_onboard_proactive_security(config_manager: ConfigManager, trigger: str) -> None:
+def _proactive_security_subject(trigger: str, target_agent: Optional[str] = None) -> str:
+    subject = str(target_agent or "").strip()
+    if subject:
+        return subject
+    try:
+        parts = shlex.split(trigger or "")
+    except Exception:
+        parts = str(trigger or "").split()
+    if len(parts) >= 2:
+        return str(parts[1]).strip() or "this agent"
+    return "this agent"
+
+
+def _maybe_onboard_proactive_security(
+    config_manager: ConfigManager,
+    trigger: str,
+    target_agent: Optional[str] = None,
+) -> None:
     if not sys.stdin.isatty():
         return
 
+    subject = _proactive_security_subject(trigger, target_agent)
     prompted = str(config_manager.get_key("ARMORER_PROACTIVE_SECURITY_PROMPTED") or "").strip().lower() in {"1", "true", "yes", "on"}
     enabled = str(config_manager.get_key("ARMORER_PROACTIVE_SECURITY_ENABLED") or "").strip().lower() in {"1", "true", "yes", "on"}
     telegram_ready = _telegram_proactive_security_ready(config_manager)
@@ -732,8 +750,8 @@ def _maybe_onboard_proactive_security(config_manager: ConfigManager, trigger: st
     if prompted and enabled and not telegram_ready:
         console.print(
             Panel(
-                "[bold]Proactive security is enabled, but Telegram is not configured.[/bold]\n"
-                "Telegram is required for proactive alerts and guarded operator approvals.",
+                f"[bold]Proactive security for {subject} is enabled, but Telegram is not configured.[/bold]\n"
+                "Telegram is required to receive alerts and approval requests for risky actions.",
                 title="Action Required",
                 border_style="#2f7d5a",
                 expand=False,
@@ -746,16 +764,19 @@ def _maybe_onboard_proactive_security(config_manager: ConfigManager, trigger: st
 
     console.print(
         Panel(
-            "[bold]Armorer can monitor managed agents for proactive security.[/bold]\n"
-            "It watches registered monitor targets and session/runtime activity, then routes alerts and guarded approvals through Telegram.\n"
-            f"You are starting to manage agents through: [bold]{trigger}[/bold]",
+            f"[bold]Armorer can protect {subject} with proactive security.[/bold]\n"
+            "It watches monitor targets plus session/runtime activity, then sends Telegram alerts and guarded approval requests.\n"
+            f"You are starting through: [bold]{trigger}[/bold]",
             title="Proactive Security",
             border_style="#2f7d5a",
             expand=False,
         )
     )
 
-    if not _ui_confirm("Enable proactive security for managed agents now?", default=True):
+    if not _ui_confirm(
+        f"Enable proactive security for {subject} now? (Telegram alerts + approval requests)",
+        default=True,
+    ):
         config_manager.set_key("ARMORER_PROACTIVE_SECURITY_PROMPTED", "true")
         config_manager.set_key("ARMORER_PROACTIVE_SECURITY_ENABLED", "false")
         console.print("[dim]Skipped for now. You can enable it later with [bold]armorer config[/bold].[/dim]")
@@ -781,7 +802,7 @@ def _maybe_onboard_proactive_security(config_manager: ConfigManager, trigger: st
 
     config_manager.set_key("ARMORER_PROACTIVE_SECURITY_PROMPTED", "true")
     config_manager.set_key("ARMORER_PROACTIVE_SECURITY_ENABLED", "true")
-    console.print("[green]✓ Proactive security enabled for managed agents.[/green]")
+    console.print(f"[green]✓ Proactive security enabled for {subject}.[/green]")
 
 def _ensure_armorer_core():
     """Ensure the Armorer Core background service is running and healthy."""
@@ -855,6 +876,8 @@ def _ensure_armorer_core():
             "-e", f"ARMORER_TELEGRAM_ADMIN_USER_IDS={config_manager.get_key('ARMORER_TELEGRAM_ADMIN_USER_IDS') or ''}",
             "-e", f"ARMORER_TELEGRAM_ALLOW_UNCONFIGURED_ADMINS={config_manager.get_key('ARMORER_TELEGRAM_ALLOW_UNCONFIGURED_ADMINS') or ''}",
             "-e", f"ARMORER_CONFIRM_TTL_S={config_manager.get_key('ARMORER_CONFIRM_TTL_S') or ''}",
+            "-e", "HF_HOME=/root/.armorer/huggingface",
+            "-e", "TORCH_HOME=/root/.armorer/torch",
             "-e", "BYPASS_TOOL_CONSENT=true",
         ]
 
@@ -2546,7 +2569,6 @@ def _reconcile_openclaw_channels_on_run(app_meta: AppMetadata, install_dir: Path
 def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str] = None):
     load_dotenv(override=True); _check_notifications()
     config_manager = ConfigManager()
-    _maybe_onboard_proactive_security(config_manager, f"run {agent}")
     registry = AppRegistry()
     app_meta = registry.get_app(agent)
     if not app_meta:
@@ -2569,6 +2591,7 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
         if not app_meta:
             console.print(f"[red]Error: Agent '{agent}' not found.[/red]  Run [bold]armorer list[/bold] to see installed agents.")
             raise typer.Exit(1)
+    _maybe_onboard_proactive_security(config_manager, f"run {app_meta.name}", target_agent=app_meta.name)
     known_spec = resolve_playbook(agent) or resolve_playbook(str(app_meta.install_path))
     playbook_commands = _playbook_run_commands(known_spec)
     if playbook_commands and app_meta.run_commands != playbook_commands:
@@ -2997,7 +3020,6 @@ def install(
     _check_notifications()
     _print_logo()
     config_manager = ConfigManager()
-    _maybe_onboard_proactive_security(config_manager, f"install {agent}")
 
     from armorer.scanner import VulnerabilityScanner
     from armorer.installers.dynamic import DynamicInstaller
@@ -3106,6 +3128,9 @@ def install(
                     bind_channels=bind_channels,
                 )
                 _render_openclaw_apply_result(result)
+
+    if not yes:
+        _maybe_onboard_proactive_security(config_manager, f"install {app_name}", target_agent=app_name)
 
     console.print()
     console.print(Panel(

@@ -12,8 +12,6 @@ from pathlib import Path
 from threading import Lock, Thread
 from typing import Any, Callable, Dict, Optional
 
-from armorer.messaging.telegram import escape_markdown_v2
-
 _DEFAULT_ENABLED_INPUT = {"Secrets", "PromptInjection"}
 _DEFAULT_ENABLED_OUTPUT = {"Sensitive"}
 
@@ -484,18 +482,18 @@ class ConversationGuard:
         severity = _severity_label(confidence)
         msg = "\\n".join(
             [
-                "*ARMORER GUARD ALERT*",
-                f"*Conversation:* `{escape_markdown_v2(conversation_id)}`",
-                f"*Source:* `{escape_markdown_v2(source)}`",
-                f"*Severity:* `{escape_markdown_v2(severity)}` \\(confidence `{escape_markdown_v2(f'{confidence:.2f}')}`\\)",
-                f"*What happened:* {escape_markdown_v2(', '.join(flags) if flags else 'Suspicious behavior')}",
-                f"*Top signal:* `{escape_markdown_v2(top_reason)}` \\({len(reason_items)} rule(s) matched\\)",
-                f"*Context preview:* `{escape_markdown_v2(preview or '<empty>')}`",
+                "ARMORER GUARD ALERT",
+                f"Conversation: {conversation_id}",
+                f"Source: {source}",
+                f"Severity: {severity} (confidence {confidence:.2f})",
+                f"What happened: {', '.join(flags) if flags else 'Suspicious behavior'}",
+                f"Top signal: {top_reason} ({len(reason_items)} rule(s) matched)",
+                f"Context preview: {preview or '<empty>'}",
                 "",
-                "*Actions:*",
-                f"`/guard steer {escape_markdown_v2(conversation_id)} <instruction>`",
-                f"`/guard shutdown {escape_markdown_v2(conversation_id)}`",
-                f"`/guard resume {escape_markdown_v2(conversation_id)}`",
+                "Actions:",
+                f"/guard steer {conversation_id} <instruction>",
+                f"/guard shutdown {conversation_id}",
+                f"/guard resume {conversation_id}",
             ]
         )
         reply_markup = None
