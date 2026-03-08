@@ -761,6 +761,23 @@ def _print_telegram_bot_setup_steps() -> None:
     )
 
 
+def _print_telegram_chat_id_fallback_steps() -> None:
+    console.print(
+        Panel(
+            "Armorer could not detect a recent chat automatically.\n\n"
+            "Fallback options to get your Telegram chat ID:\n"
+            "1. Message your Armorer bot from the exact chat you want to use.\n"
+            "2. In Telegram, open [bold]@userinfobot[/bold] or [bold]@RawDataBot[/bold].\n"
+            "3. Forward a message from that same chat to the bot, or follow its instructions.\n"
+            "4. Copy the reported [bold]chat_id[/bold].\n\n"
+            "For a single-user private setup, the recommended choice is to use that same chat ID for proactive security alerts.",
+            title="Telegram Chat ID Fallback",
+            border_style="#2f7d5a",
+            expand=False,
+        )
+    )
+
+
 def _telegram_target_label(target: Dict[str, str]) -> str:
     parts = [target.get("chat_id", "").strip(), target.get("chat_type", "").strip(), target.get("title", "").strip()]
     user_id = target.get("user_id", "").strip()
@@ -928,6 +945,7 @@ def _configure_armorer_telegram(config_manager: ConfigManager) -> None:
         elif selected == "Enter chat ID manually":
             alert_chat = str(_ui_text("Enter Telegram chat ID for alerts:", default=current_alert_chat or None) or "").strip()
     else:
+        _print_telegram_chat_id_fallback_steps()
         if current_alert_chat and _ui_confirm(f"Keep current Telegram alert chat ({current_alert_chat})?", default=True):
             alert_chat = current_alert_chat
         else:
