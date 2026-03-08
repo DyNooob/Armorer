@@ -3,10 +3,40 @@ from unittest.mock import MagicMock, patch
 
 from typer.testing import CliRunner
 
-from armorer.main import app, _resolve_install_path, _resolve_openclaw_gateway_action
+from armorer.main import app, _ensure_armorer_core, _inspect_named_container, _resolve_install_path, _resolve_openclaw_gateway_action
 
 
 runner = CliRunner()
+
+
+def test_inspect_named_container_parses_exact_running_container():
+    with patch("armorer.main.subprocess.run") as mock_run:
+        mock_run.return_value = SimpleNamespace(returncode=0, stdout="armorer-core\tUp 12 seconds\n", stderr="")
+        state = _inspect_named_container("armorer-core")
+
+    assert state == {"exists": True, "running": True, "status": "Up 12 seconds"}
+
+
+@patch("armorer.main.console.print")
+@patch("armorer.main.os.path.exists", return_value=False)
+@patch("armorer.main.subprocess.run")
+def test_ensure_armorer_core_fails_fast_when_stale_container_cannot_be_removed(
+    mock_run,
+    mock_exists,
+    mock_print,
+):
+    mock_run.side_effect = [
+        SimpleNamespace(returncode=0, stdout="armorer-core\tExited (137) 2 minutes ago\n", stderr=""),
+        SimpleNamespace(returncode=1, stdout="", stderr="permission denied"),
+    ]
+
+    try:
+        _ensure_armorer_core()
+        assert False, "expected SystemExit"
+    except SystemExit as exc:
+        assert exc.code == 1
+
+    assert mock_run.call_args_list[1].args[0] == ["docker", "rm", "-f", "armorer-core"]
 
 
 @patch("armorer.main._chat_command_impl")

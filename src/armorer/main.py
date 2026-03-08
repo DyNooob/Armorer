@@ -481,18 +481,26 @@ def _ensure_armorer_core():
         return
 
     core_name = "armorer-core"
-    
+
     # In DEV mode, we always recreate to ensure code changes are picked up
     is_dev = os.getenv("ARMORER_DEV") == "1"
-    
+
     # 1. Check if running and healthy
-    if not is_dev:
-        result = subprocess.run(["docker", "ps", "--filter", f"name={core_name}", "--format", "{{.Status}}"], capture_output=True, text=True)
-        if core_name in result.stdout and "Up" in result.stdout:
-            return
+    container_state = _inspect_named_container(core_name)
+    if not is_dev and container_state["running"]:
+        return
 
     # 2. Recreate or Start
-    subprocess.run(["docker", "rm", "-f", core_name], capture_output=True)
+    if container_state["exists"]:
+        remove_result = subprocess.run(
+            ["docker", "rm", "-f", core_name],
+            capture_output=True,
+            text=True,
+        )
+        if remove_result.returncode != 0:
+            console.print("[bold red]❌ Failed to remove stale Core container:[/bold red]")
+            console.print((remove_result.stderr or remove_result.stdout or "Unknown error").strip())
+            raise SystemExit(1)
 
     # 3. Launch/Recreate NEW Core
     project_root = Path.cwd()
@@ -588,6 +596,34 @@ def _ensure_armorer_core():
             console.print(run_result.stderr.decode() if run_result.stderr else "Unknown error")
             raise SystemExit(1)
         console.print("[dim]🛡️  Armorer Core Service is active.[/dim]")
+
+
+def _inspect_named_container(container_name: str) -> dict[str, str | bool]:
+    result = subprocess.run(
+        [
+            "docker",
+            "ps",
+            "-a",
+            "--filter",
+            f"name=^/{container_name}$",
+            "--format",
+            "{{.Names}}\t{{.Status}}",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    output = (result.stdout or "").strip()
+    if not output:
+        return {"exists": False, "running": False, "status": ""}
+    for line in output.splitlines():
+        parts = line.split("\t", 1)
+        if not parts:
+            continue
+        name = parts[0].strip()
+        status = parts[1].strip() if len(parts) > 1 else ""
+        if name == container_name:
+            return {"exists": True, "running": status.startswith("Up"), "status": status}
+    return {"exists": False, "running": False, "status": ""}
 
 
 def _chat_command_impl():
@@ -3459,8 +3495,8 @@ app.add_typer(core_app, name="core")
 
 @core_app.command("status")
 def core_status():
-    result = subprocess.run(["docker", "ps", "-a", "--filter", "name=armorer-core", "--format", "{{.Status}}"], capture_output=True, text=True)
-    status = result.stdout.strip()
+    state = _inspect_named_container("armorer-core")
+    status = str(state["status"] or "").strip()
     console.print(Rule("Armorer Core Status", style="cyan"))
     if not status: console.print("[yellow]Core is not installed.[/yellow]")
     else: console.print(f"{'[green]● Active[/green]' if 'Up' in status else '[red]○ Inactive[/red]'} ({status})")
@@ -3472,10 +3508,16 @@ def core_logs():
 @core_app.command("restart")
 def core_restart():
     console.print("[dim]Restarting Armorer Core Service...[/dim]")
-    subprocess.run(["docker", "rm", "-f", "armorer-core"], capture_output=True)
+    state = _inspect_named_container("armorer-core")
+    if state["exists"]:
+        remove_result = subprocess.run(["docker", "rm", "-f", "armorer-core"], capture_output=True, text=True)
+        if remove_result.returncode != 0:
+            console.print("[red]✗ Failed to remove existing Armorer Core container.[/red]")
+            console.print((remove_result.stderr or remove_result.stdout or "Unknown error").strip())
+            raise typer.Exit(1)
     _ensure_armorer_core()
     result = subprocess.run(
-        ["docker", "ps", "--filter", "name=armorer-core", "--format", "{{.Names}}\t{{.Status}}"],
+        ["docker", "ps", "--filter", "name=^/armorer-core$", "--format", "{{.Names}}\t{{.Status}}"],
         capture_output=True,
         text=True,
     )
