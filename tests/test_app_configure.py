@@ -48,6 +48,7 @@ def test_apply_openclaw_instance_config_writes_env_and_json(mock_ports, tmp_path
     assert data["gateway"]["controlUi"]["allowedOrigins"]
     assert data["gateway"]["trustedProxies"] == ["10.0.0.2"]
     assert data["agents"]["defaults"]["model"]["primary"] == "openai/gpt-4o"
+    assert data["channels"]["telegram"]["enabled"] is True
     assert data["tools"]["web"]["search"]["enabled"] is True
     assert data["tools"]["web"]["search"]["provider"] == "brave"
     assert data["tools"]["web"]["search"]["apiKey"] == "brave-key"
@@ -93,14 +94,96 @@ def test_apply_openclaw_instance_config_writes_ollama_runtime_config(mock_ports,
     assert data["models"]["providers"]["ollama"]["models"][0]["id"] == "armorer-qwen3.5-9b"
 
 
+@patch("armorer.apps.openclaw.config_adapter.ensure_openclaw_instance_ports")
+def test_apply_openclaw_instance_config_disables_existing_unselected_channel(mock_ports, tmp_path):
+    (tmp_path / ".env").write_text("OPENCLAW_CONFIG_DIR=./.openclaw\nOPENCLAW_WORKSPACE_DIR=./workspace\n")
+    (tmp_path / ".openclaw").mkdir()
+    (tmp_path / ".openclaw" / "openclaw.json").write_text(
+        json.dumps(
+            {
+                "channels": {
+                    "telegram": {"enabled": True},
+                    "discord": {"enabled": True},
+                }
+            }
+        )
+    )
+    cfg = OpenClawInstanceConfig(
+        access_mode="local",
+        primary_provider="openai",
+        default_model="gpt-4o",
+        enabled_channels=["telegram"],
+        enabled_skills=[],
+        trusted_proxies=[],
+        skill_settings={},
+        web_search_provider="disabled",
+    )
+
+    apply_openclaw_instance_config(
+        tmp_path,
+        cfg,
+        secrets_map={
+            "OPENAI_API_KEY": "sk-test",
+            "TELEGRAM_BOT_TOKEN": "tg-token",
+        },
+    )
+
+    data = json.loads((tmp_path / ".openclaw" / "openclaw.json").read_text())
+    assert data["channels"]["telegram"]["enabled"] is True
+    assert data["channels"]["discord"]["enabled"] is False
+
+
+@patch("armorer.apps.openclaw.config_adapter.ensure_openclaw_instance_ports")
+def test_apply_openclaw_instance_config_disables_previously_managed_unselected_skill(mock_ports, tmp_path):
+    (tmp_path / ".env").write_text("OPENCLAW_CONFIG_DIR=./.openclaw\nOPENCLAW_WORKSPACE_DIR=./workspace\n")
+    (tmp_path / ".openclaw").mkdir()
+    (tmp_path / ".openclaw" / "openclaw.json").write_text(
+        json.dumps(
+            {
+                "skills": {
+                    "entries": {
+                        "blogwatcher": {"enabled": True},
+                        "github": {"enabled": True},
+                        "xurl": {"enabled": True},
+                        "manual-skill": {"enabled": True},
+                    }
+                }
+            }
+        )
+    )
+    cfg = OpenClawInstanceConfig(
+        access_mode="local",
+        primary_provider="gemini",
+        default_model="gemini-flash-lite-latest",
+        enabled_channels=[],
+        enabled_skills=["blogwatcher"],
+        trusted_proxies=[],
+        skill_settings={"blogwatcher": {"enabled": True}},
+        web_search_provider="disabled",
+    )
+
+    apply_openclaw_instance_config(
+        tmp_path,
+        cfg,
+        secrets_map={"GEMINI_API_KEY": "gem-key"},
+        managed_skill_keys=["blogwatcher", "github", "xurl"],
+    )
+
+    data = json.loads((tmp_path / ".openclaw" / "openclaw.json").read_text())
+    assert data["skills"]["entries"]["blogwatcher"]["enabled"] is True
+    assert data["skills"]["entries"]["github"]["enabled"] is False
+    assert data["skills"]["entries"]["xurl"]["enabled"] is False
+    assert data["skills"]["entries"]["manual-skill"]["enabled"] is True
+
+
 @patch("armorer.main._check_notifications")
 @patch("armorer.main.load_dotenv")
 @patch("armorer.main._configure_openclaw_instance")
-@patch("armorer.main.apply_openclaw_instance_config")
+@patch("armorer.main.apply_openclaw_config")
 @patch("armorer.main.AppRegistry")
 def test_app_configure_updates_registry_for_openclaw(
     mock_registry_cls,
-    mock_apply,
+    mock_apply_tool,
     mock_configure,
     mock_load_dotenv,
     mock_check_notifications,
@@ -126,19 +209,173 @@ def test_app_configure_updates_registry_for_openclaw(
         OpenClawInstanceConfig(access_mode="local", primary_provider="openai", default_model="gpt-4o"),
         {"OPENAI_API_KEY": "sk-test"},
     )
-    mock_apply.return_value = {
-        "app_config_state": {"access_mode": "local", "primary_provider": "openai", "default_model": "gpt-4o"},
-        "managed_files": [".env", ".openclaw/openclaw.json"],
-        "channels_enabled": [],
-        "skills_enabled": ["filesystem"],
+    mock_apply_tool.return_value = {
+        "ok": True,
+        "warnings": [],
+        "channel_verification": {"statuses": {}, "warnings": []},
+        "result": {
+            "app_config_state": {"access_mode": "local", "primary_provider": "openai", "default_model": "gpt-4o"},
+            "managed_files": [".env", ".openclaw/openclaw.json"],
+            "channels_enabled": [],
+            "skills_enabled": ["filesystem"],
+        },
     }
 
     result = runner.invoke(app, ["app", "configure", "openclaw"])
 
     assert result.exit_code == 0
     assert "OpenClaw is configured inside Armorer" in result.stdout
-    mock_apply.assert_called_once()
-    registry.add_app.assert_called_once()
+    mock_apply_tool.assert_called_once()
+
+
+@patch("armorer.main._check_notifications")
+@patch("armorer.main.load_dotenv")
+@patch("armorer.main.apply_openclaw_config")
+@patch("armorer.main.AppRegistry")
+def test_app_configure_supports_noninteractive_flags(
+    mock_registry_cls,
+    mock_apply_tool,
+    mock_load_dotenv,
+    mock_check_notifications,
+    tmp_path,
+):
+    install_dir = tmp_path / "openclaw"
+    install_dir.mkdir()
+    (install_dir / ".env").write_text("")
+    app_meta = SimpleNamespace(
+        name="openclaw",
+        install_path=str(install_dir),
+        agent_id="openclaw",
+        app_config_state={},
+        managed_files=[],
+        channels_enabled=[],
+        skills_enabled=[],
+        injected_skills=[],
+    )
+    registry = MagicMock()
+    registry.get_app.return_value = app_meta
+    mock_registry_cls.return_value = registry
+    mock_apply_tool.return_value = {
+        "ok": True,
+        "warnings": [],
+        "channel_verification": {"statuses": {}, "warnings": []},
+        "result": {
+            "app_config_state": {
+                "primary_provider": "gemini",
+                "default_model": "gemini-flash-lite-latest",
+                "enabled_channels": ["telegram"],
+                "enabled_skills": ["github"],
+            },
+            "managed_files": [".env", ".openclaw/openclaw.json"],
+            "channels_enabled": ["telegram"],
+            "skills_enabled": ["github"],
+        },
+    }
+
+    result = runner.invoke(
+        app,
+        [
+            "app",
+            "config",
+            "openclaw",
+            "--provider",
+            "gemini",
+            "--model",
+            "gemini-flash-lite-latest",
+            "--channel",
+            "telegram",
+            "--skill",
+            "github",
+            "--secret",
+            "GEMINI_API_KEY=gm-test",
+            "--secret",
+            "TELEGRAM_BOT_TOKEN=tg-test",
+        ],
+    )
+
+    assert result.exit_code == 0
+    assert "OpenClaw is configured inside Armorer" in result.stdout
+    mock_apply_tool.assert_called_once_with(
+        "openclaw",
+        config_patch={
+            "primary_provider": "gemini",
+            "default_model": "gemini-flash-lite-latest",
+            "enabled_channels": ["telegram"],
+            "enabled_skills": ["github"],
+        },
+        secrets={
+            "GEMINI_API_KEY": "gm-test",
+            "TELEGRAM_BOT_TOKEN": "tg-test",
+        },
+        bind_channels=True,
+        pairing_codes={},
+    )
+
+
+@patch("armorer.main._check_notifications")
+@patch("armorer.main.load_dotenv")
+@patch("armorer.main.apply_openclaw_config")
+@patch("armorer.main.AppRegistry")
+def test_app_configure_supports_skip_bind(
+    mock_registry_cls,
+    mock_apply_tool,
+    mock_load_dotenv,
+    mock_check_notifications,
+    tmp_path,
+):
+    install_dir = tmp_path / "openclaw"
+    install_dir.mkdir()
+    (install_dir / ".env").write_text("")
+    app_meta = SimpleNamespace(
+        name="openclaw",
+        install_path=str(install_dir),
+        agent_id="openclaw",
+        app_config_state={},
+        managed_files=[],
+        channels_enabled=[],
+        skills_enabled=[],
+        injected_skills=[],
+    )
+    registry = MagicMock()
+    registry.get_app.return_value = app_meta
+    mock_registry_cls.return_value = registry
+    mock_apply_tool.return_value = {
+        "ok": True,
+        "warnings": [],
+        "channels_bound": False,
+        "channel_verification": {"statuses": {}, "warnings": []},
+        "result": {
+            "app_config_state": {
+                "primary_provider": "gemini",
+                "default_model": "gemini-flash-lite-latest",
+                "enabled_channels": ["telegram"],
+                "enabled_skills": [],
+            },
+            "managed_files": [".env", ".openclaw/openclaw.json"],
+            "channels_enabled": ["telegram"],
+            "skills_enabled": [],
+        },
+    }
+
+    result = runner.invoke(
+        app,
+        [
+            "app",
+            "config",
+            "openclaw",
+            "--provider",
+            "gemini",
+            "--model",
+            "gemini-flash-lite-latest",
+            "--channel",
+            "telegram",
+            "--skip-bind",
+        ],
+    )
+
+    assert result.exit_code == 0
+    assert "Channel verification: deferred" in result.stdout
+    assert mock_apply_tool.call_args.kwargs["bind_channels"] is False
 
 
 @patch("armorer.apps.openclaw.config_adapter.ensure_openclaw_instance_ports")
@@ -218,3 +455,156 @@ def test_openclaw_chat_tools_context_validate_apply(
     assert "OPENCLAW_GATEWAY_BIND=loopback" in env_text
     assert "armorer" not in data
     registry.add_app.assert_called_once()
+
+
+@patch("armorer.tools.app_setup.approve_openclaw_pairings")
+@patch("armorer.tools.app_setup.verify_openclaw_channels")
+@patch("armorer.tools.app_setup.bind_openclaw_channels")
+@patch("armorer.tools.app_setup.apply_openclaw_instance_config")
+@patch("armorer.tools.app_setup.validate_openclaw_selection")
+@patch("armorer.tools.app_setup.load_openclaw_instance_config")
+@patch("armorer.tools.app_setup.ConfigManager")
+@patch("armorer.tools.app_setup.AppRegistry")
+def test_apply_openclaw_config_reuses_existing_credentials_in_runtime_apply(
+    mock_registry_cls,
+    mock_cfg_cls,
+    mock_load_config,
+    mock_validate,
+    mock_apply_instance,
+    mock_bind_channels,
+    mock_verify_channels,
+    mock_approve_pairings,
+    tmp_path,
+):
+    install_dir = tmp_path / "openclaw"
+    install_dir.mkdir()
+    (install_dir / ".env").write_text("")
+    app_meta = SimpleNamespace(
+        name="openclaw",
+        install_path=str(install_dir),
+        agent_id="openclaw",
+        app_config_state={},
+        managed_files=[],
+        channels_enabled=[],
+        skills_enabled=[],
+        injected_skills=[],
+    )
+    registry = MagicMock()
+    registry.get_app.return_value = app_meta
+    mock_registry_cls.return_value = registry
+
+    cfg = MagicMock()
+    cfg.find_vault_key.side_effect = lambda key: {
+        "GEMINI_API_KEY": "gm-existing",
+        "TELEGRAM_BOT_TOKEN": "tg-existing",
+    }.get(key)
+    cfg.get_key.return_value = None
+    mock_cfg_cls.return_value = cfg
+
+    mock_load_config.return_value = OpenClawInstanceConfig(
+        access_mode="local",
+        primary_provider="openai",
+        default_model="gpt-4o",
+        enabled_channels=[],
+        enabled_skills=[],
+        trusted_proxies=[],
+        skill_settings={},
+        web_search_provider="disabled",
+    )
+    mock_validate.return_value = {
+        "ok": True,
+        "warnings": [],
+        "errors": [],
+        "missing_credentials": [],
+        "prepared_skills": [],
+        "skill_settings": {},
+    }
+    mock_apply_instance.return_value = {
+        "app_config_state": {"access_mode": "local", "primary_provider": "gemini", "default_model": "gemini-flash-lite-latest"},
+        "managed_files": [".env", ".openclaw/openclaw.json"],
+        "channels_enabled": ["telegram"],
+        "skills_enabled": [],
+    }
+    mock_bind_channels.return_value = {"bound_channels": ["telegram"], "warnings": []}
+    mock_verify_channels.return_value = {"statuses": {"telegram": {"verified": True}}, "warnings": []}
+    mock_approve_pairings.return_value = {"statuses": {"telegram": {"approved": True}}, "warnings": []}
+
+    result = apply_openclaw_config(
+        "openclaw",
+        config_patch={
+            "primary_provider": "gemini",
+            "default_model": "gemini-flash-lite-latest",
+            "enabled_channels": ["telegram"],
+            "enabled_skills": [],
+            "web_search_provider": "disabled",
+        },
+        secrets={},
+        pairing_codes={"telegram": "PAIRME12"},
+    )
+
+    assert result["ok"] is True
+    effective_secrets = mock_apply_instance.call_args.kwargs["secrets_map"]
+    assert effective_secrets["GEMINI_API_KEY"] == "gm-existing"
+    assert effective_secrets["TELEGRAM_BOT_TOKEN"] == "tg-existing"
+    assert mock_bind_channels.call_args.args[2]["GEMINI_API_KEY"] == "gm-existing"
+    assert mock_bind_channels.call_args.args[2]["TELEGRAM_BOT_TOKEN"] == "tg-existing"
+    mock_approve_pairings.assert_called_once_with(install_dir, {"telegram": "PAIRME12"})
+    assert result["pairing_approval"]["statuses"]["telegram"]["approved"] is True
+
+
+@patch("armorer.tools.app_setup.approve_openclaw_pairings")
+@patch("armorer.tools.app_setup.validate_openclaw_selection")
+@patch("armorer.tools.app_setup.load_openclaw_instance_config")
+@patch("armorer.tools.app_setup.ConfigManager")
+@patch("armorer.tools.app_setup.AppRegistry")
+def test_apply_openclaw_config_pairing_only_skips_validation(
+    mock_registry_cls,
+    mock_cfg_cls,
+    mock_load_config,
+    mock_validate,
+    mock_approve_pairings,
+    tmp_path,
+):
+    install_dir = tmp_path / "openclaw"
+    install_dir.mkdir()
+    app_meta = SimpleNamespace(
+        name="openclaw",
+        install_path=str(install_dir),
+        agent_id="openclaw",
+        app_config_state={},
+        managed_files=[".env", ".openclaw/openclaw.json"],
+        channels_enabled=["telegram"],
+        skills_enabled=["blogwatcher"],
+        injected_skills=["blogwatcher"],
+    )
+    registry = MagicMock()
+    registry.get_app.return_value = app_meta
+    mock_registry_cls.return_value = registry
+    mock_cfg_cls.return_value = MagicMock()
+    mock_load_config.return_value = OpenClawInstanceConfig(
+        access_mode="local",
+        primary_provider="gemini",
+        default_model="gemini-flash-lite-latest",
+        enabled_channels=["telegram"],
+        enabled_skills=["blogwatcher"],
+        trusted_proxies=[],
+        skill_settings={"blogwatcher": {"enabled": True}},
+        web_search_provider="disabled",
+    )
+    mock_approve_pairings.return_value = {
+        "ok": True,
+        "statuses": {"telegram": {"approved": True, "detail": "approved"}},
+        "warnings": [],
+    }
+
+    result = apply_openclaw_config(
+        "openclaw",
+        config_patch={},
+        secrets={},
+        pairing_codes={"telegram": "PAIRME12"},
+    )
+
+    assert result["ok"] is True
+    mock_validate.assert_not_called()
+    mock_approve_pairings.assert_called_once_with(install_dir, {"telegram": "PAIRME12"})
+    assert result["pairing_approval"]["statuses"]["telegram"]["approved"] is True

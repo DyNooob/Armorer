@@ -5,6 +5,12 @@ import subprocess
 from pathlib import Path
 from typing import Any, Dict, List
 
+from armorer.compose_runtime import build_compose_service_command, load_compose_services
+
+_CHANNEL_BIND_TIMEOUT_SECONDS = 90
+_CHANNEL_VERIFY_TIMEOUT_SECONDS = 60
+_CHANNEL_PAIR_TIMEOUT_SECONDS = 60
+
 
 def _extract_json(text: str) -> Dict[str, Any]:
     raw = (text or "").strip()
@@ -26,25 +32,39 @@ def _extract_json(text: str) -> Dict[str, Any]:
     return {}
 
 
-def _run_openclaw_cli(install_dir: Path, args: List[str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        [
-            "docker",
-            "compose",
-            "-f",
-            str(install_dir / "docker-compose.yml"),
-            "--env-file",
-            str(install_dir / ".env"),
-            "run",
-            "--rm",
-            "openclaw-cli",
-            *args,
-        ],
-        cwd=install_dir,
-        capture_output=True,
-        text=True,
-        check=False,
+def _run_openclaw_cli(
+    install_dir: Path,
+    args: List[str],
+    *,
+    timeout: int | None = None,
+    allow_exec_delegate: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    services = load_compose_services(install_dir)
+    built = build_compose_service_command(
+        install_dir,
+        services,
+        "openclaw-cli",
+        args,
+        use_service_ports=False,
+        prefer_exec_delegate=allow_exec_delegate,
+        allow_any_exec_delegate=allow_exec_delegate,
     )
+    try:
+        return subprocess.run(
+            built["cmd"],
+            cwd=install_dir,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        return subprocess.CompletedProcess(
+            built["cmd"],
+            124,
+            stdout=str(exc.stdout or ""),
+            stderr=f"Timed out after {timeout or 0}s while running: {' '.join(args)}",
+        )
 
 
 def bind_openclaw_channels(install_dir: Path, enabled_channels: List[str], secrets_map: Dict[str, str]) -> Dict[str, Any]:
@@ -57,13 +77,21 @@ def bind_openclaw_channels(install_dir: Path, enabled_channels: List[str], secre
             if not token:
                 warnings.append("Telegram enabled but TELEGRAM_BOT_TOKEN is missing, so Armorer could not bind it.")
                 continue
-            result = _run_openclaw_cli(install_dir, ["channels", "add", "--channel", "telegram", "--token", token])
+            result = _run_openclaw_cli(
+                install_dir,
+                ["channels", "add", "--channel", "telegram", "--token", token],
+                timeout=_CHANNEL_BIND_TIMEOUT_SECONDS,
+            )
         elif channel == "discord":
             token = (secrets_map.get("DISCORD_BOT_TOKEN") or "").strip()
             if not token:
                 warnings.append("Discord enabled but DISCORD_BOT_TOKEN is missing, so Armorer could not bind it.")
                 continue
-            result = _run_openclaw_cli(install_dir, ["channels", "add", "--channel", "discord", "--token", token])
+            result = _run_openclaw_cli(
+                install_dir,
+                ["channels", "add", "--channel", "discord", "--token", token],
+                timeout=_CHANNEL_BIND_TIMEOUT_SECONDS,
+            )
         elif channel == "slack":
             bot_token = (secrets_map.get("SLACK_BOT_TOKEN") or "").strip()
             app_token = (secrets_map.get("SLACK_APP_TOKEN") or "").strip()
@@ -73,6 +101,7 @@ def bind_openclaw_channels(install_dir: Path, enabled_channels: List[str], secre
             result = _run_openclaw_cli(
                 install_dir,
                 ["channels", "add", "--channel", "slack", "--bot-token", bot_token, "--app-token", app_token],
+                timeout=_CHANNEL_BIND_TIMEOUT_SECONDS,
             )
         else:
             warnings.append(f"Armorer does not know how to bind channel '{channel}'.")
@@ -88,10 +117,31 @@ def bind_openclaw_channels(install_dir: Path, enabled_channels: List[str], secre
 
 
 def verify_openclaw_channels(install_dir: Path, enabled_channels: List[str]) -> Dict[str, Any]:
-    result = _run_openclaw_cli(install_dir, ["channels", "status", "--probe", "--json"])
+    result = _run_openclaw_cli(
+        install_dir,
+        ["channels", "status", "--probe", "--json"],
+        timeout=_CHANNEL_VERIFY_TIMEOUT_SECONDS,
+    )
     payload = _extract_json(result.stdout)
     statuses: Dict[str, Dict[str, Any]] = {}
     warnings: List[str] = []
+
+    if result.returncode == 124:
+        for channel in enabled_channels:
+            statuses[channel] = {
+                "configured": False,
+                "verified": False,
+                "detail": f"verification timed out after {_CHANNEL_VERIFY_TIMEOUT_SECONDS}s",
+            }
+        warnings.append(
+            f"Channel verification timed out after {_CHANNEL_VERIFY_TIMEOUT_SECONDS}s. Runtime remains configured, but Armorer could not confirm channel health yet."
+        )
+        return {
+            "ok": False,
+            "statuses": statuses,
+            "warnings": warnings,
+            "raw": payload,
+        }
 
     accounts = payload.get("channelAccounts", {}) if isinstance(payload.get("channelAccounts"), dict) else {}
     for channel in enabled_channels:
@@ -134,4 +184,40 @@ def verify_openclaw_channels(install_dir: Path, enabled_channels: List[str]) -> 
         "statuses": statuses,
         "warnings": warnings,
         "raw": payload,
+    }
+
+
+def approve_openclaw_pairings(install_dir: Path, pairing_codes: Dict[str, str]) -> Dict[str, Any]:
+    statuses: Dict[str, Dict[str, Any]] = {}
+    warnings: List[str] = []
+
+    for channel, raw_code in (pairing_codes or {}).items():
+        code = str(raw_code or "").strip()
+        if not code:
+            continue
+        result = _run_openclaw_cli(
+            install_dir,
+            ["pairing", "approve", channel, code],
+            timeout=_CHANNEL_PAIR_TIMEOUT_SECONDS,
+            allow_exec_delegate=True,
+        )
+        if result.returncode == 0:
+            detail = (result.stdout or "").strip().splitlines()
+            statuses[channel] = {
+                "approved": True,
+                "detail": detail[-1] if detail else "approved",
+            }
+            continue
+
+        err = (result.stderr or result.stdout or "").strip()
+        statuses[channel] = {
+            "approved": False,
+            "detail": err.splitlines()[-1] if err else "unknown error",
+        }
+        warnings.append(f"Failed to approve {channel} pairing: {statuses[channel]['detail']}")
+
+    return {
+        "ok": not warnings,
+        "statuses": statuses,
+        "warnings": warnings,
     }

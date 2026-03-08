@@ -118,6 +118,8 @@ services:
 @patch("armorer.main._build_runtime_env", return_value={})
 @patch("armorer.main._ensure_runtime_local_images")
 @patch("armorer.main._ensure_runtime_path_env_defaults")
+@patch("armorer.main._is_repo_behind_upstream")
+@patch("armorer.main._ensure_armorer_core")
 @patch("armorer.main._check_notifications")
 @patch("armorer.main.load_dotenv")
 @patch("armorer.main.ConfigManager", create=True)
@@ -129,6 +131,8 @@ def test_run_direct_custom_command_bypasses_menu_and_autoselects_cli(
     mock_config,
     mock_load_dotenv,
     mock_check_notifications,
+    mock_ensure_core,
+    mock_repo_behind,
     mock_runtime_defaults,
     mock_runtime_images,
     mock_build_env,
@@ -280,9 +284,13 @@ services:
 @patch("armorer.main.ConfigManager", create=True)
 @patch("armorer.main.AppRegistry", create=True)
 @patch("armorer.main._ui_select")
+@patch("armorer.main.verify_openclaw_channels")
+@patch("armorer.main.bind_openclaw_channels")
 @patch("armorer.main.subprocess.run")
 def test_gateway_shortcut_uses_existing_gateway_when_running(
     mock_run,
+    mock_bind_channels,
+    mock_verify_channels,
     mock_ui_select,
     mock_registry_cls,
     mock_config,
@@ -325,6 +333,8 @@ services:
     args, kwargs = mock_run.call_args
     assert args[0] == ["docker", "compose", "exec", "-T", "openclaw-gateway", "node", "dist/index.js", "status"]
     assert kwargs["cwd"] == tmp_path
+    mock_bind_channels.assert_not_called()
+    mock_verify_channels.assert_not_called()
 
 
 @patch("armorer.main._ui_select")
@@ -332,6 +342,8 @@ services:
 @patch("armorer.main._build_runtime_env", return_value={})
 @patch("armorer.main._ensure_runtime_local_images")
 @patch("armorer.main._ensure_runtime_path_env_defaults")
+@patch("armorer.main._is_repo_behind_upstream")
+@patch("armorer.main._ensure_armorer_core")
 @patch("armorer.main._check_notifications")
 @patch("armorer.main.load_dotenv")
 @patch("armorer.main.ConfigManager", create=True)
@@ -343,6 +355,8 @@ def test_run_direct_status_falls_back_to_run_when_delegate_not_running(
     mock_config,
     mock_load_dotenv,
     mock_check_notifications,
+    mock_ensure_core,
+    mock_repo_behind,
     mock_runtime_defaults,
     mock_runtime_images,
     mock_build_env,
@@ -373,6 +387,7 @@ services:
         MagicMock(returncode=0, stdout="", stderr=""),
         MagicMock(returncode=0, stdout="", stderr=""),
     ]
+    (tmp_path / ".git").mkdir()
 
     result = runner.invoke(app, ["run", "openclaw", "--", "status"])
 
@@ -380,6 +395,10 @@ services:
     args, kwargs = mock_run.call_args
     assert args[0] == ["docker", "compose", "run", "--rm", "--service-ports", "openclaw-cli", "status"]
     assert kwargs["cwd"] == tmp_path
+    mock_ensure_core.assert_not_called()
+    mock_repo_behind.assert_not_called()
+    mock_runtime_images.assert_not_called()
+    mock_prefill.assert_not_called()
     mock_ui_select.assert_not_called()
 
 

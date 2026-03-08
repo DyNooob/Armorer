@@ -1,32 +1,15 @@
+---
+name: armorer
+description: Operate applications through Armorer rather than ad hoc shell commands. Use when installing, uninstalling, running, configuring, or inspecting Armorer-managed apps; checking Armorer jobs, queue state, logs, or Core behavior; and verifying deployment or runtime health through Armorer commands and observed evidence.
+---
+
 # Use Armorer As The Operator Surface
 
-Use this skill when the task is to operate applications through Armorer rather than by hand.
-
-## Intent
-
-The preferred behavior is:
-
-- use Armorer to install apps
-- use Armorer to run and stop apps
-- use Armorer-managed configuration where available
-- verify outcomes through Armorer and runtime evidence
-
-This skill is generic. It is not specific to any single app.
-
-## When To Use This
-
-Use this skill when asked to:
-
-- install an app
-- uninstall an app
-- run an app
-- configure an app through Armorer
-- inspect installed agents/apps
-- inspect Armorer jobs, queue state, or Core behavior
+Use this skill to operate applications through Armorer rather than by hand.
 
 ## Workflow
 
-1. Inspect current state first
+1. Inspect current state first.
 
 Use commands like:
 
@@ -35,7 +18,7 @@ uv run armorer list
 uv run armorer run <agent> status
 ```
 
-2. Prefer Armorer commands over raw shell
+2. Prefer Armorer commands over raw shell.
 
 Examples:
 
@@ -46,45 +29,45 @@ uv run armorer uninstall <agent> --force
 uv run armorer app configure <agent>
 ```
 
-3. For long-running work, use job-aware flows
+3. Treat long-running work as job-aware work.
 
 Background job state is stored in:
 
 - `~/.armorer/jobs/*.json`
 
-If a chat/Core flow starts a job, the UI should track it through `track_job`.
+If a chat/Core flow starts a job, track it through `track_job`.
 
-Do not fire a long-running command and stop there. Continuously monitor it until it reaches a terminal state.
+Do not fire a long-running command and stop there. Monitor until it reaches a terminal state.
 
 Minimum monitoring loop:
 
 1. start the install/run/uninstall action
 2. inspect job state, process state, or service/container state while it is active
 3. distinguish slow progress from a stuck or stale operation
-4. only report success after terminal verification
+4. report success only after terminal verification
 
-For example:
+Examples:
 
 - after `uv run armorer install <agent> --yes --skip-scan`
   - keep checking `uv run armorer list`
   - inspect the relevant job or container state if the install is still in progress
-  - then verify runtime status once the install completes
+  - verify runtime status once the install completes
 
 - after `uv run armorer run <agent>`
-  - continue checking service/container health until the app is actually up
+  - continue checking service or container health until the app is actually up
   - do not report success from launch intent alone
 
-4. For setup work, start with a short Q&A
+4. Start setup work with a short Q&A.
 
 Do not assume configuration choices that belong to the user.
 
 Before applying setup for an app:
 
-1. inspect current Armorer/app config
+1. inspect current Armorer or app config
 2. tell the user what is already set
 3. ask only for the missing or unclear values
 4. ask one concrete question at a time
-5. then apply the config and verify it
+5. apply the config and verify it
 
 Typical questions:
 
@@ -92,8 +75,17 @@ Typical questions:
 - exact model id
 - API key or base URL
 - which channels to enable
-- which skills/tools to enable
+- which skills or tools to enable
 - any required app-specific credentials
+
+For channel setup, once the required credential has been collected:
+
+1. ask whether Armorer should bind and verify that channel now
+2. if the user defers, apply config but report channel verification as deferred
+3. if the user confirms, bind and verify before reporting success
+4. if the channel uses DM pairing, ask the user to send a message to the bot/app
+5. ask the user to paste the pairing code they receive
+6. approve that pairing through Armorer/OpenClaw before reporting the channel ready
 
 If an existing value is already configured, say so and ask whether to keep it or replace it.
 
@@ -115,8 +107,8 @@ For selected app-native skills, continue past selection:
 4. if the app runs in Docker, install them where the container can actually access them
 5. verify the binaries from the same runtime context
 6. if a skill requires auth, login, bootstrap, or pairing, kick off that process too
-7. verify the auth/bootstrap state from the runtime context
-8. then enable the skills in config
+7. verify the auth or bootstrap state from the runtime context
+8. enable the skills in config
 9. test the enabled skills with a minimal safe check
 
 Do not assume a host-only install is sufficient for a containerized app.
@@ -128,19 +120,19 @@ Examples of infeasible skills:
 - unsupported package manager for the target runtime
 - dependency on a local desktop app the runtime cannot reach
 
-5. Verify before reporting success
+5. Verify before reporting success.
 
 Check at least one of:
 
 - `uv run armorer list`
 - runtime status command
-- container/service state
+- container or service state
 - health endpoint
 - resulting config files
 
 ## Troubleshooting
 
-If chat/Core looks wrong, inspect:
+If chat or Core looks wrong, inspect:
 
 ```bash
 tail -n 120 ~/.armorer/chat_tui.log
@@ -159,9 +151,9 @@ Use care before clearing jobs if you have reason to believe real work is still r
 If an operation appears hung, keep monitoring before declaring failure:
 
 - inspect the active Armorer job record
-- inspect relevant container/process state
+- inspect relevant container or process state
 - confirm whether there is live progress, a stale heartbeat, or a hard failure
-- only then decide to retry, repair, or clear stale jobs
+- decide only then whether to retry, repair, or clear stale jobs
 
 ## Source Files To Inspect
 

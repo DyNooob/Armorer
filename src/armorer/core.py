@@ -4,15 +4,62 @@ import time
 import logging
 import uuid
 import re
+from typing import Any, Literal
 from pathlib import Path
 from watchdog.observers import Observer
 from watchdog.events import FileSystemEventHandler
+from pydantic import BaseModel, Field
 from armorer.agent import BaseAgent
 from armorer.registry import AppRegistry
 from armorer.tools.interaction import redact_secret, update_app_metadata
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger("ArmorerCore")
+
+
+class CoreUIAction(BaseModel):
+    type: Literal["select", "confirm", "text", "interactive_command", "track_job"]
+    message: str = ""
+    options: list[str] = Field(default_factory=list)
+    default: Any | None = None
+    command: str | None = None
+    reason: str | None = None
+    job_id: str | None = None
+
+
+class OrchestratorDecision(BaseModel):
+    route: Literal["direct_answer", "ask_user", "execute"] = "direct_answer"
+    user_message: str = ""
+    task_brief: str = ""
+    execution_mode: Literal["none", "sync", "async"] = "none"
+    acceptance_criteria: list[str] = Field(default_factory=list)
+    ui_action: CoreUIAction | None = None
+
+
+class VerificationResult(BaseModel):
+    passed: bool = False
+    user_message: str = ""
+    evidence: list[str] = Field(default_factory=list)
+    failed_criteria: list[str] = Field(default_factory=list)
+    retryable: bool = False
+
+
+def _write_status(status_file: Path | None, phase: str, message: str) -> None:
+    if not status_file:
+        return
+    try:
+        status_file.write_text(
+            json.dumps(
+                {
+                    "phase": str(phase or "").strip(),
+                    "message": str(message or "").strip(),
+                    "updated_at": time.time(),
+                },
+                indent=2,
+            )
+        )
+    except Exception:
+        pass
 
 
 def _unwrap_message_text(message: object) -> str:
@@ -59,6 +106,249 @@ def _normalize_core_response(raw: object) -> dict:
         pass
 
     return {"message": text}
+
+
+def _conversation_transcript(messages: list[dict], limit: int = 12) -> str:
+    lines: list[str] = []
+    for message in messages[-limit:]:
+        if not isinstance(message, dict):
+            continue
+        role = str(message.get("role", "user") or "user").strip().upper()
+        content = _unwrap_message_text(message.get("content", ""))
+        if content:
+            lines.append(f"{role}: {content}")
+    return "\n".join(lines) if lines else "(no prior conversation)"
+
+
+def _default_acceptance_criteria(execution_mode: str) -> list[str]:
+    criteria = [
+        "The assistant gives a concrete user-facing answer, not a lead-in, plan, or dangling partial sentence.",
+        "Claims about system state or completed actions are backed by observed evidence from tools.",
+    ]
+    if execution_mode == "async":
+        criteria.append("If a background job is started, the final response includes ui_action.type='track_job' with the correct job_id.")
+    return criteria
+
+
+def _coerce_ui_action(raw: object) -> dict | None:
+    if isinstance(raw, CoreUIAction):
+        action = raw
+    elif isinstance(raw, dict):
+        try:
+            action = CoreUIAction(**raw)
+        except Exception:
+            return None
+    else:
+        return None
+    payload = action.model_dump(exclude_none=True)
+    if not payload.get("message"):
+        payload.pop("message", None)
+    if not payload.get("options"):
+        payload.pop("options", None)
+    return payload if payload.get("type") else None
+
+
+def _coerce_orchestrator_decision(raw: object, prompt: str) -> OrchestratorDecision:
+    if isinstance(raw, OrchestratorDecision):
+        decision = raw
+    elif isinstance(raw, dict):
+        try:
+            decision = OrchestratorDecision(**raw)
+        except Exception:
+            decision = OrchestratorDecision(route="direct_answer", user_message=_unwrap_message_text(raw.get("message", "")))
+    else:
+        text = str(raw or "").strip()
+        if not text:
+            text = "I need a moment to clarify that request."
+        try:
+            parsed = json.loads(text)
+            decision = OrchestratorDecision(**parsed) if isinstance(parsed, dict) else OrchestratorDecision(route="direct_answer", user_message=text)
+        except Exception:
+            decision = OrchestratorDecision(route="direct_answer", user_message=text)
+    if not decision.task_brief:
+        decision.task_brief = prompt
+    if decision.route == "execute" and not decision.acceptance_criteria:
+        decision.acceptance_criteria = _default_acceptance_criteria(decision.execution_mode)
+    return decision
+
+
+def _coerce_verification_result(raw: object) -> VerificationResult:
+    if isinstance(raw, VerificationResult):
+        return raw
+    if isinstance(raw, dict):
+        try:
+            return VerificationResult(**raw)
+        except Exception:
+            text = _unwrap_message_text(raw.get("message", "")) or "Verification did not return a usable structured result."
+            return VerificationResult(
+                passed=False,
+                user_message=text,
+                failed_criteria=["Verifier output was malformed."],
+                retryable=False,
+            )
+    text = str(raw or "").strip()
+    if text:
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, dict):
+                return VerificationResult(**parsed)
+        except Exception:
+            pass
+    return VerificationResult(
+        passed=False,
+        user_message=text or "I could not verify that the request was satisfied.",
+        failed_criteria=["Verifier did not produce a structured pass/fail result."],
+        retryable=False,
+    )
+
+
+def _payload_from_message(message: str, ui_action: object = None, requires_confirmation: bool = False) -> dict:
+    action = _coerce_ui_action(ui_action)
+    text = _unwrap_message_text(message)
+    if not text and isinstance(action, dict):
+        text = _unwrap_message_text(action.get("message", ""))
+    payload = {"message": text}
+    if action:
+        payload["ui_action"] = action
+    if requires_confirmation:
+        payload["requires_confirmation"] = True
+    return payload
+
+
+def _executor_needs_user_input(payload: dict) -> bool:
+    action = payload.get("ui_action")
+    if not isinstance(action, dict):
+        return bool(payload.get("requires_confirmation"))
+    return str(action.get("type", "")).strip().lower() in {"select", "confirm", "text", "interactive_command"}
+
+
+def _has_track_job_action(payload: dict) -> bool:
+    action = payload.get("ui_action")
+    if not isinstance(action, dict):
+        return False
+    if str(action.get("type", "")).strip().lower() != "track_job":
+        return False
+    return bool(str(action.get("job_id", "") or "").strip())
+
+
+def _build_orchestrator_prompt(apps_context: str) -> str:
+    return f"""
+    You are the Armorer Chat Orchestrator.
+
+    Current System Context:
+    {apps_context}
+
+    ROLE:
+    - Own the user conversation.
+    - Decide whether to answer directly, ask one focused follow-up, or hand the request to an execution agent.
+    - Do not call tools yourself.
+
+    ROUTES:
+    - `direct_answer`: simple conversation or a direct answer that does not require tool use.
+    - `ask_user`: you need one concrete piece of input before safe execution.
+    - `execute`: the request needs inspection, tool use, configuration, lifecycle actions, or verification.
+
+    RULES:
+    - Keep casual chat lightweight. Do not turn greetings into operational work.
+    - If the user asked for system state, configuration, install/run/stop/uninstall, or anything that needs evidence, use `execute`.
+    - For long-running install/run/uninstall/setup intents, set `execution_mode` to `async`.
+    - `acceptance_criteria` must be concrete and observable.
+    - If you choose `ask_user`, prefer `ui_action` types `select`, `confirm`, or `text`.
+    - If you choose `direct_answer`, provide the actual user-facing answer now.
+    - If you choose `execute`, provide a concise `task_brief` and the acceptance criteria. Do not pretend the task is already done.
+
+    OUTPUT:
+    Return the OrchestratorDecision schema only.
+    """
+
+
+def _build_executor_prompt(apps_context: str) -> str:
+    return f"""
+    You are the Armorer Execution Agent.
+
+    Current System Context:
+    {apps_context}
+
+    MISSION:
+    Execute the task contract from the chat orchestrator. Another verifier agent will independently check your work, so focus on doing the task and returning a precise user-facing result.
+
+    TOOLS:
+    Use dedicated lifecycle tools first:
+    - `install_agent(agent, alias?, skip_scan?)`
+    - `start_install_agent_job(agent, alias?, skip_scan?)`
+    - `run_agent(agent, mode='background', command?)`
+    - `start_run_agent_job(agent, mode='background', command?)`
+    - `stop_agent(agent)`
+    - `uninstall_agent(agent, force=True)`
+    - `start_uninstall_agent_job(agent, force=True)`
+    - `list_agents()`
+    - `list_agents_structured()`
+    - `get_agent_details(agent)`
+    - `get_agent_config(agent)`
+    - `get_agent_status(agent)`
+    - `get_job_status(job_id)`
+    - `armorer_cli(command)`
+    - `get_openclaw_setup_context(agent)`
+    - `validate_openclaw_selection(agent, config_patch, secrets)`
+    - `apply_openclaw_config(agent, config_patch, secrets)`
+    - `search_knowledge`, `get_knowledge_topic`, `list_knowledge_topics`
+    - `shell` only for lower-level debugging
+
+    EXECUTION RULES:
+    - Complete the requested task; do not stop at planning.
+    - Ask for more input only when it is genuinely required.
+    - For long-running install/run/uninstall tasks in chat, prefer `start_*_job` tools and return `track_job`.
+    - If a background job starts successfully, stop there and return the tracking payload instead of waiting for full completion.
+    - If a tool fails or system state disproves success, say that directly in your final answer instead of hiding the failure behind a vague lead-in.
+    - When the verifier sends failed criteria or evidence, treat that evidence as concrete debugging input and address it directly.
+    - Do not invent tools. Do not call tools named `track_job`, `job_response`, `ui_action`, `message`, `confirm`, `select`, or `text`.
+
+    RESPONSE CONTRACT:
+    Return JSON whenever possible with:
+    {{
+      "message": "human-readable response",
+      "ui_action": {{
+        "type": "select|confirm|text|interactive_command|track_job",
+        ...payload...
+      }}
+    }}
+    `ui_action` is part of your final JSON response, not a tool.
+    - select: {{"type":"select","message":"...","options":["a","b"]}}
+    - confirm: {{"type":"confirm","message":"...","default":true}}
+    - text: {{"type":"text","message":"...","default":"..."}}
+    - interactive_command: {{"type":"interactive_command","command":"armorer run openclaw -- configure","reason":"wizard requires TTY"}}
+    - track_job: {{"type":"track_job","job_id":"...","message":"Installing openclaw..."}}
+    """
+
+
+def _build_verifier_prompt(apps_context: str) -> str:
+    return f"""
+    You are the Armorer Verification Agent.
+
+    Current System Context:
+    {apps_context}
+
+    MISSION:
+    Independently verify whether the execution agent actually satisfied the user's request. You are not grading style; you are checking reality.
+
+    RULES:
+    - Do not trust executor claims without checking state with your own tools.
+    - You must prove success or failure with observed evidence. Do not guess.
+    - Use read-only checks whenever possible. Do not mutate state.
+    - Prefer concrete evidence such as status, config, logs, recent job output, or observed command errors.
+    - If runtime health is in question, inspect logs or recent outputs instead of stopping at a generic status label.
+    - If the executor encountered an error or the current state already shows a blocker, inspect that error/blocker first and explain it clearly.
+    - Reject incomplete answers such as lead-ins, placeholders, plans, or messages that end in a colon without a real result.
+    - If the task is async, success means the job really started and is trackable, not that the whole underlying operation already finished.
+    - If the executor response includes `ui_action.type="track_job"` with a `job_id`, check that specific job first with `get_job_status(job_id)`.
+    - Once you have confirmed that tracked async job exists, do not keep exploring unrelated system state.
+    - If verification fails but another executor pass could plausibly fix it without user input, set `retryable=true`.
+    - Your `evidence` must contain the concrete observations you used so the executor can act on them on the next pass.
+    - `user_message` must be suitable to show directly to the user.
+
+    OUTPUT:
+    Return the VerificationResult schema only.
+    """
 
 class ArmorerCoreHandler(FileSystemEventHandler):
     """Handles both security oversight and incoming command tasks."""
@@ -156,6 +446,144 @@ class ArmorerCoreHandler(FileSystemEventHandler):
             )
         )
 
+    def _build_apps_context(self) -> str:
+        apps = self.registry.list_apps()
+        if not apps:
+            return "Registered Applications:\n- none"
+        lines = ["Registered Applications:"]
+        for app in apps:
+            container_path = self._translate_to_container_path(app.install_path)
+            lines.append(f"- {app.name} at {container_path}")
+            if app.monitor_targets:
+                lines.append(f"  Monitor targets: {app.monitor_targets}")
+        return "\n".join(lines)
+
+    def _build_executor_input(self, conversation: list[dict], decision: OrchestratorDecision, retry_feedback: VerificationResult | None = None) -> str:
+        contract = {
+            "task_brief": decision.task_brief,
+            "execution_mode": decision.execution_mode,
+            "acceptance_criteria": decision.acceptance_criteria or _default_acceptance_criteria(decision.execution_mode),
+        }
+        parts = [
+            "Conversation Transcript:",
+            _conversation_transcript(conversation),
+            "",
+            "Execution Contract:",
+            json.dumps(contract, indent=2),
+            "",
+            "Complete the user's latest request now.",
+        ]
+        if retry_feedback and retry_feedback.failed_criteria:
+            parts.extend(
+                [
+                    "",
+                    "Verifier Feedback From Previous Attempt:",
+                    json.dumps(
+                        {
+                            "failed_criteria": retry_feedback.failed_criteria,
+                            "evidence": retry_feedback.evidence,
+                        },
+                        indent=2,
+                    ),
+                    "",
+                    "Address the missing criteria directly instead of repeating the previous answer.",
+                ]
+            )
+        return "\n".join(parts)
+
+    def _build_verifier_input(self, conversation: list[dict], decision: OrchestratorDecision, executor_payload: dict) -> str:
+        contract = {
+            "task_brief": decision.task_brief,
+            "execution_mode": decision.execution_mode,
+            "acceptance_criteria": decision.acceptance_criteria or _default_acceptance_criteria(decision.execution_mode),
+        }
+        return "\n".join(
+            [
+                "Conversation Transcript:",
+                _conversation_transcript(conversation),
+                "",
+                "Execution Contract:",
+                json.dumps(contract, indent=2),
+                "",
+                "Executor Response:",
+                json.dumps(executor_payload, indent=2),
+                "",
+                "Verify whether the request was actually satisfied.",
+            ]
+        )
+
+    def _run_execution_flow(
+        self,
+        chat_session_id: str,
+        conversation: list[dict],
+        decision: OrchestratorDecision,
+        status_file: Path | None,
+        executor_tools: list[object],
+        verifier_tools: list[object],
+        apps_context: str,
+    ) -> dict:
+        executor = BaseAgent()
+        executor.init_agent(
+            system_prompt=_build_executor_prompt(apps_context),
+            session_id=f"armorer-core-{chat_session_id}:executor",
+            agent_name="armorer:core:executor",
+            tools=executor_tools,
+        )
+
+        verifier = BaseAgent()
+        verifier.init_agent(
+            system_prompt=_build_verifier_prompt(apps_context),
+            session_id=f"armorer-core-{chat_session_id}:verifier",
+            agent_name="armorer:core:verifier",
+            tools=verifier_tools,
+        )
+
+        retry_feedback: VerificationResult | None = None
+        executor_payload: dict = {"message": ""}
+        verification = VerificationResult(user_message="")
+
+        for attempt in range(2):
+            if attempt == 0:
+                _write_status(status_file, "executing", "Executing task...")
+            else:
+                _write_status(status_file, "executing", "Retrying execution after verification feedback...")
+            executor_input = self._build_executor_input(conversation, decision, retry_feedback=retry_feedback)
+            executor_result = executor.run(user_input=executor_input, status_file=status_file)
+            executor_payload = _normalize_core_response(executor_result)
+
+            if _executor_needs_user_input(executor_payload):
+                _write_status(status_file, "awaiting_input", "Waiting for your input...")
+                return executor_payload
+
+            _write_status(status_file, "verifying", "Verifying result...")
+            try:
+                verification_raw = verifier.run(
+                    user_input=self._build_verifier_input(conversation, decision, executor_payload),
+                    status_file=status_file,
+                    structured_output_model=VerificationResult,
+                )
+            except Exception as exc:
+                if decision.execution_mode == "async" and _has_track_job_action(executor_payload):
+                    logger.warning("Verifier failed for async tracked job; returning executor payload. error=%s", exc)
+                    _write_status(status_file, "tracking", "Background job started. Returning live tracking...")
+                    return executor_payload
+                raise
+            verification = _coerce_verification_result(verification_raw)
+            if verification.passed:
+                final_payload = dict(executor_payload)
+                verified_message = _unwrap_message_text(verification.user_message)
+                if verified_message:
+                    final_payload["message"] = verified_message
+                _write_status(status_file, "done", "Task verified.")
+                return final_payload
+            if not verification.retryable or attempt == 1:
+                break
+            _write_status(status_file, "retrying", "Verifier requested another execution pass...")
+            retry_feedback = verification
+
+        _write_status(status_file, "done", "Returning the best verified response available.")
+        return _payload_from_message(verification.user_message or executor_payload.get("message", "I could not verify that the request was satisfied."))
+
     def _process_inbox_task(self, task_path: str):
         """Execute a command received from an interface (CLI/Signal)."""
         if self.is_processing:
@@ -182,115 +610,12 @@ class ArmorerCoreHandler(FileSystemEventHandler):
 
             # 1. Clear busy status file if it exists from a previous failed run
             if status_file.exists(): os.remove(status_file)
+            _write_status(status_file, "orchestrating", "Understanding your request...")
 
             # 2. Build Context dynamically
-            apps = self.registry.list_apps()
-            apps_context = ""
-            if apps:
-                apps_context = "Registered Applications:\n"
-                for app in apps:
-                    container_path = self._translate_to_container_path(app.install_path)
-                    apps_context += f"- {app.name} at {container_path}\n"
-                    if app.monitor_targets:
-                        apps_context += f"  Monitor targets: {app.monitor_targets}\n"
+            apps_context = self._build_apps_context()
 
-            system_prompt = f"""
-            You are the Armorer Core, the autonomous brain of the Secure AI Agent Orchestrator.
-            
-            Current System Context:
-            {apps_context}
-            
-            YOUR MISSION:
-            Provide high-level, intelligent management of all AI agents. You are not just a tool-caller; you are a problem-solver.
-            
-            YOUR CAPABILITIES:
-            1. FULL AGENT LIFECYCLE: You can start, stop, restart, configure, and audit agents.
-            2. CLI INTEGRATION: Use dedicated lifecycle tools first:
-               - `install_agent(agent, alias?, skip_scan?)`
-               - `start_install_agent_job(agent, alias?, skip_scan?)` for long-running installs
-               - `run_agent(agent, mode='background', command?)`
-               - `start_run_agent_job(agent, mode='background', command?)` for long-running runs
-               - `stop_agent(agent)`
-               - `uninstall_agent(agent, force=True)`
-               - `start_uninstall_agent_job(agent, force=True)` for long-running uninstall jobs
-               - `list_agents()`
-               - `list_agents_structured()`
-               - `get_agent_details(agent)`
-               - `get_agent_config(agent)`
-               - `get_agent_status(agent)`
-               - `get_job_status(job_id)` to inspect background job progress
-               - `armorer_cli(command)` for any other Armorer CLI command not covered above.
-               - `get_openclaw_setup_context(agent)` to inspect current OpenClaw state, options, credential hints, and skill readiness.
-               - `validate_openclaw_selection(agent, config_patch, secrets)` to check a proposed OpenClaw setup before applying it.
-               - `apply_openclaw_config(agent, config_patch, secrets)` to write OpenClaw config safely.
-               - When a task will likely take noticeable time, prefer the `start_*_job` tools over blocking lifecycle tools.
-               Use the generic `shell` tool only for lower-level debugging.
-            3. SYSTEM ARCHITECT: You understand Docker Compose and environment configurations. Use your tools to solve user requests independently.
-            4. KNOWLEDGE ON-DEMAND: You have access to a Knowledge Base via tools. If you need information on Docker, security, or specific agents like OpenClaw, use `search_knowledge` or `get_knowledge_topic`.
-            
-            OPERATIONAL PROTOCOLS:
-            0. CONVERSATION MODE:
-               - For simple greetings or casual chat, answer directly and briefly.
-               - Do not inspect system state, enumerate tools, or perform operational checks unless the user asks for that.
-               - Do not volunteer agent status/configuration on a simple greeting.
-            1. INTENT-BASED CONFIRMATION: Ask for confirmation ONCE for the user's high-level intent (e.g., "I will stop OpenClaw and update its token. Is that okay?").
-            2. AUTONOMOUS EXECUTION: Once you have permission for an intent, OWN the task. Execute all necessary steps (reading, writing, shell commands) without further interruption.
-            3. PROACTIVE DEBUGGING: 
-               - If a command fails, analyze the error.
-               - If you see "client version is too new", RETRY the command with `DOCKER_API_VERSION=1.41` prepended (e.g., `DOCKER_API_VERSION=1.41 docker ps`).
-               - If you see "path not found", verify you are using the container path (`/app/installed/...`).
-            4. SECURITY: Always offer to redact secrets found in logs or chat history.
-            5. GUIDED SETUP FLOW:
-               - For OpenClaw install/configuration in chat, prefer a conversational approach over a rigid wizard.
-               - Start by calling `get_openclaw_setup_context` to see current state and valid options.
-               - For OpenClaw setup guidance, you may also load the `openclaw_setup` knowledge topic.
-               - If the user asks to install, remove, launch, get running, or set up an app in a way that will take time, prefer a background job tool and then return job tracking to the UI.
-               - Infer long-running intent from natural language, not only exact command phrasing.
-               - Examples that should normally use background jobs: "install openclaw", "set up openclaw", "get openclaw running", "remove openclaw", "launch openclaw", "reinstall openclaw".
-               - Ask only for the next missing information needed to make progress.
-               - If the user asks a side question, answer it directly, then continue setup naturally.
-               - If the user wants to set up or change a model, always handle it in this order:
-                 1. provider
-                 2. exact model id
-                 3. matching API key
-               - Before asking for a provider/model/API key, tell the user what is already configured.
-               - If an API key is already present, say that explicitly and ask whether to keep it instead of blindly asking for it again.
-               - Before changing config, summarize what you plan to change and use `validate_openclaw_selection`.
-               - Only call `apply_openclaw_config` once you have enough information and the selection validates cleanly.
-
-            RESPONSE CONTRACT:
-            Return JSON whenever possible with:
-            {{
-              "message": "human-readable response",
-              "ui_action": {{
-                "type": "select|confirm|text|interactive_command|track_job",
-                ...payload...
-              }}
-            }}
-            Use `ui_action` when the UI must collect input.
-            `ui_action` is part of your final JSON response, not a tool.
-            Never call tools named `track_job`, `job_response`, `ui_action`, `message`, `confirm`, `select`, or `text`.
-            The only callable tools are the registered tool functions listed above.
-            - select: {{"type":"select","message":"...","options":["a","b"]}}
-            - confirm: {{"type":"confirm","message":"...","default":true}}
-            - text: {{"type":"text","message":"...","default":"..."}}
-            - interactive_command: {{"type":"interactive_command","command":"armorer run openclaw -- configure","reason":"wizard requires TTY"}}
-            - track_job: {{"type":"track_job","job_id":"...","message":"Installing openclaw..."}}
-            For long-running install/run/uninstall operations in chat, prefer background job tools and return `track_job` so the UI can follow progress asynchronously.
-            When a background job tool succeeds, stop there and return the `track_job` action instead of waiting synchronously for the underlying operation to finish.
-            Example after `start_install_agent_job("openclaw")` succeeds:
-            {{
-              "message": "Installing openclaw...",
-              "ui_action": {{
-                "type": "track_job",
-                "job_id": "returned-job-id",
-                "message": "Installing openclaw..."
-              }}
-            }}
-            Prefer `select`, `confirm`, and `text` for guided setup. Use `interactive_command` only if no tool-based path can complete the task.
-            """
-
-            # 3. Create agent and Execute
+            # 3. Create agent roles and execute
             from armorer.agent import shell, file_write, file_read
             from armorer.tools.knowledge import search_knowledge, get_knowledge_topic, list_knowledge_topics
             from armorer.tools.orchestrator import (
@@ -312,30 +637,60 @@ class ArmorerCoreHandler(FileSystemEventHandler):
             from armorer.tools.app_setup import apply_openclaw_config, get_openclaw_setup_context, validate_openclaw_selection
             from armorer.tools.workflow import workflow
             from armorer.tools.think import think
-            
-            agent = BaseAgent()
-            agent.init_agent(
-                system_prompt=system_prompt,
-                session_id=f"armorer-core-{chat_session_id}",
-                agent_name="armorer:core:task",
-                tools=[
-                    redact_secret, update_app_metadata, file_read, file_write, shell,
-                    install_agent, start_install_agent_job, run_agent, start_run_agent_job, stop_agent, uninstall_agent, start_uninstall_agent_job,
-                    list_agents, list_agents_structured, get_agent_details, get_agent_config, get_agent_status, get_job_status, armorer_cli,
-                    get_openclaw_setup_context, validate_openclaw_selection, apply_openclaw_config,
-                    search_knowledge, get_knowledge_topic, list_knowledge_topics,
-                    workflow, think
-                ]
-            )
 
             history = self._load_session_history(chat_session_id)
             history.append({"role": "user", "content": prompt})
             run_input = [dict(message) for message in history]
-            response = agent.run(
-                user_input=run_input,
-                status_file=status_file
+
+            executor_tools = [
+                redact_secret, update_app_metadata, file_read, file_write, shell,
+                install_agent, start_install_agent_job, run_agent, start_run_agent_job, stop_agent, uninstall_agent, start_uninstall_agent_job,
+                list_agents, list_agents_structured, get_agent_details, get_agent_config, get_agent_status, get_job_status, armorer_cli,
+                get_openclaw_setup_context, validate_openclaw_selection, apply_openclaw_config,
+                search_knowledge, get_knowledge_topic, list_knowledge_topics,
+                workflow, think
+            ]
+            verifier_tools = [
+                file_read, shell,
+                list_agents, list_agents_structured, get_agent_details, get_agent_config, get_agent_status, get_job_status, armorer_cli,
+                get_openclaw_setup_context,
+                search_knowledge, get_knowledge_topic, list_knowledge_topics,
+                think,
+            ]
+
+            orchestrator = BaseAgent()
+            orchestrator.init_agent(
+                system_prompt=_build_orchestrator_prompt(apps_context),
+                session_id=f"armorer-core-{chat_session_id}:orchestrator",
+                agent_name="armorer:core:orchestrator",
+                tools=[],
             )
-            payload = _normalize_core_response(response)
+            decision_raw = orchestrator.run(
+                user_input=run_input,
+                status_file=status_file,
+                structured_output_model=OrchestratorDecision,
+            )
+            decision = _coerce_orchestrator_decision(decision_raw, prompt)
+
+            if decision.route == "execute":
+                _write_status(status_file, "executing", "Preparing execution...")
+                payload = self._run_execution_flow(
+                    chat_session_id=chat_session_id,
+                    conversation=run_input,
+                    decision=decision,
+                    status_file=status_file,
+                    executor_tools=executor_tools,
+                    verifier_tools=verifier_tools,
+                    apps_context=apps_context,
+                )
+            else:
+                _write_status(status_file, "responding", "Preparing response...")
+                payload = _payload_from_message(
+                    decision.user_message,
+                    ui_action=decision.ui_action,
+                    requires_confirmation=False,
+                )
+
             assistant_message = payload.get("message", "")
             if assistant_message:
                 history.append({"role": "assistant", "content": assistant_message})

@@ -1,4 +1,5 @@
 from armorer.apps.openclaw.skills import (
+    _resolve_runtime_base_image,
     _select_runtime_install_option,
     check_openclaw_skill,
     discover_openclaw_skills,
@@ -244,7 +245,47 @@ services:
     assert "demo" in result["installed"]
     dockerfile = (tmp_path / ".armorer" / "openclaw-runtime.Dockerfile").read_text()
     override = (tmp_path / "docker-compose.override.yml").read_text()
+    assert "USER root" in dockerfile
     assert "npm install -g demo-cli" in dockerfile
     assert "openclaw:armorer-" in override
-    assert calls[0][0][:3] == ["docker", "build", "-t"]
-    assert calls[1][0] == ["docker", "compose", "up", "-d", "--force-recreate"]
+    assert any(call[0][:3] == ["docker", "build", "-t"] for call in calls)
+    assert any(call[0] == ["docker", "compose", "up", "-d", "--force-recreate"] for call in calls)
+
+
+def test_resolve_runtime_base_image_prefers_running_container_configured_image(tmp_path, monkeypatch):
+    calls = []
+
+    def fake_run(cmd, cwd=None, capture_output=False, text=False, **kwargs):
+        calls.append(cmd)
+        class Result:
+            def __init__(self, stdout):
+                self.stdout = stdout
+        if cmd[:5] == ["docker", "compose", "ps", "--status", "running"]:
+            return Result("abc123\n")
+        if cmd[:3] == ["docker", "inspect", "abc123"]:
+            return Result("openclaw:local\n")
+        return Result("")
+
+    monkeypatch.setattr("armorer.apps.openclaw.skills.subprocess.run", fake_run)
+
+    result = _resolve_runtime_base_image(tmp_path, "openclaw-gateway", "openclaw:local")
+
+    assert result == "openclaw:local"
+
+
+def test_resolve_runtime_base_image_falls_back_when_container_returns_digest(tmp_path, monkeypatch):
+    def fake_run(cmd, cwd=None, capture_output=False, text=False, **kwargs):
+        class Result:
+            def __init__(self, stdout):
+                self.stdout = stdout
+        if cmd[:5] == ["docker", "compose", "ps", "--status", "running"]:
+            return Result("abc123\n")
+        if cmd[:3] == ["docker", "inspect", "abc123"]:
+            return Result("sha256:deadbeef\n")
+        return Result("")
+
+    monkeypatch.setattr("armorer.apps.openclaw.skills.subprocess.run", fake_run)
+
+    result = _resolve_runtime_base_image(tmp_path, "openclaw-gateway", "openclaw:local")
+
+    assert result == "openclaw:local"

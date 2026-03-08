@@ -185,6 +185,62 @@ def _runtime_service_name(install_dir: Path) -> str:
     return next(iter(services.keys()), "openclaw-gateway")
 
 
+def _resolve_runtime_base_image(install_dir: Path, service_name: str, default_image: str) -> str:
+    ps = subprocess.run(
+        ["docker", "compose", "ps", "--status", "running", "-q", service_name],
+        cwd=install_dir,
+        capture_output=True,
+        text=True,
+    )
+    container_id = str(getattr(ps, "stdout", "") or "").strip()
+    if not container_id:
+        return default_image
+    inspect = subprocess.run(
+        ["docker", "inspect", container_id, "--format", "{{.Config.Image}}"],
+        cwd=install_dir,
+        capture_output=True,
+        text=True,
+    )
+    image_ref = str(getattr(inspect, "stdout", "") or "").strip()
+    if image_ref.startswith("sha256:"):
+        return default_image
+    return image_ref or default_image
+
+
+def _resolve_runtime_user(install_dir: Path, service_name: str, base_image: str, service_config: Optional[Dict[str, Any]] = None) -> str:
+    configured_user = ""
+    if isinstance(service_config, dict):
+        configured_user = _normalize_metadata_value(service_config.get("user"))
+        if configured_user:
+            return configured_user
+
+    ps = subprocess.run(
+        ["docker", "compose", "ps", "--status", "running", "-q", service_name],
+        cwd=install_dir,
+        capture_output=True,
+        text=True,
+    )
+    container_id = str(getattr(ps, "stdout", "") or "").strip()
+    if container_id:
+        inspect = subprocess.run(
+            ["docker", "inspect", container_id, "--format", "{{.Config.User}}"],
+            cwd=install_dir,
+            capture_output=True,
+            text=True,
+        )
+        runtime_user = _normalize_metadata_value(getattr(inspect, "stdout", ""))
+        if runtime_user:
+            return runtime_user
+
+    inspect_image = subprocess.run(
+        ["docker", "image", "inspect", base_image, "--format", "{{.Config.User}}"],
+        cwd=install_dir,
+        capture_output=True,
+        text=True,
+    )
+    return _normalize_metadata_value(getattr(inspect_image, "stdout", ""))
+
+
 def runtime_openclaw_bin_exists(install_dir: Path, bin_name: str, service_name: Optional[str] = None) -> bool:
     service = service_name or _runtime_service_name(install_dir)
     shell_cmd = f"command -v {shlex.quote(bin_name)} >/dev/null 2>&1"
@@ -236,6 +292,7 @@ def _render_runtime_overlay(
     apt_packages: List[str],
     npm_packages: List[str],
     go_modules: List[str],
+    runtime_user: str = "",
 ) -> tuple[str, str]:
     dockerfile_lines: List[str] = []
     if go_modules:
@@ -249,6 +306,10 @@ def _render_runtime_overlay(
             ]
         )
     dockerfile_lines.append(f"FROM {base_image}")
+    needs_root = bool(apt_packages or npm_packages)
+    normalized_user = _normalize_metadata_value(runtime_user)
+    if needs_root:
+        dockerfile_lines.append("USER root")
     if apt_packages:
         dockerfile_lines.append(
             "RUN apt-get update && apt-get install -y --no-install-recommends "
@@ -259,6 +320,8 @@ def _render_runtime_overlay(
         dockerfile_lines.append("RUN npm install -g " + " ".join(npm_packages))
     if go_modules:
         dockerfile_lines.append("COPY --from=armorer_go_builder /opt/armorer/bin/ /usr/local/bin/")
+    if needs_root and normalized_user and normalized_user not in {"root", "0"}:
+        dockerfile_lines.append(f"USER {normalized_user}")
     dockerfile_text = "\n".join(dockerfile_lines).rstrip() + "\n"
 
     override = {
@@ -299,7 +362,9 @@ def ensure_openclaw_skill_runtime_dependencies(
 
     services = _load_compose_services(install_dir)
     gateway = services.get("openclaw-gateway", {}) if isinstance(services.get("openclaw-gateway"), dict) else {}
-    base_image = str(gateway.get("image") or "").strip() or "openclaw:local"
+    compose_image = str(gateway.get("image") or "").strip() or "openclaw:local"
+    base_image = _resolve_runtime_base_image(install_dir, "openclaw-gateway", compose_image)
+    runtime_user = _resolve_runtime_user(install_dir, "openclaw-gateway", base_image, gateway)
 
     apt_packages: List[str] = []
     npm_packages: List[str] = []
@@ -340,6 +405,7 @@ def ensure_openclaw_skill_runtime_dependencies(
         apt_packages=sorted(set(apt_packages)),
         npm_packages=sorted(set(npm_packages)),
         go_modules=sorted(set(go_modules)),
+        runtime_user=runtime_user,
     )
     dockerfile_path.write_text(dockerfile_text)
     override_path.write_text(override_text)

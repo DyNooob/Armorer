@@ -210,6 +210,7 @@ def apply_openclaw_instance_config(
     install_dir: Path,
     config: OpenClawInstanceConfig,
     secrets_map: Dict[str, str] | None = None,
+    managed_skill_keys: list[str] | None = None,
 ) -> Dict[str, Any]:
     secrets_map = secrets_map or {}
     ensure_openclaw_instance_ports(install_dir)
@@ -278,10 +279,29 @@ def apply_openclaw_instance_config(
             }
         ]
 
+    channels_cfg = data.get("channels")
+    if not isinstance(channels_cfg, dict):
+        channels_cfg = {}
+        data["channels"] = channels_cfg
+    managed_channels = set(_CHANNEL_ENV_KEYS.keys())
+    selected_channels = set(config.enabled_channels)
+    for channel in managed_channels:
+        existing_channel_cfg = channels_cfg.get(channel)
+        if channel in selected_channels:
+            next_channel_cfg = dict(existing_channel_cfg) if isinstance(existing_channel_cfg, dict) else {}
+            next_channel_cfg["enabled"] = True
+            channels_cfg[channel] = next_channel_cfg
+            continue
+        if isinstance(existing_channel_cfg, dict):
+            next_channel_cfg = dict(existing_channel_cfg)
+            next_channel_cfg["enabled"] = False
+            channels_cfg[channel] = next_channel_cfg
+
     skills = data.setdefault("skills", {})
     entries = skills.setdefault("entries", {})
-    managed_skill_keys = set(config.enabled_skills) | set(config.skill_settings.keys())
-    for skill_key in managed_skill_keys:
+    desired_skill_keys = set(config.enabled_skills) | set(config.skill_settings.keys())
+    managed_skill_scope = set(managed_skill_keys or []) | desired_skill_keys
+    for skill_key in managed_skill_scope:
         existing_entry = entries.get(skill_key, {}) if isinstance(entries.get(skill_key), dict) else {}
         next_entry = dict(existing_entry)
         next_entry["enabled"] = False

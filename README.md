@@ -57,6 +57,11 @@ Repo-local instruction files:
 - [AGENTS.md](AGENTS.md)
 - [SKILL.md](SKILL.md)
 
+Project-local skill entry points:
+
+- [.codex/skills/armorer/SKILL.md](.codex/skills/armorer/SKILL.md)
+- [.claude/skills/armorer/SKILL.md](.claude/skills/armorer/SKILL.md)
+
 These files tell a coding agent how to:
 
 - inspect installed apps
@@ -77,6 +82,39 @@ uv run armorer uninstall openclaw --force
 ```
 
 This is the best option when you want a coding agent to drive the workflow end-to-end from the repo.
+
+### Install The Armorer Skill
+
+If you want Codex or Claude Code to install the Armorer skill rather than just use the repo directly, use the packaged skill bundle here:
+
+- [skills/armorer/SKILL.md](skills/armorer/SKILL.md)
+
+Armorer CLI can install the bundled skill for you:
+
+```bash
+uv run armorer skill install --target codex
+uv run armorer skill install --target claude
+uv run armorer skill install --target all
+uv run armorer skill install --target all --scope project
+```
+
+Codex:
+
+- install the root skill or the packaged bundle from this repository
+- if using Codex's installer flow, prefer the `skills/armorer` path
+- restart Codex after installation
+
+Claude Code:
+
+- project-local usage is available immediately through `.claude/skills/armorer`
+- plugin packaging is provided at [.claude-plugin/plugin.json](.claude-plugin/plugin.json)
+- the Claude plugin exposes the bundled skill from `skills/armorer`
+
+This split keeps the repository usable in three modes:
+
+- direct repo-local guidance through `AGENTS.md` and `SKILL.md`
+- installable skill bundle through `skills/armorer`
+- Claude plugin packaging through `.claude-plugin`
 
 ### 2. Use Armorer Chat
 

@@ -12,8 +12,9 @@ import questionary
 import datetime
 import uuid
 import time
+from dataclasses import asdict
 from pathlib import Path
-from typing import List, Optional, Dict, Any
+from typing import List, Optional, Dict, Any, Literal
 from rich.console import Console
 from rich.rule import Rule
 from rich.panel import Panel
@@ -32,6 +33,7 @@ from armorer.catalog import resolve_playbook
 from armorer.openclaw_config import ensure_openclaw_bootstrap_config, ensure_openclaw_instance_ports
 from armorer.apps.openclaw import (
     OpenClawInstanceConfig,
+    approve_openclaw_pairings,
     apply_openclaw_instance_config,
     bind_openclaw_channels,
     ensure_openclaw_skill_runtime_dependencies,
@@ -41,11 +43,15 @@ from armorer.apps.openclaw import (
 )
 from armorer.apps.openclaw.skills import OpenClawSkill, check_openclaw_skill, discover_openclaw_skills
 from armorer.apps.openclaw.credential_help import CREDENTIAL_HELP
+from armorer.compose_runtime import build_compose_service_command
+from armorer.tools.app_setup import apply_openclaw_config
 from armorer.tools.orchestrator import clear_chat_backlog, clear_job_records
 
 app = typer.Typer(help="🛡️ Armorer: Secure AI Agent Orchestrator", no_args_is_help=True)
 app_mgmt = typer.Typer(help="Configure and manage installed applications.")
+skill_app = typer.Typer(help="Install Armorer-compatible skills for coding agents.")
 app.add_typer(app_mgmt, name="app")
+app.add_typer(skill_app, name="skill")
 console = Console()
 
 try:
@@ -89,6 +95,145 @@ def _ui_checkbox(message: str, choices: List[Any]):
         return inquirer.checkbox(message=message, choices=choices).execute()
     return questionary.checkbox(message, choices=choices).ask()
 
+
+def _normalize_cli_multi_option(values: Optional[List[str]]) -> Optional[List[str]]:
+    if values is None:
+        return None
+    normalized: List[str] = []
+    for raw in values:
+        item = str(raw or "").strip()
+        if not item:
+            continue
+        if item.lower() in {"none", "disabled", "skip", "off"}:
+            return []
+        normalized.append(item)
+    deduped: List[str] = []
+    seen = set()
+    for item in normalized:
+        if item in seen:
+            continue
+        seen.add(item)
+        deduped.append(item)
+    return deduped
+
+
+def _parse_secret_options(secret_options: Optional[List[str]]) -> Dict[str, str]:
+    parsed: Dict[str, str] = {}
+    for raw in secret_options or []:
+        item = str(raw or "").strip()
+        if not item:
+            continue
+        if "=" not in item:
+            raise typer.BadParameter(f"Secrets must use KEY=VALUE format. Invalid entry: {item}")
+        key, value = item.split("=", 1)
+        key = key.strip()
+        if not key:
+            raise typer.BadParameter(f"Secrets must use KEY=VALUE format. Invalid entry: {item}")
+        parsed[key] = value
+    return parsed
+
+
+def _parse_pairing_code_options(pairing_options: Optional[List[str]]) -> Dict[str, str]:
+    parsed: Dict[str, str] = {}
+    for raw in pairing_options or []:
+        item = str(raw or "").strip()
+        if not item:
+            continue
+        if "=" not in item:
+            raise typer.BadParameter(
+                f"Pairing codes must use CHANNEL=CODE format. Invalid entry: {item}"
+            )
+        channel, code = item.split("=", 1)
+        channel = channel.strip().lower()
+        code = code.strip()
+        if not channel or not code:
+            raise typer.BadParameter(
+                f"Pairing codes must use CHANNEL=CODE format. Invalid entry: {item}"
+            )
+        parsed[channel] = code
+    return parsed
+
+
+def _render_openclaw_apply_result(result: Dict[str, Any]) -> None:
+    if not result.get("ok"):
+        console.print(f"[red]{result.get('message') or 'OpenClaw configuration was not applied.'}[/red]")
+        for error in result.get("errors", []) or []:
+            console.print(f"[red]{error}[/red]")
+        for item in result.get("missing_credentials", []) or []:
+            key_name = item.get("key") or "unknown"
+            reason = item.get("reason") or "required"
+            console.print(f"[yellow]Missing credential:[/yellow] {key_name} ({reason})")
+            help_meta = item.get("help") if isinstance(item.get("help"), dict) else {}
+            title = str(help_meta.get("title") or "").strip()
+            detail = str(help_meta.get("detail") or "").strip()
+            where = str(help_meta.get("where") or "").strip()
+            if title:
+                console.print(f"[dim]{title}[/dim]")
+            if detail:
+                console.print(f"[dim]{detail}[/dim]")
+            if where:
+                console.print(f"[dim]Where to get it: {where}[/dim]")
+        raise typer.Exit(1)
+
+    state = (((result.get("result") or {}) if isinstance(result.get("result"), dict) else {}).get("app_config_state") or {})
+    provider = state.get("primary_provider", "unknown")
+    model = state.get("default_model", "unknown")
+    channels = state.get("enabled_channels") or []
+    channels_bound = bool(result.get("channels_bound", True))
+    channel_statuses = ((result.get("channel_verification") or {}) if isinstance(result.get("channel_verification"), dict) else {}).get("statuses") or {}
+    channel_summary = ", ".join(
+        f"{channel}={'ok' if details.get('verified') else 'needs attention'}"
+        for channel, details in channel_statuses.items()
+    ) or ("deferred" if channels and not channels_bound else (", ".join(channels) if channels else "none"))
+    pairing_statuses = ((result.get("pairing_approval") or {}) if isinstance(result.get("pairing_approval"), dict) else {}).get("statuses") or {}
+    pairing_summary = ", ".join(
+        f"{channel}={'approved' if details.get('approved') else ('deferred' if details.get('deferred') else 'needs attention')}"
+        for channel, details in pairing_statuses.items()
+    )
+
+    console.print(Panel(
+        f"[bold green]OpenClaw is configured inside Armorer.[/bold green]\n"
+        f"Provider: [bold]{provider}[/bold]\n"
+        f"Model: [bold]{model}[/bold]\n"
+        f"Channels: [bold]{', '.join(channels) or 'none'}[/bold]\n"
+        f"Channel verification: [bold]{channel_summary}[/bold]"
+        + (f"\nChannel pairing: [bold]{pairing_summary}[/bold]" if pairing_summary else ""),
+        border_style="green",
+    ))
+    for warning in result.get("warnings", []) or []:
+        console.print(f"[yellow]{warning}[/yellow]")
+
+
+def _prompt_openclaw_pairing_followup(install_dir: Path, enabled_channels: List[str]) -> Dict[str, Any]:
+    statuses: Dict[str, Dict[str, Any]] = {}
+    warnings: List[str] = []
+    pairable_channels = [channel for channel in enabled_channels if channel in {"telegram"}]
+    for channel in pairable_channels:
+        if channel == "telegram":
+            console.print(
+                Panel(
+                    "To finish Telegram DM pairing:\n"
+                    "1. Send any message to the Telegram bot.\n"
+                    "2. Copy the pairing code from the bot reply.\n"
+                    "3. Paste that code here so Armorer can approve it.\n\n"
+                    "OpenClaw expects a command like:\n"
+                    "[bold]openclaw pairing approve telegram <code>[/bold]",
+                    border_style="cyan",
+                )
+            )
+        if not _ui_confirm(f"Do you want to approve the {channel} pairing code now?", default=True):
+            statuses[channel] = {"approved": False, "deferred": True, "detail": "deferred"}
+            continue
+        code = (_ui_text(f"Paste the {channel} pairing code", default="") or "").strip()
+        if not code:
+            statuses[channel] = {"approved": False, "deferred": True, "detail": "no code entered"}
+            warnings.append(f"{channel}: pairing was deferred because no code was entered.")
+            continue
+        approval = approve_openclaw_pairings(install_dir, {channel: code})
+        statuses.update(approval.get("statuses", {}))
+        warnings.extend(approval.get("warnings", []))
+    return {"statuses": statuses, "warnings": warnings}
+
 def _env_flag(name: str, default: bool = False) -> bool:
     raw = os.getenv(name)
     if raw is None:
@@ -123,7 +268,7 @@ def _normalize_slash_commands() -> None:
 def _should_bypass_self_dockerize() -> bool:
     if len(sys.argv) < 2:
         return False
-    return sys.argv[1] in {"chat", "/chat", "core"}
+    return sys.argv[1] in {"chat", "/chat", "core", "skill"}
 
 def _check_self_dockerize():
     """Run Armorer inside Docker by default when invoked on the host."""
@@ -226,6 +371,89 @@ def _resolve_install_path(path: str, to_host: bool = False) -> Path:
             return Path("/app/installed") / parts[1]
             
     return p
+
+
+def _repo_root() -> Path:
+    return Path(__file__).resolve().parents[2]
+
+
+def _parse_skill_frontmatter(skill_dir: Path) -> Dict[str, Any]:
+    skill_md = skill_dir / "SKILL.md"
+    if not skill_md.exists():
+        raise typer.BadParameter(f"No SKILL.md found in {skill_dir}")
+    content = skill_md.read_text(encoding="utf-8")
+    if not content.startswith("---\n"):
+        raise typer.BadParameter(f"{skill_md} is missing YAML frontmatter.")
+    match = re.match(r"^---\n(.*?)\n---", content, re.DOTALL)
+    if not match:
+        raise typer.BadParameter(f"{skill_md} has invalid YAML frontmatter.")
+    try:
+        frontmatter = yaml.safe_load(match.group(1)) or {}
+    except yaml.YAMLError as exc:
+        raise typer.BadParameter(f"{skill_md} has invalid YAML frontmatter: {exc}") from exc
+    if not isinstance(frontmatter, dict):
+        raise typer.BadParameter(f"{skill_md} frontmatter must be a mapping.")
+    name = str(frontmatter.get("name", "") or "").strip()
+    description = str(frontmatter.get("description", "") or "").strip()
+    if not name:
+        raise typer.BadParameter(f"{skill_md} must define a non-empty 'name'.")
+    if not description:
+        raise typer.BadParameter(f"{skill_md} must define a non-empty 'description'.")
+    return frontmatter
+
+
+def _resolve_skill_source(source: Optional[str], expected_skill_name: Optional[str] = None) -> Path:
+    if source:
+        raw = Path(source).expanduser()
+        skill_dir = raw.parent if raw.is_file() and raw.name == "SKILL.md" else raw
+    else:
+        packaged = _repo_root() / "skills" / (expected_skill_name or "armorer")
+        if packaged.exists():
+            skill_dir = packaged
+        else:
+            skill_dir = _repo_root()
+    skill_dir = skill_dir.resolve()
+    frontmatter = _parse_skill_frontmatter(skill_dir)
+    actual_name = str(frontmatter.get("name", "") or "").strip()
+    if expected_skill_name and actual_name != expected_skill_name:
+        raise typer.BadParameter(
+            f"Skill source {skill_dir} declares name '{actual_name}', expected '{expected_skill_name}'."
+        )
+    return skill_dir
+
+
+def _skill_target_root(target: str, scope: str) -> Path:
+    if scope == "project":
+        base = Path.cwd()
+    else:
+        base = Path.home()
+    if target == "codex":
+        return base / ".codex" / "skills"
+    if target == "claude":
+        return base / ".claude" / "skills"
+    raise typer.BadParameter(f"Unsupported skill target: {target}")
+
+
+def _install_skill_dir(
+    *,
+    skill_dir: Path,
+    target: str,
+    scope: str,
+    force: bool,
+) -> Path:
+    frontmatter = _parse_skill_frontmatter(skill_dir)
+    skill_name = str(frontmatter["name"]).strip()
+    dest_root = _skill_target_root(target, scope)
+    dest_dir = dest_root / skill_name
+    dest_root.mkdir(parents=True, exist_ok=True)
+    if dest_dir.exists():
+        if not force:
+            raise typer.BadParameter(
+                f"Skill destination already exists: {dest_dir}. Use --force to replace it."
+            )
+        shutil.rmtree(dest_dir)
+    shutil.copytree(skill_dir, dest_dir)
+    return dest_dir
 
 
 def _check_notifications():
@@ -1191,6 +1419,13 @@ def _configure_openclaw_instance(app_meta: AppMetadata, install_dir: Path) -> tu
                 secrets_to_apply[key] = entered
                 cfg.save_to_vault(key, entered, description=f"{channel} credential for {app_meta.name}")
 
+    bind_channels_now = True
+    if enabled_channels:
+        bind_channels_now = _ui_confirm(
+            "Do you want Armorer to bind and verify the selected channels now?",
+            default=True,
+        )
+
     web_provider_key = {
         "brave": "BRAVE_API_KEY",
         "perplexity": "PERPLEXITY_API_KEY",
@@ -1231,7 +1466,10 @@ def _configure_openclaw_instance(app_meta: AppMetadata, install_dir: Path) -> tu
             skill_settings=skill_settings,
             web_search_provider=web_provider,
         ),
-        secrets_to_apply,
+        {
+            **secrets_to_apply,
+            "__ARMORER_BIND_CHANNELS__": "true" if bind_channels_now else "false",
+        },
     )
 
 
@@ -1641,6 +1879,14 @@ def _recent_install_skip_update(app_meta: AppMetadata, install_dir: Path, cooldo
     return False
 
 
+def _should_check_runtime_updates(run_args: List[str]) -> bool:
+    if not sys.stdin.isatty():
+        return False
+    if _is_status_like_command(run_args or []):
+        return False
+    return True
+
+
 def _is_repo_behind_upstream(install_dir: Path) -> bool:
     """True only when local branch is behind its configured upstream."""
     upstream = subprocess.run(
@@ -1823,19 +2069,24 @@ def _run_compose_service_command(
     *,
     label: str,
 ) -> subprocess.CompletedProcess:
-    delegate = _resolve_exec_delegate_service(install_dir, services_data, service_name, run_args)
+    built = build_compose_service_command(
+        install_dir,
+        services_data,
+        service_name,
+        run_args,
+        use_service_ports=True,
+    )
+    delegate = built["delegate"]
     if delegate:
-        cmd = ["docker", "compose", "exec", "-T", delegate["service"]] + delegate["command"]
         console.print(
             f"\n[cyan]▶ {label}: docker compose exec -T {delegate['service']} {' '.join(delegate['command'])}[/cyan]"
         )
     else:
-        cmd = ["docker", "compose", "run", "--rm", "--service-ports", service_name] + run_args
         console.print(
             f"\n[cyan]▶ {label}: docker compose run --rm {service_name} {' '.join(run_args)}[/cyan]"
         )
     return subprocess.run(
-        cmd,
+        built["cmd"],
         cwd=install_dir,
         env=run_env,
         stdin=sys.stdin,
@@ -1932,8 +2183,10 @@ def _resolve_openclaw_gateway_action(
     raise typer.Exit(0)
 
 
-def _reconcile_openclaw_channels_on_run(app_meta: AppMetadata, install_dir: Path) -> None:
+def _reconcile_openclaw_channels_on_run(app_meta: AppMetadata, install_dir: Path, run_args: Optional[List[str]] = None) -> None:
     if (app_meta.agent_id or app_meta.name) != "openclaw":
+        return
+    if _is_status_like_command(run_args or []):
         return
     enabled_channels = list(getattr(app_meta, "channels_enabled", []) or [])
     if not enabled_channels:
@@ -1956,7 +2209,8 @@ def _reconcile_openclaw_channels_on_run(app_meta: AppMetadata, install_dir: Path
                 secrets_map[key_name] = value
 
     bind_result = bind_openclaw_channels(install_dir, enabled_channels, secrets_map)
-    verify_result = verify_openclaw_channels(install_dir, enabled_channels)
+    channels_to_verify = list(bind_result.get("bound_channels", []) or [])
+    verify_result = verify_openclaw_channels(install_dir, channels_to_verify) if channels_to_verify else {"statuses": {}, "warnings": []}
     for warning in list(bind_result.get("warnings", [])) + list(verify_result.get("warnings", [])):
         console.print(f"[yellow]{warning}[/yellow]")
 
@@ -1994,16 +2248,18 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
         registry.add_app(app_meta)
 
     install_dir = _resolve_install_path(app_meta.install_path)
+    run_args = list(ctx.args or [])
     _ensure_runtime_path_env_defaults(install_dir)
-    _ensure_runtime_local_images(install_dir)
+    if not _is_status_like_command(run_args):
+        _ensure_runtime_local_images(install_dir)
     if not install_dir.exists():
         console.print(f"[red]Error: Install path no longer exists:[/red] {install_dir}")
         console.print("[dim]The agent may have been moved or deleted. You can uninstall and reinstall it.[/dim]")
         raise typer.Exit(1)
-    _reconcile_openclaw_channels_on_run(app_meta, install_dir)
+    _reconcile_openclaw_channels_on_run(app_meta, install_dir, run_args)
 
     # Check for updates (if git repo with upstream tracking)
-    if (install_dir / ".git").exists():
+    if (install_dir / ".git").exists() and _should_check_runtime_updates(run_args):
         update_available = False
         try:
             if not _recent_install_skip_update(app_meta, install_dir):
@@ -2061,7 +2317,8 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
             run_args = gateway_resolution.get("run_args", run_args)
             command_label = gateway_resolution.get("command_label", command_label)
 
-        _prefill_from_vault_checklist(agent, install_dir, command_label, run_args)
+        if not _is_status_like_command(run_args):
+            _prefill_from_vault_checklist(agent, install_dir, command_label, run_args)
         run_env = _build_runtime_env(install_dir)
         _run_compose_service_command(
             install_dir,
@@ -2187,7 +2444,6 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
             registry.add_app(app_meta)
     
     repair_budget = 3
-    _ensure_armorer_core()
     _apply_learned_repairs_before_run(agent, install_dir)
     known_spec = resolve_playbook(agent) or resolve_playbook(str(app_meta.install_path))
     while True:
@@ -2307,7 +2563,8 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
                             return
                         run_args = gateway_resolution.get("run_args", run_args)
 
-                    _prefill_from_vault_checklist(agent, install_dir, cmd_data.get("label", ""), run_args)
+                    if not _is_status_like_command(run_args):
+                        _prefill_from_vault_checklist(agent, install_dir, cmd_data.get("label", ""), run_args)
                     run_env = _build_runtime_env(install_dir)
                     
                     # Execute the shortcut
@@ -2346,7 +2603,8 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
                 subprocess.run(["docker", "compose", "down"], cwd=install_dir,
                                capture_output=True)
 
-            _prefill_from_vault_checklist(agent, install_dir, "custom", ctx.args)
+            if not _is_status_like_command(list(ctx.args or [])):
+                _prefill_from_vault_checklist(agent, install_dir, "custom", ctx.args)
             run_env = _build_runtime_env(install_dir)
             result = _run_compose_service_command(
                 install_dir,
@@ -2509,13 +2767,14 @@ def install(
             install_dir = _resolve_install_path(installed_app.install_path)
             if install_dir.exists() and _ui_confirm("Set up this OpenClaw in Armorer now?", default=True):
                 config_state, secrets_map = _configure_openclaw_instance(installed_app, install_dir)
-                result = apply_openclaw_instance_config(install_dir, config_state, secrets_map=secrets_map)
-                installed_app.app_config_state = result.get("app_config_state", {})
-                installed_app.managed_files = result.get("managed_files", [])
-                installed_app.channels_enabled = result.get("channels_enabled", [])
-                installed_app.skills_enabled = result.get("skills_enabled", [])
-                installed_app.injected_skills = result.get("skills_enabled", [])
-                registry.add_app(installed_app)
+                bind_channels = secrets_map.pop("__ARMORER_BIND_CHANNELS__", "true").lower() == "true"
+                result = apply_openclaw_config(
+                    installed_app.name,
+                    config_patch=asdict(config_state),
+                    secrets=secrets_map,
+                    bind_channels=bind_channels,
+                )
+                _render_openclaw_apply_result(result)
 
     console.print()
     console.print(Panel(
@@ -3057,8 +3316,19 @@ def config():
             console.print(table)
 
 
+@app_mgmt.command("config")
 @app_mgmt.command("configure")
-def app_configure(agent: str):
+def app_configure(
+    agent: str,
+    provider: Optional[str] = typer.Option(None, "--provider", help="Set the model provider."),
+    model: Optional[str] = typer.Option(None, "--model", help="Set the model id."),
+    channel: Optional[List[str]] = typer.Option(None, "--channel", help="Enable channels. Repeatable. Use 'none' to clear all."),
+    skill: Optional[List[str]] = typer.Option(None, "--skill", help="Enable skills. Repeatable. Use 'none' to clear all."),
+    web_search_provider: Optional[str] = typer.Option(None, "--web-search-provider", help="Set the web search provider or 'disabled'."),
+    secret: Optional[List[str]] = typer.Option(None, "--secret", help="Provide KEY=VALUE secrets or runtime config values. Repeatable."),
+    pairing_code: Optional[List[str]] = typer.Option(None, "--pairing-code", help="Provide CHANNEL=CODE pairing approvals after binding. Repeatable."),
+    bind_now: Optional[bool] = typer.Option(None, "--bind-now/--skip-bind", help="Bind and verify selected channels immediately after applying config."),
+):
     """Configure an installed application inside Armorer."""
     load_dotenv(override=True)
     _check_notifications()
@@ -3078,33 +3348,110 @@ def app_configure(agent: str):
         console.print(f"[yellow]App-native Armorer configuration is not implemented yet for '{app_meta.name}'.[/yellow]")
         raise typer.Exit(1)
 
-    config_state, secrets_map = _configure_openclaw_instance(app_meta, install_dir)
-    result = apply_openclaw_instance_config(install_dir, config_state, secrets_map=secrets_map)
-    channel_bind = bind_openclaw_channels(install_dir, list(config_state.enabled_channels), secrets_map)
-    channel_verify = verify_openclaw_channels(install_dir, list(config_state.enabled_channels)) if config_state.enabled_channels else {"statuses": {}, "warnings": []}
-    app_meta.app_config_state = result.get("app_config_state", {})
-    app_meta.managed_files = result.get("managed_files", [])
-    app_meta.channels_enabled = result.get("channels_enabled", [])
-    app_meta.skills_enabled = result.get("skills_enabled", [])
-    app_meta.injected_skills = result.get("skills_enabled", [])
-    registry.add_app(app_meta)
+    provided_channels = _normalize_cli_multi_option(channel)
+    provided_skills = _normalize_cli_multi_option(skill)
+    secrets_map = _parse_secret_options(secret)
+    pairing_codes = _parse_pairing_code_options(pairing_code)
+    config_patch: Dict[str, Any] = {}
+    if provider is not None:
+        config_patch["primary_provider"] = provider
+    if model is not None:
+        config_patch["default_model"] = model
+    if provided_channels is not None:
+        config_patch["enabled_channels"] = provided_channels
+    if provided_skills is not None:
+        config_patch["enabled_skills"] = provided_skills
+    if web_search_provider is not None:
+        config_patch["web_search_provider"] = web_search_provider
 
-    channel_statuses = channel_verify.get("statuses") or {}
-    channel_summary = ", ".join(
-        f"{channel}={'ok' if details.get('verified') else 'needs attention'}"
-        for channel, details in channel_statuses.items()
-    ) or "none"
+    if config_patch or secrets_map or pairing_codes:
+        if provider is not None and model is None:
+            current = load_openclaw_instance_config(
+                install_dir,
+                app_meta.app_config_state if isinstance(app_meta.app_config_state, dict) else {},
+            )
+            if provider != current.primary_provider:
+                config_patch["default_model"] = _default_model(provider)
 
-    console.print(Panel(
-        f"[bold green]OpenClaw is configured inside Armorer.[/bold green]\n"
-        f"Access: [bold]{config_state.access_mode}[/bold]\n"
-        f"Provider: [bold]{config_state.primary_provider}[/bold]\n"
-        f"Model: [bold]{config_state.default_model}[/bold]\n"
-        f"Channel verification: [bold]{channel_summary}[/bold]",
-        border_style="green",
-    ))
-    for warning in channel_bind.get("warnings", []) + channel_verify.get("warnings", []):
-        console.print(f"[yellow]{warning}[/yellow]")
+        result = apply_openclaw_config(
+            app_meta.name,
+            config_patch=config_patch,
+            secrets=secrets_map,
+            bind_channels=True if bind_now is None else bind_now,
+            pairing_codes=pairing_codes,
+        )
+        _render_openclaw_apply_result(result)
+        return
+
+    config_state, interactive_secrets = _configure_openclaw_instance(app_meta, install_dir)
+    bind_channels = interactive_secrets.pop("__ARMORER_BIND_CHANNELS__", "true").lower() == "true"
+    result = apply_openclaw_config(
+        app_meta.name,
+        config_patch=asdict(config_state),
+        secrets=interactive_secrets,
+        bind_channels=bind_channels,
+    )
+    if bind_channels and result.get("ok") and config_state.enabled_channels:
+        pairing_result = _prompt_openclaw_pairing_followup(install_dir, list(config_state.enabled_channels))
+        if pairing_result.get("statuses") or pairing_result.get("warnings"):
+            result["pairing_approval"] = pairing_result
+            result["warnings"] = list(result.get("warnings") or []) + list(pairing_result.get("warnings") or [])
+    _render_openclaw_apply_result(result)
+
+
+@skill_app.command("install")
+def skill_install(
+    target: Literal["codex", "claude", "all"] = typer.Option(
+        "all",
+        "--target",
+        help="Which coding-agent skill directory to install into.",
+    ),
+    scope: Literal["user", "project"] = typer.Option(
+        "user",
+        "--scope",
+        help="Install into the user's global skill directory or the current project's local skill directory.",
+    ),
+    source: Optional[str] = typer.Option(
+        None,
+        "--source",
+        help="Path to a skill directory or SKILL.md. Defaults to Armorer's bundled skills/armorer package.",
+    ),
+    force: bool = typer.Option(
+        False,
+        "--force",
+        "-f",
+        help="Replace an existing installed skill if the destination already exists.",
+    ),
+):
+    """Install the Armorer skill for Codex, Claude Code, or both."""
+    skill_dir = _resolve_skill_source(source, expected_skill_name="armorer")
+    frontmatter = _parse_skill_frontmatter(skill_dir)
+    targets = ["codex", "claude"] if target == "all" else [target]
+
+    installed: List[tuple[str, Path]] = []
+    for item in targets:
+        dest_dir = _install_skill_dir(
+            skill_dir=skill_dir,
+            target=item,
+            scope=scope,
+            force=force,
+        )
+        installed.append((item, dest_dir))
+
+    rows = "\n".join(
+        f"- [bold]{item}[/bold]: {path}"
+        for item, path in installed
+    )
+    reload_hint = "Restart the target coding agent to pick up the new skill."
+    if scope == "project":
+        reload_hint = "Restart or reopen the target coding agent in this project to pick up the new skill."
+    console.print(
+        Panel(
+            f"[bold green]Installed skill '{frontmatter['name']}'[/bold green]\n{rows}\n\n[dim]{reload_hint}[/dim]",
+            border_style="green",
+        )
+    )
+
 
 # --- Core Management ---
 core_app = typer.Typer(help="Manage the Armorer Core Service")

@@ -524,6 +524,7 @@ class ArmorerChatApp(App):
         status_path = self.status_dir / f"{task_id}.json"
         inbox_path = self.inbox / f"{task_id}.json"
         last_status = ""
+        last_phase = ""
         started_at = time.time()
         timeout_s = 180
         warned_slow = False
@@ -531,19 +532,27 @@ class ArmorerChatApp(App):
         while not result_path.exists():
             if status_path.exists():
                 try:
-                    msg = json.loads(status_path.read_text()).get("message", "")
-                    if msg and msg != last_status:
-                        last_status = msg
-                        self.call_from_thread(self._set_busy, True, f"{msg[:120]}")
+                    status_data = json.loads(status_path.read_text())
+                    msg = str(status_data.get("message", "") or "").strip()
+                    phase = str(status_data.get("phase", "") or "").strip()
+                    phase_label = phase.replace("_", " ").strip()
+                    if phase_label:
+                        phase_label = phase_label.capitalize()
+                    display = f"{phase_label}: {msg}" if phase_label and msg else (msg or phase_label)
+                    if display and (display != last_status or phase != last_phase):
+                        last_status = display
+                        last_phase = phase
+                        self.call_from_thread(self._set_busy, True, f"{display[:120]}")
                 except Exception:
                     pass
             elapsed = time.time() - started_at
             if elapsed > 90 and not warned_slow:
                 warned_slow = True
+                extra = f" Current phase: {last_status}" if last_status else ""
                 self.call_from_thread(
                     self._append,
                     "system",
-                    f"Still waiting for Armorer Core on task `{task_id}`. The request is still active.",
+                    f"Still waiting for Armorer Core on task `{task_id}`. The request is still active.{extra}",
                 )
             if elapsed > timeout_s and inbox_path.exists():
                 time.sleep(0.5)

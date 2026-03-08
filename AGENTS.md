@@ -141,6 +141,17 @@ Examples:
 
 When config is app-specific, inspect the adapter or knowledge files in `src/armorer/apps/` and `src/armorer/knowledge/` before changing behavior.
 
+For channel setup:
+
+- collect the credential first
+- then explicitly ask whether Armorer should bind and verify the channel now
+- if the user defers binding, apply the config but report channel verification as deferred
+- for Telegram-style DM pairing, after binding:
+  - tell the user to send a message to the bot
+  - ask them to paste the pairing code returned by the bot
+  - run the pairing approval command through Armorer/OpenClaw
+  - only then report the channel as fully ready
+
 ### Setup Q&A Requirement
 
 When the task is to set up or configure an app, do not silently choose user-specific settings unless they are already clearly present.

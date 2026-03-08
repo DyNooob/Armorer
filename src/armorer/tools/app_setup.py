@@ -8,6 +8,7 @@ from armorer.agent_sdk import tool
 from armorer.apps.openclaw import (
     OpenClawInstanceConfig,
     apply_openclaw_instance_config,
+    approve_openclaw_pairings,
     bind_openclaw_channels,
     check_openclaw_skill,
     discover_openclaw_skills,
@@ -196,6 +197,45 @@ def _prepare_skill_settings(
             entry["env"] = extra_env
         skill_settings[skill_name] = entry
     return ready_skills, skill_settings, warnings
+
+
+def _collect_effective_secrets(
+    install_dir: Path,
+    cfg: ConfigManager,
+    proposed: OpenClawInstanceConfig,
+    staged_secrets: Dict[str, str],
+) -> Dict[str, str]:
+    effective = dict(staged_secrets)
+
+    def remember(key_name: Optional[str]) -> None:
+        if not key_name:
+            return
+        current = str(effective.get(key_name) or "").strip()
+        if current:
+            return
+        value = staged_secrets.get(key_name) or cfg.find_vault_key(key_name) or cfg.get_key(key_name)
+        if value:
+            effective[key_name] = value
+
+    remember(_PROVIDER_ENV_KEYS.get(proposed.primary_provider))
+    if proposed.primary_provider == "ollama":
+        remember("OLLAMA_BASE_URL")
+
+    for channel in proposed.enabled_channels:
+        for key_name in _CHANNEL_ENV_KEYS.get(channel, []):
+            remember(key_name)
+
+    remember(_WEB_ENV_KEYS.get(proposed.web_search_provider))
+
+    skill_catalog = {skill.key: skill for skill in discover_openclaw_skills(install_dir)}
+    for skill_name in proposed.enabled_skills:
+        skill = skill_catalog.get(skill_name)
+        if not skill:
+            continue
+        for key_name in dict.fromkeys([skill.primary_env, *skill.required_env]):
+            remember(key_name)
+
+    return effective
 
 
 @tool
@@ -418,6 +458,8 @@ def apply_openclaw_config(
     agent: str,
     config_patch: Optional[Dict[str, Any]] = None,
     secrets: Optional[Dict[str, str]] = None,
+    bind_channels: bool = True,
+    pairing_codes: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     """Apply an OpenClaw config patch and persist any provided secrets."""
     registry, app_meta, resolved = _resolve_app(agent)
@@ -432,13 +474,25 @@ def apply_openclaw_config(
     proposed = _merge_config(current, config_patch or {})
     staged_secrets = dict(secrets or {})
 
-    validation = validate_openclaw_selection(agent, config_patch=config_patch, secrets=staged_secrets)
-    if not validation.get("ok"):
-        return validation
+    if not config_patch and not staged_secrets and pairing_codes:
+        pairing_result = approve_openclaw_pairings(install_dir, pairing_codes or {})
+        return {
+            "ok": True,
+            "message": "OpenClaw pairing approval processed.",
+            "warnings": list(pairing_result.get("warnings") or []),
+            "channels_bound": False,
+            "channel_binding": {"bound_channels": [], "warnings": []},
+            "channel_verification": {"statuses": {}, "warnings": []},
+            "pairing_approval": pairing_result,
+            "result": {
+                "app_config_state": asdict(current),
+                "managed_files": list(app_meta.managed_files or []),
+                "channels_enabled": list(current.enabled_channels),
+                "skills_enabled": list(current.enabled_skills),
+            },
+        }
 
-    prepared_skills = list(validation.get("prepared_skills") or [])
-    proposed.enabled_skills = prepared_skills
-    proposed.skill_settings = dict(validation.get("skill_settings") or {})
+    validation = validate_openclaw_selection(agent, config_patch=config_patch, secrets=staged_secrets)
 
     for key_name, value in staged_secrets.items():
         if not value:
@@ -449,9 +503,43 @@ def apply_openclaw_config(
         else:
             cfg.save_to_vault(key_name, value, description=description)
 
-    result = apply_openclaw_instance_config(install_dir, proposed, secrets_map=staged_secrets)
-    channel_bind = bind_openclaw_channels(install_dir, list(proposed.enabled_channels), staged_secrets)
-    channel_verify = verify_openclaw_channels(install_dir, list(proposed.enabled_channels)) if proposed.enabled_channels else {"statuses": {}, "warnings": []}
+    if not validation.get("ok"):
+        return validation
+    if validation.get("missing_credentials"):
+        return {
+            "ok": False,
+            "message": "Missing credentials required before applying OpenClaw configuration.",
+            "errors": list(validation.get("errors") or []),
+            "warnings": list(validation.get("warnings") or []),
+            "missing_credentials": list(validation.get("missing_credentials") or []),
+            "prepared_skills": list(validation.get("prepared_skills") or []),
+        }
+
+    prepared_skills = list(validation.get("prepared_skills") or [])
+    proposed.enabled_skills = prepared_skills
+    proposed.skill_settings = dict(validation.get("skill_settings") or {})
+    effective_secrets = _collect_effective_secrets(install_dir, cfg, proposed, staged_secrets)
+
+    managed_skill_keys = sorted(
+        set(current.enabled_skills)
+        | set(current.skill_settings.keys())
+        | set(proposed.enabled_skills)
+        | set(proposed.skill_settings.keys())
+    )
+    result = apply_openclaw_instance_config(
+        install_dir,
+        proposed,
+        secrets_map=effective_secrets,
+        managed_skill_keys=managed_skill_keys,
+    )
+    if bind_channels:
+        channel_bind = bind_openclaw_channels(install_dir, list(proposed.enabled_channels), effective_secrets)
+        channels_to_verify = list(channel_bind.get("bound_channels", []) or [])
+        channel_verify = verify_openclaw_channels(install_dir, channels_to_verify) if channels_to_verify else {"statuses": {}, "warnings": []}
+    else:
+        channel_bind = {"bound_channels": [], "warnings": []}
+        channel_verify = {"statuses": {}, "warnings": []}
+    pairing_result = approve_openclaw_pairings(install_dir, pairing_codes or {}) if pairing_codes else {"statuses": {}, "warnings": []}
     app_meta.app_config_state = result.get("app_config_state", {})
     app_meta.managed_files = result.get("managed_files", [])
     app_meta.channels_enabled = result.get("channels_enabled", [])
@@ -462,6 +550,7 @@ def apply_openclaw_config(
     warnings = list(validation.get("warnings") or [])
     warnings.extend(channel_bind.get("warnings", []))
     warnings.extend(channel_verify.get("warnings", []))
+    warnings.extend(pairing_result.get("warnings", []))
     return {
         "ok": True,
         "message": (
@@ -472,7 +561,9 @@ def apply_openclaw_config(
             f"Skills enabled: {', '.join(prepared_skills) or 'none'}."
         ),
         "warnings": warnings,
+        "channels_bound": bind_channels,
         "channel_binding": channel_bind,
         "channel_verification": channel_verify,
+        "pairing_approval": pairing_result,
         "result": result,
     }

@@ -370,13 +370,29 @@ def _item_value(item: Any, key: str) -> Any:
     return getattr(item, key, None)
 
 
+def _normalized_tool_item(item: Any) -> Optional[dict[str, Any]]:
+    raw = _item_value(item, "raw_item")
+    if isinstance(raw, dict):
+        return raw
+    to_input_item = getattr(item, "to_input_item", None)
+    if callable(to_input_item):
+        try:
+            normalized = to_input_item()
+        except Exception:
+            normalized = None
+        if isinstance(normalized, dict):
+            return normalized
+    if isinstance(item, dict):
+        return item
+    return None
+
+
 def _extract_tool_events(res: Any) -> list[dict[str, Any]]:
     events: list[dict[str, Any]] = []
     call_names: dict[str, str] = {}
     for item in getattr(res, "new_items", []) or []:
-        raw = _item_value(item, "raw_item")
-        source = raw if isinstance(raw, dict) else (item if isinstance(item, dict) else None)
-        item_type = str(_item_value(item, "type") or "")
+        source = _normalized_tool_item(item)
+        item_type = str(_item_value(item, "type") or (source or {}).get("type") or "")
         if item_type in {"tool_call_item", "function_call"}:
             name = ""
             call_id = ""
@@ -657,8 +673,10 @@ class BaseAgent:
         lightweight_mode = bool(not structured_output_model and _is_lightweight_conversation(filtered_input))
         trace_attempts: list[dict[str, Any]] = []
         failure_labels: list[str] = []
+        all_tool_events: list[dict[str, Any]] = []
         final_response_text = ""
         outcome = "failed"
+        last_payload: dict[str, Any] = {"message": ""}
 
         # Primary candidate
         candidates: List[ManagedAgent] = [managed_agent]
@@ -706,7 +724,10 @@ class BaseAgent:
                     if structured_output_model:
                         break
                     tool_events = _extract_tool_events(res)
-                    payload = _enrich_payload_with_background_job(_extract_response_payload(res), tool_events)
+                    if tool_events:
+                        all_tool_events.extend(tool_events)
+                    payload = _enrich_payload_with_background_job(_extract_response_payload(res), all_tool_events)
+                    last_payload = payload
                     extracted = str(payload.get("message", "") or "").strip()
                     attempt_record = {
                         "attempt": attempt + 1,
@@ -732,7 +753,7 @@ class BaseAgent:
                         attempt_record["failure_label"] = "empty_final"
                         trace_attempts.append(attempt_record)
                         failure_labels.append("empty_final")
-                if structured_output_model or str(_extract_response_payload(res).get("message", "") or "").strip():
+                if structured_output_model or str(last_payload.get("message", "") or "").strip():
                     break
             except Exception as e:
                 last_err = e
@@ -804,7 +825,7 @@ class BaseAgent:
             return text
         payload = _enrich_payload_with_background_job(
             _extract_response_payload(res),
-            _extract_tool_events(res),
+            all_tool_events,
         )
         extracted = str(payload.get("message", "") or "").strip()
         if isinstance(payload.get("ui_action"), dict):
