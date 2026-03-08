@@ -722,6 +722,27 @@ class ConversationGuard:
                     return text
         return ""
 
+    def _clean_alert_display_text(self, text: str, kind: str) -> str:
+        cleaned = str(text or "")
+        if not cleaned.strip():
+            return ""
+        if kind == "input":
+            cleaned = re.sub(
+                r"(?is)Conversation info \(untrusted metadata\):\s*```json\s*.*?```",
+                "",
+                cleaned,
+            )
+            cleaned = re.sub(
+                r"(?is)Sender \(untrusted metadata\):\s*```json\s*.*?```",
+                "",
+                cleaned,
+            )
+        if kind == "output":
+            cleaned = re.sub(r"(?is)</?final>", "", cleaned)
+        cleaned = cleaned.strip()
+        cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+        return cleaned
+
     def _extract_io_from_snippet(self, snippet: str) -> tuple[str, str]:
         text = str(snippet or "")
         if not text.strip():
@@ -806,12 +827,18 @@ class ConversationGuard:
             _, _, input_candidate = max(input_candidates, key=lambda item: (item[0], item[1]))
         else:
             input_candidate = lines[-1] if lines else text.strip()
-        input_text = self._regex_redact(str(input_candidate or "").strip()) or "<empty>"
+        input_text = self._clean_alert_display_text(
+            self._regex_redact(str(input_candidate or "").strip()),
+            kind="input",
+        ) or "<empty>"
 
         output_text = ""
         if output_candidates:
             _, _, output_candidate = max(output_candidates, key=lambda item: (item[0], item[1]))
-            output_text = self._regex_redact(str(output_candidate or "").strip())
+            output_text = self._clean_alert_display_text(
+                self._regex_redact(str(output_candidate or "").strip()),
+                kind="output",
+            )
         return input_text or "<empty>", output_text.strip()
 
     def append_history(self, conversation_id: str, role: str, text: str, inspection: GuardInspection) -> None:
