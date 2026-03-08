@@ -1,0 +1,7 @@
+interface:
+  display_name: "Armorer Operator"
+  short_description: "Operate apps through Armorer"
+  default_prompt: "Use $armorer to install, run, configure, or inspect an app through Armorer instead of ad hoc shell commands."
+
+policy:
+  allow_implicit_invocation: true

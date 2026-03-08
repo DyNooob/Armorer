@@ -1,0 +1,167 @@
+import json
+import subprocess
+from unittest.mock import MagicMock, patch
+
+from armorer.apps.openclaw.channels import (
+    approve_openclaw_pairings,
+    bind_openclaw_channels,
+    verify_openclaw_channels,
+)
+
+
+@patch("armorer.apps.openclaw.channels.subprocess.run")
+def test_bind_openclaw_channels_telegram(mock_run, tmp_path):
+    mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+
+    result = bind_openclaw_channels(
+        tmp_path,
+        ["telegram"],
+        {"TELEGRAM_BOT_TOKEN": "123:abc"},
+    )
+
+    assert result["bound_channels"] == ["telegram"]
+    assert result["warnings"] == []
+    args, kwargs = mock_run.call_args
+    assert args[0][-5:] == ["channels", "add", "--channel", "telegram", "--token", "123:abc"][-5:]
+    assert kwargs["cwd"] == tmp_path
+
+
+@patch("armorer.apps.openclaw.channels.subprocess.run")
+def test_verify_openclaw_channels_reports_probe_state(mock_run, tmp_path):
+    mock_run.return_value = MagicMock(
+        returncode=0,
+        stdout=json.dumps(
+            {
+                "channelAccounts": {
+                    "telegram": [
+                        {
+                            "configured": True,
+                            "connected": True,
+                            "running": True,
+                            "probe": {"ok": True},
+                        }
+                    ]
+                }
+            }
+        ),
+        stderr="",
+    )
+
+    result = verify_openclaw_channels(tmp_path, ["telegram"])
+
+    assert result["ok"] is True
+    assert result["statuses"]["telegram"]["configured"] is True
+    assert result["statuses"]["telegram"]["verified"] is True
+    assert result["warnings"] == []
+
+
+@patch("armorer.apps.openclaw.channels.subprocess.run")
+def test_verify_openclaw_channels_times_out_cleanly(mock_run, tmp_path):
+    mock_run.side_effect = subprocess.TimeoutExpired(["docker", "compose"], timeout=20)
+
+    result = verify_openclaw_channels(tmp_path, ["telegram"])
+
+    assert result["ok"] is False
+    assert result["statuses"]["telegram"]["verified"] is False
+    assert "timed out" in result["statuses"]["telegram"]["detail"]
+    assert result["warnings"]
+
+
+@patch("armorer.apps.openclaw.channels.subprocess.run")
+def test_verify_openclaw_channels_uses_one_off_cli_container_even_when_delegate_exists(mock_run, tmp_path):
+    (tmp_path / "docker-compose.yml").write_text(
+        """
+services:
+  openclaw-gateway:
+    image: openclaw:local
+  openclaw-cli:
+    image: openclaw:local
+    network_mode: service:openclaw-gateway
+    entrypoint:
+      - node
+      - dist/index.js
+"""
+    )
+
+    def fake_run(cmd, **kwargs):
+        if cmd[:5] == ["docker", "compose", "run", "--rm", "openclaw-cli"]:
+            return MagicMock(
+                returncode=0,
+                stdout=json.dumps(
+                    {
+                        "channelAccounts": {
+                            "telegram": [
+                                {
+                                    "configured": True,
+                                    "probe": {"ok": True},
+                                }
+                            ]
+                        }
+                    }
+                ),
+                stderr="",
+            )
+        raise AssertionError(f"Unexpected command: {cmd}")
+
+    mock_run.side_effect = fake_run
+
+    result = verify_openclaw_channels(tmp_path, ["telegram"])
+
+    assert result["ok"] is True
+    run_calls = [
+        call.args[0]
+        for call in mock_run.call_args_list
+        if call.args and call.args[0][:5] == ["docker", "compose", "run", "--rm", "openclaw-cli"]
+    ]
+    assert run_calls
+    assert run_calls[0][5:] == ["channels", "status", "--probe", "--json"]
+
+
+@patch("armorer.apps.openclaw.channels.subprocess.run")
+def test_approve_openclaw_pairings_telegram(mock_run, tmp_path):
+    mock_run.return_value = MagicMock(returncode=0, stdout="Approved telegram sender 123.\n", stderr="")
+
+    result = approve_openclaw_pairings(tmp_path, {"telegram": "PAIRME12"})
+
+    assert result["ok"] is True
+    assert result["statuses"]["telegram"]["approved"] is True
+    args, kwargs = mock_run.call_args
+    assert args[0][-4:] == ["pairing", "approve", "telegram", "PAIRME12"]
+    assert kwargs["cwd"] == tmp_path
+
+
+@patch("armorer.apps.openclaw.channels.subprocess.run")
+def test_approve_openclaw_pairings_prefers_exec_delegate_when_available(mock_run, tmp_path):
+    (tmp_path / "docker-compose.yml").write_text(
+        """
+services:
+  openclaw-gateway:
+    image: openclaw:local
+  openclaw-cli:
+    image: openclaw:local
+    network_mode: service:openclaw-gateway
+    entrypoint:
+      - node
+      - dist/index.js
+"""
+    )
+
+    def fake_run(cmd, **kwargs):
+        if cmd[:6] == ["docker", "compose", "ps", "--status", "running", "-q"]:
+            return MagicMock(returncode=0, stdout="container-id\n", stderr="")
+        if cmd[:5] == ["docker", "compose", "exec", "-T", "openclaw-gateway"]:
+            return MagicMock(returncode=0, stdout="Approved telegram sender 123.\n", stderr="")
+        raise AssertionError(f"Unexpected command: {cmd}")
+
+    mock_run.side_effect = fake_run
+
+    result = approve_openclaw_pairings(tmp_path, {"telegram": "PAIRME12"})
+
+    assert result["ok"] is True
+    exec_calls = [
+        call.args[0]
+        for call in mock_run.call_args_list
+        if call.args and call.args[0][:5] == ["docker", "compose", "exec", "-T", "openclaw-gateway"]
+    ]
+    assert exec_calls
+    assert exec_calls[0][5:] == ["node", "dist/index.js", "pairing", "approve", "telegram", "PAIRME12"]

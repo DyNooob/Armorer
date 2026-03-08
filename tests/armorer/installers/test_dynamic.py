@@ -2,11 +2,10 @@ import pytest
 import subprocess
 from unittest.mock import MagicMock, patch
 from pathlib import Path
-from armorer.installers.dynamic import (
-    DynamicInstaller,
-    _looks_like_docker_storage_io_error,
-    _looks_like_docker_desktop_mount_denied,
-)
+from armorer.installers.dynamic import DynamicInstaller
+from armorer.config import ConfigManager
+from armorer.registry import AppMetadata
+from armorer.registry import AppRegistry
 from armorer.profiles import RiskProfile, NetworkPolicy, FilesystemPolicy
 
 @pytest.fixture
@@ -17,6 +16,14 @@ def mock_profile():
         network_policy=NetworkPolicy.OPEN,
         filesystem_policy=FilesystemPolicy.SCOPED
     )
+
+
+@pytest.fixture(autouse=True)
+def isolate_armorer_state(tmp_path, monkeypatch):
+    armorer_home = tmp_path / ".armorer"
+    monkeypatch.setattr(ConfigManager, "CONFIG_DIR", armorer_home)
+    monkeypatch.setattr(ConfigManager, "VAULT_FILE", armorer_home / "vault.json")
+    monkeypatch.setattr(AppRegistry, "REGISTRY_FILE", armorer_home / "registry.json")
 
 def test_dynamic_installer_init(mock_profile):
     installer = DynamicInstaller(
@@ -46,110 +53,115 @@ def test_is_git_url(mock_profile):
     assert installer._is_git_url("my-app") is False
 
 
-def test_harden_compose_yaml_dedupes_security_opts_and_caps(mock_profile):
-    installer = DynamicInstaller("test", mock_profile, [])
-    src = """
-services:
-  frontend:
-    image: nginx:latest
-    security_opt:
-      - no-new-privileges:true
-      - no-new-privileges:true
-    cap_drop:
-      - ALL
-      - all
-"""
-    out = installer._harden_compose_yaml(src)
-    assert out.count("no-new-privileges:true") == 1
-    assert out.count("- ALL") == 1
+def test_register_persists_host_path_when_running_in_docker(mock_profile, tmp_path, monkeypatch):
+    installer = DynamicInstaller("openclaw", mock_profile, [], options={"confirm": False})
+    installer.instance_name = "openclaw"
+    installer.install_dir = Path("/app/installed/openclaw")
+    installer.registry = MagicMock()
+
+    host_root = tmp_path / "project"
+    host_install = host_root / "installed" / "openclaw"
+
+    monkeypatch.setenv("HOST_PROJECT_ROOT", str(host_root))
+    monkeypatch.setattr("armorer.installers.dynamic.os.path.exists", lambda p: p == "/.dockerenv")
+    monkeypatch.setattr(installer, "_discover_config_structure", lambda: {"env": ".env", "main": None, "monitor_targets": []})
+
+    installer._register(run_commands=[{"label": "Status", "service": "openclaw-cli", "command": "status"}])
+
+    metadata = installer.registry.add_app.call_args.args[0]
+    assert isinstance(metadata, AppMetadata)
+    assert metadata.install_path == str(host_install)
+    assert (host_install / ".armorer_monitor.json").exists()
 
 
-def test_harden_compose_yaml_skips_security_on_extends_wrapper(mock_profile):
-    installer = DynamicInstaller("test", mock_profile, [])
-    src = """
-services:
-  wrapper:
-    extends:
-      file: ./docker-compose.base.yml
-      service: wrapper
-"""
-    out = installer._harden_compose_yaml(src)
-    assert "security_opt" not in out
-    assert "cap_drop" not in out
+def test_detect_post_config_sequence_uses_playbook_post_commands(mock_profile):
+    installer = DynamicInstaller("openclaw", mock_profile, [], options={"confirm": False})
+
+    steps = installer._detect_post_config_sequence()
+
+    assert any(step["label"] == "Lock down OpenClaw permissions" for step in steps)
+    step = next(step for step in steps if step["label"] == "Lock down OpenClaw permissions")
+    assert "chmod 700 .openclaw" in step["command"]
+    assert "chmod 600 .openclaw/openclaw.json" in step["command"]
 
 
-def test_detects_docker_storage_io_errors():
-    err = "failed to solve: Internal: error committing ... metadata_v2.db: input/output error"
-    assert _looks_like_docker_storage_io_error(err) is True
+def test_docker_compose_env_translates_container_paths_back_to_host(mock_profile, tmp_path, monkeypatch):
+    installer = DynamicInstaller("openclaw", mock_profile, [], options={"confirm": False})
+    installer.install_dir = Path("/app/installed/openclaw")
 
-
-def test_detects_docker_desktop_mount_denied_errors():
-    err = (
-        "Error response from daemon: Mounts denied: "
-        "The path /app/installed/openclaw/.openclaw is not shared from the host and is not known to Docker."
+    host_root = tmp_path / "project"
+    monkeypatch.setenv("HOST_PROJECT_ROOT", str(host_root))
+    monkeypatch.setattr("armorer.installers.dynamic.os.path.exists", lambda p: p == "/.dockerenv")
+    monkeypatch.setattr(
+        "armorer.installers.dynamic.dotenv_values",
+        lambda path: {
+            "OPENCLAW_CONFIG_DIR": "./.openclaw",
+            "OPENCLAW_WORKSPACE_DIR": "./workspace",
+        },
     )
-    assert _looks_like_docker_desktop_mount_denied(err) is True
+
+    env = installer._docker_compose_env()
+
+    assert env["OPENCLAW_CONFIG_DIR"] == str(host_root / "installed" / "openclaw" / ".openclaw")
+    assert env["OPENCLAW_WORKSPACE_DIR"] == str(host_root / "installed" / "openclaw" / "workspace")
 
 
-def test_harden_compose_yaml_keeps_db_without_forced_non_root_user(mock_profile):
-    installer = DynamicInstaller("test", mock_profile, [])
-    src = """
-services:
-  db:
-    image: supabase/postgres:15.1.1.78
-"""
-    out = installer._harden_compose_yaml(src)
-    assert "user: 1000:1000" not in out
-    assert "cap_drop" not in out
-    assert "security_opt" not in out
+@patch("armorer.installers.dynamic.subprocess.run")
+def test_compose_run_uses_translated_env(mock_run, mock_profile, tmp_path, monkeypatch):
+    installer = DynamicInstaller("openclaw", mock_profile, [], options={"confirm": False})
+    installer.install_dir = Path("/app/installed/openclaw")
+
+    host_root = tmp_path / "project"
+    monkeypatch.setenv("HOST_PROJECT_ROOT", str(host_root))
+    monkeypatch.setattr("armorer.installers.dynamic.os.path.exists", lambda p: p == "/.dockerenv")
+    monkeypatch.setattr(
+        "armorer.installers.dynamic.dotenv_values",
+        lambda path: {"OPENCLAW_WORKSPACE_DIR": "./workspace"},
+    )
+    mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+
+    installer._compose_run(["config"], capture_output=True, text=True)
+
+    called_env = mock_run.call_args.kwargs["env"]
+    assert called_env["OPENCLAW_WORKSPACE_DIR"] == str(host_root / "installed" / "openclaw" / "workspace")
 
 
-def test_harden_compose_yaml_keeps_migrate_writable(mock_profile):
-    installer = DynamicInstaller("test", mock_profile, [])
-    src = """
-services:
-  migrate:
-    image: ghcr.io/example/migrator:latest
-"""
-    out = installer._harden_compose_yaml(src)
-    assert "read_only: true" not in out
-    assert "user: 1000:1000" not in out
+def test_verify_run_commands_skips_execution_probe_for_interactive_shortcuts(mock_profile):
+    installer = DynamicInstaller("openclaw", mock_profile, [], options={"confirm": False})
+    installer._compose_run = MagicMock()
+
+    commands = [
+        {
+            "label": "Setup (configure)",
+            "service": "openclaw-cli",
+            "command": "configure",
+        }
+    ]
+
+    verified = installer._verify_run_commands(commands)
+
+    assert verified == commands
+    installer._compose_run.assert_not_called()
 
 
-def test_harden_compose_yaml_keeps_clamav_without_runtime_restrictions(mock_profile):
-    installer = DynamicInstaller("test", mock_profile, [])
-    src = """
-services:
-  clamav:
-    image: clamav/clamav:latest
-"""
-    out = installer._harden_compose_yaml(src)
-    assert "user: 1000:1000" not in out
-    assert "cap_drop" not in out
+def test_verify_run_commands_keeps_command_when_help_probe_times_out(mock_profile):
+    installer = DynamicInstaller("openclaw", mock_profile, [], options={"confirm": False})
+    installer._compose_run = MagicMock(
+        side_effect=[
+            MagicMock(returncode=1, stdout="", stderr=""),
+            subprocess.TimeoutExpired(cmd=["docker", "compose"], timeout=20),
+        ]
+    )
 
+    commands = [
+        {
+            "label": "Status",
+            "service": "openclaw-cli",
+            "command": "status",
+        }
+    ]
 
-def test_harden_compose_yaml_keeps_bind_mount_service_without_forced_user(mock_profile):
-    installer = DynamicInstaller("test", mock_profile, [])
-    src = """
-services:
-  worker:
-    image: python:3.12-slim
-    volumes:
-      - ./:/app
-"""
-    out = installer._harden_compose_yaml(src)
-    assert "user: 1000:1000" not in out
+    verified = installer._verify_run_commands(commands)
 
-
-def test_harden_compose_yaml_removes_stale_forced_user_for_bind_mount(mock_profile):
-    installer = DynamicInstaller("test", mock_profile, [])
-    src = """
-services:
-  worker:
-    image: python:3.12-slim
-    user: 1000:1000
-    volumes:
-      - ./:/app
-"""
-    out = installer._harden_compose_yaml(src)
-    assert "user: 1000:1000" not in out
+    assert verified == commands
+    assert installer._compose_run.call_count == 2

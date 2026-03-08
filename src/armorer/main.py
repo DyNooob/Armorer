@@ -5,15 +5,16 @@ import yaml
 import json
 import hashlib
 import re
+import shlex
 import shutil
 import sys
 import questionary
 import datetime
 import uuid
 import time
-import secrets
+from dataclasses import asdict
 from pathlib import Path
-from typing import List, Optional, Dict, Any, Tuple
+from typing import List, Optional, Dict, Any, Literal
 from rich.console import Console
 from rich.rule import Rule
 from rich.panel import Panel
@@ -29,9 +30,28 @@ from armorer.config import ConfigManager
 from armorer.agent import BaseAgent
 from armorer.knowledge.hints import load_agent_hints
 from armorer.catalog import resolve_playbook
-from armorer.messaging import InboxOutboxRelay, SignalCoreBridge, TelegramCoreBridge, create_messaging_gateway
+from armorer.openclaw_config import ensure_openclaw_bootstrap_config, ensure_openclaw_instance_ports
+from armorer.apps.openclaw import (
+    OpenClawInstanceConfig,
+    approve_openclaw_pairings,
+    apply_openclaw_instance_config,
+    bind_openclaw_channels,
+    ensure_openclaw_skill_runtime_dependencies,
+    load_openclaw_instance_config,
+    runtime_openclaw_bin_exists,
+    verify_openclaw_channels,
+)
+from armorer.apps.openclaw.skills import OpenClawSkill, check_openclaw_skill, discover_openclaw_skills
+from armorer.apps.openclaw.credential_help import CREDENTIAL_HELP
+from armorer.compose_runtime import build_compose_service_command
+from armorer.tools.app_setup import apply_openclaw_config
+from armorer.tools.orchestrator import clear_chat_backlog, clear_job_records
 
 app = typer.Typer(help="🛡️ Armorer: Secure AI Agent Orchestrator", no_args_is_help=True)
+app_mgmt = typer.Typer(help="Configure and manage installed applications.")
+skill_app = typer.Typer(help="Install Armorer-compatible skills for coding agents.")
+app.add_typer(app_mgmt, name="app")
+app.add_typer(skill_app, name="skill")
 console = Console()
 
 try:
@@ -75,90 +95,229 @@ def _ui_checkbox(message: str, choices: List[Any]):
         return inquirer.checkbox(message=message, choices=choices).execute()
     return questionary.checkbox(message, choices=choices).ask()
 
+
+def _normalize_cli_multi_option(values: Optional[List[str]]) -> Optional[List[str]]:
+    if values is None:
+        return None
+    normalized: List[str] = []
+    for raw in values:
+        item = str(raw or "").strip()
+        if not item:
+            continue
+        if item.lower() in {"none", "disabled", "skip", "off"}:
+            return []
+        normalized.append(item)
+    deduped: List[str] = []
+    seen = set()
+    for item in normalized:
+        if item in seen:
+            continue
+        seen.add(item)
+        deduped.append(item)
+    return deduped
+
+
+def _parse_secret_options(secret_options: Optional[List[str]]) -> Dict[str, str]:
+    parsed: Dict[str, str] = {}
+    for raw in secret_options or []:
+        item = str(raw or "").strip()
+        if not item:
+            continue
+        if "=" not in item:
+            raise typer.BadParameter(f"Secrets must use KEY=VALUE format. Invalid entry: {item}")
+        key, value = item.split("=", 1)
+        key = key.strip()
+        if not key:
+            raise typer.BadParameter(f"Secrets must use KEY=VALUE format. Invalid entry: {item}")
+        parsed[key] = value
+    return parsed
+
+
+def _parse_pairing_code_options(pairing_options: Optional[List[str]]) -> Dict[str, str]:
+    parsed: Dict[str, str] = {}
+    for raw in pairing_options or []:
+        item = str(raw or "").strip()
+        if not item:
+            continue
+        if "=" not in item:
+            raise typer.BadParameter(
+                f"Pairing codes must use CHANNEL=CODE format. Invalid entry: {item}"
+            )
+        channel, code = item.split("=", 1)
+        channel = channel.strip().lower()
+        code = code.strip()
+        if not channel or not code:
+            raise typer.BadParameter(
+                f"Pairing codes must use CHANNEL=CODE format. Invalid entry: {item}"
+            )
+        parsed[channel] = code
+    return parsed
+
+
+def _render_openclaw_apply_result(result: Dict[str, Any]) -> None:
+    if not result.get("ok"):
+        console.print(f"[red]{result.get('message') or 'OpenClaw configuration was not applied.'}[/red]")
+        for error in result.get("errors", []) or []:
+            console.print(f"[red]{error}[/red]")
+        for item in result.get("missing_credentials", []) or []:
+            key_name = item.get("key") or "unknown"
+            reason = item.get("reason") or "required"
+            console.print(f"[yellow]Missing credential:[/yellow] {key_name} ({reason})")
+            help_meta = item.get("help") if isinstance(item.get("help"), dict) else {}
+            title = str(help_meta.get("title") or "").strip()
+            detail = str(help_meta.get("detail") or "").strip()
+            where = str(help_meta.get("where") or "").strip()
+            if title:
+                console.print(f"[dim]{title}[/dim]")
+            if detail:
+                console.print(f"[dim]{detail}[/dim]")
+            if where:
+                console.print(f"[dim]Where to get it: {where}[/dim]")
+        raise typer.Exit(1)
+
+    state = (((result.get("result") or {}) if isinstance(result.get("result"), dict) else {}).get("app_config_state") or {})
+    provider = state.get("primary_provider", "unknown")
+    model = state.get("default_model", "unknown")
+    channels = state.get("enabled_channels") or []
+    channels_bound = bool(result.get("channels_bound", True))
+    channel_statuses = ((result.get("channel_verification") or {}) if isinstance(result.get("channel_verification"), dict) else {}).get("statuses") or {}
+    channel_summary = ", ".join(
+        f"{channel}={'ok' if details.get('verified') else 'needs attention'}"
+        for channel, details in channel_statuses.items()
+    ) or ("deferred" if channels and not channels_bound else (", ".join(channels) if channels else "none"))
+    pairing_statuses = ((result.get("pairing_approval") or {}) if isinstance(result.get("pairing_approval"), dict) else {}).get("statuses") or {}
+    pairing_summary = ", ".join(
+        f"{channel}={'approved' if details.get('approved') else ('deferred' if details.get('deferred') else 'needs attention')}"
+        for channel, details in pairing_statuses.items()
+    )
+
+    console.print(Panel(
+        f"[bold green]OpenClaw is configured inside Armorer.[/bold green]\n"
+        f"Provider: [bold]{provider}[/bold]\n"
+        f"Model: [bold]{model}[/bold]\n"
+        f"Channels: [bold]{', '.join(channels) or 'none'}[/bold]\n"
+        f"Channel verification: [bold]{channel_summary}[/bold]"
+        + (f"\nChannel pairing: [bold]{pairing_summary}[/bold]" if pairing_summary else ""),
+        border_style="green",
+    ))
+    for warning in result.get("warnings", []) or []:
+        console.print(f"[yellow]{warning}[/yellow]")
+
+
+def _prompt_openclaw_pairing_followup(install_dir: Path, enabled_channels: List[str]) -> Dict[str, Any]:
+    statuses: Dict[str, Dict[str, Any]] = {}
+    warnings: List[str] = []
+    pairable_channels = [channel for channel in enabled_channels if channel in {"telegram"}]
+    for channel in pairable_channels:
+        if channel == "telegram":
+            console.print(
+                Panel(
+                    "To finish Telegram DM pairing:\n"
+                    "1. Send any message to the Telegram bot.\n"
+                    "2. Copy the pairing code from the bot reply.\n"
+                    "3. Paste that code here so Armorer can approve it.\n\n"
+                    "OpenClaw expects a command like:\n"
+                    "[bold]openclaw pairing approve telegram <code>[/bold]",
+                    border_style="cyan",
+                )
+            )
+        if not _ui_confirm(f"Do you want to approve the {channel} pairing code now?", default=True):
+            statuses[channel] = {"approved": False, "deferred": True, "detail": "deferred"}
+            continue
+        code = (_ui_text(f"Paste the {channel} pairing code", default="") or "").strip()
+        if not code:
+            statuses[channel] = {"approved": False, "deferred": True, "detail": "no code entered"}
+            warnings.append(f"{channel}: pairing was deferred because no code was entered.")
+            continue
+        approval = approve_openclaw_pairings(install_dir, {channel: code})
+        statuses.update(approval.get("statuses", {}))
+        warnings.extend(approval.get("warnings", []))
+    return {"statuses": statuses, "warnings": warnings}
+
+def _env_flag(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _unwrap_message_text(message: object) -> str:
+    text = str(message or "").strip()
+    if not text:
+        return ""
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            nested = parsed.get("message")
+            if nested is not None:
+                return _unwrap_message_text(nested)
+        if isinstance(parsed, str):
+            return _unwrap_message_text(parsed)
+    except Exception:
+        pass
+    return text
+
+
+def _normalize_slash_commands() -> None:
+    if len(sys.argv) < 2:
+        return
+    if sys.argv[1] == "/chat":
+        sys.argv[1] = "chat"
+
+
+def _should_bypass_self_dockerize() -> bool:
+    if len(sys.argv) < 2:
+        return False
+    return sys.argv[1] in {"chat", "/chat", "core", "skill"}
+
 def _check_self_dockerize():
-    """Secure-by-default: run Armorer inside Docker unless explicitly disabled."""
+    """Run Armorer inside Docker by default when invoked on the host."""
     if os.path.exists('/.dockerenv'):
         return
-    raw_pref = str(os.getenv("ARMORER_SANDBOX", "")).strip().lower()
-    # Explicit opt-out for host execution.
-    if raw_pref in {"0", "false", "off", "no", "host"}:
+    if _env_flag("ARMORER_NO_DOCKER", default=False):
+        return
+    if _should_bypass_self_dockerize():
+        return
+    if os.getenv("PYTEST_CURRENT_TEST") or "pytest" in sys.modules:
+        return
+    if shutil.which("docker") is None:
+        console.print("[yellow]Docker is not available. Running Armorer on the host.[/yellow]")
         return
 
-    import sys
     # Arguments to pass through
     args = sys.argv[1:]
     project_root = Path.cwd()
     armorer_config = Path.home() / ".armorer"
     armorer_config.mkdir(exist_ok=True)
+    docker_run_flags = ["run", "--rm"]
+    if sys.stdin.isatty() and sys.stdout.isatty():
+        docker_run_flags.insert(1, "-it")
 
-    try:
-        with console.status("[bold cyan]🛡️  Armorer is entering the sandbox (secure default)..."):
-            force_rebuild = str(os.getenv("ARMORER_SANDBOX_REBUILD", "")).strip().lower() in {"1", "true", "yes", "on"}
-            sandbox_name = os.getenv("ARMORER_SANDBOX_NAME", "armorer-sandbox")
+    with console.status("[bold cyan]🛡️  Armorer is entering the sandbox..."):
+        subprocess.run(["docker", "build", "-t", "armorer-cli", "."], cwd=project_root, capture_output=True, check=True)
+        docker_api_version = os.getenv("DOCKER_API_VERSION", "1.41")
+        cmd = [
+            "docker", *docker_run_flags,
+            "--name", f"armorer-session-{os.getpid()}",
+            "-v", "/var/run/docker.sock:/var/run/docker.sock",
+            "-v", f"{project_root}:{project_root}",
+            "-v", f"{armorer_config}:/root/.armorer",
+            "-w", str(project_root),
+            "-e", f"PYTHONPATH={project_root / 'src'}",
+            "-e", f"HOST_PROJECT_ROOT={project_root}",
+            "-e", f"HOST_ARMORER_CONFIG={armorer_config}", # Pass host path to sibling
+            "-e", "BYPASS_TOOL_CONSENT=true",
+            "-e", "ARMORER_NO_DOCKER=1",
+            "-e", f"DOCKER_API_VERSION={docker_api_version}",
+            "armorer-cli"
+        ] + args
+        try:
+            os.execvp("docker", ["docker"] + cmd[1:])
+        except Exception as e:
+            console.print(f"[bold red]Failed to start Dockerized Armorer:[/bold red] {e}", markup=False)
+            return
 
-            def _container_state(name: str) -> Optional[str]:
-                inspect = subprocess.run(
-                    ["docker", "inspect", "-f", "{{.State.Status}}", name],
-                    capture_output=True,
-                    text=True,
-                )
-                if inspect.returncode != 0:
-                    return None
-                return (inspect.stdout or "").strip() or None
-
-            image_present = subprocess.run(
-                ["docker", "image", "inspect", "armorer-cli"],
-                capture_output=True,
-                text=True,
-            ).returncode == 0
-            if force_rebuild:
-                subprocess.run(["docker", "rm", "-f", sandbox_name], capture_output=True, text=True)
-            if force_rebuild or not image_present:
-                console.print("[dim]Preparing sandbox image 'armorer-cli'...[/dim]")
-                subprocess.run(["docker", "build", "-t", "armorer-cli", "."], cwd=project_root, check=True)
-            else:
-                console.print("[dim]Reusing existing sandbox image 'armorer-cli'.[/dim]")
-
-            state = _container_state(sandbox_name)
-            if state != "running":
-                if state is not None:
-                    subprocess.run(["docker", "rm", "-f", sandbox_name], capture_output=True, text=True)
-                run_cmd = [
-                    "docker", "run", "-d",
-                    "--name", sandbox_name,
-                    "--restart", "unless-stopped",
-                    "-v", "/var/run/docker.sock:/var/run/docker.sock",
-                    "-v", f"{project_root}:/app",
-                    "-v", f"{armorer_config}:/root/.armorer",
-                    "-w", "/app",
-                    "-e", f"HOST_PROJECT_ROOT={project_root}",
-                    "-e", f"HOST_ARMORER_CONFIG={armorer_config}",
-                    "-e", "BYPASS_TOOL_CONSENT=true",
-                    "-e", "PYTHONPATH=/app/src",
-                    "--entrypoint", "sh",
-                    "armorer-cli",
-                    "-lc", "while true; do sleep 3600; done",
-                ]
-                subprocess.run(run_cmd, check=True, capture_output=True, text=True)
-                console.print(f"[dim]Started persistent sandbox container '{sandbox_name}'.[/dim]")
-            else:
-                console.print(f"[dim]Using persistent sandbox container '{sandbox_name}'.[/dim]")
-
-            exec_cmd = ["docker", "exec"]
-            if sys.stdin.isatty():
-                exec_cmd.append("-it")
-            elif sys.stdout.isatty():
-                exec_cmd.append("-t")
-            else:
-                exec_cmd.append("-i")
-            exec_cmd.extend([sandbox_name, "python", "src/armorer/main.py"])
-            exec_cmd.extend(args)
-            os.execvp("docker", exec_cmd)
-    except Exception as e:
-        console.print(f"[bold red]Failed to start Dockerized Armorer: {e}[/bold red]")
-        console.print("[bold red]Refusing insecure host fallback. Set ARMORER_SANDBOX=0 only if you intentionally want host mode.[/bold red]")
-        raise SystemExit(1)
-
+_normalize_slash_commands()
 _check_self_dockerize()
 
 def _print_logo():
@@ -182,17 +341,6 @@ def _resolve_install_path(path: str, to_host: bool = False) -> Path:
     """
     p = Path(path)
     if not os.path.exists('/.dockerenv'):
-        raw = str(p)
-        # Recover stale container-style registry paths when running on host.
-        if raw.startswith("/app/installed/"):
-            tail = raw.split("/app/installed/", 1)[1]
-            candidates = [
-                Path.cwd() / "installed" / tail,
-                Path.home() / "workplace" / "SecureNeural" / "Armorer" / "installed" / tail,
-            ]
-            for cand in candidates:
-                if cand.exists():
-                    return cand
         return p
 
     host_root = os.getenv("HOST_PROJECT_ROOT")
@@ -210,6 +358,10 @@ def _resolve_install_path(path: str, to_host: bool = False) -> Path:
     else:
         # Translate HOST -> CONTAINER
         if host_root and str(p).startswith(host_root):
+            # When the host project root is mounted at the same absolute path
+            # inside the Armorer container, keep the host path unchanged.
+            if p.exists():
+                return p
             rel = p.relative_to(host_root)
             return Path("/app") / rel
         
@@ -219,6 +371,89 @@ def _resolve_install_path(path: str, to_host: bool = False) -> Path:
             return Path("/app/installed") / parts[1]
             
     return p
+
+
+def _repo_root() -> Path:
+    return Path(__file__).resolve().parents[2]
+
+
+def _parse_skill_frontmatter(skill_dir: Path) -> Dict[str, Any]:
+    skill_md = skill_dir / "SKILL.md"
+    if not skill_md.exists():
+        raise typer.BadParameter(f"No SKILL.md found in {skill_dir}")
+    content = skill_md.read_text(encoding="utf-8")
+    if not content.startswith("---\n"):
+        raise typer.BadParameter(f"{skill_md} is missing YAML frontmatter.")
+    match = re.match(r"^---\n(.*?)\n---", content, re.DOTALL)
+    if not match:
+        raise typer.BadParameter(f"{skill_md} has invalid YAML frontmatter.")
+    try:
+        frontmatter = yaml.safe_load(match.group(1)) or {}
+    except yaml.YAMLError as exc:
+        raise typer.BadParameter(f"{skill_md} has invalid YAML frontmatter: {exc}") from exc
+    if not isinstance(frontmatter, dict):
+        raise typer.BadParameter(f"{skill_md} frontmatter must be a mapping.")
+    name = str(frontmatter.get("name", "") or "").strip()
+    description = str(frontmatter.get("description", "") or "").strip()
+    if not name:
+        raise typer.BadParameter(f"{skill_md} must define a non-empty 'name'.")
+    if not description:
+        raise typer.BadParameter(f"{skill_md} must define a non-empty 'description'.")
+    return frontmatter
+
+
+def _resolve_skill_source(source: Optional[str], expected_skill_name: Optional[str] = None) -> Path:
+    if source:
+        raw = Path(source).expanduser()
+        skill_dir = raw.parent if raw.is_file() and raw.name == "SKILL.md" else raw
+    else:
+        packaged = _repo_root() / "skills" / (expected_skill_name or "armorer")
+        if packaged.exists():
+            skill_dir = packaged
+        else:
+            skill_dir = _repo_root()
+    skill_dir = skill_dir.resolve()
+    frontmatter = _parse_skill_frontmatter(skill_dir)
+    actual_name = str(frontmatter.get("name", "") or "").strip()
+    if expected_skill_name and actual_name != expected_skill_name:
+        raise typer.BadParameter(
+            f"Skill source {skill_dir} declares name '{actual_name}', expected '{expected_skill_name}'."
+        )
+    return skill_dir
+
+
+def _skill_target_root(target: str, scope: str) -> Path:
+    if scope == "project":
+        base = Path.cwd()
+    else:
+        base = Path.home()
+    if target == "codex":
+        return base / ".codex" / "skills"
+    if target == "claude":
+        return base / ".claude" / "skills"
+    raise typer.BadParameter(f"Unsupported skill target: {target}")
+
+
+def _install_skill_dir(
+    *,
+    skill_dir: Path,
+    target: str,
+    scope: str,
+    force: bool,
+) -> Path:
+    frontmatter = _parse_skill_frontmatter(skill_dir)
+    skill_name = str(frontmatter["name"]).strip()
+    dest_root = _skill_target_root(target, scope)
+    dest_dir = dest_root / skill_name
+    dest_root.mkdir(parents=True, exist_ok=True)
+    if dest_dir.exists():
+        if not force:
+            raise typer.BadParameter(
+                f"Skill destination already exists: {dest_dir}. Use --force to replace it."
+            )
+        shutil.rmtree(dest_dir)
+    shutil.copytree(skill_dir, dest_dir)
+    return dest_dir
 
 
 def _check_notifications():
@@ -239,188 +474,6 @@ def _check_notifications():
         console.print()
     except: pass
 
-def _is_pid_alive(pid: int) -> bool:
-    if pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except Exception:
-        return False
-
-def _ensure_host_core_process() -> bool:
-    """Ensure a host Python Armorer core process is running."""
-    config_dir = Path.home() / ".armorer"
-    config_dir.mkdir(parents=True, exist_ok=True)
-    pid_file = config_dir / "core-host.pid"
-    log_file = config_dir / "core-host.log"
-
-    if pid_file.exists():
-        try:
-            pid = int(pid_file.read_text().strip() or "0")
-        except Exception:
-            pid = 0
-        if _is_pid_alive(pid):
-            return True
-        try:
-            pid_file.unlink()
-        except Exception:
-            pass
-
-    env = os.environ.copy()
-    env.setdefault("PYTHONPATH", str(Path.cwd() / "src"))
-    with open(log_file, "a") as logh:
-        proc = subprocess.Popen(
-            [sys.executable, "src/armorer/core.py"],
-            stdout=logh,
-            stderr=logh,
-            stdin=subprocess.DEVNULL,
-            env=env,
-            start_new_session=True,
-            cwd=str(Path.cwd()),
-        )
-    pid_file.write_text(str(proc.pid))
-    return True
-
-def _ensure_telegram_gateway_autostart():
-    """Start Telegram gateway in the background when configured."""
-    if os.path.exists("/.dockerenv"):
-        return
-    if os.getenv("ARMORER_DISABLE_GATEWAY_AUTOSTART") == "1":
-        return
-
-    cm = ConfigManager()
-    enabled = (cm.get_key("ARMORER_GATEWAY_TELEGRAM_ENABLED") or "true").strip().lower()
-    if enabled in {"0", "false", "off", "no"}:
-        return
-
-    token = cm.get_key("TELEGRAM_BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
-    if not token:
-        return
-
-    config_dir = Path.home() / ".armorer"
-    config_dir.mkdir(parents=True, exist_ok=True)
-    pid_file = config_dir / "gateway-telegram.pid"
-    log_file = config_dir / "gateway-telegram.log"
-
-    if pid_file.exists():
-        try:
-            pid = int(pid_file.read_text().strip() or "0")
-        except Exception:
-            pid = 0
-        if _is_pid_alive(pid):
-            return
-        try:
-            pid_file.unlink()
-        except Exception:
-            pass
-
-    env = os.environ.copy()
-    env["ARMORER_DISABLE_GATEWAY_AUTOSTART"] = "1"
-    env["TELEGRAM_BOT_TOKEN"] = token
-    env.setdefault("PYTHONPATH", str(Path.cwd() / "src"))
-
-    with open(log_file, "a") as logh:
-        proc = subprocess.Popen(
-            [sys.executable, "-m", "armorer.main", "gateway", "telegram"],
-            stdout=logh,
-            stderr=logh,
-            stdin=subprocess.DEVNULL,
-            env=env,
-            start_new_session=True,
-            cwd=str(Path.cwd()),
-        )
-    pid_file.write_text(str(proc.pid))
-    console.print("[dim]📡 Telegram gateway auto-started.[/dim]")
-
-
-def _write_otel_collector_config(config_dir: Path) -> Path:
-    otel_dir = config_dir / "otel"
-    otel_dir.mkdir(parents=True, exist_ok=True)
-    events_dir = config_dir / "otel_events"
-    events_dir.mkdir(parents=True, exist_ok=True)
-    try:
-        os.chmod(events_dir, 0o777)
-    except Exception:
-        pass
-    cfg_path = otel_dir / "collector-config.yaml"
-    cfg = """
-receivers:
-  otlp:
-    protocols:
-      http:
-        endpoint: 0.0.0.0:4318
-processors:
-  batch: {}
-exporters:
-  file/armorer:
-    path: /var/lib/armorer-otel/otel-events.jsonl
-service:
-  pipelines:
-    logs:
-      receivers: [otlp]
-      processors: [batch]
-      exporters: [file/armorer]
-    traces:
-      receivers: [otlp]
-      processors: [batch]
-      exporters: [file/armorer]
-    metrics:
-      receivers: [otlp]
-      processors: [batch]
-      exporters: [file/armorer]
-""".strip()
-    cfg_path.write_text(cfg + "\n")
-    return cfg_path
-
-
-def _ensure_otel_bridge_autostart():
-    """Ensure local OTEL collector bridge is running for runtime guard ingestion."""
-    if os.path.exists("/.dockerenv"):
-        return
-    if os.getenv("ARMORER_DISABLE_OTEL_AUTOSTART") == "1":
-        return
-
-    cm = ConfigManager()
-    enabled = (cm.get_key("ARMORER_OTEL_COLLECTOR_ENABLED") or "true").strip().lower()
-    if enabled in {"0", "false", "off", "no"}:
-        return
-
-    config_dir = Path.home() / ".armorer"
-    cfg_path = _write_otel_collector_config(config_dir)
-    events_dir = config_dir / "otel_events"
-    port = int((cm.get_key("ARMORER_OTEL_COLLECTOR_PORT") or "4318").strip() or "4318")
-    image = (cm.get_key("ARMORER_OTEL_COLLECTOR_IMAGE") or "otel/opentelemetry-collector-contrib:0.120.0").strip()
-    name = "armorer-otel-collector"
-
-    ps = subprocess.run(
-        ["docker", "ps", "--filter", f"name={name}", "--format", "{{.Names}}"],
-        capture_output=True,
-        text=True,
-    )
-    if name in (ps.stdout or ""):
-        return
-
-    subprocess.run(["docker", "rm", "-f", name], capture_output=True)
-    run_cmd = [
-        "docker", "run", "-d",
-        "--name", name,
-        "--restart", "unless-stopped",
-        "--user", "0:0",
-        "-p", f"127.0.0.1:{port}:4318",
-        "-v", f"{cfg_path}:/etc/otelcol-contrib/config.yaml:ro",
-        "-v", f"{events_dir}:/var/lib/armorer-otel",
-        image,
-        "--config=/etc/otelcol-contrib/config.yaml",
-    ]
-    result = subprocess.run(run_cmd, capture_output=True, text=True)
-    if result.returncode != 0:
-        console.print(f"[yellow]⚠️ OTEL bridge autostart failed: {(result.stderr or result.stdout).strip()}[/yellow]")
-        return
-
-    cm.set_key("ARMORER_OTEL_ENDPOINT", f"http://127.0.0.1:{port}")
-    console.print("[dim]📈 OTEL collector bridge auto-started.[/dim]")
-
 def _ensure_armorer_core():
     """Ensure the Armorer Core background service is running and healthy."""
     # If we are already in Docker, we don't manage the core (to avoid suicide)
@@ -432,27 +485,13 @@ def _ensure_armorer_core():
     # In DEV mode, we always recreate to ensure code changes are picked up
     is_dev = os.getenv("ARMORER_DEV") == "1"
     
-    # 1. Check if host fallback process is already alive
-    host_pid = Path.home() / ".armorer" / "core-host.pid"
-    if host_pid.exists():
-        try:
-            host_core_pid = int(host_pid.read_text().strip() or "0")
-        except Exception:
-            host_core_pid = 0
-        if _is_pid_alive(host_core_pid):
-            _ensure_otel_bridge_autostart()
-            _ensure_telegram_gateway_autostart()
-            return
-
-    # 2. Check if containerized core is running and healthy
+    # 1. Check if running and healthy
     if not is_dev:
         result = subprocess.run(["docker", "ps", "--filter", f"name={core_name}", "--format", "{{.Status}}"], capture_output=True, text=True)
-        if result.returncode == 0 and result.stdout.strip() and "Up" in result.stdout:
-            _ensure_otel_bridge_autostart()
-            _ensure_telegram_gateway_autostart()
+        if core_name in result.stdout and "Up" in result.stdout:
             return
 
-    # 3. Recreate or Start
+    # 2. Recreate or Start
     subprocess.run(["docker", "rm", "-f", core_name], capture_output=True)
 
     # 3. Launch/Recreate NEW Core
@@ -476,13 +515,10 @@ def _ensure_armorer_core():
             cwd=project_root,
         )
         if build_result.returncode != 0:
-            console.print("[yellow]⚠ Docker image build failed. Falling back to host core process.[/yellow]")
-            _ensure_host_core_process()
-            _ensure_otel_bridge_autostart()
-            _ensure_telegram_gateway_autostart()
-            return
-    elif is_dev:
-        # In explicit DEV mode, rebuild to pick up local code changes.
+            console.print("[bold red]❌ Docker build failed. Check output above.[/bold red]")
+            raise SystemExit(1)
+    else:
+        # Image exists — rebuild quietly to pick up any code changes
         with console.status("[bold cyan]Updating Armorer image..."):
             build_result = subprocess.run(
                 ["docker", "build", "-t", "armorer-cli", "."],
@@ -490,13 +526,9 @@ def _ensure_armorer_core():
                 capture_output=True,
             )
             if build_result.returncode != 0:
-                console.print("[yellow]⚠ Docker image rebuild failed. Falling back to host core process.[/yellow]")
-                _ensure_host_core_process()
-                _ensure_otel_bridge_autostart()
-                _ensure_telegram_gateway_autostart()
-                return
-    else:
-        console.print("[dim]Reusing existing armorer-cli image.[/dim]")
+                console.print("[bold red]❌ Docker build failed:[/bold red]")
+                console.print(build_result.stderr.decode() if build_result.stderr else "Unknown error")
+                raise SystemExit(1)
     
     # Detect host Docker API version to prevent incompatibility errors
     docker_version = "1.41" # Safe default
@@ -527,13 +559,8 @@ def _ensure_armorer_core():
             "-e", f"LANGFUSE_BASE_URL={config_manager.get_key('LANGFUSE_BASE_URL') or 'https://cloud.langfuse.com'}",
             "-e", f"LANGFUSE_PUBLIC_KEY={config_manager.find_vault_key('LANGFUSE_PUBLIC_KEY') or ''}",
             "-e", f"LANGFUSE_SECRET_KEY={config_manager.find_vault_key('LANGFUSE_SECRET_KEY') or ''}",
-            "-e", f"TELEGRAM_ALERT_CHAT_ID={config_manager.get_key('TELEGRAM_ALERT_CHAT_ID') or ''}",
             "-e", "BYPASS_TOOL_CONSENT=true",
         ]
-        # Mirror host project path inside the core container so docker-compose can
-        # run with host-resolvable working directories when using host docker.sock.
-        if os.path.isabs(host_root):
-            cmd.extend(["-v", f"{host_root}:{host_root}:rw"])
 
         
         # Pass OLLAMA_BASE_URL if it exists
@@ -555,32 +582,16 @@ def _ensure_armorer_core():
 
 
 
-        try:
-            run_result = subprocess.run(cmd, capture_output=True, timeout=25)
-        except subprocess.TimeoutExpired:
-            console.print("[yellow]⚠ Core container startup timed out. Falling back to host core process.[/yellow]")
-            _ensure_host_core_process()
-            _ensure_otel_bridge_autostart()
-            _ensure_telegram_gateway_autostart()
-            return
+        run_result = subprocess.run(cmd, capture_output=True)
         if run_result.returncode != 0:
-            console.print("[yellow]⚠ Failed to start core container. Falling back to host core process.[/yellow]")
-            err = run_result.stderr.decode() if run_result.stderr else (run_result.stdout.decode() if run_result.stdout else "Unknown error")
-            console.print(f"[dim]{err.strip()}[/dim]")
-            _ensure_host_core_process()
-            _ensure_otel_bridge_autostart()
-            _ensure_telegram_gateway_autostart()
-            return
+            console.print("[bold red]❌ Failed to start Core container:[/bold red]")
+            console.print(run_result.stderr.decode() if run_result.stderr else "Unknown error")
+            raise SystemExit(1)
         console.print("[dim]🛡️  Armorer Core Service is active.[/dim]")
-    _ensure_otel_bridge_autostart()
-    _ensure_telegram_gateway_autostart()
 
 
-@app.command()
-def chat():
-    """
-    Start an interactive session with the Armorer Core.
-    """
+def _chat_command_impl():
+    """Start an interactive session with the Armorer Core."""
     load_dotenv(override=True)
     _ensure_armorer_core()
     _check_notifications()
@@ -623,11 +634,7 @@ def chat():
     outbox = config_dir / "outbox"
     inbox.mkdir(exist_ok=True)
     outbox.mkdir(exist_ok=True)
-    cm = ConfigManager()
-    relay = InboxOutboxRelay(
-        config_dir=config_dir,
-        signing_key=cm.get_key("ARMORER_TASK_SIGNING_KEY"),
-    )
+    chat_session_id = f"cli-{uuid.uuid4()}"
 
     while True:
         try:
@@ -636,16 +643,22 @@ def chat():
             if user_input is None or user_input.lower() in ["exit", "quit", "bye"]: break
             if not user_input.strip(): continue
                 
-            task_id = relay.submit_task(prompt=user_input, source="cli")
+            task_id = str(uuid.uuid4())
+            task = {"id": task_id, "session_id": chat_session_id, "prompt": user_input, "source": "cli", "timestamp": time.time()}
+            
+            with open(inbox / f"{task_id}.json", "w") as f:
+                json.dump(task, f)
             
             with console.status("[bold cyan]🛡️  Armorer is thinking...") as status:
                 # Poll for result and status updates
                 result_path = outbox / f"{task_id}.json"
                 status_path = config_dir / "status" / f"{task_id}.json"
+                inbox_path = inbox / f"{task_id}.json"
                 
                 max_wait = 300 # 5 minutes for long operations
                 waited = 0
                 last_status_msg = None
+                warned_slow = False
                 
                 while not result_path.exists() and waited < max_wait:
                     # Check for intermediate status updates from the Core
@@ -658,6 +671,13 @@ def chat():
                                     status.update(current_msg)
                                     last_status_msg = current_msg
                         except: pass
+                    if waited >= 90 and not warned_slow:
+                        warned_slow = True
+                        console.print(f"[yellow]Still waiting for Armorer Core on task `{task_id}`. The request is still active.[/yellow]")
+                    if waited >= 180 and inbox_path.exists():
+                        time.sleep(0.5)
+                        waited += 0.5
+                        continue
                         
                     time.sleep(0.5)
                     waited += 0.5
@@ -670,11 +690,13 @@ def chat():
                     raw_response = result.get("response", "{}")
                     try:
                         resp_data = json.loads(raw_response)
-                        message = resp_data.get("message", "")
+                        message = _unwrap_message_text(resp_data.get("message", ""))
                         requires_confirmation = resp_data.get("requires_confirmation", False)
+                        ui_action = resp_data.get("ui_action") if isinstance(resp_data.get("ui_action"), dict) else None
                     except:
-                        message = raw_response
+                        message = _unwrap_message_text(raw_response)
                         requires_confirmation = False
+                        ui_action = None
 
                     os.remove(result_path)
                     
@@ -686,6 +708,89 @@ def chat():
                         padding=(1, 2)
                     ))
                     console.print()
+
+                    if ui_action:
+                        atype = str(ui_action.get("type", "")).strip().lower()
+                        if atype == "select":
+                            options = [str(opt) for opt in ui_action.get("options", [])]
+                            if options:
+                                prompt = str(ui_action.get("message", "Select an option:"))
+                                selected = questionary.select(prompt, choices=options).ask()
+                                if selected:
+                                    user_input = f"UI selection: {selected}"
+                                    console.print(Rule(style="dim black"), width=ui_width)
+                                    console.print(f"👤 You: {user_input}")
+                                    task_id = str(uuid.uuid4())
+                                    task = {"id": task_id, "session_id": chat_session_id, "prompt": user_input, "source": "cli", "timestamp": time.time()}
+                                    with open(inbox / f"{task_id}.json", "w") as f:
+                                        json.dump(task, f)
+                                    continue
+                        elif atype == "confirm":
+                            prompt = str(ui_action.get("message", "Confirm?"))
+                            confirmed = questionary.confirm(prompt, default=bool(ui_action.get("default", True))).ask()
+                            user_input = "UI confirmation: yes" if confirmed else "UI confirmation: no"
+                            console.print(Rule(style="dim black"), width=ui_width)
+                            console.print(f"👤 You: {user_input}")
+                            task_id = str(uuid.uuid4())
+                            task = {"id": task_id, "session_id": chat_session_id, "prompt": user_input, "source": "cli", "timestamp": time.time()}
+                            with open(inbox / f"{task_id}.json", "w") as f:
+                                json.dump(task, f)
+                            continue
+                        elif atype == "text":
+                            prompt = str(ui_action.get("message", "Input required:"))
+                            default_value = str(ui_action.get("default", "") or "")
+                            entered = questionary.text(prompt, default=default_value or None).ask()
+                            user_input = f"UI input: {entered or default_value}"
+                            console.print(Rule(style="dim black"), width=ui_width)
+                            console.print(f"👤 You: {user_input}")
+                            task_id = str(uuid.uuid4())
+                            task = {"id": task_id, "session_id": chat_session_id, "prompt": user_input, "source": "cli", "timestamp": time.time()}
+                            with open(inbox / f"{task_id}.json", "w") as f:
+                                json.dump(task, f)
+                            continue
+                        elif atype == "track_job":
+                            job_id = str(ui_action.get("job_id", "")).strip()
+                            job_message = str(ui_action.get("message", "Background job started.")).strip()
+                            jobs_dir = config_dir / "jobs"
+                            jobs_dir.mkdir(exist_ok=True)
+                            job_path = jobs_dir / f"{job_id}.json"
+                            console.print(f"[cyan]{job_message}[/cyan]")
+                            if job_id:
+                                with console.status(f"[bold cyan]{job_message}") as status:
+                                    waited = 0.0
+                                    last_status_msg = None
+                                    while waited < 1800:
+                                        if job_path.exists():
+                                            try:
+                                                job = json.loads(job_path.read_text())
+                                                try:
+                                                    from armorer.tools.orchestrator import reconcile_job_state
+                                                    job = reconcile_job_state(job_id, data=job, persist=True)
+                                                except Exception:
+                                                    pass
+                                                current_msg = str(job.get("message", "") or "")
+                                                phase = str(job.get("phase", "") or "")
+                                                rendered = f"{phase}: {current_msg}".strip(": ")
+                                                if rendered and rendered != last_status_msg:
+                                                    status.update(rendered)
+                                                    last_status_msg = rendered
+                                                if str(job.get("status", "")).strip() in {"completed", "failed"}:
+                                                    recent = list(job.get("recent_output") or [])
+                                                    console.print()
+                                                    console.print(Panel(
+                                                        Markdown((current_msg or "Background job finished.") + ("\n\n```text\n" + "\n".join(str(x) for x in recent[-8:]) + "\n```" if recent else "")),
+                                                        title="[bold cyan]🛡️  Job Update[/bold cyan]",
+                                                        border_style="cyan",
+                                                        padding=(1, 2)
+                                                    ))
+                                                    console.print()
+                                                    break
+                                            except Exception as e:
+                                                console.print(f"[red]Failed to read job status:[/red] {e}")
+                                                break
+                                        time.sleep(1.0)
+                                        waited += 1.0
+                            continue
 
                     
                     # Smart Client: Deterministic trigger
@@ -700,7 +805,9 @@ def chat():
                             console.print("👤 You: Yes")
                             
                             # Auto-submit confirmation task
-                            task_id = relay.submit_task(prompt="Yes", source="cli")
+                            task_id = str(uuid.uuid4())
+                            task = {"id": task_id, "session_id": chat_session_id, "prompt": "Yes", "source": "cli", "timestamp": time.time()}
+                            with open(inbox / f"{task_id}.json", "w") as f: json.dump(task, f)
                             
                             # RE-ENTER WAIT LOOP (Simple recursion)
                             with console.status("[bold cyan]🛡️  Armorer is working...") as status:
@@ -722,10 +829,9 @@ def chat():
                                 
                                 if result_path.exists():
                                     with open(result_path, "r") as f: res = json.load(f)
-                                    # Recursively parse again? Or just print. Just print for now.
                                     final_resp = res.get("response", "")
-                                    # If it's JSON string, extract message
-                                    try: final_resp = json.loads(final_resp).get("message", final_resp)
+                                    try:
+                                        final_resp = _unwrap_message_text(json.loads(final_resp).get("message", final_resp))
                                     except: pass
                                     
                                     os.remove(result_path)
@@ -736,6 +842,22 @@ def chat():
                     console.print("[red]Error: Core Service timed out. Check 'armorer core logs'.[/red]")
             
         except KeyboardInterrupt: break
+
+
+@app.command()
+def chat():
+    """
+    Start an interactive session with the Armorer Core.
+    """
+    _chat_command_impl()
+
+
+@app.command(name="/chat", hidden=True)
+def slash_chat():
+    """
+    Alias for chat.
+    """
+    _chat_command_impl()
 
 def _resolve_setup_cmd(service_name: str, install_dir: Path, setup_parts: list):
     """
@@ -812,10 +934,7 @@ def _handle_run_failure(service_name: str, install_dir: Path, extra_args: list) 
 
 def _repair_memory_path() -> Path:
     p = Path.home() / ".armorer" / "repair_memory.json"
-    try:
-        p.parent.mkdir(parents=True, exist_ok=True)
-    except Exception:
-        pass
+    p.parent.mkdir(parents=True, exist_ok=True)
     return p
 
 
@@ -833,12 +952,7 @@ def _load_repair_memory() -> Dict[str, Any]:
 
 
 def _save_repair_memory(memory: Dict[str, Any]) -> None:
-    try:
-        _repair_memory_path().write_text(json.dumps(memory, indent=2))
-    except Exception:
-        # Repair memory is best-effort telemetry; runtime should continue even if
-        # the operator home directory is not writable in the current environment.
-        pass
+    _repair_memory_path().write_text(json.dumps(memory, indent=2))
 
 
 def _extract_error_signature(error_text: str) -> str:
@@ -860,219 +974,6 @@ def _signature_default_action(signature: str) -> Optional[Dict[str, Any]]:
     if signature == "redis_dependency_exited_zero":
         return {"kind": "compose_down", "args": [], "label": "Clean stale compose state"}
     return None
-
-
-def _extract_port_conflict(error_text: str) -> Optional[int]:
-    t = str(error_text or "")
-    m = re.search(r"Bind for 0\.0\.0\.0:(\d+)\s+failed:\s+port is already allocated", t, re.IGNORECASE)
-    if m:
-        try:
-            return int(m.group(1))
-        except Exception:
-            return None
-    return None
-
-
-def _containers_using_port(port: int) -> List[str]:
-    try:
-        res = subprocess.run(
-            ["docker", "ps", "--filter", f"publish={int(port)}", "--format", "{{.Names}}"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        names = [ln.strip() for ln in (res.stdout or "").splitlines() if ln.strip()]
-        return names
-    except Exception:
-        return []
-
-
-def _docker_published_ports() -> set[int]:
-    ports: set[int] = set()
-    try:
-        res = subprocess.run(
-            ["docker", "ps", "--format", "{{.Ports}}"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        for line in (res.stdout or "").splitlines():
-            for m in re.finditer(r":(\d+)->", line):
-                try:
-                    ports.add(int(m.group(1)))
-                except Exception:
-                    continue
-    except Exception:
-        return ports
-    return ports
-
-
-def _next_free_port(start: int, used: set[int]) -> int:
-    p = int(start)
-    for _ in range(2000):
-        if p not in used:
-            return p
-        p += 1
-    return int(start)
-
-
-def _upsert_env_values(env_path: Path, updates: Dict[str, str]) -> None:
-    lines: list[str] = []
-    existing: dict[str, str] = {}
-    if env_path.exists():
-        lines = env_path.read_text().splitlines()
-        for line in lines:
-            if "=" in line and not line.strip().startswith("#"):
-                k, _ = line.split("=", 1)
-                existing[k.strip()] = line
-    else:
-        env_path.parent.mkdir(parents=True, exist_ok=True)
-
-    for key, value in updates.items():
-        new_line = f"{key}={value}"
-        if key in existing:
-            for i, line in enumerate(lines):
-                if line.startswith(f"{key}="):
-                    lines[i] = new_line
-                    break
-        else:
-            lines.append(new_line)
-    env_path.write_text("\n".join(lines).strip() + "\n")
-
-
-def _resolve_host_port_token(token: str, env: Dict[str, str]) -> tuple[Optional[int], Optional[str]]:
-    t = str(token or "").strip()
-    if not t:
-        return None, None
-    m = re.search(r"\$\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?::-\s*([^}]+))?\s*\}", t)
-    if m:
-        var = m.group(1)
-        default = str(m.group(2) or "").strip()
-        raw = str(env.get(var) or os.getenv(var) or default or "").strip()
-        try:
-            return int(raw), var
-        except Exception:
-            return None, var
-    try:
-        return int(t), None
-    except Exception:
-        return None, None
-
-
-def _parse_host_port_from_string_port(spec: str, env: Dict[str, str]) -> tuple[Optional[int], Optional[str], Optional[int]]:
-    s = str(spec or "").strip()
-    if not s:
-        return None, None, None
-    core = s.split("/", 1)[0]
-    parts: List[str] = []
-    buf: List[str] = []
-    brace_depth = 0
-    i = 0
-    while i < len(core):
-        ch = core[i]
-        if ch == "$" and i + 1 < len(core) and core[i + 1] == "{":
-            brace_depth += 1
-            buf.append(ch)
-            i += 1
-            buf.append(core[i])
-        elif ch == "}" and brace_depth > 0:
-            brace_depth -= 1
-            buf.append(ch)
-        elif ch == ":" and brace_depth == 0:
-            parts.append("".join(buf).strip())
-            buf = []
-        else:
-            buf.append(ch)
-        i += 1
-    parts.append("".join(buf).strip())
-    if len(parts) < 2:
-        return None, None, None
-    host_idx = len(parts) - 2
-    host_token = parts[host_idx]
-    host_port, var_name = _resolve_host_port_token(host_token, env)
-    return host_port, var_name, host_idx
-
-
-def _auto_remap_conflicting_ports(install_dir: Path, target_port: Optional[int] = None) -> Dict[int, int]:
-    compose_path = install_dir / "docker-compose.yml"
-    if not compose_path.exists():
-        compose_path = install_dir / "docker-compose.yaml"
-    if not compose_path.exists():
-        return {}
-
-    try:
-        data = yaml.safe_load(compose_path.read_text()) or {}
-    except Exception:
-        return {}
-    services = data.get("services", {})
-    if not isinstance(services, dict):
-        return {}
-
-    env_path = install_dir / ".env"
-    env_map: Dict[str, str] = {}
-    if env_path.exists():
-        try:
-            from dotenv import dotenv_values
-            env_map = {k: str(v) for k, v in (dotenv_values(env_path) or {}).items() if k}
-        except Exception:
-            env_map = {}
-
-    used = _docker_published_ports()
-    updates: Dict[str, str] = {}
-    remaps: Dict[int, int] = {}
-    compose_changed = False
-
-    for svc in services.values():
-        if not isinstance(svc, dict):
-            continue
-        ports = svc.get("ports")
-        if not isinstance(ports, list):
-            continue
-        new_ports: List[Any] = []
-        for entry in ports:
-            updated_entry = entry
-            if isinstance(entry, str):
-                host_port, var_name, host_idx = _parse_host_port_from_string_port(entry, env_map)
-                if host_port is not None and (target_port is None or host_port == target_port) and host_port in used:
-                    new_host = _next_free_port(host_port + 1000, used)
-                    used.add(new_host)
-                    remaps[host_port] = new_host
-                    if var_name:
-                        updates[var_name] = str(new_host)
-                        env_map[var_name] = str(new_host)
-                    elif host_idx is not None:
-                        core = str(entry).split("/", 1)[0]
-                        suffix = ""
-                        if "/" in str(entry):
-                            suffix = "/" + str(entry).split("/", 1)[1]
-                        parts = [p.strip() for p in core.split(":")]
-                        parts[host_idx] = str(new_host)
-                        updated_entry = ":".join(parts) + suffix
-                        compose_changed = True
-                new_ports.append(updated_entry)
-            elif isinstance(entry, dict):
-                published = entry.get("published")
-                host_port, var_name = _resolve_host_port_token(str(published or ""), env_map)
-                if host_port is not None and (target_port is None or host_port == target_port) and host_port in used:
-                    new_host = _next_free_port(host_port + 1000, used)
-                    used.add(new_host)
-                    remaps[host_port] = new_host
-                    if var_name:
-                        updates[var_name] = str(new_host)
-                        env_map[var_name] = str(new_host)
-                    else:
-                        entry["published"] = new_host
-                        compose_changed = True
-                new_ports.append(entry)
-            else:
-                new_ports.append(entry)
-        svc["ports"] = new_ports
-
-    if updates:
-        _upsert_env_values(env_path, updates)
-    if compose_changed:
-        compose_path.write_text(yaml.dump(data, sort_keys=False))
-    return remaps
 
 
 def _record_repair_memory(
@@ -1194,190 +1095,6 @@ def _detect_stack_instability(install_dir: Path) -> Optional[str]:
     return None
 
 
-def _defined_compose_services(install_dir: Path) -> List[str]:
-    compose_path = install_dir / "docker-compose.yml"
-    if not compose_path.exists():
-        compose_path = install_dir / "docker-compose.yaml"
-    if not compose_path.exists():
-        return []
-    try:
-        data = yaml.safe_load(compose_path.read_text()) or {}
-        services = data.get("services", {})
-        if not isinstance(services, dict):
-            return []
-        return [str(name) for name in services.keys()]
-    except Exception:
-        return []
-
-
-def _recent_compose_diagnostics(install_dir: Path, services: Optional[List[str]] = None) -> str:
-    details: List[str] = []
-    try:
-        ps_cmd = ["docker", "compose", "ps", "--all"]
-        ps_result = subprocess.run(
-            ps_cmd,
-            cwd=install_dir,
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-        ps_text = ((ps_result.stdout or "") + (ps_result.stderr or "")).strip()
-        if ps_text:
-            details.append("compose ps:\n" + ps_text)
-    except Exception:
-        pass
-
-    try:
-        log_cmd = ["docker", "compose", "logs", "--tail", "60"]
-        if services:
-            log_cmd.extend(services)
-        log_result = subprocess.run(
-            log_cmd,
-            cwd=install_dir,
-            capture_output=True,
-            text=True,
-            timeout=20,
-        )
-        log_text = ((log_result.stdout or "") + (log_result.stderr or "")).strip()
-        if log_text:
-            details.append("recent logs:\n" + log_text)
-    except Exception:
-        pass
-
-    return "\n\n".join(details).strip()
-
-
-def _ensure_startup_services_ready(
-    install_dir: Path,
-    startup_services: List[str],
-    timeout_seconds: int = 90,
-    runtime_env: Optional[Dict[str, str]] = None,
-) -> bool:
-    services = [s for s in (startup_services or []) if s]
-    if not services:
-        return True
-    up = subprocess.run(
-        ["docker", "compose", "up", "-d"] + services,
-        cwd=install_dir,
-        env=runtime_env,
-        capture_output=True,
-        text=True,
-    )
-    if up.returncode != 0:
-        detail = ((up.stderr or "") + "\n" + (up.stdout or "")).strip()
-        console.print(f"[yellow]Failed to start prerequisite services:[/yellow] {detail[:600]}")
-        return False
-
-    deadline = time.time() + max(10, int(timeout_seconds))
-    while time.time() < deadline:
-        rows = _parse_compose_ps_entries(install_dir)
-        if not rows:
-            time.sleep(1.5)
-            continue
-        state_by_service: Dict[str, Dict[str, Any]] = {}
-        for row in rows:
-            name = str(row.get("Service", row.get("Name", "")) or "").strip()
-            if name:
-                state_by_service[name] = row
-        all_ready = True
-        for svc in services:
-            row = state_by_service.get(svc)
-            if not row:
-                all_ready = False
-                break
-            state = str(row.get("State", "")).lower()
-            health = str(row.get("Health", "")).lower()
-            status_text = str(row.get("Status", "")).lower()
-            if "restarting" in state or "exited" in state:
-                all_ready = False
-                break
-            # If a healthcheck exists, wait for healthy rather than starting.
-            if health and health != "healthy":
-                all_ready = False
-                break
-            # Some compose versions only expose health state in Status text.
-            if "health:" in status_text and "healthy" not in status_text:
-                all_ready = False
-                break
-            if "running" not in state and "up" not in str(row.get("Status", "")).lower():
-                all_ready = False
-                break
-        if all_ready:
-            return True
-        time.sleep(1.5)
-
-    details = _recent_compose_diagnostics(install_dir, services)
-    console.print("[yellow]Startup services did not become ready in time.[/yellow]")
-    if details:
-        console.print(f"[dim]{details}[/dim]")
-    return False
-
-
-def _should_ensure_prereq_services(
-    prereq_services: List[str],
-    service_name: Optional[str],
-) -> bool:
-    services = [s for s in (prereq_services or []) if s]
-    if not services:
-        return False
-    selected = str(service_name or "").strip()
-    # If the selected shortcut already targets a prerequisite daemon service,
-    # avoid pre-starting it separately to prevent duplicate-instance collisions.
-    if selected and selected in services:
-        return False
-    return True
-
-
-def _openclaw_gateway_exec_override(
-    agent: str,
-    service_name: Optional[str],
-    run_args: List[str],
-) -> Optional[List[str]]:
-    """Route selected OpenClaw CLI checks through the running gateway container."""
-    if _infer_agent_id(agent) != "openclaw":
-        return None
-    if str(service_name or "").strip() != "openclaw-cli":
-        return None
-    if not run_args:
-        return None
-    head = str(run_args[0]).strip().lower()
-    if head not in {"status", "doctor", "health", "gateway"}:
-        return None
-    return ["docker", "compose", "exec", "-T", "openclaw-gateway", "node", "dist/index.js"] + run_args
-
-
-def _wait_openclaw_gateway_reachable(
-    compose_dir: Path,
-    run_env: Dict[str, str],
-    timeout_seconds: int = 60,
-) -> bool:
-    deadline = time.time() + max(10, int(timeout_seconds))
-    probe_cmd = [
-        "docker",
-        "compose",
-        "exec",
-        "-T",
-        "openclaw-gateway",
-        "node",
-        "dist/index.js",
-        "gateway",
-        "probe",
-    ]
-    while time.time() < deadline:
-        res = subprocess.run(
-            probe_cmd,
-            cwd=compose_dir,
-            env=run_env,
-            capture_output=True,
-            text=True,
-        )
-        out = ((res.stdout or "") + "\n" + (res.stderr or "")).lower()
-        if "reachable: yes" in out:
-            return True
-        time.sleep(2)
-    return False
-
-
 def _collect_compose_profiles(install_dir: Path) -> List[str]:
     compose_path = install_dir / "docker-compose.yml"
     if not compose_path.exists():
@@ -1451,6 +1168,23 @@ def _instances_for_agent(registry: AppRegistry, agent_key: str) -> List[AppMetad
     return out
 
 
+def _resolve_registered_app(registry: AppRegistry, agent: str) -> Optional[AppMetadata]:
+    app_meta = registry.get_app(agent)
+    if app_meta:
+        return app_meta
+    matches = _instances_for_agent(registry, agent)
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1 and sys.stdin.isatty():
+        selected = _ui_select(
+            f"Multiple '{_infer_agent_id(agent)}' instances found. Select one:",
+            choices=[m.name for m in matches],
+        )
+        if selected:
+            return registry.get_app(selected)
+    return None
+
+
 def _next_instance_alias(registry: AppRegistry, agent_id: str) -> str:
     """Generate next unique alias for an agent family.
 
@@ -1466,6 +1200,277 @@ def _next_instance_alias(registry: AppRegistry, agent_id: str) -> str:
         if candidate not in existing_names:
             return candidate
         n += 1
+
+
+def _openclaw_default_model(provider: str) -> str:
+    return {
+        "openai": "gpt-4o",
+        "anthropic": "claude-sonnet-4-20250514",
+        "gemini": "gemini-2.0-flash",
+        "openrouter": "qwen/qwen-2.5-coder-32b-instruct",
+        "ollama": "llama3",
+    }.get(provider, "gpt-4o")
+
+
+def _ollama_model_choices() -> list[str]:
+    return [
+        "llama3",
+        "armorer-qwen3.5-9b",
+        "armorer-qwen-small",
+        "armorer-qwen",
+        "armorer-rnj",
+        "armorer-devstral",
+        "armorer-granite",
+        "Custom",
+    ]
+
+
+def _print_credential_help(key_name: str) -> None:
+    info = CREDENTIAL_HELP.get(key_name)
+    if not info:
+        return
+    console.print(
+        Panel(
+            f"[bold]{info['title']}[/bold]\n"
+            f"{info['summary']}\n"
+            f"[dim]Where to get it: {info['where']}[/dim]",
+            border_style="cyan",
+            expand=False,
+        )
+    )
+
+
+def _print_setup_section(title: str, body: str) -> None:
+    console.print(Panel(body, title=title, border_style="blue", expand=False))
+
+
+def _prompt_secret_with_help(
+    cfg: ConfigManager,
+    key_name: str,
+    prompt_label: str | None = None,
+    default: str | None = None,
+    description: str = "",
+) -> str:
+    existing_value = cfg.find_vault_key(key_name) or cfg.get_key(key_name) or ""
+    if not existing_value:
+        _print_credential_help(key_name)
+    return (
+        _ui_text(
+            prompt_label or key_name,
+            default=existing_value or default,
+        )
+        or existing_value
+        or ""
+    )
+
+
+def _prepare_openclaw_skills(
+    app_meta: AppMetadata,
+    cfg: ConfigManager,
+    skill_catalog: Dict[str, OpenClawSkill],
+    selected_skills: List[str],
+    staged_secrets: Dict[str, str],
+) -> tuple[List[str], Dict[str, str], Dict[str, Dict[str, Any]]]:
+    ready_skills: List[str] = []
+    new_secrets: Dict[str, str] = {}
+    skill_settings: Dict[str, Dict[str, Any]] = {}
+    selected_skill_objs = [skill_catalog[name] for name in selected_skills if name in skill_catalog]
+
+    def env_lookup(name: str) -> Optional[str]:
+        return staged_secrets.get(name) or new_secrets.get(name) or cfg.find_vault_key(name) or cfg.get_key(name)
+
+    runtime_install = ensure_openclaw_skill_runtime_dependencies(install_dir=Path(app_meta.install_path), selected_skills=selected_skill_objs)
+    for warning in runtime_install.get("warnings", []):
+        console.print(f"[yellow]{warning}[/yellow]")
+
+    for skill_name in selected_skills:
+        skill = skill_catalog.get(skill_name)
+        if not skill:
+            console.print(f"[yellow]Skipping unknown skill '{skill_name}'.[/yellow]")
+            continue
+
+        required_env = list(dict.fromkeys([skill.primary_env, *skill.required_env]))
+        for env_key in [name for name in required_env if name]:
+            if env_lookup(env_key):
+                continue
+            entered = _prompt_secret_with_help(
+                cfg,
+                env_key,
+                description=f"{skill_name} credential for {app_meta.name}",
+            )
+            if entered:
+                new_secrets[env_key] = entered
+                cfg.save_to_vault(env_key, entered, description=f"{skill_name} credential for {app_meta.name}")
+
+        result = check_openclaw_skill(
+            skill,
+            env_lookup=env_lookup,
+            bin_lookup=lambda name: runtime_openclaw_bin_exists(Path(app_meta.install_path), name),
+        )
+        if result.ready:
+            ready_skills.append(skill_name)
+            entry: Dict[str, Any] = {"enabled": True}
+            if skill.primary_env and env_lookup(skill.primary_env):
+                entry["apiKey"] = env_lookup(skill.primary_env)
+            extra_env = {
+                env_key: env_lookup(env_key)
+                for env_key in skill.required_env
+                if env_lookup(env_key)
+            }
+            if extra_env:
+                entry["env"] = extra_env
+            skill_settings[skill_name] = entry
+            continue
+
+        reason_parts: List[str] = []
+        if result.missing_env:
+            reason_parts.append(f"missing credentials: {', '.join(result.missing_env)}")
+        if result.missing_bins:
+            reason_parts.append(f"missing binaries: {', '.join(result.missing_bins)}")
+        if result.install_help:
+            reason_parts.append(f"available installers: {', '.join(result.install_help)}")
+        reason = " | ".join(reason_parts) if reason_parts else "unknown setup failure"
+        console.print(f"[yellow]Skill '{skill_name}' was not enabled because Armorer could not prepare it: {reason}[/yellow]")
+
+    return ready_skills, new_secrets, skill_settings
+
+
+def _configure_openclaw_instance(app_meta: AppMetadata, install_dir: Path) -> tuple[OpenClawInstanceConfig, Dict[str, str]]:
+    state = app_meta.app_config_state if isinstance(app_meta.app_config_state, dict) else {}
+    current = load_openclaw_instance_config(install_dir, state)
+    cfg = ConfigManager(env_path=str(install_dir / ".env"))
+    access_mode = current.access_mode
+
+    _print_setup_section("Model/Auth", "Choose your main model provider and default model. Armorer keeps gateway settings separate.")
+
+    provider = _ui_select(
+        "Which AI provider do you want to connect first?",
+        choices=["openai", "anthropic", "gemini", "openrouter", "ollama", "Skip for now"],
+        default=current.primary_provider if current.primary_provider in {"openai", "anthropic", "gemini", "openrouter", "ollama"} else None,
+    )
+    if provider == "Skip for now" or not provider:
+        provider = current.primary_provider
+
+    default_model = _openclaw_default_model(provider)
+    model = _ui_text(
+        "Default model to use",
+        default=current.default_model or default_model,
+    ) or current.default_model or default_model
+
+    _print_setup_section("Channels", "Enable the chat connections you want to configure now.")
+    enabled_channels = _ui_checkbox(
+        "Which chat connections do you want to set up now?",
+        choices=["telegram", "discord", "slack"],
+    ) or current.enabled_channels
+
+    _print_setup_section("Web", "OpenClaw can configure web_search separately from the main model provider.")
+    web_provider = _ui_select(
+        "Which web search provider should OpenClaw use?",
+        choices=["disabled", "brave", "perplexity", "gemini", "grok", "kimi"],
+        default=current.web_search_provider if current.web_search_provider in {"disabled", "brave", "perplexity", "gemini", "grok", "kimi"} else "disabled",
+    ) or current.web_search_provider
+
+    openclaw_skills = discover_openclaw_skills(install_dir)
+    skill_catalog = {skill.key: skill for skill in openclaw_skills}
+    _print_setup_section("Skills", "Enable only the OpenClaw-native skills you want available to the agent.")
+    selected_skills = _ui_checkbox(
+        "Which OpenClaw skills should be enabled?",
+        choices=[
+            {"name": f"{skill.key} - {skill.description}", "value": skill.key}
+            for skill in openclaw_skills
+        ],
+    ) or current.enabled_skills
+
+    secrets_to_apply: Dict[str, str] = {}
+    provider_key_name = {
+        "openai": "OPENAI_API_KEY",
+        "anthropic": "ANTHROPIC_API_KEY",
+        "gemini": "GEMINI_API_KEY",
+        "openrouter": "OPENROUTER_API_KEY",
+        "ollama": "OLLAMA_BASE_URL",
+    }.get(provider, "")
+    if provider_key_name:
+        entered = _prompt_secret_with_help(
+            cfg,
+            provider_key_name,
+            prompt_label=f"{provider_key_name if provider != 'ollama' else 'OLLAMA_BASE_URL'} ({'URL' if provider == 'ollama' else 'key'})",
+            default="http://localhost:11434/v1/" if provider == "ollama" else None,
+            description=f"{provider} credential for {app_meta.name}",
+        )
+        if entered:
+            secrets_to_apply[provider_key_name] = entered
+            if provider != "ollama":
+                cfg.save_to_vault(provider_key_name, entered, description=f"{provider} credential for {app_meta.name}")
+
+    channel_prompts = {
+        "telegram": ["TELEGRAM_BOT_TOKEN"],
+        "discord": ["DISCORD_BOT_TOKEN"],
+        "slack": ["SLACK_BOT_TOKEN", "SLACK_APP_TOKEN"],
+    }
+    for channel in enabled_channels:
+        for key in channel_prompts.get(channel, []):
+            entered = _prompt_secret_with_help(
+                cfg,
+                key,
+                prompt_label=key,
+                description=f"{channel} credential for {app_meta.name}",
+            )
+            if entered:
+                secrets_to_apply[key] = entered
+                cfg.save_to_vault(key, entered, description=f"{channel} credential for {app_meta.name}")
+
+    bind_channels_now = True
+    if enabled_channels:
+        bind_channels_now = _ui_confirm(
+            "Do you want Armorer to bind and verify the selected channels now?",
+            default=True,
+        )
+
+    web_provider_key = {
+        "brave": "BRAVE_API_KEY",
+        "perplexity": "PERPLEXITY_API_KEY",
+        "gemini": "GEMINI_API_KEY",
+        "grok": "XAI_API_KEY",
+        "kimi": "MOONSHOT_API_KEY",
+    }.get(web_provider, "")
+    if web_provider_key:
+        entered = _prompt_secret_with_help(
+            cfg,
+            web_provider_key,
+            prompt_label=f"{web_provider_key} (for web_search)",
+            description=f"{web_provider} web search credential for {app_meta.name}",
+        )
+        if entered:
+            secrets_to_apply[web_provider_key] = entered
+            cfg.save_to_vault(web_provider_key, entered, description=f"{web_provider} web credential for {app_meta.name}")
+
+    prepared_skills, skill_secrets, skill_settings = _prepare_openclaw_skills(
+        app_meta,
+        cfg,
+        skill_catalog,
+        list(selected_skills),
+        secrets_to_apply,
+    )
+    secrets_to_apply.update(skill_secrets)
+
+    trusted_proxies: List[str] = list(current.trusted_proxies)
+
+    return (
+        OpenClawInstanceConfig(
+            access_mode=access_mode,
+            primary_provider=provider,
+            default_model=model,
+            enabled_channels=list(enabled_channels),
+            enabled_skills=prepared_skills,
+            trusted_proxies=trusted_proxies,
+            skill_settings=skill_settings,
+            web_search_provider=web_provider,
+        ),
+        {
+            **secrets_to_apply,
+            "__ARMORER_BIND_CHANNELS__": "true" if bind_channels_now else "false",
+        },
+    )
 
 
 def _ensure_runtime_path_env_defaults(install_dir: Path) -> None:
@@ -1500,6 +1505,12 @@ def _ensure_runtime_path_env_defaults(install_dir: Path) -> None:
         k, v = ln.split("=", 1)
         existing[k.strip()] = v.strip()
 
+    if agent_name == "openclaw":
+        try:
+            existing = ensure_openclaw_instance_ports(install_dir)
+        except Exception:
+            pass
+
     added = []
     for key, val in needed.items():
         if existing.get(key):
@@ -1532,11 +1543,20 @@ def _ensure_runtime_path_env_defaults(install_dir: Path) -> None:
             try:
                 target = (install_dir / rendered).resolve() if rendered.startswith(".") else Path(rendered).expanduser()
                 target.parent.mkdir(parents=True, exist_ok=True)
+                created = False
                 if not target.exists():
                     if isinstance(content, (dict, list)):
                         target.write_text(json.dumps(content, indent=2) + "\n")
                     else:
                         target.write_text(str(content))
+                    created = True
+                if agent_name == "openclaw" and target.name == "openclaw.json":
+                    updated = ensure_openclaw_bootstrap_config(target, install_dir)
+                    if created:
+                        console.print(f"[dim]Created bootstrap file: {target.name}[/dim]")
+                    elif updated:
+                        console.print(f"[dim]Updated bootstrap file: {target.name}[/dim]")
+                elif created:
                     console.print(f"[dim]Created bootstrap file: {target.name}[/dim]")
             except Exception:
                 continue
@@ -1557,44 +1577,16 @@ def _ensure_runtime_local_images(install_dir: Path) -> None:
     services = data.get("services", {})
     if not isinstance(services, dict):
         return
-    env_values: Dict[str, str] = {}
-    try:
-        from dotenv import dotenv_values
-        env_path = install_dir / ".env"
-        if env_path.exists():
-            env_values = {
-                str(k): str(v)
-                for k, v in dotenv_values(env_path).items()
-                if k and v is not None
-            }
-    except Exception:
-        env_values = {}
-
-    for svc_name, cfg in services.items():
+    for _svc, cfg in services.items():
         if not isinstance(cfg, dict):
             continue
         image = cfg.get("image")
         if not isinstance(image, str):
             continue
-        image = image.strip()
         if "${" in image:
-            # Resolve common compose image refs like:
-            #   ${OPENCLAW_IMAGE:-openclaw:local}
-            #   ${SOME_IMAGE}
-            full_ref = re.match(r"^\$\{([A-Z_][A-Z0-9_]*)(?::-(.+))?\}$", image)
-            if full_ref:
-                var_name = full_ref.group(1)
-                resolved = (os.environ.get(var_name) or env_values.get(var_name) or "").strip()
-                if not resolved:
-                    console.print(
-                        f"[yellow]Runtime image variable '{var_name}' is not set for service '{svc_name}'. "
-                        "Skipping implicit fallback image resolution.[/yellow]"
-                    )
-                    continue
-                image = resolved
-            else:
-                # Unhandled interpolation pattern; do not guess defaults.
-                continue
+            m = re.search(r":-\s*([^}]+)\}", image)
+            if m:
+                image = m.group(1).strip()
         if not image.endswith(":local") and image not in hinted_local_images:
             continue
         chk = subprocess.run(["docker", "image", "inspect", image], capture_output=True, text=True)
@@ -1608,8 +1600,6 @@ def _ensure_runtime_local_images(install_dir: Path) -> None:
 
 def _build_runtime_env(install_dir: Path) -> Dict[str, str]:
     run_env = os.environ.copy()
-    run_env.setdefault("UID", str(os.getuid()))
-    run_env.setdefault("GID", str(os.getgid()))
     if not os.path.exists("/.dockerenv"):
         return run_env
     from dotenv import dotenv_values
@@ -1619,154 +1609,7 @@ def _build_runtime_env(install_dir: Path) -> Dict[str, str]:
             abs_p = (install_dir / val).resolve()
             host_p = _resolve_install_path(str(abs_p), to_host=True)
             run_env[key] = str(host_p)
-    # Defensive remap: if any compose path variable still points to /app inside sandbox,
-    # force conversion back to host absolute path.
-    for key in ("OPENCLAW_CONFIG_DIR", "OPENCLAW_WORKSPACE_DIR"):
-        cur = str(run_env.get(key) or "").strip()
-        if cur.startswith("/app/"):
-            run_env[key] = str(_resolve_install_path(cur, to_host=True))
     return run_env
-
-
-def _runtime_security_approval_path(install_dir: Path) -> Path:
-    return install_dir / ".armorer" / "runtime-security-approvals.json"
-
-
-def _load_runtime_security_approvals(install_dir: Path) -> Dict[str, bool]:
-    approval_path = _runtime_security_approval_path(install_dir)
-    if not approval_path.exists():
-        return {}
-    try:
-        data = json.loads(approval_path.read_text())
-        if isinstance(data, dict):
-            return {str(k): bool(v) for k, v in data.items()}
-    except Exception:
-        return {}
-    return {}
-
-
-def _save_runtime_security_approvals(install_dir: Path, approvals: Dict[str, bool]) -> None:
-    approval_path = _runtime_security_approval_path(install_dir)
-    try:
-        approval_path.parent.mkdir(parents=True, exist_ok=True)
-        approval_path.write_text(json.dumps(approvals, indent=2) + "\n")
-    except Exception:
-        pass
-
-
-def _detect_runtime_security_changes(compose_dir: Path) -> List[Dict[str, str]]:
-    compose_path = compose_dir / "docker-compose.yml"
-    if not compose_path.exists():
-        compose_path = compose_dir / "docker-compose.yaml"
-    if not compose_path.exists():
-        return []
-    try:
-        data = yaml.safe_load(compose_path.read_text()) or {}
-    except Exception:
-        return []
-    services = data.get("services", {})
-    if not isinstance(services, dict):
-        return []
-
-    findings: Dict[str, Dict[str, str]] = {}
-
-    def add_change(change_id: str, summary: str, reason: str) -> None:
-        findings.setdefault(change_id, {"id": change_id, "summary": summary, "reason": reason})
-
-    for svc_name, svc in services.items():
-        if not isinstance(svc, dict):
-            continue
-        volumes = svc.get("volumes") or []
-        if not isinstance(volumes, list):
-            volumes = [volumes]
-        for vol in volumes:
-            raw = ""
-            if isinstance(vol, str):
-                raw = vol
-            elif isinstance(vol, dict):
-                raw = str(vol.get("source") or "")
-            if "/var/run/docker.sock" in raw:
-                add_change(
-                    "docker_socket",
-                    "Docker socket access",
-                    f"Service '{svc_name}' mounts the host Docker socket and can control host containers.",
-                )
-
-        if bool(svc.get("privileged")):
-            add_change(
-                "privileged",
-                "Privileged container",
-                f"Service '{svc_name}' requests privileged mode and broad kernel/device access.",
-            )
-
-        if str(svc.get("network_mode") or "").strip().lower() == "host":
-            add_change(
-                "host_network",
-                "Host network access",
-                f"Service '{svc_name}' uses host networking and bypasses network isolation.",
-            )
-
-        if str(svc.get("pid") or "").strip().lower() == "host":
-            add_change(
-                "host_pid",
-                "Host PID namespace",
-                f"Service '{svc_name}' shares the host PID namespace.",
-            )
-
-        cap_add = svc.get("cap_add") or []
-        if isinstance(cap_add, str):
-            cap_add = [cap_add]
-        if cap_add:
-            caps = ", ".join(str(c) for c in cap_add)
-            add_change(
-                "extra_capabilities",
-                "Extra Linux capabilities",
-                f"Service '{svc_name}' adds Linux capabilities: {caps}.",
-            )
-
-    return list(findings.values())
-
-
-def _ensure_runtime_security_approvals(
-    agent: str,
-    install_dir: Path,
-    compose_dir: Path,
-    requested: Optional[List[str]] = None,
-) -> None:
-    changes = _detect_runtime_security_changes(compose_dir)
-    if not changes:
-        return
-
-    approvals = _load_runtime_security_approvals(install_dir)
-    requested_set = {str(item).strip() for item in (requested or []) if str(item).strip()}
-
-    missing = [change for change in changes if not approvals.get(change["id"]) and change["id"] not in requested_set]
-    if not missing:
-        if requested_set:
-            for change in changes:
-                if change["id"] in requested_set:
-                    approvals[change["id"]] = True
-            _save_runtime_security_approvals(install_dir, approvals)
-        return
-
-    if sys.stdin.isatty():
-        console.print("[yellow]Runtime security approval required:[/yellow]")
-        for change in missing:
-            console.print(f"- [bold]{change['summary']}[/bold]: {change['reason']}")
-        if not _ui_confirm(f"Approve these security changes for '{agent}' and continue?", default=False):
-            raise typer.Exit(1)
-        for change in missing:
-            approvals[change["id"]] = True
-        _save_runtime_security_approvals(install_dir, approvals)
-        console.print("[dim]Recorded runtime security approvals for this installation.[/dim]")
-        return
-
-    required = " ".join(f"--approve-security-change {change['id']}" for change in missing)
-    console.print("[red]Runtime security approval required before starting this agent.[/red]")
-    for change in missing:
-        console.print(f"- [bold]{change['summary']}[/bold]: {change['reason']}")
-    console.print(f"[dim]Retry with: armorer run {agent} {required}[/dim]")
-    raise typer.Exit(1)
 
 
 def _looks_like_placeholder(value: str) -> bool:
@@ -1914,484 +1757,6 @@ def _format_action_choice_title(label: str, desc: str, *, tag: str, width: int) 
     return f"{label_part:<24} [{tag}]  {desc_part}"
 
 
-def _is_setup_run_command(cmd: Dict[str, Any]) -> bool:
-    category = str(cmd.get("category", "") or "").lower()
-    label = str(cmd.get("label", "") or "").lower()
-    command = str(cmd.get("command", "") or "").lower()
-    if category == "setup":
-        return True
-    return any(k in f"{label} {command}" for k in ("setup", "onboard", "configure", "init", "wizard", "migrate"))
-
-
-def _is_openclaw_gateway_action(agent: str, cmd_meta: Dict[str, Any], run_args: List[str]) -> bool:
-    if _infer_agent_id(agent) != "openclaw":
-        return False
-    label = str(cmd_meta.get("label", "") or "").strip().lower()
-    command = str(cmd_meta.get("command", "") or "").strip().lower()
-    first_arg = str(run_args[0] if run_args else "").strip().lower()
-    command_head = command.split()[0] if command else ""
-    return label == "gateway" or first_arg == "gateway" or command_head == "gateway"
-
-
-def _handle_openclaw_gateway_interrupt(
-    compose_dir: Path,
-    startup_timeout: int,
-) -> None:
-    console.print("\n[yellow]Gateway run interrupted.[/yellow]")
-    if not sys.stdin.isatty():
-        console.print("[dim]Run `armorer stop openclaw` to stop services explicitly.[/dim]")
-        return
-    keep_running = _ui_confirm(
-        "Keep OpenClaw gateway running in background?",
-        default=True,
-    )
-    if keep_running:
-        run_env = _build_runtime_env(compose_dir)
-        ok = _ensure_startup_services_ready(
-            compose_dir,
-            ["openclaw-gateway"],
-            timeout_seconds=min(startup_timeout, 180),
-            runtime_env=run_env,
-        )
-        if ok:
-            console.print("[green]✓ OpenClaw gateway is running in background.[/green]")
-        else:
-            console.print("[yellow]Gateway was not confirmed ready in background.[/yellow]")
-    console.print("[dim]To stop it intentionally: `armorer stop openclaw`[/dim]")
-
-
-def _maybe_offer_openclaw_gateway_background(
-    agent: str,
-    cmd_meta: Dict[str, Any],
-    run_args: List[str],
-    rc: int,
-    compose_dir: Path,
-    startup_timeout: int,
-) -> bool:
-    if not _is_openclaw_gateway_action(agent, cmd_meta, run_args):
-        return False
-    if rc not in (0, 130, 137):
-        return False
-    if not sys.stdin.isatty():
-        return False
-    keep_running = _ui_confirm(
-        "Keep OpenClaw gateway running in background? Use `armorer stop openclaw` to stop it.",
-        default=True,
-    )
-    if keep_running:
-        run_env = _build_runtime_env(compose_dir)
-        ok = _ensure_startup_services_ready(
-            compose_dir,
-            ["openclaw-gateway"],
-            timeout_seconds=min(startup_timeout, 180),
-            runtime_env=run_env,
-        )
-        if ok:
-            console.print("[green]✓ OpenClaw gateway is running in background.[/green]")
-        else:
-            console.print("[yellow]Gateway was not confirmed ready in background.[/yellow]")
-    console.print("[dim]To stop it intentionally: `armorer stop openclaw`[/dim]")
-    return True
-
-
-def _maybe_apply_openclaw_setup_defaults(
-    agent: str,
-    setup_label: str,
-    compose_dir: Path,
-    run_env: Dict[str, str],
-) -> None:
-    if _infer_agent_id(agent) != "openclaw":
-        return
-    label = str(setup_label or "").lower()
-    if not any(k in label for k in ("setup", "configure", "onboard")):
-        return
-
-    def _cfg_get(path: str) -> str:
-        res = subprocess.run(
-            ["docker", "compose", "run", "--rm", "-T", "openclaw-cli", "config", "get", path],
-            cwd=compose_dir,
-            env=run_env,
-            capture_output=True,
-            text=True,
-        )
-        out = ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
-        return out
-
-    def _is_empty_allow(raw: str) -> bool:
-        text = (raw or "").strip().lower()
-        if not text:
-            return True
-        if "config path not found" in text:
-            return True
-        compact = re.sub(r"\s+", "", text)
-        return compact in {"[]", "null", '""', "''"}
-
-    def _cfg_set(path: str, value: str, strict_json: bool = False) -> bool:
-        cmd = ["docker", "compose", "run", "--rm", "-T", "openclaw-cli", "config", "set", path, value]
-        if strict_json:
-            cmd.append("--strict-json")
-        res = subprocess.run(
-            cmd,
-            cwd=compose_dir,
-            env=run_env,
-            capture_output=True,
-            text=True,
-        )
-        return res.returncode == 0
-
-    def _looks_set(value: str) -> bool:
-        text = str(value or "").strip()
-        if not text:
-            return False
-        lower = text.lower()
-        if "config path not found" in lower:
-            return False
-        if lower in {"null", '""', "''"}:
-            return False
-        return True
-
-    # Apply Telegram policy default only when Telegram appears configured.
-    tg_token_cfg = _cfg_get("channels.telegram.botToken")
-    tg_token_env = ""
-    try:
-        from dotenv import dotenv_values
-        env_values = dotenv_values(compose_dir / ".env")
-        tg_token_env = str(env_values.get("TELEGRAM_BOT_TOKEN") or "")
-    except Exception:
-        tg_token_env = ""
-    tg_token_runtime = str(run_env.get("TELEGRAM_BOT_TOKEN", "") or "")
-    if not any(_looks_set(v) for v in (tg_token_cfg, tg_token_env, tg_token_runtime)):
-        return
-
-    policy = _cfg_get("channels.telegram.groupPolicy").strip().lower()
-    if policy != "allowlist":
-        pass
-    else:
-        group_allow = _cfg_get("channels.telegram.groupAllowFrom")
-        allow_from = _cfg_get("channels.telegram.allowFrom")
-        if _is_empty_allow(group_allow) and _is_empty_allow(allow_from):
-            ids: List[int] = []
-            if sys.stdin.isatty():
-                console.print(
-                    Panel(
-                        "[bold yellow]Telegram Access Setup[/bold yellow]\n"
-                        "Telegram group policy is currently [bold]allowlist[/bold], but no allowed user IDs are set.\n"
-                        "Provide your Telegram numeric user ID(s) to avoid dropped messages.\n"
-                        "Use comma-separated values for multiple IDs (example: 123456789, 987654321).",
-                        border_style="yellow",
-                        expand=False,
-                    )
-                )
-                raw_ids = _ui_text("Telegram user ID(s) (blank to skip):", default="") or ""
-                for token in re.split(r"[\s,]+", raw_ids.strip()):
-                    if not token:
-                        continue
-                    if token.isdigit():
-                        ids.append(int(token))
-                ids = list(dict.fromkeys(ids))
-
-            if ids:
-                payload = json.dumps(ids)
-                ok_allow = _cfg_set("channels.telegram.allowFrom", payload, strict_json=True)
-                ok_group = _cfg_set("channels.telegram.groupAllowFrom", payload, strict_json=True)
-                if ok_allow or ok_group:
-                    console.print(
-                        f"[green]✓ Configured Telegram allowlist IDs:[/green] {', '.join(str(x) for x in ids)}"
-                    )
-            elif _cfg_set("channels.telegram.groupPolicy", "open"):
-                console.print(
-                    "[dim]Applied OpenClaw setup default: channels.telegram.groupPolicy=open "
-                    "(no allowlist IDs provided).[/dim]"
-                )
-
-    # Telegram pairing UX: prompt immediately after setup if Telegram is configured.
-    if sys.stdin.isatty():
-        console.print(
-            Panel(
-                "[bold cyan]Telegram Pairing[/bold cyan]\n"
-                "If you enabled Telegram in setup, send a pairing request from Telegram to the bot,\n"
-                "then paste the pairing code here to approve it immediately.\n\n"
-                "Token checks:\n"
-                "• `grep -E \"^TELEGRAM_BOT_TOKEN=\" .env`\n"
-                "• `docker compose run --rm -T openclaw-cli config get channels.telegram.botToken`",
-                border_style="cyan",
-                expand=False,
-            )
-        )
-        pairing_code = _ui_text("Telegram pairing code (blank to skip):", default="")
-        code = re.sub(r"\s+", "", str(pairing_code or "")).upper()
-        if code:
-            pair_res = subprocess.run(
-                ["docker", "compose", "run", "--rm", "-T", "openclaw-cli", "pairing", "approve", "telegram", code],
-                cwd=compose_dir,
-                env=run_env,
-                capture_output=True,
-                text=True,
-            )
-            if pair_res.returncode == 0:
-                console.print(f"[green]✓ Approved Telegram pairing code {code}.[/green]")
-                if _ui_confirm(
-                    "Start OpenClaw gateway now so Telegram chat is live?",
-                    default=True,
-                ):
-                    if _ensure_startup_services_ready(
-                        compose_dir,
-                        ["openclaw-gateway"],
-                        timeout_seconds=120,
-                        runtime_env=run_env,
-                    ):
-                        console.print("[green]✓ OpenClaw gateway is up. You can chat from Telegram now.[/green]")
-                    else:
-                        console.print("[yellow]Gateway did not become ready. Run `armorer run openclaw --mode background` and check logs.[/yellow]")
-            else:
-                detail = ((pair_res.stderr or "") + "\n" + (pair_res.stdout or "")).strip()
-                console.print(f"[yellow]Telegram pairing approval failed:[/yellow] {detail[:600]}")
-
-
-def _reconcile_openclaw_gateway_token(
-    compose_dir: Path,
-    run_env: Dict[str, str],
-) -> None:
-    """Keep OPENCLAW_GATEWAY_TOKEN and gateway.auth.token in sync."""
-    env_path = compose_dir / ".env"
-    compose_yml = compose_dir / "docker-compose.yml"
-    compose_yaml = compose_dir / "docker-compose.yaml"
-    if not compose_yml.exists() and not compose_yaml.exists():
-        return
-
-    if env_path.exists():
-        try:
-            raw_lines = env_path.read_text(encoding="utf-8", errors="ignore").splitlines()
-            cleaned: List[str] = []
-            changed = False
-            for line in raw_lines:
-                stripped = line.strip()
-                if not stripped or stripped.startswith("#"):
-                    cleaned.append(line)
-                    continue
-                if re.match(r"^\s*[A-Za-z_][A-Za-z0-9_]*\s*=.*$", line):
-                    cleaned.append(line)
-                    continue
-                cleaned.append(f"# [armorer-sanitized-invalid-env-line] {stripped}")
-                changed = True
-            if changed:
-                env_path.write_text("\n".join(cleaned).rstrip() + "\n", encoding="utf-8")
-                console.print("[yellow]Sanitized malformed lines in OpenClaw .env before token reconciliation.[/yellow]")
-        except Exception:
-            pass
-    def _valid_token(value: str) -> bool:
-        text = str(value or "").strip()
-        if not re.match(r"^[A-Za-z0-9._:-]{16,}$", text):
-            return False
-        lowered = text.lower()
-        blocked_markers = (
-            "redacted",
-            "change-me",
-            "changeme",
-            "replace-me",
-            "placeholder",
-            "example",
-            "dummy",
-        )
-        return not any(marker in lowered for marker in blocked_markers)
-
-    def _update_env_var(path: Path, key: str, value: str) -> bool:
-        if not path.exists():
-            return False
-        raw_lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
-        out_lines: List[str] = []
-        replaced = False
-        for line in raw_lines:
-            if re.match(rf"^\s*{re.escape(key)}\s*=", line):
-                out_lines.append(f"{key}={value}")
-                replaced = True
-            else:
-                out_lines.append(line)
-        if not replaced:
-            out_lines.append(f"{key}={value}")
-        path.write_text("\n".join(out_lines).rstrip() + "\n", encoding="utf-8")
-        return True
-
-    env_token = ""
-    try:
-        for line in env_path.read_text(encoding="utf-8", errors="ignore").splitlines():
-            if re.match(r"^\s*OPENCLAW_GATEWAY_TOKEN\s*=", line):
-                env_token = line.split("=", 1)[1].strip().strip('"').strip("'")
-        if not _valid_token(env_token):
-            env_token = ""
-    except Exception:
-        env_token = ""
-
-    cfg_path = compose_dir / ".openclaw" / "openclaw.json"
-    cfg_data: Dict[str, Any] = {}
-    cfg_token = ""
-    mode = ""
-    try:
-        if cfg_path.exists():
-            loaded = json.loads(cfg_path.read_text(encoding="utf-8", errors="ignore") or "{}")
-            if isinstance(loaded, dict):
-                cfg_data = loaded
-    except Exception:
-        cfg_data = {}
-    gateway_cfg = cfg_data.get("gateway", {}) if isinstance(cfg_data.get("gateway"), dict) else {}
-    auth_cfg = gateway_cfg.get("auth", {}) if isinstance(gateway_cfg.get("auth"), dict) else {}
-    remote_cfg = gateway_cfg.get("remote", {}) if isinstance(gateway_cfg.get("remote"), dict) else {}
-    maybe_cfg_token = str(auth_cfg.get("token") or "").strip()
-    if _valid_token(maybe_cfg_token):
-        cfg_token = maybe_cfg_token
-    mode = str(auth_cfg.get("mode") or "").strip().lower()
-
-    chosen = ""
-    if _valid_token(cfg_token):
-        chosen = cfg_token
-    elif _valid_token(env_token):
-        chosen = env_token
-    else:
-        chosen = secrets.token_hex(32)
-
-    changed = False
-    if not isinstance(gateway_cfg, dict):
-        gateway_cfg = {}
-    if not isinstance(auth_cfg, dict):
-        auth_cfg = {}
-    if not isinstance(remote_cfg, dict):
-        remote_cfg = {}
-    if str(gateway_cfg.get("mode") or "").strip().lower() != "local":
-        gateway_cfg["mode"] = "local"
-        changed = True
-    if mode != "token":
-        auth_cfg["mode"] = "token"
-        changed = True
-    if str(auth_cfg.get("token") or "").strip() != chosen:
-        auth_cfg["token"] = chosen
-        changed = True
-    if str(remote_cfg.get("token") or "").strip() != chosen:
-        remote_cfg["token"] = chosen
-        changed = True
-    gateway_cfg["auth"] = auth_cfg
-    gateway_cfg["remote"] = remote_cfg
-    cfg_data["gateway"] = gateway_cfg
-    if changed:
-        try:
-            cfg_path.parent.mkdir(parents=True, exist_ok=True)
-            cfg_path.write_text(json.dumps(cfg_data, indent=2) + "\n", encoding="utf-8")
-        except Exception:
-            pass
-
-    if env_path.exists() and env_token != chosen:
-        changed = _update_env_var(env_path, "OPENCLAW_GATEWAY_TOKEN", chosen) or changed
-
-    run_env["OPENCLAW_GATEWAY_TOKEN"] = chosen
-    if changed:
-        console.print("[dim]OpenClaw gateway token reconciled (env + config).[/dim]")
-
-
-def _ensure_openclaw_runtime_defaults(
-    compose_dir: Path,
-    run_env: Dict[str, str],
-) -> None:
-    env_path = compose_dir / ".env"
-    image_default = "ghcr.io/openclaw/openclaw:main"
-    image = str(run_env.get("OPENCLAW_IMAGE") or "").strip()
-    if not image and env_path.exists():
-        try:
-            for line in env_path.read_text(encoding="utf-8", errors="ignore").splitlines():
-                if re.match(r"^\s*OPENCLAW_IMAGE\s*=", line):
-                    image = line.split("=", 1)[1].strip().strip('"').strip("'")
-        except Exception:
-            image = ""
-    if not image or image == "openclaw:local":
-        image = image_default
-        if env_path.exists():
-            try:
-                lines = env_path.read_text(encoding="utf-8", errors="ignore").splitlines()
-                out: List[str] = []
-                replaced = False
-                for line in lines:
-                    if re.match(r"^\s*OPENCLAW_IMAGE\s*=", line):
-                        out.append(f"OPENCLAW_IMAGE={image}")
-                        replaced = True
-                    else:
-                        out.append(line)
-                if not replaced:
-                    out.append(f"OPENCLAW_IMAGE={image}")
-                env_path.write_text("\n".join(out).rstrip() + "\n", encoding="utf-8")
-            except Exception:
-                pass
-    run_env["OPENCLAW_IMAGE"] = image
-
-    def _valid_token(value: str) -> bool:
-        text = str(value or "").strip()
-        return bool(re.match(r"^[A-Za-z0-9._:-]{16,}$", text))
-
-    cfg_token = ""
-    cfg_path = compose_dir / ".openclaw" / "openclaw.json"
-    try:
-        if cfg_path.exists():
-            cfg = json.loads(cfg_path.read_text(encoding="utf-8", errors="ignore") or "{}")
-            if isinstance(cfg, dict):
-                gateway = cfg.get("gateway", {}) if isinstance(cfg.get("gateway"), dict) else {}
-                auth = gateway.get("auth", {}) if isinstance(gateway.get("auth"), dict) else {}
-                token = str(auth.get("token") or "").strip()
-                if _valid_token(token):
-                    cfg_token = token
-    except Exception:
-        cfg_token = ""
-
-    if cfg_token and env_path.exists():
-        try:
-            lines = env_path.read_text(encoding="utf-8", errors="ignore").splitlines()
-            out: List[str] = []
-            replaced = False
-            for line in lines:
-                if re.match(r"^\s*OPENCLAW_GATEWAY_TOKEN\s*=", line):
-                    out.append(f"OPENCLAW_GATEWAY_TOKEN={cfg_token}")
-                    replaced = True
-                else:
-                    out.append(line)
-            if not replaced:
-                out.append(f"OPENCLAW_GATEWAY_TOKEN={cfg_token}")
-            env_path.write_text("\n".join(out).rstrip() + "\n", encoding="utf-8")
-        except Exception:
-            pass
-        run_env["OPENCLAW_GATEWAY_TOKEN"] = cfg_token
-
-
-def _ensure_openclaw_gateway_allowed_origins(compose_dir: Path) -> None:
-    """Prevent OpenClaw gateway restart loops on non-loopback bind by seeding allowedOrigins."""
-    env_values: Dict[str, str] = {}
-    try:
-        from dotenv import dotenv_values
-        env_values = {k: str(v) for k, v in (dotenv_values(compose_dir / ".env") or {}).items() if k and v is not None}
-    except Exception:
-        env_values = {}
-
-    bind = str(env_values.get("OPENCLAW_GATEWAY_BIND", "loopback") or "loopback").strip().lower()
-    if bind == "loopback":
-        return
-    port = str(env_values.get("OPENCLAW_GATEWAY_PORT", "18789") or "18789").strip() or "18789"
-
-    cfg_dir = compose_dir / ".openclaw"
-    cfg_path = cfg_dir / "openclaw.json"
-    try:
-        cfg_dir.mkdir(parents=True, exist_ok=True)
-        data: Dict[str, Any] = {}
-        if cfg_path.exists():
-            try:
-                data = json.loads(cfg_path.read_text(encoding="utf-8") or "{}")
-            except Exception:
-                data = {}
-        gateway = data.setdefault("gateway", {})
-        control_ui = gateway.setdefault("controlUi", {})
-        origins = control_ui.get("allowedOrigins")
-        if not isinstance(origins, list) or not origins:
-            control_ui["allowedOrigins"] = [f"http://127.0.0.1:{port}"]
-            cfg_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-            console.print("[dim]Applied OpenClaw runtime default: gateway.controlUi.allowedOrigins[/dim]")
-    except Exception:
-        return
-
-
 def _collect_compose_diagnostics(install_dir: Path, seed_error: str = "") -> str:
     chunks: List[str] = []
     if seed_error:
@@ -2514,90 +1879,50 @@ def _recent_install_skip_update(app_meta: AppMetadata, install_dir: Path, cooldo
     return False
 
 
-def _semver_key(tag: str) -> Optional[tuple]:
-    raw = str(tag or "").strip()
-    if not raw:
-        return None
-    m = re.match(r"^v?(\d+)\.(\d+)\.(\d+)$", raw)
-    if not m:
-        return None
-    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+def _should_check_runtime_updates(run_args: List[str]) -> bool:
+    if not sys.stdin.isatty():
+        return False
+    if _is_status_like_command(run_args or []):
+        return False
+    return True
 
 
-def _is_repo_update_available(install_dir: Path, channel: str = "stable") -> bool:
-    """Channel-aware update check.
-
-    - stable: compare current HEAD against latest semver tag fetched from origin.
-    - edge: compare current HEAD against origin/main.
-    """
-    ch = str(channel or "stable").strip().lower()
-    if ch not in {"stable", "edge"}:
-        ch = "stable"
-
-    if ch == "edge":
-        fetch = subprocess.run(
-            ["git", "fetch", "origin", "main", "--prune", "--quiet"],
-            cwd=install_dir,
-            capture_output=True,
-            text=True,
-            timeout=20,
-        )
-        if fetch.returncode != 0:
-            return False
-        counts = subprocess.run(
-            ["git", "rev-list", "--left-right", "--count", "HEAD...origin/main"],
-            cwd=install_dir,
-            capture_output=True,
-            text=True,
-            timeout=8,
-        )
-        if counts.returncode != 0:
-            return False
-        parts = counts.stdout.strip().split()
-        if len(parts) != 2 or not all(p.isdigit() for p in parts):
-            return False
-        return int(parts[1]) > 0
-
-    # stable channel
-    fetch = subprocess.run(
-        ["git", "fetch", "origin", "--tags", "--prune", "--quiet"],
+def _is_repo_behind_upstream(install_dir: Path) -> bool:
+    """True only when local branch is behind its configured upstream."""
+    upstream = subprocess.run(
+        ["git", "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
         cwd=install_dir,
         capture_output=True,
         text=True,
-        timeout=25,
+        timeout=5,
+    )
+    if upstream.returncode != 0 or not upstream.stdout.strip():
+        return False
+
+    fetch = subprocess.run(
+        ["git", "fetch", "--prune", "--quiet"],
+        cwd=install_dir,
+        capture_output=True,
+        text=True,
+        timeout=12,
     )
     if fetch.returncode != 0:
         return False
-    tags = subprocess.run(
-        ["git", "tag", "--list"],
+
+    counts = subprocess.run(
+        ["git", "rev-list", "--left-right", "--count", "HEAD...@{u}"],
         cwd=install_dir,
         capture_output=True,
         text=True,
-        timeout=8,
+        timeout=5,
     )
-    if tags.returncode != 0:
+    if counts.returncode != 0:
         return False
-    candidates: List[tuple] = []
-    for tag in (tags.stdout or "").splitlines():
-        key = _semver_key(tag)
-        if key is None:
-            continue
-        candidates.append((key, tag.strip()))
-    if not candidates:
+    parts = counts.stdout.strip().split()
+    if len(parts) != 2 or not all(p.isdigit() for p in parts):
         return False
-    _latest_key, latest_tag = max(candidates, key=lambda x: x[0])
-    # If HEAD is behind latest tag commit, update exists.
-    behind = subprocess.run(
-        ["git", "rev-list", "--count", f"HEAD..{latest_tag}"],
-        cwd=install_dir,
-        capture_output=True,
-        text=True,
-        timeout=8,
-    )
-    if behind.returncode != 0:
-        return False
-    raw = (behind.stdout or "").strip()
-    return raw.isdigit() and int(raw) > 0
+    behind = int(parts[1])
+    return behind > 0
 
 
 def _pick_interactive_service(
@@ -2670,53 +1995,229 @@ def _pick_interactive_service(
     return str(choice)
 
 
-def _extract_run_cli_overrides(ctx_args: List[str]) -> tuple[List[str], Optional[str], bool]:
-    """
-    Recover known run flags from ctx.args when Typer leaves them in the
-    passthrough arg list because this command also accepts arbitrary extra args.
-    """
-    cleaned_args: List[str] = []
-    mode_override: Optional[str] = None
-    change_override = False
-    i = 0
-    while i < len(ctx_args):
-        arg = ctx_args[i]
-        if arg == "--mode" and i + 1 < len(ctx_args):
-            mode_override = ctx_args[i + 1]
-            i += 2
-            continue
-        if arg.startswith("--mode="):
-            mode_override = arg.split("=", 1)[1]
-            i += 1
-            continue
-        if arg == "--change":
-            change_override = True
-            i += 1
-            continue
-        cleaned_args.append(arg)
-        i += 1
-    return cleaned_args, mode_override, change_override
+def _match_run_command(run_commands: List[Dict[str, Any]], extra_args: List[str]) -> Optional[Dict[str, Any]]:
+    """Return the best matching cached run command for the provided args."""
+    if not extra_args:
+        return None
+    joined = " ".join(extra_args).strip().lower()
+    first = str(extra_args[0]).strip().lower()
+    for cmd in run_commands:
+        command = str(cmd.get("command", "")).strip().lower()
+        label = str(cmd.get("label", "")).strip().lower()
+        if command == joined or command == first or label == joined:
+            return cmd
+    return None
+
+
+def _is_status_like_command(run_args: List[str]) -> bool:
+    tokens = [str(arg).strip().lower() for arg in (run_args or []) if str(arg).strip()]
+    if not tokens:
+        return False
+    if tokens[0] in {"status", "doctor", "health", "probe"}:
+        return True
+    if len(tokens) >= 2 and tokens[0] in {"gateway", "channels"} and tokens[1] in {"status", "probe"}:
+        return True
+    return False
+
+
+def _compose_service_is_running(install_dir: Path, service_name: str) -> bool:
+    result = subprocess.run(
+        ["docker", "compose", "ps", "--status", "running", "-q", service_name],
+        cwd=install_dir,
+        capture_output=True,
+        text=True,
+    )
+    return bool(result.stdout.strip())
+
+
+def _resolve_exec_delegate_service(
+    install_dir: Path,
+    services_data: Dict[str, Any],
+    service_name: str,
+    run_args: List[str],
+) -> Optional[Dict[str, Any]]:
+    if not _is_status_like_command(run_args):
+        return None
+    svc_cfg = services_data.get(service_name, {})
+    if not isinstance(svc_cfg, dict):
+        return None
+    network_mode = str(svc_cfg.get("network_mode", "") or "").strip()
+    if not network_mode.lower().startswith("service:"):
+        return None
+    delegate = network_mode.split(":", 1)[1].strip()
+    if not delegate or delegate == service_name:
+        return None
+    entrypoint = svc_cfg.get("entrypoint") or []
+    if isinstance(entrypoint, str):
+        entrypoint = shlex.split(entrypoint)
+    if not isinstance(entrypoint, list) or not entrypoint:
+        return None
+    if not _compose_service_is_running(install_dir, delegate):
+        return None
+    return {
+        "service": delegate,
+        "command": [str(token) for token in entrypoint] + list(run_args),
+    }
+
+
+def _run_compose_service_command(
+    install_dir: Path,
+    services_data: Dict[str, Any],
+    service_name: str,
+    run_args: List[str],
+    run_env: Dict[str, str],
+    *,
+    label: str,
+) -> subprocess.CompletedProcess:
+    built = build_compose_service_command(
+        install_dir,
+        services_data,
+        service_name,
+        run_args,
+        use_service_ports=True,
+    )
+    delegate = built["delegate"]
+    if delegate:
+        console.print(
+            f"\n[cyan]▶ {label}: docker compose exec -T {delegate['service']} {' '.join(delegate['command'])}[/cyan]"
+        )
+    else:
+        console.print(
+            f"\n[cyan]▶ {label}: docker compose run --rm {service_name} {' '.join(run_args)}[/cyan]"
+        )
+    return subprocess.run(
+        built["cmd"],
+        cwd=install_dir,
+        env=run_env,
+        stdin=sys.stdin,
+        stdout=sys.stdout,
+        stderr=sys.stderr,
+    )
+
+
+def _playbook_run_commands(spec: Any) -> List[Dict[str, Any]]:
+    if not spec or not getattr(spec, "run_commands", None):
+        return []
+    return [
+        {
+            "label": c.label,
+            "service": c.service,
+            "command": c.command,
+            "category": c.category or "run",
+            "description": c.description or "",
+        }
+        for c in spec.run_commands
+        if c.command and c.service
+    ]
+
+
+def _resolve_openclaw_gateway_action(
+    ctx: typer.Context,
+    registry: AppRegistry,
+    app_meta: AppMetadata,
+    agent: str,
+    install_dir: Path,
+    command_label: str,
+    run_args: List[str],
+) -> Optional[Dict[str, Any]]:
+    if (app_meta.agent_id or _infer_agent_id(agent)) != "openclaw":
+        return None
+    if not run_args or run_args[0] != "gateway":
+        return None
+
+    running = subprocess.run(
+        ["docker", "compose", "ps", "--status", "running", "-q", "openclaw-gateway"],
+        cwd=install_dir,
+        capture_output=True,
+        text=True,
+    )
+    if not running.stdout.strip():
+        return None
+
+    if not sys.stdin.isatty():
+        return {"run_args": ["status"], "command_label": "Status"}
+
+    ui_width = max(60, min(console.width - 6, 108))
+    choice = _ui_select(
+        f"{app_meta.name} is already running. What would you like to do?",
+        choices=[
+            {
+                "name": _format_action_choice_title(
+                    "Use this OpenClaw",
+                    "Open the current OpenClaw and show its status.",
+                    tag="run",
+                    width=ui_width,
+                ),
+                "value": "use_existing",
+            },
+            {
+                "name": _format_action_choice_title(
+                    "Create another OpenClaw",
+                    "Set up a separate OpenClaw with its own ports.",
+                    tag="custom",
+                    width=ui_width,
+                ),
+                "value": "create_new",
+            },
+            {
+                "name": _format_action_choice_title(
+                    "Cancel",
+                    "Go back without changing anything.",
+                    tag="control",
+                    width=ui_width,
+                ),
+                "value": "cancel",
+            },
+        ],
+        default="use_existing",
+    )
+
+    if choice == "use_existing":
+        return {"run_args": ["status"], "command_label": "Status"}
+    if choice == "create_new":
+        agent_id = app_meta.agent_id or _infer_agent_id(agent)
+        default_alias = _next_instance_alias(registry, agent_id)
+        alias = _ui_text("Name for the new OpenClaw:", default=default_alias) or default_alias
+        install(ctx, agent_id, yes=True, skip_scan=True, alias=alias.strip())
+        return {"handled": True}
+    raise typer.Exit(0)
+
+
+def _reconcile_openclaw_channels_on_run(app_meta: AppMetadata, install_dir: Path, run_args: Optional[List[str]] = None) -> None:
+    if (app_meta.agent_id or app_meta.name) != "openclaw":
+        return
+    if _is_status_like_command(run_args or []):
+        return
+    enabled_channels = list(getattr(app_meta, "channels_enabled", []) or [])
+    if not enabled_channels:
+        state = getattr(app_meta, "app_config_state", {}) if isinstance(getattr(app_meta, "app_config_state", {}), dict) else {}
+        enabled_channels = [str(v) for v in state.get("enabled_channels", []) if str(v).strip()]
+    if not enabled_channels:
+        return
+
+    cfg = ConfigManager(env_path=str(install_dir / ".env"))
+    secrets_map: Dict[str, str] = {}
+    channel_keys = {
+        "telegram": ["TELEGRAM_BOT_TOKEN"],
+        "discord": ["DISCORD_BOT_TOKEN"],
+        "slack": ["SLACK_BOT_TOKEN", "SLACK_APP_TOKEN"],
+    }
+    for channel in enabled_channels:
+        for key_name in channel_keys.get(channel, []):
+            value = cfg.find_vault_key(key_name) or cfg.get_key(key_name) or ""
+            if value:
+                secrets_map[key_name] = value
+
+    bind_result = bind_openclaw_channels(install_dir, enabled_channels, secrets_map)
+    channels_to_verify = list(bind_result.get("bound_channels", []) or [])
+    verify_result = verify_openclaw_channels(install_dir, channels_to_verify) if channels_to_verify else {"statuses": {}, "warnings": []}
+    for warning in list(bind_result.get("warnings", [])) + list(verify_result.get("warnings", [])):
+        console.print(f"[yellow]{warning}[/yellow]")
 
 
 @app.command(context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
-def run(
-    ctx: typer.Context,
-    agent: str,
-    change: bool = False,
-    mode: Optional[str] = None,
-    approve_security_change: Optional[List[str]] = typer.Option(
-        None,
-        "--approve-security-change",
-        help="Approve a required runtime security change for this installation.",
-    ),
-):
+def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str] = None):
     load_dotenv(override=True); _check_notifications()
-    passthrough_args, mode_override, change_override = _extract_run_cli_overrides(list(ctx.args))
-    if mode_override and not mode:
-        mode = mode_override
-    if change_override:
-        change = True
-    ctx.args = passthrough_args
     config_manager = ConfigManager()
     registry = AppRegistry()
     app_meta = registry.get_app(agent)
@@ -2740,168 +2241,97 @@ def run(
         if not app_meta:
             console.print(f"[red]Error: Agent '{agent}' not found.[/red]  Run [bold]armorer list[/bold] to see installed agents.")
             raise typer.Exit(1)
-    known_spec = (
-        resolve_playbook(getattr(app_meta, "agent_id", ""))
-        or resolve_playbook(agent)
-        or resolve_playbook(str(app_meta.install_path))
-    )
-    if known_spec and getattr(known_spec, "run_commands", None):
-        refreshed = [
-            {
-                "label": c.label,
-                "service": c.service,
-                "command": c.command,
-                "category": c.category or "run",
-                "description": c.description or "",
-            }
-            for c in known_spec.run_commands
-            if c.command and c.service
-        ]
-        if refreshed != (app_meta.run_commands or []):
-            app_meta.run_commands = refreshed
-            registry.add_app(app_meta)
+    known_spec = resolve_playbook(agent) or resolve_playbook(str(app_meta.install_path))
+    playbook_commands = _playbook_run_commands(known_spec)
+    if playbook_commands and app_meta.run_commands != playbook_commands:
+        app_meta.run_commands = playbook_commands
+        registry.add_app(app_meta)
 
     install_dir = _resolve_install_path(app_meta.install_path)
+    run_args = list(ctx.args or [])
     _ensure_runtime_path_env_defaults(install_dir)
-    _ensure_runtime_local_images(install_dir)
+    if not _is_status_like_command(run_args):
+        _ensure_runtime_local_images(install_dir)
     if not install_dir.exists():
         console.print(f"[red]Error: Install path no longer exists:[/red] {install_dir}")
         console.print("[dim]The agent may have been moved or deleted. You can uninstall and reinstall it.[/dim]")
         raise typer.Exit(1)
+    _reconcile_openclaw_channels_on_run(app_meta, install_dir, run_args)
 
-    # Use provided mode if any, else use saved preference, else ask
-    run_mode = mode or (None if change else app_meta.run_preference)
-
-    known_spec = (
-        resolve_playbook(getattr(app_meta, "agent_id", ""))
-        or resolve_playbook(agent)
-        or resolve_playbook(str(app_meta.install_path))
-    )
-    startup_timeout = max(30, int(getattr(known_spec, "startup_timeout_seconds", 120) or 120))
-    compose_dir = install_dir
-    if known_spec and getattr(known_spec, "compose_subdir", ""):
-        candidate = (install_dir / known_spec.compose_subdir).resolve()
-        if candidate.exists():
-            compose_dir = candidate
-    if _infer_agent_id(agent) == "openclaw":
-        _ensure_openclaw_gateway_allowed_origins(compose_dir)
-
-    update_channel = str(getattr(known_spec, "update_channel", "stable") or "stable").strip().lower()
-    # Check for updates (channel-aware: stable tags or edge origin/main)
-    if (install_dir / ".git").exists() and run_mode not in {"background", "headless"}:
+    # Check for updates (if git repo with upstream tracking)
+    if (install_dir / ".git").exists() and _should_check_runtime_updates(run_args):
         update_available = False
         try:
             if not _recent_install_skip_update(app_meta, install_dir):
                 with console.status("[bold cyan]Checking for agent updates..."):
-                    update_available = _is_repo_update_available(install_dir, update_channel)
+                    update_available = _is_repo_behind_upstream(install_dir)
         except Exception:
             pass
 
         if update_available:
-            channel_label = "stable release" if update_channel == "stable" else "main branch update"
-            console.print(f"\n[bold yellow]✨ New {channel_label} available![/bold yellow]")
+            console.print("\n[bold yellow]✨ New version available![/bold yellow]")
             if not sys.stdin.isatty():
                 console.print("[dim]Skipping update prompt in non-interactive mode.[/dim]")
             elif _ui_confirm(f"Would you like to update {app_meta.name} now?", default=True):
                 console.print(f"[cyan]Updating {app_meta.name}...[/cyan]")
-                if update_channel == "edge":
-                    subprocess.run(["git", "pull", "--ff-only", "origin", "main"], cwd=install_dir)
-                else:
-                    # stable channel tracks tagged releases; default to fast-forward pull.
-                    subprocess.run(["git", "pull", "--ff-only"], cwd=install_dir)
+                subprocess.run(["git", "pull", "--ff-only"], cwd=install_dir)
                 console.print("[green]✓ Updated successfully.[/green]\n")
 
-    compose_file = compose_dir / "docker-compose.yml"
-    if not compose_file.exists() and not (compose_dir / "docker-compose.yaml").exists():
-        console.print(f"[red]Error: No docker-compose file found in:[/red] {compose_dir}")
+    compose_file = install_dir / "docker-compose.yml"
+    if not compose_file.exists() and not (install_dir / "docker-compose.yaml").exists():
+        console.print(f"[red]Error: No docker-compose file found in:[/red] {install_dir}")
         raise typer.Exit(1)
-    if _infer_agent_id(agent) == "openclaw":
-        openclaw_run_env = _build_runtime_env(install_dir)
-        _ensure_openclaw_runtime_defaults(compose_dir, openclaw_run_env)
-        try:
-            _reconcile_openclaw_gateway_token(compose_dir, openclaw_run_env)
-        except Exception:
-            console.print("[yellow]Warning: could not reconcile OpenClaw gateway token automatically.[/yellow]")
-    _ensure_runtime_security_approvals(agent, install_dir, compose_dir, approve_security_change)
 
-    # Direct subcommand mode: allow `armorer run <agent> <command...>` without forcing menu flow.
-    if ctx.args and run_mode not in {"background", "headless"} and app_meta.run_commands:
-        first_arg = str(ctx.args[0]).strip().lower()
-        shortcut_match = None
-        matched_by = ""
-        for cmd in app_meta.run_commands:
-            label = str(cmd.get("label", "")).strip().lower()
-            label_token = re.sub(r"[^a-z0-9]+", "", label)
-            command_head = str(cmd.get("command", "")).strip().split()
-            command_head = command_head[0].lower() if command_head else ""
-            if first_arg == command_head:
-                shortcut_match = cmd
-                matched_by = "command"
-                break
-            if first_arg == label or first_arg == label_token:
-                shortcut_match = cmd
-                matched_by = "label"
-                break
-        if shortcut_match:
-            service_name = shortcut_match.get("service")
-            if matched_by == "command":
-                run_args = list(ctx.args)
-            else:
-                configured = str(shortcut_match.get("command", "")).strip().split()
-                run_args = configured + list(ctx.args[1:])
-            run_env = _build_runtime_env(install_dir)
-            prereq_services = list(getattr(known_spec, "startup_services", []) or [])
-            ensured_prereqs = False
-            if _should_ensure_prereq_services(prereq_services, service_name):
-                console.print(f"[dim]Ensuring prerequisite services are ready: {', '.join(prereq_services)}[/dim]")
-                if not _ensure_startup_services_ready(
-                    compose_dir,
-                    prereq_services,
-                    timeout_seconds=min(startup_timeout, 180),
-                    runtime_env=run_env,
-                ):
-                    raise typer.Exit(1)
-                ensured_prereqs = True
-            if (
-                ensured_prereqs
-                and _infer_agent_id(agent) == "openclaw"
-                and str(service_name or "").strip() in {"openclaw-cli", "openclaw-gateway"}
-            ):
-                if not _wait_openclaw_gateway_reachable(compose_dir, run_env, timeout_seconds=min(startup_timeout, 120)):
-                    console.print("[yellow]OpenClaw gateway did not report reachable in time; continuing anyway.[/yellow]")
-            _prefill_from_vault_checklist(agent, install_dir, shortcut_match.get("label", ""), run_args)
+    if ctx.args and not mode and not change:
+        import yaml
+        with open(compose_file if compose_file.exists() else (install_dir / "docker-compose.yaml")) as f:
+            compose_data = yaml.safe_load(f) or {}
+        services_data = compose_data.get("services", {})
+        services = list(services_data.keys())
+        if not services:
+            console.print("[red]Error: No services found in docker-compose file.[/red]")
+            raise typer.Exit(1)
+
+        cmd_data = _match_run_command(app_meta.run_commands or [], ctx.args)
+        if cmd_data:
+            service_name = cmd_data.get("service")
+            run_args = cmd_data.get("command", "").split()
+            command_label = cmd_data.get("label", "")
             console.print(
-                f"\n[cyan]▶ Armorer Running Shortcut: docker compose run --rm {service_name} {' '.join(run_args)}[/cyan]"
+                f"[dim]Bypassing interactive menu and running shortcut for provided args: {' '.join(ctx.args)}[/dim]"
             )
-            run_cmd = ["docker", "compose", "run", "--rm", "--service-ports"]
-            if ensured_prereqs:
-                run_cmd.append("--no-deps")
-            run_cmd.extend([service_name] + run_args)
-            exec_override = _openclaw_gateway_exec_override(agent, service_name, run_args) if ensured_prereqs else None
-            if exec_override:
-                run_cmd = exec_override
-                console.print(
-                    f"[dim]Using gateway exec path for OpenClaw: {' '.join(run_cmd)}[/dim]"
-                )
-            try:
-                result = subprocess.run(
-                    run_cmd,
-                    cwd=compose_dir,
-                    env=run_env,
-                    stdin=sys.stdin,
-                    stdout=sys.stdout,
-                    stderr=sys.stderr,
-                )
-                rc = int(result.returncode)
-            except KeyboardInterrupt:
-                rc = 130
-            if _maybe_offer_openclaw_gateway_background(
-                agent, shortcut_match, run_args, rc, compose_dir, startup_timeout
-            ):
-                raise typer.Exit(0)
-            if rc == 0:
-                _maybe_apply_openclaw_setup_defaults(agent, shortcut_match.get("label", ""), compose_dir, run_env)
-            raise typer.Exit(rc)
+        else:
+            service_name = _pick_interactive_service(services_data, services, ctx.args)
+            run_args = ctx.args
+            command_label = "custom"
+            console.print(
+                f"[dim]Bypassing interactive menu and running custom command: {' '.join(ctx.args)}[/dim]"
+            )
+
+        gateway_resolution = _resolve_openclaw_gateway_action(
+            ctx, registry, app_meta, agent, install_dir, command_label, run_args
+        )
+        if gateway_resolution:
+            if gateway_resolution.get("handled"):
+                return
+            run_args = gateway_resolution.get("run_args", run_args)
+            command_label = gateway_resolution.get("command_label", command_label)
+
+        if not _is_status_like_command(run_args):
+            _prefill_from_vault_checklist(agent, install_dir, command_label, run_args)
+        run_env = _build_runtime_env(install_dir)
+        _run_compose_service_command(
+            install_dir,
+            services_data,
+            service_name,
+            run_args,
+            run_env,
+            label="Armorer Running Direct",
+        )
+        return
+
+    # Use provided mode if any, else use saved preference, else ask
+    run_mode = mode or (None if change else app_meta.run_preference)
     
     if not run_mode:
         # Smart detection based on cached knowledge
@@ -2910,7 +2340,6 @@ def run(
         ui_width = max(60, min(console.width - 6, 108))
         
         onboarding_value = None
-        setup_recommended_value = None
         choice_to_command: Dict[str, Dict[str, Any]] = {}
         # 1. If we have verified run commands (e.g. "Setup Wizard", "Onboard"), offer them
         if app_meta.run_commands:
@@ -2926,8 +2355,6 @@ def run(
                 choice_to_command[choice_value] = cmd
                 if "onboard" in label.lower() and onboarding_value is None:
                     onboarding_value = choice_value
-                if tag == "setup" and setup_recommended_value is None:
-                    setup_recommended_value = choice_value
             choices.append(Separator("Other"))
 
         # Always provide explicit utility actions
@@ -2958,16 +2385,12 @@ def run(
         default_choice = "action::custom"
         if onboarding_value:
             default_choice = onboarding_value
-        elif setup_recommended_value:
-            default_choice = setup_recommended_value
 
         console.print(f"\n[dim]Tip: You can also run custom commands directly: [bold]armorer run {agent} -- <command>[/bold][/dim]")
-        recommended_value = onboarding_value or setup_recommended_value
-        if recommended_value:
-            rec_cmd = choice_to_command.get(recommended_value, {})
-            rec_label = str(rec_cmd.get("label", "Setup")).strip() or "Setup"
-            rec_desc = _describe_run_command(rec_cmd) if rec_cmd else "Run setup helpers."
-            console.print(f"[dim]Recommended: [bold]{rec_label}[/bold] · {rec_desc}[/dim]")
+        if onboarding_value:
+            onboard_cmd = choice_to_command.get(onboarding_value, {})
+            onboard_desc = _describe_run_command(onboard_cmd) if onboard_cmd else "Run onboarding helpers."
+            console.print(f"[dim]Recommended: [bold]Onboard[/bold] · {onboard_desc}[/dim]")
 
         mode_choice = _ui_select(
             f"Select action for {agent}:",
@@ -2986,61 +2409,32 @@ def run(
             
             service_name = cmd_data.get("service")
             run_args = cmd_data.get("command", "").split()
-            run_env = _build_runtime_env(install_dir)
-            prereq_services = list(getattr(known_spec, "startup_services", []) or [])
-            ensured_prereqs = False
-            if _should_ensure_prereq_services(prereq_services, service_name):
-                console.print(f"[dim]Ensuring prerequisite services are ready: {', '.join(prereq_services)}[/dim]")
-                if not _ensure_startup_services_ready(
-                    compose_dir,
-                    prereq_services,
-                    timeout_seconds=min(startup_timeout, 180),
-                    runtime_env=run_env,
-                ):
-                    raise typer.Exit(1)
-                ensured_prereqs = True
-            if (
-                ensured_prereqs
-                and _infer_agent_id(agent) == "openclaw"
-                and str(service_name or "").strip() in {"openclaw-cli", "openclaw-gateway"}
-            ):
-                if not _wait_openclaw_gateway_reachable(compose_dir, run_env, timeout_seconds=min(startup_timeout, 120)):
-                    console.print("[yellow]OpenClaw gateway did not report reachable in time; continuing anyway.[/yellow]")
+
+            gateway_resolution = _resolve_openclaw_gateway_action(
+                ctx, registry, app_meta, agent, install_dir, cmd_data.get("label", ""), run_args
+            )
+            if gateway_resolution:
+                if gateway_resolution.get("handled"):
+                    return
+                run_args = gateway_resolution.get("run_args", run_args)
             
             _prefill_from_vault_checklist(agent, install_dir, cmd_data.get("label", ""), run_args)
+            run_env = _build_runtime_env(install_dir)
 
-            console.print(f"\n[cyan]▶ Armorer Running Shortcut: docker compose run --rm {service_name} {' '.join(run_args)}[/cyan]")
-            run_cmd = ["docker", "compose", "run", "--rm", "--service-ports"]
-            if ensured_prereqs:
-                run_cmd.append("--no-deps")
-            run_cmd.extend([service_name] + run_args)
-            exec_override = _openclaw_gateway_exec_override(agent, service_name, run_args) if ensured_prereqs else None
-            if exec_override:
-                run_cmd = exec_override
-                console.print(
-                    f"[dim]Using gateway exec path for OpenClaw: {' '.join(run_cmd)}[/dim]"
-                )
-            try:
-                result = subprocess.run(
-                    run_cmd,
-                    cwd=compose_dir, env=run_env,
-                    stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr
-                )
-                rc = int(result.returncode)
-            except KeyboardInterrupt:
-                rc = 130
-            if _maybe_offer_openclaw_gateway_background(
-                agent, cmd_data, run_args, rc, compose_dir, startup_timeout
-            ):
-                return
-            if rc == 0:
-                _maybe_apply_openclaw_setup_defaults(agent, cmd_data.get("label", ""), compose_dir, run_env)
+            _run_compose_service_command(
+                install_dir,
+                services_data,
+                service_name,
+                run_args,
+                run_env,
+                label="Armorer Running Shortcut",
+            )
             return # Exit after running shortcut
 
         if mode_choice == "action::custom":
             run_mode = "interactive"
         elif mode_choice == "action::stop":
-            subprocess.run(["docker", "compose", "down"], cwd=compose_dir)
+            subprocess.run(["docker", "compose", "down"], cwd=install_dir)
             return
         else:
             run_mode = "interactive"
@@ -3050,21 +2444,8 @@ def run(
             registry.add_app(app_meta)
     
     repair_budget = 3
-    core_available = True
-    if run_mode in {"background", "headless"}:
-        core_available = False
-        console.print("[dim]Skipping Armorer Core startup for background/headless run.[/dim]")
-    else:
-        try:
-            _ensure_armorer_core()
-        except SystemExit:
-            core_available = False
-            console.print("[yellow]Warning: Armorer Core unavailable; continuing without autonomous repair features.[/yellow]")
-        except Exception as e:
-            core_available = False
-            console.print(f"[yellow]Warning: Armorer Core startup failed ({e}); continuing without autonomous repair features.[/yellow]")
-    if core_available:
-        _apply_learned_repairs_before_run(agent, install_dir)
+    _apply_learned_repairs_before_run(agent, install_dir)
+    known_spec = resolve_playbook(agent) or resolve_playbook(str(app_meta.install_path))
     while True:
         if run_mode == "background" or run_mode == "headless":
             # If in Docker, we need to translate relative volume paths back to host paths
@@ -3083,42 +2464,21 @@ def run(
             up_cmd = ["docker", "compose", "up", "-d"]
             if known_spec and known_spec.startup_services:
                 up_cmd.extend(known_spec.startup_services)
-            target_services = (
-                ", ".join(known_spec.startup_services)
-                if known_spec and known_spec.startup_services
-                else "all compose services"
-            )
-            console.print(
-                "[dim]Starting Docker services for "
-                f"[bold]{agent}[/bold]: {target_services} "
-                f"(cwd: {compose_dir}, timeout: {startup_timeout}s)[/dim]"
-            )
-            console.print(
-                "[dim]Docker may stay quiet here while it pulls/extracts images. "
-                "Use `docker compose ps` or `docker compose logs -f` in the install directory to watch progress.[/dim]"
-            )
-            timed_out = False
             try:
                 result = subprocess.run(
                     up_cmd,
-                    cwd=compose_dir,
+                    cwd=install_dir,
                     env=run_env,
                     capture_output=True,
                     text=True,
-                    timeout=startup_timeout,
+                    timeout=120,
                 )
             except subprocess.TimeoutExpired:
                 # Some compose projects can wait on long health/migration chains.
-                # Treat timeout as provisional failure unless services actually appear.
-                timed_out = True
-                result = subprocess.CompletedProcess(
-                    up_cmd,
-                    124,
-                    "",
-                    f"compose up timed out after {startup_timeout}s",
-                )
+                # If core services are already running, continue to stabilization checks.
+                result = subprocess.CompletedProcess(up_cmd, 0, "", "compose up timed out after 120s")
             if result.returncode != 0 and "no service selected" in ((result.stderr or "") + "\n" + (result.stdout or "")).lower():
-                profiles = _collect_compose_profiles(compose_dir)
+                profiles = _collect_compose_profiles(install_dir)
                 if profiles:
                     profile_cmd = ["docker", "compose"]
                     for prof in profiles:
@@ -3129,24 +2489,18 @@ def run(
                     try:
                         result = subprocess.run(
                             profile_cmd,
-                            cwd=compose_dir,
+                            cwd=install_dir,
                             env=run_env,
                             capture_output=True,
                             text=True,
-                            timeout=startup_timeout,
+                            timeout=120,
                         )
                     except subprocess.TimeoutExpired:
-                        timed_out = True
-                        result = subprocess.CompletedProcess(
-                            profile_cmd,
-                            124,
-                            "",
-                            f"compose up with profiles timed out after {startup_timeout}s",
-                        )
+                        result = subprocess.CompletedProcess(profile_cmd, 0, "", "compose up with profiles timed out after 120s")
                     if result.returncode == 0:
                         console.print(f"[dim]Started with compose profiles: {', '.join(profiles)}[/dim]")
             if result.returncode == 0:
-                if _is_profile_only_compose(compose_dir):
+                if _is_profile_only_compose(install_dir):
                     console.print(
                         Panel(
                             f"Agent [bold]{agent}[/bold] is ready (profile-only compose; run on-demand commands).",
@@ -3157,7 +2511,7 @@ def run(
                 instability = None
                 # Give services a small stabilization window before declaring success
                 for _ in range(4):
-                    instability = _detect_stack_instability(compose_dir)
+                    instability = _detect_stack_instability(install_dir)
                     if not instability:
                         break
                     time.sleep(3)
@@ -3166,55 +2520,7 @@ def run(
                     break
                 console.print(f"[yellow]Runtime instability detected:[/yellow]\n{instability}")
             else:
-                if timed_out:
-                    instability = _detect_stack_instability(compose_dir)
-                    if not instability:
-                        console.print(
-                            Panel(
-                                f"Agent [bold]{agent}[/bold] active in background.",
-                                border_style="green",
-                            )
-                        )
-                        break
-                    defined = _defined_compose_services(compose_dir)
-                    defined_note = f" Defined services: {', '.join(defined)}." if defined else ""
-                    diag_services = list(getattr(known_spec, "startup_services", []) or [])
-                    diagnostics = _recent_compose_diagnostics(compose_dir, diag_services or None)
-                    console.print(
-                        "[yellow]docker compose up timed out[/yellow]: "
-                        f"{(result.stderr or '').strip() or 'startup exceeded 120s.'}"
-                        f"\n{instability}{defined_note}"
-                    )
-                    if diagnostics:
-                        console.print(f"[dim]{diagnostics}[/dim]")
-                combined_err = ((result.stderr or "") + "\n" + (result.stdout or "")).strip()
-                conflict_port = _extract_port_conflict(combined_err)
-                if conflict_port:
-                    holders = _containers_using_port(conflict_port)
-                    do_auto_remap = True
-                    if sys.stdin.isatty() and holders:
-                        should_remap = _ui_confirm(
-                            f"Port {conflict_port} is in use. Auto-remap this instance to free ports and retry?",
-                            default=False,
-                        )
-                        do_auto_remap = bool(should_remap)
-                    if do_auto_remap:
-                        remaps = _auto_remap_conflicting_ports(install_dir, target_port=conflict_port)
-                        if remaps:
-                            msg = ", ".join(f"{old}->{new}" for old, new in sorted(remaps.items()))
-                            console.print(f"[yellow]Auto-remapped ports for {agent}: {msg}. Retrying...[/yellow]")
-                            continue
-                    holder_note = f" (used by: {', '.join(holders)})" if holders else ""
-                    console.print(
-                        f"[red]Port conflict[/red]: {conflict_port}{holder_note}. "
-                        f"Stop conflicting stack(s) or change service ports for [bold]{agent}[/bold]."
-                    )
-                    raise typer.Exit(1)
-                if not timed_out:
-                    detail = (result.stderr or result.stdout or "").strip()
-                    if not detail:
-                        detail = "compose exited without diagnostic output"
-                    console.print(f"[yellow]docker compose up failed:[/yellow] {detail[:600]}")
+                console.print(f"[yellow]docker compose up failed:[/yellow] {(result.stderr or '').strip()[:300]}")
 
             if repair_budget > 0 and _attempt_agentic_run_repair(
                 agent=agent,
@@ -3248,62 +2554,35 @@ def run(
                     service_name = cmd_data.get("service")
                     # Replace command if arguments provided, or use cached
                     run_args = ctx.args if ctx.args else cmd_data.get("command", "").split()
+
+                    gateway_resolution = _resolve_openclaw_gateway_action(
+                        ctx, registry, app_meta, agent, install_dir, cmd_data.get("label", ""), run_args
+                    )
+                    if gateway_resolution:
+                        if gateway_resolution.get("handled"):
+                            return
+                        run_args = gateway_resolution.get("run_args", run_args)
+
+                    if not _is_status_like_command(run_args):
+                        _prefill_from_vault_checklist(agent, install_dir, cmd_data.get("label", ""), run_args)
                     run_env = _build_runtime_env(install_dir)
-                    prereq_services = list(getattr(known_spec, "startup_services", []) or [])
-                    ensured_prereqs = False
-                    if _should_ensure_prereq_services(prereq_services, service_name):
-                        console.print(f"[dim]Ensuring prerequisite services are ready: {', '.join(prereq_services)}[/dim]")
-                        if not _ensure_startup_services_ready(
-                            compose_dir,
-                            prereq_services,
-                            timeout_seconds=min(startup_timeout, 180),
-                            runtime_env=run_env,
-                        ):
-                            raise typer.Exit(1)
-                        ensured_prereqs = True
-                    if (
-                        ensured_prereqs
-                        and _infer_agent_id(agent) == "openclaw"
-                        and str(service_name or "").strip() in {"openclaw-cli", "openclaw-gateway"}
-                    ):
-                        if not _wait_openclaw_gateway_reachable(compose_dir, run_env, timeout_seconds=min(startup_timeout, 120)):
-                            console.print("[yellow]OpenClaw gateway did not report reachable in time; continuing anyway.[/yellow]")
-                    _prefill_from_vault_checklist(agent, install_dir, cmd_data.get("label", ""), run_args)
                     
                     # Execute the shortcut
-                    console.print(f"\n[cyan]▶ Armorer Running Shortcut: docker compose run --rm {service_name} {' '.join(run_args)}[/cyan]")
-                    run_cmd = ["docker", "compose", "run", "--rm", "--service-ports"]
-                    if ensured_prereqs:
-                        run_cmd.append("--no-deps")
-                    run_cmd.extend([service_name] + run_args)
-                    exec_override = _openclaw_gateway_exec_override(agent, service_name, run_args) if ensured_prereqs else None
-                    if exec_override:
-                        run_cmd = exec_override
-                        console.print(
-                            f"[dim]Using gateway exec path for OpenClaw: {' '.join(run_cmd)}[/dim]"
-                        )
-                    try:
-                        result = subprocess.run(
-                            run_cmd,
-                            cwd=compose_dir, env=run_env,
-                            stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr
-                        )
-                        rc = int(result.returncode)
-                    except KeyboardInterrupt:
-                        rc = 130
-                    if _maybe_offer_openclaw_gateway_background(
-                        agent, cmd_data, run_args, rc, compose_dir, startup_timeout
-                    ):
-                        return
-                    if rc == 0:
-                        _maybe_apply_openclaw_setup_defaults(agent, cmd_data.get("label", ""), compose_dir, run_env)
+                    _run_compose_service_command(
+                        install_dir,
+                        services_data,
+                        service_name,
+                        run_args,
+                        run_env,
+                        label="Armorer Running Shortcut",
+                    )
                     return
 
             # 2. Standard interactive flow (if no shortcut selected)
             import yaml
-            compose_path = compose_dir / "docker-compose.yml"
+            compose_path = install_dir / "docker-compose.yml"
             if not compose_path.exists():
-                compose_path = compose_dir / "docker-compose.yaml"
+                compose_path = install_dir / "docker-compose.yaml"
             with open(compose_path) as f:
                 compose_data = yaml.safe_load(f)
             services_data = compose_data.get("services", {})
@@ -3317,19 +2596,23 @@ def run(
             # Stop any background containers first to avoid port conflicts
             running = subprocess.run(
                 ["docker", "compose", "ps", "-q"],
-                cwd=compose_dir, capture_output=True, text=True,
+                cwd=install_dir, capture_output=True, text=True,
             )
             if running.stdout.strip():
                 console.print("[dim]Stopping background services to free ports...[/dim]")
-                subprocess.run(["docker", "compose", "down"], cwd=compose_dir,
+                subprocess.run(["docker", "compose", "down"], cwd=install_dir,
                                capture_output=True)
 
-            _prefill_from_vault_checklist(agent, install_dir, "custom", ctx.args)
+            if not _is_status_like_command(list(ctx.args or [])):
+                _prefill_from_vault_checklist(agent, install_dir, "custom", ctx.args)
             run_env = _build_runtime_env(install_dir)
-            result = subprocess.run(
-                ["docker", "compose", "run", "--rm", "--service-ports", service_name] + ctx.args,
-                cwd=compose_dir, env=run_env,
-                stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr
+            result = _run_compose_service_command(
+                install_dir,
+                services_data,
+                service_name,
+                ctx.args,
+                run_env,
+                label="Armorer Running Interactive",
             )
             if result.returncode == 0:
                 break
@@ -3382,8 +2665,6 @@ def install(
 ):
     os.environ["BYPASS_TOOL_CONSENT"] = "true"
     load_dotenv(override=True)
-    _ensure_otel_bridge_autostart()
-    _ensure_telegram_gateway_autostart()
     _check_notifications()
     _print_logo()
 
@@ -3479,6 +2760,22 @@ def install(
     installer.install()
     app_name = installer.instance_name
 
+    if not yes and _infer_agent_id(agent) == "openclaw" and sys.stdin.isatty():
+        registry = AppRegistry()
+        installed_app = _resolve_registered_app(registry, app_name)
+        if installed_app:
+            install_dir = _resolve_install_path(installed_app.install_path)
+            if install_dir.exists() and _ui_confirm("Set up this OpenClaw in Armorer now?", default=True):
+                config_state, secrets_map = _configure_openclaw_instance(installed_app, install_dir)
+                bind_channels = secrets_map.pop("__ARMORER_BIND_CHANNELS__", "true").lower() == "true"
+                result = apply_openclaw_config(
+                    installed_app.name,
+                    config_patch=asdict(config_state),
+                    secrets=secrets_map,
+                    bind_channels=bind_channels,
+                )
+                _render_openclaw_apply_result(result)
+
     console.print()
     console.print(Panel(
         f"[bold green]✅ {app_name}[/bold green] installed successfully!",
@@ -3492,28 +2789,23 @@ def install(
         install_dir = _resolve_install_path(compose_cwd)
         if _is_profile_only_compose(install_dir):
             console.print(Panel(f"Agent [bold]{app_name}[/bold] is ready (profile-only compose).", border_style="green"))
-        elif not getattr(installer, "_did_autostart_after_install", False):
-            console.print(Panel(f"Agent [bold]{app_name}[/bold] is installed and ready to run.", border_style="green"))
         else:
             console.print(Panel(f"Agent [bold]{app_name}[/bold] is running in the background.", border_style="green"))
     else:
-        registry_view = AppRegistry()
-        app_meta = registry_view.get_app(app_name)
-        setup_available = bool(
-            app_meta and any(_is_setup_run_command(cmd) for cmd in (app_meta.run_commands or []))
-        )
-        if setup_available:
-            do_setup = _ui_confirm(
-                f"Would you like to run initial setup for {app_name} now?", default=True
+        if _infer_agent_id(agent) == "openclaw":
+            launch = _ui_select(
+                "What would you like to do next?",
+                choices=[
+                    "Open Armorer Chat for guided setup",
+                    f"Launch {app_name} now",
+                    "Nothing for now",
+                ],
+                default="Open Armorer Chat for guided setup",
             )
-            if do_setup:
+            if launch == "Open Armorer Chat for guided setup":
+                _chat_command_impl()
+            elif launch == f"Launch {app_name} now":
                 run(ctx, app_name)
-            else:
-                launch = _ui_confirm(
-                    f"Would you like to launch {app_name} now?", default=True
-                )
-                if launch:
-                    run(ctx, app_name)
         else:
             launch = _ui_confirm(
                 f"Would you like to launch {app_name} now?", default=True
@@ -3524,28 +2816,26 @@ def install(
 @app.command(name="list")
 def list_apps():
     """Show all installed agents and their current status."""
-    with console.status("[bold cyan]Loading installed agents...[/bold cyan]"):
-        registry = AppRegistry()
-        apps = registry.list_apps()
+    registry = AppRegistry()
+    apps = registry.list_apps()
 
     if not apps:
         console.print("[yellow]No agents installed yet.[/yellow]  Run [bold]armorer install <agent>[/bold] to get started.")
         return
 
-    with console.status("[bold cyan]Checking Docker container status...[/bold cyan]"):
-        # Batch-query docker for all compose projects at once
-        container_statuses: dict[str, str] = {}
-        try:
-            result = subprocess.run(
-                ["docker", "ps", "-a", "--format", "{{.Names}}\t{{.Status}}"],
-                capture_output=True, text=True,
-            )
-            for line in result.stdout.strip().splitlines():
-                if "\t" in line:
-                    name, status = line.split("\t", 1)
-                    container_statuses[name] = status
-        except Exception:
-            pass
+    # Batch-query docker for all compose projects at once
+    container_statuses: dict[str, str] = {}
+    try:
+        result = subprocess.run(
+            ["docker", "ps", "-a", "--format", "{{.Names}}\t{{.Status}}"],
+            capture_output=True, text=True,
+        )
+        for line in result.stdout.strip().splitlines():
+            if "\t" in line:
+                name, status = line.split("\t", 1)
+                container_statuses[name] = status
+    except Exception:
+        pass
 
     table = Table(title="🛡️  Installed Agents", border_style="cyan", show_lines=True)
     table.add_column("Alias", style="bold white", no_wrap=True)
@@ -3554,98 +2844,97 @@ def list_apps():
     table.add_column("Health", no_wrap=True)
     table.add_column("Path", style="dim")
 
-    with console.status("[bold cyan]Building agent status table...[/bold cyan]"):
-        for app_meta in apps:
+    for app_meta in apps:
         # Determine container status by checking compose project containers
-            agent_statuses = []
-            agent_health = []
-            for cname, cstatus in container_statuses.items():
-                # docker compose names containers as <project>-<service>-<n>
-                if cname.startswith(f"{app_meta.name}-") or cname == app_meta.name:
-                    if _is_ignorable_cli_exit(cname, cstatus):
-                        continue
-                    agent_statuses.append(cstatus)
-                    lower = cstatus.lower()
-                    if "unhealthy" in lower:
-                        agent_health.append("unhealthy")
-                    elif "healthy" in lower:
-                        agent_health.append("healthy")
-                    elif "health: starting" in lower or "starting" in lower:
-                        agent_health.append("starting")
+        agent_statuses = []
+        agent_health = []
+        for cname, cstatus in container_statuses.items():
+            # docker compose names containers as <project>-<service>-<n>
+            if cname.startswith(f"{app_meta.name}-") or cname == app_meta.name:
+                if _is_ignorable_cli_exit(cname, cstatus):
+                    continue
+                agent_statuses.append(cstatus)
+                lower = cstatus.lower()
+                if "unhealthy" in lower:
+                    agent_health.append("unhealthy")
+                elif "healthy" in lower:
+                    agent_health.append("healthy")
+                elif "health: starting" in lower or "starting" in lower:
+                    agent_health.append("starting")
 
-            install_path = _resolve_install_path(app_meta.install_path)
-            if not agent_statuses:
-                # Try docker compose ps for this specific project.
-                # Compose may output either:
-                # 1) a single JSON array, or
-                # 2) line-delimited JSON objects.
-                try:
-                    res = subprocess.run(
-                        ["docker", "compose", "ps", "--format", "json"],
-                        cwd=install_path,
-                        capture_output=True, text=True, timeout=5,
-                    )
-                    if res.returncode == 0 and res.stdout.strip():
-                        parsed_entries = []
-                        raw = res.stdout.strip()
-                        try:
-                            parsed = json.loads(raw)
-                            if isinstance(parsed, list):
-                                parsed_entries = [p for p in parsed if isinstance(p, dict)]
-                            elif isinstance(parsed, dict):
-                                parsed_entries = [parsed]
-                        except json.JSONDecodeError:
-                            for line in raw.splitlines():
-                                try:
-                                    info = json.loads(line)
-                                    if isinstance(info, dict):
-                                        parsed_entries.append(info)
-                                except json.JSONDecodeError:
-                                    continue
+        install_path = _resolve_install_path(app_meta.install_path)
+        if not agent_statuses:
+            # Try docker compose ps for this specific project.
+            # Compose may output either:
+            # 1) a single JSON array, or
+            # 2) line-delimited JSON objects.
+            try:
+                res = subprocess.run(
+                    ["docker", "compose", "ps", "--format", "json"],
+                    cwd=install_path,
+                    capture_output=True, text=True, timeout=5,
+                )
+                if res.returncode == 0 and res.stdout.strip():
+                    parsed_entries = []
+                    raw = res.stdout.strip()
+                    try:
+                        parsed = json.loads(raw)
+                        if isinstance(parsed, list):
+                            parsed_entries = [p for p in parsed if isinstance(p, dict)]
+                        elif isinstance(parsed, dict):
+                            parsed_entries = [parsed]
+                    except json.JSONDecodeError:
+                        for line in raw.splitlines():
+                            try:
+                                info = json.loads(line)
+                                if isinstance(info, dict):
+                                    parsed_entries.append(info)
+                            except json.JSONDecodeError:
+                                continue
 
-                        for info in parsed_entries:
-                            state = info.get("State", info.get("status", ""))
-                            health = info.get("Health", "")
-                            if state:
-                                agent_statuses.append(state)
-                            if isinstance(health, str) and health:
-                                agent_health.append(health.lower())
-                except Exception:
-                    pass
+                    for info in parsed_entries:
+                        state = info.get("State", info.get("status", ""))
+                        health = info.get("Health", "")
+                        if state:
+                            agent_statuses.append(state)
+                        if isinstance(health, str) and health:
+                            agent_health.append(health.lower())
+            except Exception:
+                pass
 
-            if not agent_statuses:
-                status_str = "[dim]○ Not running[/dim]"
-            elif all("running" in s.lower() or "up" in s.lower() for s in agent_statuses):
-                status_str = f"[green]● Running[/green]  [dim]({len(agent_statuses)} container{'s' if len(agent_statuses) > 1 else ''})[/dim]"
-            elif any("running" in s.lower() or "up" in s.lower() for s in agent_statuses):
-                running = sum(1 for s in agent_statuses if "running" in s.lower() or "up" in s.lower())
-                status_str = f"[yellow]◐ Partial[/yellow]  [dim]({running}/{len(agent_statuses)} up)[/dim]"
-            else:
-                status_str = f"[red]○ Stopped[/red]  [dim]({len(agent_statuses)} container{'s' if len(agent_statuses) > 1 else ''})[/dim]"
+        if not agent_statuses:
+            status_str = "[dim]○ Not running[/dim]"
+        elif all("running" in s.lower() or "up" in s.lower() for s in agent_statuses):
+            status_str = f"[green]● Running[/green]  [dim]({len(agent_statuses)} container{'s' if len(agent_statuses) > 1 else ''})[/dim]"
+        elif any("running" in s.lower() or "up" in s.lower() for s in agent_statuses):
+            running = sum(1 for s in agent_statuses if "running" in s.lower() or "up" in s.lower())
+            status_str = f"[yellow]◐ Partial[/yellow]  [dim]({running}/{len(agent_statuses)} up)[/dim]"
+        else:
+            status_str = f"[red]○ Stopped[/red]  [dim]({len(agent_statuses)} container{'s' if len(agent_statuses) > 1 else ''})[/dim]"
 
-            running_count = sum(1 for s in agent_statuses if "running" in s.lower() or "up" in s.lower())
-            if not agent_statuses:
-                health_str = "[dim]-[/dim]"
-            elif any("unhealthy" in h for h in agent_health):
-                health_str = "[red]Unhealthy[/red]"
-            elif any("starting" in h for h in agent_health):
-                health_str = "[yellow]Starting[/yellow]"
-            elif running_count == 0:
-                health_str = "[red]Down[/red]"
-            elif running_count < len(agent_statuses):
-                health_str = "[yellow]Degraded[/yellow]"
-            elif any("healthy" in h for h in agent_health):
-                health_str = "[green]Healthy[/green]"
-            else:
-                health_str = "[green]Running[/green]"
+        running_count = sum(1 for s in agent_statuses if "running" in s.lower() or "up" in s.lower())
+        if not agent_statuses:
+            health_str = "[dim]-[/dim]"
+        elif any("unhealthy" in h for h in agent_health):
+            health_str = "[red]Unhealthy[/red]"
+        elif any("starting" in h for h in agent_health):
+            health_str = "[yellow]Starting[/yellow]"
+        elif running_count == 0:
+            health_str = "[red]Down[/red]"
+        elif running_count < len(agent_statuses):
+            health_str = "[yellow]Degraded[/yellow]"
+        elif any("healthy" in h for h in agent_health):
+            health_str = "[green]Healthy[/green]"
+        else:
+            health_str = "[green]Running[/green]"
 
-            table.add_row(
-                app_meta.name,
-                (app_meta.agent_id or app_meta.name),
-                status_str,
-                health_str,
-                str(install_path),
-            )
+        table.add_row(
+            app_meta.name,
+            (app_meta.agent_id or app_meta.name),
+            status_str,
+            health_str,
+            str(install_path),
+        )
 
     console.print()
     console.print(table)
@@ -3822,8 +3111,6 @@ def config():
     choices = [
         "Change Model",
         "Update API Keys",
-        "Configure Guard (LLM Guard)",
-        "Configure Daily Reports",
         "Configure Langfuse",
         "View Current Config",
         "Back",
@@ -3848,12 +3135,30 @@ def config():
                 "ollama": "llama3",
             }
             default_model = defaults.get(provider, "gpt-4o")
-            model = questionary.text(
-                f"Enter Model ID (default: {default_model}):",
-            ).ask()
-            model = model.strip() if model else ""
-            if not model:
-                model = default_model
+            if provider == "ollama":
+                model_choice = questionary.select(
+                    "Choose Ollama model:",
+                    choices=_ollama_model_choices(),
+                    default=default_model if default_model in _ollama_model_choices() else "llama3",
+                ).ask()
+                if not model_choice:
+                    continue
+                if model_choice == "Custom":
+                    model = questionary.text(
+                        f"Enter Model ID (default: {default_model}):",
+                    ).ask()
+                    model = model.strip() if model else ""
+                    if not model:
+                        model = default_model
+                else:
+                    model = model_choice
+            else:
+                model = questionary.text(
+                    f"Enter Model ID (default: {default_model}):",
+                ).ask()
+                model = model.strip() if model else ""
+                if not model:
+                    model = default_model
             config_manager.set_key("Armorer_MODEL", model)
             
             if provider == "ollama":
@@ -3976,289 +3281,6 @@ def config():
                 if region:
                     console.print(f"[green]✓ Langfuse base URL updated[/green]")
 
-        elif choice == "Configure Guard (LLM Guard)":
-            from armorer.security.conversation_guard import ConversationGuard
-
-            guard = ConversationGuard(config_dir=Path.home() / ".armorer")
-
-            while True:
-                settings = guard.get_guard_settings()
-                status = guard.llm_guard_status()
-                enabled = bool(settings.get("llm_guard_enabled", True))
-                state_label = "on" if enabled else "off"
-                available_label = "available" if status.get("available") else "not installed"
-                sub_choice = questionary.select(
-                    f"Guard settings (LLM Guard is {state_label}, package {available_label}):",
-                    choices=[
-                        "Toggle LLM Guard",
-                        "Configure Input Scanners",
-                        "Configure Output Scanners",
-                        "View Guard Status",
-                        "Back",
-                    ],
-                ).ask()
-
-                if not sub_choice or sub_choice == "Back":
-                    break
-
-                if sub_choice == "Toggle LLM Guard":
-                    settings["llm_guard_enabled"] = not enabled
-                    guard.save_guard_settings(settings)
-                    console.print(
-                        f"[green]✓ LLM Guard {'enabled' if settings['llm_guard_enabled'] else 'disabled'} in guard settings.[/green]"
-                    )
-                    continue
-
-                if sub_choice in {"Configure Input Scanners", "Configure Output Scanners"}:
-                    scanner_type = "input" if "Input" in sub_choice else "output"
-                    scanner_key = f"{scanner_type}_scanners"
-                    signatures = guard.available_scanners(scanner_type)
-                    scanner_cfg = settings.get(scanner_key, {})
-                    scanner_cfg = scanner_cfg if isinstance(scanner_cfg, dict) else {}
-                    unsupported = {"Anonymize", "Deanonymize"}
-                    hidden = sorted([n for n in signatures.keys() if n in unsupported])
-                    names = sorted([n for n in signatures.keys() if n not in unsupported])
-                    if not names:
-                        console.print(f"[yellow]No {scanner_type} scanners discovered.[/yellow]")
-                        continue
-                    if hidden:
-                        console.print(
-                            f"[dim]Hidden unsupported scanners for this UI: {', '.join(hidden)}[/dim]"
-                        )
-
-                    current_enabled = {
-                        n for n, cfg in scanner_cfg.items() if isinstance(cfg, dict) and bool(cfg.get("enabled"))
-                    }
-
-                    def _plain_sig(sig: str, max_len: int = 88) -> str:
-                        text = " ".join(str(sig or "").split())
-                        if len(text) <= max_len:
-                            return text
-                        return text[: max_len - 1].rstrip() + "…"
-
-                    q_choices = [
-                        questionary.Choice(
-                            title=f"{name}  ({_plain_sig(signatures.get(name, '(unknown)'))})",
-                            value=name,
-                            checked=name in current_enabled,
-                        )
-                        for name in names
-                    ]
-                    selected = questionary.checkbox(
-                        f"Select enabled {scanner_type} scanners:",
-                        choices=q_choices,
-                    ).ask()
-                    if selected is None:
-                        continue
-
-                    selected_set = set(selected)
-                    new_cfg: dict[str, Any] = {}
-                    cancelled = False
-
-                    scanner_presets: Dict[str, List[Tuple[str, str, Dict[str, Any]]]] = {
-                        "PromptInjection": [
-                            ("Recommended", "Balanced detection with scanner defaults.", {}),
-                            ("Strict", "Catch more attacks (higher sensitivity).", {"threshold": 0.85}),
-                            ("Conservative", "Fewer false positives.", {"threshold": 0.95}),
-                        ],
-                        "Secrets": [
-                            ("Recommended", "Redact all detected secrets.", {}),
-                            ("Mask only", "Mask secret substrings while preserving shape.", {"redact_mode": "mask"}),
-                        ],
-                        "TokenLimit": [
-                            ("Recommended", "Limit to 8192 tokens per message.", {"limit": 8192}),
-                            ("Tight", "Limit to 4096 tokens.", {"limit": 4096}),
-                            ("Large", "Limit to 16384 tokens.", {"limit": 16384}),
-                        ],
-                        "Toxicity": [
-                            ("Recommended", "Balanced toxicity filtering.", {}),
-                            ("Strict", "Stronger filtering.", {"threshold": 0.4}),
-                            ("Conservative", "Filter only high toxicity.", {"threshold": 0.8}),
-                        ],
-                        "Sensitive": [
-                            ("Recommended", "Detect sensitive entities using defaults.", {}),
-                            ("Strict", "Flag more potential sensitive entities.", {"threshold": 0.35}),
-                            ("Conservative", "Flag only stronger sensitive matches.", {"threshold": 0.7}),
-                        ],
-                        "Regex": [
-                            ("Recommended", "No custom patterns yet.", {}),
-                            (
-                                "Example blocklist",
-                                "Example patterns for token-like strings.",
-                                {"patterns": ["(?i)api[_-]?key\\s*[:=]\\s*[A-Za-z0-9_-]{16,}"], "is_blocked": True},
-                            ),
-                        ],
-                    }
-
-                    def _kwargs_choice(
-                        scanner_name: str, existing_kwargs: Dict[str, Any]
-                    ) -> Optional[Dict[str, Any]]:
-                        presets = scanner_presets.get(scanner_name, [])
-                        choices: List[questionary.Choice] = []
-                        if existing_kwargs:
-                            choices.append(
-                                questionary.Choice(
-                                    title=f"Keep current ({json.dumps(existing_kwargs, separators=(',', ':'))})",
-                                    value=("keep", existing_kwargs),
-                                )
-                            )
-                        for label, desc, payload in presets:
-                            preview = json.dumps(payload, separators=(",", ":"))
-                            choices.append(
-                                questionary.Choice(
-                                    title=f"{label}: {desc}  {preview}",
-                                    value=("preset", payload),
-                                )
-                            )
-                        choices.append(
-                            questionary.Choice(
-                                title="Custom JSON (advanced)",
-                                value=("custom", None),
-                            )
-                        )
-                        choice = questionary.select(
-                            f"{scanner_name}: choose kwargs preset",
-                            choices=choices,
-                        ).ask()
-                        if choice is None:
-                            return None
-                        mode, payload = choice
-                        if mode in {"keep", "preset"}:
-                            return dict(payload)
-                        raw = questionary.text(
-                            f"{scanner_name} kwargs JSON object.\n"
-                            "Accepted value types: string, number, boolean, array, object.\n"
-                            'Example: {"threshold":0.9} or {"limit":8192}',
-                            default=json.dumps(existing_kwargs, separators=(",", ":")),
-                        ).ask()
-                        if raw is None:
-                            return None
-                        text = raw.strip()
-                        if not text:
-                            return dict(existing_kwargs)
-                        try:
-                            parsed = json.loads(text)
-                            if not isinstance(parsed, dict):
-                                raise ValueError("must be a JSON object")
-                            return parsed
-                        except Exception as e:
-                            console.print(
-                                f"[yellow]⚠ Invalid JSON for {scanner_name} kwargs ({e}); keeping previous kwargs.[/yellow]"
-                            )
-                            return dict(existing_kwargs)
-
-                    for name in names:
-                        prev = scanner_cfg.get(name, {})
-                        prev = prev if isinstance(prev, dict) else {}
-                        kwargs_obj = prev.get("kwargs", {})
-                        kwargs_obj = kwargs_obj if isinstance(kwargs_obj, dict) else {}
-
-                        if name in selected_set:
-                            selected_kwargs = _kwargs_choice(name, kwargs_obj)
-                            if selected_kwargs is None:
-                                cancelled = True
-                                break
-                            new_cfg[name] = {"enabled": True, "kwargs": selected_kwargs}
-                        else:
-                            new_cfg[name] = {"enabled": False, "kwargs": kwargs_obj}
-
-                    if cancelled:
-                        console.print("[yellow]Scanner update canceled; no changes were saved.[/yellow]")
-                        continue
-
-                    settings[scanner_key] = new_cfg
-                    guard.save_guard_settings(settings)
-                    console.print(f"[green]✓ Updated {scanner_type} scanner configuration.[/green]")
-                    continue
-
-                if sub_choice == "View Guard Status":
-                    settings = guard.get_guard_settings()
-                    status = guard.llm_guard_status()
-                    table = Table(title="Guard / LLM Guard Status", border_style="cyan")
-                    table.add_column("Key", style="bold")
-                    table.add_column("Value")
-                    table.add_row("settings_file", str(status.get("settings_file", "")))
-                    table.add_row("llm_guard_available", str(status.get("available")))
-                    table.add_row("llm_guard_enabled", str(status.get("enabled")))
-                    table.add_row("scanners_ready", str(status.get("scanners_ready")))
-                    table.add_row("input_loaded", ", ".join(status.get("input_loaded", [])) or "-")
-                    table.add_row("output_loaded", ", ".join(status.get("output_loaded", [])) or "-")
-                    init_errors = status.get("init_errors", [])
-                    table.add_row("init_errors", "; ".join(init_errors) if init_errors else "-")
-                    table.add_row(
-                        "enabled_input_scanners",
-                        ", ".join(
-                            sorted(
-                                k
-                                for k, v in (settings.get("input_scanners", {}) or {}).items()
-                                if isinstance(v, dict) and v.get("enabled")
-                            )
-                        )
-                        or "-",
-                    )
-                    table.add_row(
-                        "enabled_output_scanners",
-                        ", ".join(
-                            sorted(
-                                k
-                                for k, v in (settings.get("output_scanners", {}) or {}).items()
-                                if isinstance(v, dict) and v.get("enabled")
-                            )
-                        )
-                        or "-",
-                    )
-                    console.print(table)
-
-        elif choice == "Configure Daily Reports":
-            enabled_raw = (config_manager.get_key("ARMORER_DAILY_REPORT_ENABLED") or "true").strip().lower()
-            enabled = enabled_raw not in {"0", "false", "off", "no"}
-            current_time = (config_manager.get_key("ARMORER_DAILY_REPORT_TIME") or "09:00").strip()
-            current_window = (config_manager.get_key("ARMORER_DAILY_REPORT_WINDOW_HOURS") or "24").strip()
-
-            action = questionary.select(
-                f"Daily reports are currently {'ON' if enabled else 'OFF'}",
-                choices=[
-                    "Toggle On/Off",
-                    "Set Send Time (HH:MM)",
-                    "Set Window Hours",
-                    "Back",
-                ],
-            ).ask()
-            if not action or action == "Back":
-                continue
-
-            if action == "Toggle On/Off":
-                config_manager.set_key("ARMORER_DAILY_REPORT_ENABLED", "false" if enabled else "true")
-                console.print(f"[green]✓ Daily reports {'enabled' if not enabled else 'disabled'}.[/green]")
-                continue
-
-            if action == "Set Send Time (HH:MM)":
-                new_time = questionary.text(
-                    "Enter daily report time (HH:MM, local timezone):",
-                    default=current_time if current_time else "09:00",
-                ).ask()
-                if new_time and re.match(r"^[0-2][0-9]:[0-5][0-9]$", new_time.strip()):
-                    config_manager.set_key("ARMORER_DAILY_REPORT_TIME", new_time.strip())
-                    console.print(f"[green]✓ Daily report time set to {new_time.strip()}.[/green]")
-                else:
-                    console.print("[yellow]⚠ Invalid time format. Use HH:MM.[/yellow]")
-                continue
-
-            if action == "Set Window Hours":
-                new_window = questionary.text(
-                    "Enter window hours (1-168):",
-                    default=current_window if current_window else "24",
-                ).ask()
-                try:
-                    val = int(str(new_window).strip())
-                    if val < 1 or val > 168:
-                        raise ValueError("out of range")
-                    config_manager.set_key("ARMORER_DAILY_REPORT_WINDOW_HOURS", str(val))
-                    console.print(f"[green]✓ Daily report window set to {val} hours.[/green]")
-                except Exception:
-                    console.print("[yellow]⚠ Invalid number. Use an integer from 1 to 168.[/yellow]")
-                continue
-
         elif choice == "View Current Config":
             table = Table(title="Current Configuration", border_style="cyan")
             table.add_column("Key", style="bold")
@@ -4290,234 +3312,150 @@ def config():
             lf_sec = config_manager.find_vault_key("LANGFUSE_SECRET_KEY")
             table.add_row("LANGFUSE_SECRET_KEY", "********" if lf_sec else "[red]Not set[/red]")
             table.add_row("LANGFUSE_BASE_URL", env.get("LANGFUSE_BASE_URL", "https://cloud.langfuse.com"))
-
-            table.add_section()
-            dr_enabled = (env.get("ARMORER_DAILY_REPORT_ENABLED", "true")).lower() not in {"0", "false", "off", "no"}
-            table.add_row("ARMORER_DAILY_REPORT_ENABLED", "[green]true[/green]" if dr_enabled else "false")
-            table.add_row("ARMORER_DAILY_REPORT_TIME", env.get("ARMORER_DAILY_REPORT_TIME", "09:00"))
-            table.add_row("ARMORER_DAILY_REPORT_WINDOW_HOURS", env.get("ARMORER_DAILY_REPORT_WINDOW_HOURS", "24"))
                 
             console.print(table)
+
+
+@app_mgmt.command("config")
+@app_mgmt.command("configure")
+def app_configure(
+    agent: str,
+    provider: Optional[str] = typer.Option(None, "--provider", help="Set the model provider."),
+    model: Optional[str] = typer.Option(None, "--model", help="Set the model id."),
+    channel: Optional[List[str]] = typer.Option(None, "--channel", help="Enable channels. Repeatable. Use 'none' to clear all."),
+    skill: Optional[List[str]] = typer.Option(None, "--skill", help="Enable skills. Repeatable. Use 'none' to clear all."),
+    web_search_provider: Optional[str] = typer.Option(None, "--web-search-provider", help="Set the web search provider or 'disabled'."),
+    secret: Optional[List[str]] = typer.Option(None, "--secret", help="Provide KEY=VALUE secrets or runtime config values. Repeatable."),
+    pairing_code: Optional[List[str]] = typer.Option(None, "--pairing-code", help="Provide CHANNEL=CODE pairing approvals after binding. Repeatable."),
+    bind_now: Optional[bool] = typer.Option(None, "--bind-now/--skip-bind", help="Bind and verify selected channels immediately after applying config."),
+):
+    """Configure an installed application inside Armorer."""
+    load_dotenv(override=True)
+    _check_notifications()
+
+    registry = AppRegistry()
+    app_meta = _resolve_registered_app(registry, agent)
+    if not app_meta:
+        console.print(f"[red]Error: Agent '{agent}' not found.[/red]  Run [bold]armorer list[/bold] to see installed agents.")
+        raise typer.Exit(1)
+
+    install_dir = _resolve_install_path(app_meta.install_path)
+    if not install_dir.exists():
+        console.print(f"[red]Error: Install path no longer exists:[/red] {install_dir}")
+        raise typer.Exit(1)
+
+    if (app_meta.agent_id or app_meta.name) != "openclaw":
+        console.print(f"[yellow]App-native Armorer configuration is not implemented yet for '{app_meta.name}'.[/yellow]")
+        raise typer.Exit(1)
+
+    provided_channels = _normalize_cli_multi_option(channel)
+    provided_skills = _normalize_cli_multi_option(skill)
+    secrets_map = _parse_secret_options(secret)
+    pairing_codes = _parse_pairing_code_options(pairing_code)
+    config_patch: Dict[str, Any] = {}
+    if provider is not None:
+        config_patch["primary_provider"] = provider
+    if model is not None:
+        config_patch["default_model"] = model
+    if provided_channels is not None:
+        config_patch["enabled_channels"] = provided_channels
+    if provided_skills is not None:
+        config_patch["enabled_skills"] = provided_skills
+    if web_search_provider is not None:
+        config_patch["web_search_provider"] = web_search_provider
+
+    if config_patch or secrets_map or pairing_codes:
+        if provider is not None and model is None:
+            current = load_openclaw_instance_config(
+                install_dir,
+                app_meta.app_config_state if isinstance(app_meta.app_config_state, dict) else {},
+            )
+            if provider != current.primary_provider:
+                config_patch["default_model"] = _default_model(provider)
+
+        result = apply_openclaw_config(
+            app_meta.name,
+            config_patch=config_patch,
+            secrets=secrets_map,
+            bind_channels=True if bind_now is None else bind_now,
+            pairing_codes=pairing_codes,
+        )
+        _render_openclaw_apply_result(result)
+        return
+
+    config_state, interactive_secrets = _configure_openclaw_instance(app_meta, install_dir)
+    bind_channels = interactive_secrets.pop("__ARMORER_BIND_CHANNELS__", "true").lower() == "true"
+    result = apply_openclaw_config(
+        app_meta.name,
+        config_patch=asdict(config_state),
+        secrets=interactive_secrets,
+        bind_channels=bind_channels,
+    )
+    if bind_channels and result.get("ok") and config_state.enabled_channels:
+        pairing_result = _prompt_openclaw_pairing_followup(install_dir, list(config_state.enabled_channels))
+        if pairing_result.get("statuses") or pairing_result.get("warnings"):
+            result["pairing_approval"] = pairing_result
+            result["warnings"] = list(result.get("warnings") or []) + list(pairing_result.get("warnings") or [])
+    _render_openclaw_apply_result(result)
+
+
+@skill_app.command("install")
+def skill_install(
+    target: Literal["codex", "claude", "all"] = typer.Option(
+        "all",
+        "--target",
+        help="Which coding-agent skill directory to install into.",
+    ),
+    scope: Literal["user", "project"] = typer.Option(
+        "user",
+        "--scope",
+        help="Install into the user's global skill directory or the current project's local skill directory.",
+    ),
+    source: Optional[str] = typer.Option(
+        None,
+        "--source",
+        help="Path to a skill directory or SKILL.md. Defaults to Armorer's bundled skills/armorer package.",
+    ),
+    force: bool = typer.Option(
+        False,
+        "--force",
+        "-f",
+        help="Replace an existing installed skill if the destination already exists.",
+    ),
+):
+    """Install the Armorer skill for Codex, Claude Code, or both."""
+    skill_dir = _resolve_skill_source(source, expected_skill_name="armorer")
+    frontmatter = _parse_skill_frontmatter(skill_dir)
+    targets = ["codex", "claude"] if target == "all" else [target]
+
+    installed: List[tuple[str, Path]] = []
+    for item in targets:
+        dest_dir = _install_skill_dir(
+            skill_dir=skill_dir,
+            target=item,
+            scope=scope,
+            force=force,
+        )
+        installed.append((item, dest_dir))
+
+    rows = "\n".join(
+        f"- [bold]{item}[/bold]: {path}"
+        for item, path in installed
+    )
+    reload_hint = "Restart the target coding agent to pick up the new skill."
+    if scope == "project":
+        reload_hint = "Restart or reopen the target coding agent in this project to pick up the new skill."
+    console.print(
+        Panel(
+            f"[bold green]Installed skill '{frontmatter['name']}'[/bold green]\n{rows}\n\n[dim]{reload_hint}[/dim]",
+            border_style="green",
+        )
+    )
+
 
 # --- Core Management ---
 core_app = typer.Typer(help="Manage the Armorer Core Service")
 app.add_typer(core_app, name="core")
-
-# --- Messaging Gateways ---
-gateway_app = typer.Typer(help="Run messaging gateways")
-app.add_typer(gateway_app, name="gateway")
-signal_app = typer.Typer(help="Signal gateway and provisioning commands")
-gateway_app.add_typer(signal_app, name="signal")
-otel_app = typer.Typer(help="OTEL collector bridge commands")
-gateway_app.add_typer(otel_app, name="otel")
-
-@gateway_app.command("telegram")
-def gateway_telegram(
-    poll_timeout: int = typer.Option(30, help="Telegram long-poll timeout in seconds."),
-    response_timeout: int = typer.Option(300, help="Max wait time for Armorer Core response."),
-):
-    """
-    Run Telegram long-polling gateway and route messages through Armorer Core.
-    """
-    load_dotenv(override=True)
-    # Prevent duplicate long-pollers: this command itself is the gateway process.
-    os.environ["ARMORER_DISABLE_GATEWAY_AUTOSTART"] = "1"
-    _ensure_armorer_core()
-    config_dir = Path.home() / ".armorer"
-    cm = ConfigManager()
-    signing_key = cm.get_key("ARMORER_TASK_SIGNING_KEY")
-    bot_token = cm.get_key("TELEGRAM_BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
-    if not bot_token:
-        console.print(
-            "[red]Missing Telegram bot token.[/red] Set `TELEGRAM_BOT_TOKEN` via `armorer setup` "
-            "or export it in your environment."
-        )
-        raise typer.Exit(1)
-
-    gateway = create_messaging_gateway("telegram", bot_token=bot_token)
-    relay = InboxOutboxRelay(config_dir=config_dir, signing_key=signing_key)
-    bridge = TelegramCoreBridge(gateway=gateway, relay=relay, response_timeout=response_timeout)
-
-    console.print("[dim]Telegram gateway active. Press Ctrl+C to stop.[/dim]")
-    try:
-        bridge.run_forever(poll_timeout=poll_timeout)
-    except KeyboardInterrupt:
-        console.print("[dim]Telegram gateway stopped.[/dim]")
-
-@signal_app.command("setup")
-def gateway_signal_setup(
-    port: int = typer.Option(8085, help="Host port for signal-cli-rest-api."),
-    image: str = typer.Option("bbernhard/signal-cli-rest-api:latest", help="Signal REST API image."),
-):
-    """Start local signal-cli-rest-api service in Docker with persistent state."""
-    state_dir = Path.home() / ".armorer" / "signal"
-    state_dir.mkdir(parents=True, exist_ok=True)
-    container_name = "armorer-signal-api"
-
-    subprocess.run(["docker", "rm", "-f", container_name], capture_output=True)
-    cmd = [
-        "docker", "run", "-d",
-        "--name", container_name,
-        "-p", f"{port}:8080",
-        "-v", f"{state_dir}:/home/.local/share/signal-cli",
-        "-e", "MODE=native",
-        image,
-    ]
-    result = subprocess.run(cmd, capture_output=True, text=True)
-    if result.returncode != 0:
-        console.print(f"[red]Failed to start Signal API: {result.stderr.strip()}[/red]")
-        raise typer.Exit(1)
-
-    cm = ConfigManager()
-    cm.set_key("SIGNAL_ENDPOINT", f"http://127.0.0.1:{port}")
-    console.print("[green]✓ Signal API service started.[/green]")
-    console.print(f"[dim]Container: {container_name} | Endpoint: http://127.0.0.1:{port}[/dim]")
-
-
-@signal_app.command("register")
-def gateway_signal_register(
-    number: str = typer.Option(..., help="Signal number in E.164 format, e.g. +15551234567."),
-    use_voice: bool = typer.Option(False, "--voice", help="Use voice call instead of SMS."),
-    captcha: Optional[str] = typer.Option(None, help="Optional captcha token if required by Signal."),
-):
-    """Request Signal verification code for a phone number."""
-    cm = ConfigManager()
-    endpoint = cm.get_key("SIGNAL_ENDPOINT") or "http://127.0.0.1:8085"
-    gw = create_messaging_gateway("signal", endpoint=endpoint, account=number)
-    try:
-        gw.register(number=number, use_voice=use_voice, captcha=captcha)  # type: ignore[attr-defined]
-        cm.set_key("SIGNAL_ACCOUNT", number)
-        cm.set_key("ARMORER_GATEWAY_SIGNAL_ENABLED", "true")
-        console.print("[green]✓ Verification request sent.[/green]")
-        console.print("[dim]Now run: armorer gateway signal verify --code <CODE>[/dim]")
-    except Exception as e:
-        console.print(f"[red]Signal register failed: {e}[/red]")
-        raise typer.Exit(1)
-
-
-@signal_app.command("verify")
-def gateway_signal_verify(
-    code: str = typer.Option(..., help="Verification code received via SMS/voice."),
-    number: Optional[str] = typer.Option(None, help="Signal number; defaults to configured SIGNAL_ACCOUNT."),
-    pin: Optional[str] = typer.Option(None, help="Signal PIN if registration lock is enabled."),
-):
-    """Verify Signal registration with code and optional PIN."""
-    cm = ConfigManager()
-    account = number or cm.get_key("SIGNAL_ACCOUNT")
-    if not account:
-        console.print("[red]Missing Signal account number. Provide --number or run register first.[/red]")
-        raise typer.Exit(1)
-    endpoint = cm.get_key("SIGNAL_ENDPOINT") or "http://127.0.0.1:8085"
-    gw = create_messaging_gateway("signal", endpoint=endpoint, account=account)
-    try:
-        gw.verify(number=account, code=code, pin=pin)  # type: ignore[attr-defined]
-        cm.set_key("SIGNAL_ACCOUNT", account)
-        cm.set_key("ARMORER_GATEWAY_SIGNAL_ENABLED", "true")
-        console.print("[green]✓ Signal account verified.[/green]")
-    except Exception as e:
-        console.print(f"[red]Signal verify failed: {e}[/red]")
-        raise typer.Exit(1)
-
-
-@signal_app.command("run")
-def gateway_signal_run(
-    response_timeout: int = typer.Option(300, help="Max wait time for Armorer Core response."),
-    receive_timeout: int = typer.Option(1, help="Signal receive poll timeout in seconds."),
-    max_messages: int = typer.Option(10, help="Max messages per receive poll."),
-):
-    """Run Signal gateway poller and route messages through Armorer Core."""
-    load_dotenv(override=True)
-    _ensure_armorer_core()
-    config_dir = Path.home() / ".armorer"
-    cm = ConfigManager()
-    signing_key = cm.get_key("ARMORER_TASK_SIGNING_KEY")
-    endpoint = cm.get_key("SIGNAL_ENDPOINT") or "http://127.0.0.1:8085"
-    account = cm.get_key("SIGNAL_ACCOUNT")
-    if not account:
-        console.print("[red]Missing SIGNAL_ACCOUNT. Run register/verify first.[/red]")
-        raise typer.Exit(1)
-
-    gateway = create_messaging_gateway("signal", endpoint=endpoint, account=account)
-    relay = InboxOutboxRelay(config_dir=config_dir, signing_key=signing_key)
-    bridge = SignalCoreBridge(gateway=gateway, relay=relay, response_timeout=response_timeout)
-
-    console.print("[dim]Signal gateway active. Press Ctrl+C to stop.[/dim]")
-    try:
-        bridge.run_forever(receive_timeout=receive_timeout, max_messages=max_messages)
-    except KeyboardInterrupt:
-        console.print("[dim]Signal gateway stopped.[/dim]")
-
-
-@otel_app.command("setup")
-def gateway_otel_setup(
-    port: int = typer.Option(4318, help="Host port for OTLP/HTTP ingestion."),
-    image: str = typer.Option("otel/opentelemetry-collector-contrib:0.120.0", help="Collector image."),
-):
-    """Start local OTEL collector bridge and write events to ~/.armorer/otel_events."""
-    if os.path.exists("/.dockerenv"):
-        console.print("[yellow]OTEL bridge setup should be run from host, not inside container.[/yellow]")
-        raise typer.Exit(1)
-
-    cm = ConfigManager()
-    cm.set_key("ARMORER_OTEL_COLLECTOR_ENABLED", "true")
-    cm.set_key("ARMORER_OTEL_COLLECTOR_PORT", str(port))
-    cm.set_key("ARMORER_OTEL_COLLECTOR_IMAGE", image)
-
-    config_dir = Path.home() / ".armorer"
-    cfg_path = _write_otel_collector_config(config_dir)
-    events_dir = config_dir / "otel_events"
-    name = "armorer-otel-collector"
-
-    subprocess.run(["docker", "rm", "-f", name], capture_output=True)
-    run_cmd = [
-        "docker", "run", "-d",
-        "--name", name,
-        "--restart", "unless-stopped",
-        "--user", "0:0",
-        "-p", f"127.0.0.1:{port}:4318",
-        "-v", f"{cfg_path}:/etc/otelcol-contrib/config.yaml:ro",
-        "-v", f"{events_dir}:/var/lib/armorer-otel",
-        image,
-        "--config=/etc/otelcol-contrib/config.yaml",
-    ]
-    result = subprocess.run(run_cmd, capture_output=True, text=True)
-    if result.returncode != 0:
-        console.print(f"[red]Failed to start OTEL bridge: {(result.stderr or result.stdout).strip()}[/red]")
-        raise typer.Exit(1)
-
-    endpoint = f"http://127.0.0.1:{port}"
-    cm.set_key("ARMORER_OTEL_ENDPOINT", endpoint)
-    console.print("[green]✓ OTEL collector bridge started.[/green]")
-    console.print(f"[dim]Endpoint: {endpoint} | Events: {events_dir}[/dim]")
-
-
-@otel_app.command("status")
-def gateway_otel_status():
-    """Show OTEL collector bridge status."""
-    name = "armorer-otel-collector"
-    result = subprocess.run(
-        ["docker", "ps", "-a", "--filter", f"name={name}", "--format", "{{.Names}}\t{{.Status}}"],
-        capture_output=True,
-        text=True,
-    )
-    lines = [ln for ln in (result.stdout or "").splitlines() if ln.strip()]
-    if not lines:
-        console.print("[yellow]OTEL bridge not installed/running.[/yellow]")
-        return
-    for ln in lines:
-        console.print(ln)
-    events_dir = Path.home() / ".armorer" / "otel_events"
-    if events_dir.exists():
-        files = sorted(events_dir.glob("*.jsonl"))
-        console.print(f"[dim]Event files: {len(files)} in {events_dir}[/dim]")
-
-
-@otel_app.command("logs")
-def gateway_otel_logs(
-    tail: int = typer.Option(100, help="Number of log lines."),
-):
-    """Tail OTEL collector bridge logs."""
-    subprocess.run(["docker", "logs", "--tail", str(max(1, tail)), "-f", "armorer-otel-collector"])
 
 @core_app.command("status")
 def core_status():
@@ -4533,8 +3471,46 @@ def core_logs():
 
 @core_app.command("restart")
 def core_restart():
+    console.print("[dim]Restarting Armorer Core Service...[/dim]")
     subprocess.run(["docker", "rm", "-f", "armorer-core"], capture_output=True)
     _ensure_armorer_core()
+    result = subprocess.run(
+        ["docker", "ps", "--filter", "name=armorer-core", "--format", "{{.Names}}\t{{.Status}}"],
+        capture_output=True,
+        text=True,
+    )
+    status = result.stdout.strip()
+    if status:
+        console.print(f"[green]✓ Restart completed:[/green] {status}")
+    else:
+        console.print("[red]✗ Restart did not start the Armorer Core container.[/red]")
+
+
+@core_app.command("clear-queue")
+def core_clear_queue(
+    include_outbox: bool = typer.Option(True, "--include-outbox/--keep-outbox", help="Also remove old outbox response files."),
+    include_status: bool = typer.Option(True, "--include-status/--keep-status", help="Also remove old status files."),
+):
+    result = clear_chat_backlog(include_outbox=include_outbox, include_status=include_status)
+    console.print(f"[green]✓ {result['message']}[/green]")
+
+
+@core_app.command("clear-jobs")
+def core_clear_jobs(
+    include_finished: bool = typer.Option(True, "--include-finished/--keep-finished", help="Remove completed job records."),
+    include_failed: bool = typer.Option(True, "--include-failed/--keep-failed", help="Remove failed job records."),
+    include_queued: bool = typer.Option(True, "--include-queued/--keep-queued", help="Remove queued job records."),
+    include_running: bool = typer.Option(False, "--include-running/--keep-running", help="Also remove running job records."),
+):
+    result = clear_job_records(
+        include_finished=include_finished,
+        include_failed=include_failed,
+        include_queued=include_queued,
+        include_running=include_running,
+    )
+    console.print(f"[green]✓ {result['message']}[/green]")
+    if result["kept"]:
+        console.print(f"[dim]Kept: {', '.join(result['kept'])}[/dim]")
 
 if __name__ == "__main__":
     app()

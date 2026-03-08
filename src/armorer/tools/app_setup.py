@@ -1,0 +1,569 @@
+from __future__ import annotations
+
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from armorer.agent_sdk import tool
+from armorer.apps.openclaw import (
+    OpenClawInstanceConfig,
+    apply_openclaw_instance_config,
+    approve_openclaw_pairings,
+    bind_openclaw_channels,
+    check_openclaw_skill,
+    discover_openclaw_skills,
+    ensure_openclaw_skill_runtime_dependencies,
+    load_openclaw_instance_config,
+    runtime_openclaw_bin_exists,
+    verify_openclaw_channels,
+)
+from armorer.apps.openclaw.credential_help import CREDENTIAL_HELP
+from armorer.config import ConfigManager
+from armorer.registry import AppRegistry
+
+
+_PROVIDER_CHOICES = ["openai", "anthropic", "gemini", "openrouter", "ollama"]
+_WEB_CHOICES = ["disabled", "brave", "perplexity", "gemini", "grok", "kimi"]
+_CHANNEL_CHOICES = ["telegram", "discord", "slack"]
+
+_PROVIDER_ENV_KEYS = {
+    "openai": "OPENAI_API_KEY",
+    "anthropic": "ANTHROPIC_API_KEY",
+    "gemini": "GEMINI_API_KEY",
+    "openrouter": "OPENROUTER_API_KEY",
+    "ollama": "OLLAMA_BASE_URL",
+}
+
+_CHANNEL_ENV_KEYS = {
+    "telegram": ["TELEGRAM_BOT_TOKEN"],
+    "discord": ["DISCORD_BOT_TOKEN"],
+    "slack": ["SLACK_BOT_TOKEN", "SLACK_APP_TOKEN"],
+}
+
+_WEB_ENV_KEYS = {
+    "brave": "BRAVE_API_KEY",
+    "perplexity": "PERPLEXITY_API_KEY",
+    "gemini": "GEMINI_API_KEY",
+    "grok": "XAI_API_KEY",
+    "kimi": "MOONSHOT_API_KEY",
+}
+
+
+def _resolve_app(agent: str):
+    registry = AppRegistry()
+    app = registry.get_app(agent)
+    if not app:
+        return None, None, {
+            "ok": False,
+            "message": f"OpenClaw instance '{agent}' is not installed. Install it first.",
+        }
+    if (app.agent_id or app.name) != "openclaw":
+        return None, None, {
+            "ok": False,
+            "message": f"'{agent}' is not an OpenClaw instance.",
+        }
+    install_dir = Path(app.install_path)
+    if not install_dir.exists():
+        return None, None, {
+            "ok": False,
+            "message": f"Install path no longer exists: {install_dir}",
+        }
+    return registry, app, install_dir
+
+
+def _default_model(provider: str) -> str:
+    return {
+        "openai": "gpt-4o",
+        "anthropic": "claude-sonnet-4-20250514",
+        "gemini": "gemini-2.0-flash",
+        "openrouter": "qwen/qwen-2.5-coder-32b-instruct",
+        "ollama": "llama3",
+    }.get(provider, "gpt-4o")
+
+
+def _normalize_csv_list(raw: Any) -> List[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, list):
+        return [str(v).strip() for v in raw if str(v).strip()]
+    if isinstance(raw, str):
+        value = raw.strip()
+        if not value or value.lower() in {"none", "skip", "no"}:
+            return []
+        return [part.strip() for part in value.split(",") if part.strip()]
+    return []
+
+
+def _credential_hint(key_name: str) -> Dict[str, str]:
+    return dict(CREDENTIAL_HELP.get(key_name) or {})
+
+
+def _list_skill_metadata(install_dir: Path, cfg: ConfigManager, staged_secrets: Optional[Dict[str, str]] = None) -> List[Dict[str, Any]]:
+    staged = staged_secrets or {}
+
+    def env_lookup(name: str) -> Optional[str]:
+        return staged.get(name) or cfg.find_vault_key(name) or cfg.get_key(name)
+
+    skills: List[Dict[str, Any]] = []
+    for skill in discover_openclaw_skills(install_dir):
+        check = check_openclaw_skill(
+            skill,
+            env_lookup=env_lookup,
+            bin_lookup=lambda name: runtime_openclaw_bin_exists(install_dir, name),
+        )
+        skills.append(
+            {
+                "key": skill.key,
+                "name": skill.name,
+                "description": skill.description,
+                "primary_env": skill.primary_env,
+                "required_env": list(skill.required_env),
+                "required_bins": list(skill.required_bins),
+                "ready": check.ready,
+                "missing_env": list(check.missing_env),
+                "missing_bins": list(check.missing_bins),
+                "install_help": list(check.install_help),
+            }
+        )
+    return skills
+
+
+def _merge_config(current: OpenClawInstanceConfig, config_patch: Dict[str, Any]) -> OpenClawInstanceConfig:
+    merged = asdict(current)
+    for key, value in (config_patch or {}).items():
+        if key not in merged:
+            continue
+        if key in {"enabled_channels", "enabled_skills", "trusted_proxies"}:
+            merged[key] = _normalize_csv_list(value)
+        elif key == "skill_settings" and isinstance(value, dict):
+            merged[key] = value
+        elif value is not None:
+            merged[key] = value
+
+    provider = str(merged.get("primary_provider") or current.primary_provider)
+    if not merged.get("default_model"):
+        merged["default_model"] = _default_model(provider)
+    return OpenClawInstanceConfig(**merged)
+
+
+def _prepare_skill_settings(
+    install_dir: Path,
+    cfg: ConfigManager,
+    selected_skills: List[str],
+    staged_secrets: Dict[str, str],
+) -> tuple[List[str], Dict[str, Dict[str, Any]], List[str]]:
+    catalog = {skill.key: skill for skill in discover_openclaw_skills(install_dir)}
+    ready_skills: List[str] = []
+    skill_settings: Dict[str, Dict[str, Any]] = {}
+    warnings: List[str] = []
+    selected_skill_objs = [catalog[name] for name in selected_skills if name in catalog]
+
+    def env_lookup(name: str) -> Optional[str]:
+        return staged_secrets.get(name) or cfg.find_vault_key(name) or cfg.get_key(name)
+
+    runtime_result = ensure_openclaw_skill_runtime_dependencies(install_dir, selected_skill_objs)
+    warnings.extend(runtime_result.get("warnings", []))
+
+    for skill_name in selected_skills:
+        skill = catalog.get(skill_name)
+        if not skill:
+            warnings.append(f"Unknown skill '{skill_name}' was skipped.")
+            continue
+        result = check_openclaw_skill(
+            skill,
+            env_lookup=env_lookup,
+            bin_lookup=lambda name: runtime_openclaw_bin_exists(install_dir, name),
+        )
+        if not result.ready:
+            parts: List[str] = []
+            if result.missing_env:
+                parts.append(f"missing credentials: {', '.join(result.missing_env)}")
+            if result.missing_bins:
+                parts.append(f"missing binaries: {', '.join(result.missing_bins)}")
+            if result.install_help:
+                parts.append(f"available installers: {', '.join(result.install_help)}")
+            warnings.append(f"Skill '{skill_name}' not enabled because " + "; ".join(parts))
+            continue
+        ready_skills.append(skill_name)
+        entry: Dict[str, Any] = {"enabled": True}
+        if skill.primary_env and env_lookup(skill.primary_env):
+            entry["apiKey"] = env_lookup(skill.primary_env)
+        extra_env = {
+            env_key: env_lookup(env_key)
+            for env_key in skill.required_env
+            if env_lookup(env_key)
+        }
+        if extra_env:
+            entry["env"] = extra_env
+        skill_settings[skill_name] = entry
+    return ready_skills, skill_settings, warnings
+
+
+def _collect_effective_secrets(
+    install_dir: Path,
+    cfg: ConfigManager,
+    proposed: OpenClawInstanceConfig,
+    staged_secrets: Dict[str, str],
+) -> Dict[str, str]:
+    effective = dict(staged_secrets)
+
+    def remember(key_name: Optional[str]) -> None:
+        if not key_name:
+            return
+        current = str(effective.get(key_name) or "").strip()
+        if current:
+            return
+        value = staged_secrets.get(key_name) or cfg.find_vault_key(key_name) or cfg.get_key(key_name)
+        if value:
+            effective[key_name] = value
+
+    remember(_PROVIDER_ENV_KEYS.get(proposed.primary_provider))
+    if proposed.primary_provider == "ollama":
+        remember("OLLAMA_BASE_URL")
+
+    for channel in proposed.enabled_channels:
+        for key_name in _CHANNEL_ENV_KEYS.get(channel, []):
+            remember(key_name)
+
+    remember(_WEB_ENV_KEYS.get(proposed.web_search_provider))
+
+    skill_catalog = {skill.key: skill for skill in discover_openclaw_skills(install_dir)}
+    for skill_name in proposed.enabled_skills:
+        skill = skill_catalog.get(skill_name)
+        if not skill:
+            continue
+        for key_name in dict.fromkeys([skill.primary_env, *skill.required_env]):
+            remember(key_name)
+
+    return effective
+
+
+@tool
+def get_openclaw_setup_context(agent: str) -> Dict[str, Any]:
+    """Return current OpenClaw config state, available options, credential hints, and skill readiness."""
+    _, app_meta, resolved = _resolve_app(agent)
+    if not app_meta:
+        return resolved
+    install_dir = resolved
+    cfg = ConfigManager(env_path=str(install_dir / ".env"))
+    current = load_openclaw_instance_config(
+        install_dir,
+        app_meta.app_config_state if isinstance(app_meta.app_config_state, dict) else {},
+    )
+
+    required_credentials: Dict[str, Dict[str, Any]] = {}
+    for provider, env_key in _PROVIDER_ENV_KEYS.items():
+        required_credentials[env_key] = {
+            "kind": "provider",
+            "provider": provider,
+            "present": bool(cfg.find_vault_key(env_key) or cfg.get_key(env_key)),
+            "help": _credential_hint(env_key),
+        }
+    for keys in _CHANNEL_ENV_KEYS.values():
+        for env_key in keys:
+            required_credentials[env_key] = {
+                "kind": "channel",
+                "present": bool(cfg.find_vault_key(env_key) or cfg.get_key(env_key)),
+                "help": _credential_hint(env_key),
+            }
+    for provider, env_key in _WEB_ENV_KEYS.items():
+        required_credentials[env_key] = {
+            "kind": "web",
+            "provider": provider,
+            "present": bool(cfg.find_vault_key(env_key) or cfg.get_key(env_key)),
+            "help": _credential_hint(env_key),
+        }
+
+    provider_env = _PROVIDER_ENV_KEYS.get(current.primary_provider, "")
+    current_provider_key_present = bool(provider_env and (cfg.find_vault_key(provider_env) or cfg.get_key(provider_env)))
+    channel_state = {
+        channel: {
+            "enabled": channel in current.enabled_channels,
+            "required_keys": list(_CHANNEL_ENV_KEYS.get(channel, [])),
+            "present_keys": [
+                key_name
+                for key_name in _CHANNEL_ENV_KEYS.get(channel, [])
+                if cfg.find_vault_key(key_name) or cfg.get_key(key_name)
+            ],
+            "missing_keys": [
+                key_name
+                for key_name in _CHANNEL_ENV_KEYS.get(channel, [])
+                if not (cfg.find_vault_key(key_name) or cfg.get_key(key_name))
+            ],
+        }
+        for channel in _CHANNEL_CHOICES
+    }
+    web_env = _WEB_ENV_KEYS.get(current.web_search_provider, "")
+    web_key_present = bool(web_env and (cfg.find_vault_key(web_env) or cfg.get_key(web_env)))
+    next_questions: List[str] = []
+    if current.primary_provider:
+        next_questions.append(
+            f"Confirm whether to keep provider '{current.primary_provider}' or switch to one of: {', '.join(_PROVIDER_CHOICES)}."
+        )
+    else:
+        next_questions.append(f"Ask which provider to use: {', '.join(_PROVIDER_CHOICES)}.")
+    if current.default_model:
+        next_questions.append(
+            f"Confirm whether to keep model '{current.default_model}' or replace it with an exact model id."
+        )
+    else:
+        next_questions.append("Ask for the exact model id after the provider is chosen.")
+    if provider_env:
+        if current_provider_key_present:
+            next_questions.append(f"Tell the user {provider_env} is already set and ask whether to keep it.")
+        else:
+            next_questions.append(f"Ask for {provider_env} and explain where to get it.")
+    if current.enabled_channels:
+        for channel in current.enabled_channels:
+            missing = channel_state.get(channel, {}).get("missing_keys", [])
+            if missing:
+                next_questions.append(
+                    f"Tell the user channel '{channel}' is enabled but missing credentials: {', '.join(missing)}."
+                )
+            else:
+                next_questions.append(
+                    f"Tell the user channel '{channel}' is already configured and its required credentials are present."
+                )
+    if current.web_search_provider and current.web_search_provider != "disabled":
+        if web_key_present:
+            next_questions.append(
+                f"Tell the user web search provider '{current.web_search_provider}' is already configured and its credential is present."
+            )
+        elif web_env:
+            next_questions.append(
+                f"Tell the user web search provider '{current.web_search_provider}' is selected but {web_env} is missing."
+            )
+
+    return {
+        "ok": True,
+        "agent": agent,
+        "current_config": asdict(current),
+        "state_summary": {
+            "provider": current.primary_provider,
+            "model": current.default_model,
+            "provider_credential_key": provider_env,
+            "provider_credential_present": current_provider_key_present,
+            "provider_recommended_default_model": _default_model(current.primary_provider),
+            "enabled_channels": list(current.enabled_channels),
+            "channel_state": channel_state,
+            "web_search_provider": current.web_search_provider,
+            "web_search_credential_key": web_env,
+            "web_search_credential_present": web_key_present,
+            "enabled_skills": list(current.enabled_skills),
+        },
+        "options": {
+            "providers": list(_PROVIDER_CHOICES),
+            "provider_default_models": {provider: _default_model(provider) for provider in _PROVIDER_CHOICES},
+            "web_search_providers": list(_WEB_CHOICES),
+            "channels": list(_CHANNEL_CHOICES),
+            "skills": _list_skill_metadata(install_dir, cfg),
+        },
+        "credentials": required_credentials,
+        "setup_kb": {
+            "model_setup_requires": ["primary_provider", "default_model", provider_env or "provider_api_key"],
+            "channel_requirements": {
+                channel: list(keys)
+                for channel, keys in _CHANNEL_ENV_KEYS.items()
+            },
+            "ask_order": {
+                "models": ["provider", "exact_model_id", "matching_api_key"],
+                "channels": ["confirm_channel", "missing_tokens_only", "bind_and_verify"],
+                "web_search": ["provider", "matching_api_key"],
+            },
+            "next_questions": next_questions,
+        },
+        "message": (
+            f"OpenClaw setup context for '{agent}'. "
+            f"Current provider: {current.primary_provider}. Current model: {current.default_model}."
+        ),
+    }
+
+
+@tool
+def validate_openclaw_selection(
+    agent: str,
+    config_patch: Optional[Dict[str, Any]] = None,
+    secrets: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    """Validate a proposed OpenClaw config patch before applying it."""
+    _, app_meta, resolved = _resolve_app(agent)
+    if not app_meta:
+        return resolved
+    install_dir = resolved
+    cfg = ConfigManager(env_path=str(install_dir / ".env"))
+    current = load_openclaw_instance_config(
+        install_dir,
+        app_meta.app_config_state if isinstance(app_meta.app_config_state, dict) else {},
+    )
+    proposed = _merge_config(current, config_patch or {})
+    staged_secrets = dict(secrets or {})
+
+    errors: List[str] = []
+    warnings: List[str] = []
+    missing_credentials: List[Dict[str, Any]] = []
+
+    if proposed.primary_provider not in _PROVIDER_CHOICES:
+        errors.append(f"Unsupported provider '{proposed.primary_provider}'.")
+
+    provider_env = _PROVIDER_ENV_KEYS.get(proposed.primary_provider)
+    if provider_env and not (staged_secrets.get(provider_env) or cfg.find_vault_key(provider_env) or cfg.get_key(provider_env)):
+        missing_credentials.append({"key": provider_env, "reason": f"Required for provider '{proposed.primary_provider}'.", "help": _credential_hint(provider_env)})
+
+    invalid_channels = [channel for channel in proposed.enabled_channels if channel not in _CHANNEL_CHOICES]
+    if invalid_channels:
+        errors.append(f"Unsupported channels: {', '.join(invalid_channels)}.")
+    for channel in proposed.enabled_channels:
+        for env_key in _CHANNEL_ENV_KEYS.get(channel, []):
+            if not (staged_secrets.get(env_key) or cfg.find_vault_key(env_key) or cfg.get_key(env_key)):
+                missing_credentials.append({"key": env_key, "reason": f"Required for channel '{channel}'.", "help": _credential_hint(env_key)})
+
+    if proposed.web_search_provider not in _WEB_CHOICES:
+        errors.append(f"Unsupported web search provider '{proposed.web_search_provider}'.")
+    web_env = _WEB_ENV_KEYS.get(proposed.web_search_provider)
+    if web_env and not (staged_secrets.get(web_env) or cfg.find_vault_key(web_env) or cfg.get_key(web_env)):
+        missing_credentials.append({"key": web_env, "reason": f"Required for web search provider '{proposed.web_search_provider}'.", "help": _credential_hint(web_env)})
+
+    available_skills = {skill.key for skill in discover_openclaw_skills(install_dir)}
+    invalid_skills = [skill for skill in proposed.enabled_skills if skill not in available_skills]
+    if invalid_skills:
+        errors.append(f"Unknown skills selected: {', '.join(invalid_skills)}.")
+
+    ready_skills, skill_settings, skill_warnings = _prepare_skill_settings(
+        install_dir,
+        cfg,
+        list(proposed.enabled_skills),
+        staged_secrets,
+    )
+    warnings.extend(skill_warnings)
+    if ready_skills != list(proposed.enabled_skills):
+        blocked = [skill for skill in proposed.enabled_skills if skill not in ready_skills]
+        if blocked:
+            warnings.append(f"Some selected skills are not ready and would be skipped: {', '.join(blocked)}.")
+
+    return {
+        "ok": not errors,
+        "current_config": asdict(current),
+        "proposed_config": asdict(proposed),
+        "errors": errors,
+        "warnings": warnings,
+        "missing_credentials": missing_credentials,
+        "prepared_skills": ready_skills,
+        "skill_settings": skill_settings,
+        "message": "Validation complete." if not errors else "Validation failed.",
+    }
+
+
+@tool
+def apply_openclaw_config(
+    agent: str,
+    config_patch: Optional[Dict[str, Any]] = None,
+    secrets: Optional[Dict[str, str]] = None,
+    bind_channels: bool = True,
+    pairing_codes: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    """Apply an OpenClaw config patch and persist any provided secrets."""
+    registry, app_meta, resolved = _resolve_app(agent)
+    if not registry:
+        return resolved
+    install_dir = resolved
+    cfg = ConfigManager(env_path=str(install_dir / ".env"))
+    current = load_openclaw_instance_config(
+        install_dir,
+        app_meta.app_config_state if isinstance(app_meta.app_config_state, dict) else {},
+    )
+    proposed = _merge_config(current, config_patch or {})
+    staged_secrets = dict(secrets or {})
+
+    if not config_patch and not staged_secrets and pairing_codes:
+        pairing_result = approve_openclaw_pairings(install_dir, pairing_codes or {})
+        return {
+            "ok": True,
+            "message": "OpenClaw pairing approval processed.",
+            "warnings": list(pairing_result.get("warnings") or []),
+            "channels_bound": False,
+            "channel_binding": {"bound_channels": [], "warnings": []},
+            "channel_verification": {"statuses": {}, "warnings": []},
+            "pairing_approval": pairing_result,
+            "result": {
+                "app_config_state": asdict(current),
+                "managed_files": list(app_meta.managed_files or []),
+                "channels_enabled": list(current.enabled_channels),
+                "skills_enabled": list(current.enabled_skills),
+            },
+        }
+
+    validation = validate_openclaw_selection(agent, config_patch=config_patch, secrets=staged_secrets)
+
+    for key_name, value in staged_secrets.items():
+        if not value:
+            continue
+        description = f"OpenClaw credential for {agent}"
+        if key_name == "OLLAMA_BASE_URL":
+            cfg.set_key(key_name, value)
+        else:
+            cfg.save_to_vault(key_name, value, description=description)
+
+    if not validation.get("ok"):
+        return validation
+    if validation.get("missing_credentials"):
+        return {
+            "ok": False,
+            "message": "Missing credentials required before applying OpenClaw configuration.",
+            "errors": list(validation.get("errors") or []),
+            "warnings": list(validation.get("warnings") or []),
+            "missing_credentials": list(validation.get("missing_credentials") or []),
+            "prepared_skills": list(validation.get("prepared_skills") or []),
+        }
+
+    prepared_skills = list(validation.get("prepared_skills") or [])
+    proposed.enabled_skills = prepared_skills
+    proposed.skill_settings = dict(validation.get("skill_settings") or {})
+    effective_secrets = _collect_effective_secrets(install_dir, cfg, proposed, staged_secrets)
+
+    managed_skill_keys = sorted(
+        set(current.enabled_skills)
+        | set(current.skill_settings.keys())
+        | set(proposed.enabled_skills)
+        | set(proposed.skill_settings.keys())
+    )
+    result = apply_openclaw_instance_config(
+        install_dir,
+        proposed,
+        secrets_map=effective_secrets,
+        managed_skill_keys=managed_skill_keys,
+    )
+    if bind_channels:
+        channel_bind = bind_openclaw_channels(install_dir, list(proposed.enabled_channels), effective_secrets)
+        channels_to_verify = list(channel_bind.get("bound_channels", []) or [])
+        channel_verify = verify_openclaw_channels(install_dir, channels_to_verify) if channels_to_verify else {"statuses": {}, "warnings": []}
+    else:
+        channel_bind = {"bound_channels": [], "warnings": []}
+        channel_verify = {"statuses": {}, "warnings": []}
+    pairing_result = approve_openclaw_pairings(install_dir, pairing_codes or {}) if pairing_codes else {"statuses": {}, "warnings": []}
+    app_meta.app_config_state = result.get("app_config_state", {})
+    app_meta.managed_files = result.get("managed_files", [])
+    app_meta.channels_enabled = result.get("channels_enabled", [])
+    app_meta.skills_enabled = result.get("skills_enabled", [])
+    app_meta.injected_skills = result.get("skills_enabled", [])
+    registry.add_app(app_meta)
+
+    warnings = list(validation.get("warnings") or [])
+    warnings.extend(channel_bind.get("warnings", []))
+    warnings.extend(channel_verify.get("warnings", []))
+    warnings.extend(pairing_result.get("warnings", []))
+    return {
+        "ok": True,
+        "message": (
+            f"Applied OpenClaw configuration for '{agent}'. "
+            f"Provider: {proposed.primary_provider}. Model: {proposed.default_model}. "
+            f"Channels: {', '.join(proposed.enabled_channels) or 'none'}. "
+            f"Web search: {proposed.web_search_provider}. "
+            f"Skills enabled: {', '.join(prepared_skills) or 'none'}."
+        ),
+        "warnings": warnings,
+        "channels_bound": bind_channels,
+        "channel_binding": channel_bind,
+        "channel_verification": channel_verify,
+        "pairing_approval": pairing_result,
+        "result": result,
+    }
