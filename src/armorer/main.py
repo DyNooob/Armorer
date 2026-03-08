@@ -45,6 +45,7 @@ from armorer.apps.openclaw.skills import OpenClawSkill, check_openclaw_skill, di
 from armorer.apps.openclaw.credential_help import CREDENTIAL_HELP
 from armorer.compose_runtime import build_compose_service_command
 from armorer.messaging.telegram import TelegramGateway
+from armorer.security.conversation_guard import ConversationGuard
 from armorer.tools.app_setup import apply_openclaw_config
 from armorer.tools.orchestrator import clear_chat_backlog, clear_job_records
 
@@ -527,6 +528,119 @@ def _join_csv_values(values: List[str]) -> str:
     return ",".join(deduped)
 
 
+_LEGACY_PROACTIVE_ENV_KEYS = [
+    "ARMORER_PROACTIVE_SECURITY_ENABLED",
+    "ARMORER_PROACTIVE_SECURITY_PROMPTED",
+    "TELEGRAM_ALERT_CHAT_ID",
+    "ARMORER_TELEGRAM_ADMIN_CHAT_IDS",
+    "ARMORER_TELEGRAM_ADMIN_USER_IDS",
+    "ARMORER_TELEGRAM_ALLOW_UNCONFIGURED_ADMINS",
+]
+
+
+def _user_guard(config_manager: Optional[ConfigManager] = None) -> ConversationGuard:
+    guard = ConversationGuard(config_dir=Path.home() / ".armorer")
+    settings = guard.get_guard_settings()
+    cfg = config_manager or ConfigManager()
+    migrated = False
+
+    def _legacy(key: str) -> str:
+        value = cfg.get_key(key)
+        return str(value or "").strip()
+
+    if not settings.get("telegram_alert_chat_id"):
+        legacy_alert_chat = _legacy("TELEGRAM_ALERT_CHAT_ID")
+        if legacy_alert_chat:
+            settings["telegram_alert_chat_id"] = legacy_alert_chat
+            migrated = True
+
+    if not settings.get("telegram_admin_chat_ids"):
+        legacy_admin_chats = _split_csv_values(_legacy("ARMORER_TELEGRAM_ADMIN_CHAT_IDS"))
+        if legacy_admin_chats:
+            settings["telegram_admin_chat_ids"] = legacy_admin_chats
+            migrated = True
+
+    if not settings.get("telegram_admin_user_ids"):
+        legacy_admin_users = _split_csv_values(_legacy("ARMORER_TELEGRAM_ADMIN_USER_IDS"))
+        if legacy_admin_users:
+            settings["telegram_admin_user_ids"] = legacy_admin_users
+            migrated = True
+
+    legacy_allow_unconfigured = _legacy("ARMORER_TELEGRAM_ALLOW_UNCONFIGURED_ADMINS")
+    if legacy_allow_unconfigured and not settings.get("telegram_allow_unconfigured_admins", False):
+        settings["telegram_allow_unconfigured_admins"] = legacy_allow_unconfigured.lower() in {"1", "true", "yes", "on"}
+        migrated = True
+
+    legacy_prompted = _legacy("ARMORER_PROACTIVE_SECURITY_PROMPTED")
+    if legacy_prompted and not settings.get("proactive_security_prompted", False):
+        settings["proactive_security_prompted"] = legacy_prompted.lower() in {"1", "true", "yes", "on"}
+        migrated = True
+
+    legacy_enabled = _legacy("ARMORER_PROACTIVE_SECURITY_ENABLED")
+    if legacy_enabled and not settings.get("proactive_security_enabled", False):
+        settings["proactive_security_enabled"] = legacy_enabled.lower() in {"1", "true", "yes", "on"}
+        migrated = True
+
+    if migrated:
+        guard.save_guard_settings(settings)
+        env = cfg.load_env()
+        changed = False
+        for key in _LEGACY_PROACTIVE_ENV_KEYS:
+            if key in env:
+                env.pop(key, None)
+                changed = True
+        if changed:
+            cfg._write_env(env)
+    return guard
+
+
+def _proactive_settings(config_manager: Optional[ConfigManager] = None) -> dict[str, Any]:
+    return _user_guard(config_manager).get_proactive_security_settings()
+
+
+def _telegram_recent_targets_file() -> Path:
+    return Path.home() / ".armorer" / "telegram_recent_targets.json"
+
+
+def _load_recent_telegram_targets_cache(min_updated_at: Optional[float] = None) -> List[Dict[str, str]]:
+    path = _telegram_recent_targets_file()
+    if not path.exists():
+        return []
+    try:
+        raw = json.loads(path.read_text())
+    except Exception:
+        return []
+    if not isinstance(raw, list):
+        return []
+    targets: List[Dict[str, str]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        chat_id = str(item.get("chat_id") or "").strip()
+        if not chat_id:
+            continue
+        if not re.fullmatch(r"-?\d+", chat_id):
+            continue
+        updated_at = float(item.get("updated_at", 0.0) or 0.0)
+        if min_updated_at is not None and updated_at < float(min_updated_at):
+            continue
+        user_id = str(item.get("user_id") or "").strip()
+        if user_id and not re.fullmatch(r"\d+", user_id):
+            user_id = ""
+        title = str(item.get("title") or "").strip()
+        if "MagicMock" in title:
+            title = ""
+        targets.append(
+            {
+                "chat_id": chat_id,
+                "chat_type": str(item.get("chat_type") or "unknown").strip(),
+                "title": title or "private chat",
+                "user_id": user_id,
+            }
+        )
+    return targets
+
+
 def _discover_recent_telegram_targets(gateway: TelegramGateway) -> List[Dict[str, str]]:
     updates = gateway.get_updates(timeout=1, allowed_updates=["message", "edited_message", "callback_query"])
     targets: Dict[str, Dict[str, str]] = {}
@@ -585,11 +699,75 @@ def _telegram_target_label(target: Dict[str, str]) -> str:
     return " · ".join(part for part in parts if part)
 
 
+def _recommended_admin_chat_ids(
+    alert_chat: str,
+    current_admin_chat_ids: List[str],
+    discovered_targets: List[Dict[str, str]],
+) -> List[str]:
+    discovered_chat_ids = {
+        str(target.get("chat_id") or "").strip()
+        for target in discovered_targets
+        if str(target.get("chat_id") or "").strip()
+    }
+    defaults: List[str] = []
+    if alert_chat:
+        defaults.append(alert_chat)
+    for chat_id in current_admin_chat_ids:
+        normalized = str(chat_id or "").strip()
+        if not normalized or normalized in defaults:
+            continue
+        if discovered_chat_ids and normalized not in discovered_chat_ids:
+            continue
+        defaults.append(normalized)
+    return defaults
+
+
+def _recommended_admin_user_ids(
+    current_admin_user_ids: List[str],
+    discovered_targets: List[Dict[str, str]],
+    selected_admin_chat_ids: List[str],
+) -> List[str]:
+    selected_chats = {str(chat_id or "").strip() for chat_id in selected_admin_chat_ids if str(chat_id or "").strip()}
+    discovered_user_ids: List[str] = []
+    for target in discovered_targets:
+        chat_id = str(target.get("chat_id") or "").strip()
+        user_id = str(target.get("user_id") or "").strip()
+        if not user_id:
+            continue
+        if selected_chats and chat_id not in selected_chats:
+            continue
+        if user_id not in discovered_user_ids:
+            discovered_user_ids.append(user_id)
+    defaults: List[str] = []
+    for user_id in current_admin_user_ids:
+        normalized = str(user_id or "").strip()
+        if not normalized or normalized in defaults:
+            continue
+        if discovered_user_ids and normalized not in discovered_user_ids:
+            continue
+        defaults.append(normalized)
+    if not defaults:
+        defaults = discovered_user_ids[:1]
+    return defaults
+
+
+def _has_advanced_telegram_admin_settings(
+    current_admin_chat_ids: List[str],
+    current_admin_user_ids: List[str],
+    recommended_admin_chat_ids: List[str],
+) -> bool:
+    normalized_current_chats = [str(chat_id or "").strip() for chat_id in current_admin_chat_ids if str(chat_id or "").strip()]
+    normalized_recommended = [str(chat_id or "").strip() for chat_id in recommended_admin_chat_ids if str(chat_id or "").strip()]
+    return bool(current_admin_user_ids) or normalized_current_chats != normalized_recommended
+
+
 def _configure_armorer_telegram(config_manager: ConfigManager) -> None:
+    guard = _user_guard(config_manager)
+    proactive = guard.get_proactive_security_settings()
     current_token = config_manager.find_vault_key("TELEGRAM_BOT_TOKEN")
-    current_alert_chat = str(config_manager.get_key("TELEGRAM_ALERT_CHAT_ID") or "").strip()
-    current_admin_chat_ids = _split_csv_values(config_manager.get_key("ARMORER_TELEGRAM_ADMIN_CHAT_IDS"))
-    current_admin_user_ids = _split_csv_values(config_manager.get_key("ARMORER_TELEGRAM_ADMIN_USER_IDS"))
+    current_alert_chat = str(proactive.get("telegram_alert_chat_id") or "").strip()
+    current_admin_chat_ids = list(proactive.get("telegram_admin_chat_ids", []) or [])
+    current_admin_user_ids = list(proactive.get("telegram_admin_user_ids", []) or [])
 
     console.print(
         Panel(
@@ -624,19 +802,43 @@ def _configure_armorer_telegram(config_manager: ConfigManager) -> None:
     console.print(f"[green]✓ Telegram bot is reachable:[/green] [bold]{bot_name}[/bold]")
 
     discovered_targets: List[Dict[str, str]] = []
-    if _ui_confirm("Discover recent Telegram chats now?", default=True):
+    core_running = _inspect_named_container("armorer-core")["running"]
+    if core_running:
+        discovery_started_at = time.time()
+        console.print(
+            Panel(
+                "Armorer Core is already polling Telegram.\n"
+                "1. Open your bot chat in Telegram.\n"
+                "2. Send a message such as [bold]/start[/bold] or [bold]hello[/bold].\n"
+                "3. Armorer will now wait for a [bold]new[/bold] message and read the recent-chat cache from the live bridge instead of calling Telegram directly.\n"
+                "This avoids poller conflicts while Core is running.",
+                border_style="#2f7d5a",
+                expand=False,
+            )
+        )
+        deadline = time.time() + 15.0
+        with console.status("[bold green3]Waiting for a new Telegram message..."):
+            while time.time() < deadline:
+                discovered_targets = _load_recent_telegram_targets_cache(min_updated_at=discovery_started_at)
+                if discovered_targets:
+                    break
+                time.sleep(1.0)
+        if not discovered_targets:
+            console.print(
+                "[yellow]⚠ No new Telegram chats were seen after setup started. "
+                "Send a fresh message to the bot, wait a moment, then rerun Telegram setup.[/yellow]"
+            )
+    else:
         console.print(
             Panel(
                 "Next step:\n"
                 "1. Open your bot chat in Telegram.\n"
                 "2. Send a message such as [bold]/start[/bold] or [bold]hello[/bold].\n"
-                "3. Return here so Armorer can inspect recent Telegram updates.\n"
-                "Armorer will then help you choose the alert and admin chat safely.",
+                "3. Armorer will inspect recent Telegram updates directly because Core is not polling right now.",
                 border_style="#2f7d5a",
                 expand=False,
             )
         )
-        _ui_text("Press Enter after messaging the bot:", default="")
         try:
             discovered_targets = _discover_recent_telegram_targets(gateway)
         except Exception as exc:
@@ -661,33 +863,58 @@ def _configure_armorer_telegram(config_manager: ConfigManager) -> None:
         else:
             alert_chat = str(_ui_text("Enter Telegram chat ID for alerts (optional):", default=current_alert_chat or None) or "").strip()
 
+    default_admin_chat_ids = _recommended_admin_chat_ids(
+        alert_chat=alert_chat,
+        current_admin_chat_ids=current_admin_chat_ids,
+        discovered_targets=discovered_targets,
+    )
+    default_admin_user_ids = _recommended_admin_user_ids(
+        current_admin_user_ids=current_admin_user_ids,
+        discovered_targets=discovered_targets,
+        selected_admin_chat_ids=default_admin_chat_ids,
+    )
+    advanced_admin_config = _ui_confirm(
+        "Configure advanced Telegram access controls? "
+        "(Most users should keep the recommended default: use the same private chat for alerts and admin access.)",
+        default=_has_advanced_telegram_admin_settings(
+            current_admin_chat_ids=current_admin_chat_ids,
+            current_admin_user_ids=current_admin_user_ids,
+            recommended_admin_chat_ids=default_admin_chat_ids,
+        ),
+    )
+
+    admin_chat_ids = default_admin_chat_ids[:]
+    admin_user_ids: List[str] = default_admin_chat_ids[:]
+    if advanced_admin_config:
+        admin_chats_input = _ui_text(
+            "Advanced: admin chat IDs for controlling Armorer and approving guarded actions:",
+            default=_join_csv_values(default_admin_chat_ids) or None,
+        )
+        admin_chat_ids = _split_csv_values(admin_chats_input)
+        if not admin_chat_ids and default_admin_chat_ids:
+            admin_chat_ids = default_admin_chat_ids
+
+        default_admin_user_ids = _recommended_admin_user_ids(
+            current_admin_user_ids=current_admin_user_ids,
+            discovered_targets=discovered_targets,
+            selected_admin_chat_ids=admin_chat_ids,
+        )
+        admin_users_input = _ui_text(
+            "Advanced: admin user IDs (optional, for stricter per-user control):",
+            default=_join_csv_values(default_admin_user_ids) or None,
+        )
+        admin_user_ids = _split_csv_values(admin_users_input)
+
+    guard.save_proactive_security_settings(
+        {
+            "telegram_alert_chat_id": alert_chat,
+            "telegram_admin_chat_ids": admin_chat_ids,
+            "telegram_admin_user_ids": admin_user_ids,
+            "telegram_allow_unconfigured_admins": False,
+        }
+    )
+
     if alert_chat:
-        config_manager.set_key("TELEGRAM_ALERT_CHAT_ID", alert_chat)
-
-    default_admin_chat_ids = current_admin_chat_ids[:]
-    if alert_chat and alert_chat not in default_admin_chat_ids:
-        default_admin_chat_ids.insert(0, alert_chat)
-    admin_chats_input = _ui_text(
-        "Admin chat IDs (comma-separated, blank keeps the default set):",
-        default=_join_csv_values(default_admin_chat_ids) or None,
-    )
-    admin_chat_ids = _split_csv_values(admin_chats_input)
-    if not admin_chat_ids and default_admin_chat_ids:
-        admin_chat_ids = default_admin_chat_ids
-    config_manager.set_key("ARMORER_TELEGRAM_ADMIN_CHAT_IDS", _join_csv_values(admin_chat_ids))
-
-    discovered_user_ids = [target["user_id"] for target in discovered_targets if target.get("user_id")]
-    default_admin_user_ids = current_admin_user_ids[:] or discovered_user_ids[:1]
-    admin_users_input = _ui_text(
-        "Admin user IDs (comma-separated, optional):",
-        default=_join_csv_values(default_admin_user_ids) or None,
-    )
-    admin_user_ids = _split_csv_values(admin_users_input)
-    config_manager.set_key("ARMORER_TELEGRAM_ADMIN_USER_IDS", _join_csv_values(admin_user_ids))
-
-    config_manager.set_key("ARMORER_TELEGRAM_ALLOW_UNCONFIGURED_ADMINS", "false")
-
-    if alert_chat and _ui_confirm("Send a test message to the proactive security chat now?", default=True):
         try:
             gateway.send_message(
                 alert_chat,
@@ -713,8 +940,9 @@ def _configure_armorer_telegram(config_manager: ConfigManager) -> None:
 
 
 def _telegram_proactive_security_ready(config_manager: ConfigManager) -> bool:
+    proactive = _proactive_settings(config_manager)
     return bool(config_manager.find_vault_key("TELEGRAM_BOT_TOKEN")) and bool(
-        config_manager.get_key("TELEGRAM_ALERT_CHAT_ID") or config_manager.get_key("ARMORER_TELEGRAM_ADMIN_CHAT_IDS")
+        proactive.get("telegram_alert_chat_id") or proactive.get("telegram_admin_chat_ids")
     )
 
 
@@ -740,8 +968,10 @@ def _maybe_onboard_proactive_security(
         return
 
     subject = _proactive_security_subject(trigger, target_agent)
-    prompted = str(config_manager.get_key("ARMORER_PROACTIVE_SECURITY_PROMPTED") or "").strip().lower() in {"1", "true", "yes", "on"}
-    enabled = str(config_manager.get_key("ARMORER_PROACTIVE_SECURITY_ENABLED") or "").strip().lower() in {"1", "true", "yes", "on"}
+    guard = _user_guard(config_manager)
+    proactive = guard.get_proactive_security_settings()
+    prompted = bool(proactive.get("proactive_security_prompted", False))
+    enabled = bool(proactive.get("proactive_security_enabled", False))
     telegram_ready = _telegram_proactive_security_ready(config_manager)
 
     if prompted and (not enabled or telegram_ready):
@@ -777,8 +1007,12 @@ def _maybe_onboard_proactive_security(
         f"Enable proactive security for {subject} now? (Telegram alerts + approval requests)",
         default=True,
     ):
-        config_manager.set_key("ARMORER_PROACTIVE_SECURITY_PROMPTED", "true")
-        config_manager.set_key("ARMORER_PROACTIVE_SECURITY_ENABLED", "false")
+        guard.save_proactive_security_settings(
+            {
+                "proactive_security_prompted": True,
+                "proactive_security_enabled": False,
+            }
+        )
         console.print("[dim]Skipped for now. You can enable it later with [bold]armorer config[/bold].[/dim]")
         return
 
@@ -795,13 +1029,21 @@ def _maybe_onboard_proactive_security(
         _configure_armorer_telegram(config_manager)
         telegram_ready = _telegram_proactive_security_ready(config_manager)
         if not telegram_ready:
-            config_manager.set_key("ARMORER_PROACTIVE_SECURITY_PROMPTED", "true")
-            config_manager.set_key("ARMORER_PROACTIVE_SECURITY_ENABLED", "false")
+            guard.save_proactive_security_settings(
+                {
+                    "proactive_security_prompted": True,
+                    "proactive_security_enabled": False,
+                }
+            )
             console.print("[yellow]Proactive security was not enabled because Telegram setup was not completed.[/yellow]")
             return
 
-    config_manager.set_key("ARMORER_PROACTIVE_SECURITY_PROMPTED", "true")
-    config_manager.set_key("ARMORER_PROACTIVE_SECURITY_ENABLED", "true")
+    guard.save_proactive_security_settings(
+        {
+            "proactive_security_prompted": True,
+            "proactive_security_enabled": True,
+        }
+    )
     console.print(f"[green]✓ Proactive security enabled for {subject}.[/green]")
 
 def _ensure_armorer_core():
@@ -855,6 +1097,7 @@ def _ensure_armorer_core():
 
     # Fetch keys using ConfigManager (checks env, .env, and Keychain)
     config_manager = ConfigManager()
+    proactive = _proactive_settings(config_manager)
     
     with console.status("[bold #7cf1c4]Starting Armorer Core Service..."):
         cmd = [
@@ -871,10 +1114,10 @@ def _ensure_armorer_core():
             "-e", f"ANTHROPIC_API_KEY={config_manager.get_key('ANTHROPIC_API_KEY') or ''}",
             "-e", f"GEMINI_API_KEY={config_manager.get_key('GEMINI_API_KEY') or ''}",
             "-e", f"TELEGRAM_BOT_TOKEN={config_manager.find_vault_key('TELEGRAM_BOT_TOKEN') or ''}",
-            "-e", f"TELEGRAM_ALERT_CHAT_ID={config_manager.get_key('TELEGRAM_ALERT_CHAT_ID') or ''}",
-            "-e", f"ARMORER_TELEGRAM_ADMIN_CHAT_IDS={config_manager.get_key('ARMORER_TELEGRAM_ADMIN_CHAT_IDS') or ''}",
-            "-e", f"ARMORER_TELEGRAM_ADMIN_USER_IDS={config_manager.get_key('ARMORER_TELEGRAM_ADMIN_USER_IDS') or ''}",
-            "-e", f"ARMORER_TELEGRAM_ALLOW_UNCONFIGURED_ADMINS={config_manager.get_key('ARMORER_TELEGRAM_ALLOW_UNCONFIGURED_ADMINS') or ''}",
+            "-e", f"TELEGRAM_ALERT_CHAT_ID={proactive.get('telegram_alert_chat_id') or ''}",
+            "-e", f"ARMORER_TELEGRAM_ADMIN_CHAT_IDS={_join_csv_values(proactive.get('telegram_admin_chat_ids', []) or [])}",
+            "-e", f"ARMORER_TELEGRAM_ADMIN_USER_IDS={_join_csv_values(proactive.get('telegram_admin_user_ids', []) or [])}",
+            "-e", f"ARMORER_TELEGRAM_ALLOW_UNCONFIGURED_ADMINS={'true' if proactive.get('telegram_allow_unconfigured_admins') else 'false'}",
             "-e", f"ARMORER_CONFIRM_TTL_S={config_manager.get_key('ARMORER_CONFIRM_TTL_S') or ''}",
             "-e", "HF_HOME=/root/.armorer/huggingface",
             "-e", "TORCH_HOME=/root/.armorer/torch",
@@ -3463,11 +3706,13 @@ def config():
     """Manage Armorer configuration and model settings."""
     _print_logo()
     config_manager = ConfigManager()
+    guard = _user_guard(config_manager)
+    proactive = guard.get_proactive_security_settings()
     telegram_ready = bool(config_manager.find_vault_key("TELEGRAM_BOT_TOKEN")) and bool(
-        config_manager.get_key("TELEGRAM_ALERT_CHAT_ID") or config_manager.get_key("ARMORER_TELEGRAM_ADMIN_CHAT_IDS")
+        proactive.get("telegram_alert_chat_id") or proactive.get("telegram_admin_chat_ids")
     )
-    proactive_enabled = str(config_manager.get_key("ARMORER_PROACTIVE_SECURITY_ENABLED") or "false").strip().lower() in {"1", "true", "yes", "on"}
-    proactive_prompted = str(config_manager.get_key("ARMORER_PROACTIVE_SECURITY_PROMPTED") or "false").strip().lower() in {"1", "true", "yes", "on"}
+    proactive_enabled = bool(proactive.get("proactive_security_enabled", False))
+    proactive_prompted = bool(proactive.get("proactive_security_prompted", False))
 
     console.print(
         Panel(
@@ -3490,8 +3735,9 @@ def config():
         )
         if _ui_confirm("Start Telegram setup now?", default=True):
             _configure_armorer_telegram(config_manager)
+            proactive = _proactive_settings(config_manager)
             telegram_ready = bool(config_manager.find_vault_key("TELEGRAM_BOT_TOKEN")) and bool(
-                config_manager.get_key("TELEGRAM_ALERT_CHAT_ID") or config_manager.get_key("ARMORER_TELEGRAM_ADMIN_CHAT_IDS")
+                proactive.get("telegram_alert_chat_id") or proactive.get("telegram_admin_chat_ids")
             )
     
     while True:
@@ -3581,8 +3827,9 @@ def config():
 
         elif choice.startswith("Configure Telegram"):
             _configure_armorer_telegram(config_manager)
+            proactive = _proactive_settings(config_manager)
             telegram_ready = bool(config_manager.find_vault_key("TELEGRAM_BOT_TOKEN")) and bool(
-                config_manager.get_key("TELEGRAM_ALERT_CHAT_ID") or config_manager.get_key("ARMORER_TELEGRAM_ADMIN_CHAT_IDS")
+                proactive.get("telegram_alert_chat_id") or proactive.get("telegram_admin_chat_ids")
             )
 
         elif choice == "View Current Config":
@@ -3609,11 +3856,12 @@ def config():
 
             # Telegram proactive security status
             table.add_section()
+            proactive = _proactive_settings(config_manager)
             telegram_token = config_manager.find_vault_key("TELEGRAM_BOT_TOKEN")
-            telegram_alert_chat = config_manager.get_key("TELEGRAM_ALERT_CHAT_ID")
-            telegram_admin_chats = config_manager.get_key("ARMORER_TELEGRAM_ADMIN_CHAT_IDS")
-            telegram_admin_users = config_manager.get_key("ARMORER_TELEGRAM_ADMIN_USER_IDS")
-            allow_unconfigured = config_manager.get_key("ARMORER_TELEGRAM_ALLOW_UNCONFIGURED_ADMINS") or "false"
+            telegram_alert_chat = proactive.get("telegram_alert_chat_id") or ""
+            telegram_admin_chats = _join_csv_values(proactive.get("telegram_admin_chat_ids", []) or [])
+            telegram_admin_users = _join_csv_values(proactive.get("telegram_admin_user_ids", []) or [])
+            allow_unconfigured = "true" if proactive.get("telegram_allow_unconfigured_admins") else "false"
             table.add_row("TELEGRAM_BOT_TOKEN", "********" if telegram_token else "[red]Not set[/red]")
             table.add_row("TELEGRAM_ALERT_CHAT_ID", telegram_alert_chat or "[yellow]Not set[/yellow]")
             table.add_row("ARMORER_TELEGRAM_ADMIN_CHAT_IDS", telegram_admin_chats or "[yellow]Not set[/yellow]")
@@ -3621,6 +3869,7 @@ def config():
             table.add_row("ARMORER_TELEGRAM_ALLOW_UNCONFIGURED_ADMINS", allow_unconfigured)
             table.add_row("ARMORER_PROACTIVE_SECURITY_ENABLED", str(proactive_enabled).lower())
             table.add_row("ARMORER_PROACTIVE_SECURITY_PROMPTED", str(proactive_prompted).lower())
+            table.add_row("PROACTIVE_SECURITY_SETTINGS_FILE", str(guard.settings_file))
                 
             console.print(table)
 

@@ -5,11 +5,16 @@ from typer.testing import CliRunner
 
 from armorer.main import (
     app,
+    _configure_armorer_telegram,
     _ensure_armorer_core,
     _ensure_self_docker_image,
+    _has_advanced_telegram_admin_settings,
     _inspect_named_container,
+    _load_recent_telegram_targets_cache,
     _maybe_onboard_proactive_security,
     _proactive_security_subject,
+    _recommended_admin_chat_ids,
+    _recommended_admin_user_ids,
     _resolve_install_path,
     _resolve_openclaw_gateway_action,
 )
@@ -73,6 +78,7 @@ def test_ensure_armorer_core_fails_fast_when_stale_container_cannot_be_removed(
 
 
 @patch("armorer.main.ConfigManager", create=True)
+@patch("armorer.main._proactive_settings")
 @patch("armorer.main._ensure_self_docker_image")
 @patch("armorer.main._inspect_named_container")
 @patch("armorer.main.os.path.exists", return_value=False)
@@ -82,6 +88,7 @@ def test_ensure_armorer_core_reuses_existing_image_by_default(
     mock_exists,
     mock_inspect,
     mock_ensure_image,
+    mock_proactive_settings,
     mock_config_cls,
     tmp_path,
 ):
@@ -91,6 +98,12 @@ def test_ensure_armorer_core_reuses_existing_image_by_default(
     mock_exists.side_effect = lambda path: False
     mock_inspect.return_value = {"exists": False, "running": False, "status": ""}
     mock_ensure_image.return_value = True
+    mock_proactive_settings.return_value = {
+        "telegram_alert_chat_id": "123",
+        "telegram_admin_chat_ids": ["123"],
+        "telegram_admin_user_ids": ["456"],
+        "telegram_allow_unconfigured_admins": False,
+    }
     cfg = MagicMock()
     values = {
         "TELEGRAM_ALERT_CHAT_ID": "123",
@@ -167,6 +180,18 @@ def test_maybe_onboard_proactive_security_enables_and_runs_telegram_setup(monkey
     cfg.get_key.side_effect = lambda key: state.get(key, "")
     cfg.set_key.side_effect = lambda key, value: state.__setitem__(key, value)
     cfg.find_vault_key.side_effect = lambda key: state.get(key, "") if key == "TELEGRAM_BOT_TOKEN" else None
+    guard = MagicMock()
+    guard.get_proactive_security_settings.side_effect = lambda: {
+        "proactive_security_enabled": bool(state.get("proactive_security_enabled", False)),
+        "proactive_security_prompted": bool(state.get("proactive_security_prompted", False)),
+        "telegram_alert_chat_id": str(state.get("telegram_alert_chat_id", "") or "").strip(),
+        "telegram_admin_chat_ids": list(state.get("telegram_admin_chat_ids", []) or []),
+    }
+    def save_proactive(updates):
+        state.update(updates)
+        return guard.get_proactive_security_settings()
+    guard.save_proactive_security_settings.side_effect = save_proactive
+    monkeypatch.setattr("armorer.main._user_guard", lambda *_args, **_kwargs: guard)
 
     monkeypatch.setattr("armorer.main.sys.stdin", SimpleNamespace(isatty=lambda: True))
 
@@ -178,14 +203,14 @@ def test_maybe_onboard_proactive_security_enables_and_runs_telegram_setup(monkey
 
     def fake_configure(_cfg):
         state["TELEGRAM_BOT_TOKEN"] = "123:abc"
-        state["TELEGRAM_ALERT_CHAT_ID"] = "777"
+        state["telegram_alert_chat_id"] = "777"
 
     monkeypatch.setattr("armorer.main._configure_armorer_telegram", fake_configure)
 
     _maybe_onboard_proactive_security(cfg, "install openclaw")
 
-    assert state["ARMORER_PROACTIVE_SECURITY_PROMPTED"] == "true"
-    assert state["ARMORER_PROACTIVE_SECURITY_ENABLED"] == "true"
+    assert state["proactive_security_prompted"] is True
+    assert state["proactive_security_enabled"] is True
     assert state["TELEGRAM_BOT_TOKEN"] == "123:abc"
     assert any("openclaw" in msg and "Telegram alerts" in msg for msg in prompts)
 
@@ -204,6 +229,18 @@ def test_maybe_onboard_proactive_security_records_decline(monkeypatch):
     cfg.get_key.side_effect = lambda key: state.get(key, "")
     cfg.set_key.side_effect = lambda key, value: state.__setitem__(key, value)
     cfg.find_vault_key.side_effect = lambda key: state.get(key, "") if key == "TELEGRAM_BOT_TOKEN" else None
+    guard = MagicMock()
+    guard.get_proactive_security_settings.side_effect = lambda: {
+        "proactive_security_enabled": bool(state.get("proactive_security_enabled", False)),
+        "proactive_security_prompted": bool(state.get("proactive_security_prompted", False)),
+        "telegram_alert_chat_id": str(state.get("telegram_alert_chat_id", "") or "").strip(),
+        "telegram_admin_chat_ids": list(state.get("telegram_admin_chat_ids", []) or []),
+    }
+    def save_proactive(updates):
+        state.update(updates)
+        return guard.get_proactive_security_settings()
+    guard.save_proactive_security_settings.side_effect = save_proactive
+    monkeypatch.setattr("armorer.main._user_guard", lambda *_args, **_kwargs: guard)
 
     monkeypatch.setattr("armorer.main.sys.stdin", SimpleNamespace(isatty=lambda: True))
     monkeypatch.setattr("armorer.main._ui_confirm", lambda *args, **kwargs: False)
@@ -211,19 +248,31 @@ def test_maybe_onboard_proactive_security_records_decline(monkeypatch):
 
     _maybe_onboard_proactive_security(cfg, "run openclaw")
 
-    assert state["ARMORER_PROACTIVE_SECURITY_PROMPTED"] == "true"
-    assert state["ARMORER_PROACTIVE_SECURITY_ENABLED"] == "false"
+    assert state["proactive_security_prompted"] is True
+    assert state["proactive_security_enabled"] is False
 
 
 def test_maybe_onboard_proactive_security_repairs_missing_telegram_when_enabled(monkeypatch):
     state = {
-        "ARMORER_PROACTIVE_SECURITY_PROMPTED": "true",
-        "ARMORER_PROACTIVE_SECURITY_ENABLED": "true",
+        "proactive_security_prompted": True,
+        "proactive_security_enabled": True,
     }
     cfg = MagicMock()
     cfg.get_key.side_effect = lambda key: state.get(key, "")
     cfg.set_key.side_effect = lambda key, value: state.__setitem__(key, value)
     cfg.find_vault_key.side_effect = lambda key: state.get(key, "") if key == "TELEGRAM_BOT_TOKEN" else None
+    guard = MagicMock()
+    guard.get_proactive_security_settings.side_effect = lambda: {
+        "proactive_security_enabled": bool(state.get("proactive_security_enabled", False)),
+        "proactive_security_prompted": bool(state.get("proactive_security_prompted", False)),
+        "telegram_alert_chat_id": str(state.get("telegram_alert_chat_id", "") or "").strip(),
+        "telegram_admin_chat_ids": list(state.get("telegram_admin_chat_ids", []) or []),
+    }
+    def save_proactive(updates):
+        state.update(updates)
+        return guard.get_proactive_security_settings()
+    guard.save_proactive_security_settings.side_effect = save_proactive
+    monkeypatch.setattr("armorer.main._user_guard", lambda *_args, **_kwargs: guard)
 
     monkeypatch.setattr("armorer.main.sys.stdin", SimpleNamespace(isatty=lambda: True))
 
@@ -232,14 +281,144 @@ def test_maybe_onboard_proactive_security_repairs_missing_telegram_when_enabled(
     def fake_configure(_cfg):
         invoked["count"] += 1
         state["TELEGRAM_BOT_TOKEN"] = "123:abc"
-        state["TELEGRAM_ALERT_CHAT_ID"] = "777"
+        state["telegram_alert_chat_id"] = "777"
 
     monkeypatch.setattr("armorer.main._configure_armorer_telegram", fake_configure)
 
     _maybe_onboard_proactive_security(cfg, "run openclaw")
 
     assert invoked["count"] == 1
-    assert state["TELEGRAM_ALERT_CHAT_ID"] == "777"
+    assert state["telegram_alert_chat_id"] == "777"
+
+
+def test_load_recent_telegram_targets_cache_filters_old_entries(tmp_path, monkeypatch):
+    monkeypatch.setattr("armorer.main.Path.home", lambda: tmp_path)
+    cache = tmp_path / ".armorer" / "telegram_recent_targets.json"
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    cache.write_text(
+        '[{"chat_id":"111","chat_type":"private","title":"old","user_id":"1","updated_at":10},'
+        '{"chat_id":"222","chat_type":"private","title":"new","user_id":"2","updated_at":20}]'
+    )
+
+    targets = _load_recent_telegram_targets_cache(min_updated_at=15.0)
+
+    assert targets == [
+        {"chat_id": "222", "chat_type": "private", "title": "new", "user_id": "2"}
+    ]
+
+
+def test_recommended_admin_chat_ids_prefers_selected_alert_chat_and_filters_stale_ids():
+    discovered_targets = [
+        {"chat_id": "900100200", "chat_type": "private", "title": "private", "user_id": "900100200"},
+    ]
+
+    defaults = _recommended_admin_chat_ids(
+        alert_chat="900100200",
+        current_admin_chat_ids=["123", "900100200"],
+        discovered_targets=discovered_targets,
+    )
+
+    assert defaults == ["900100200"]
+
+
+def test_recommended_admin_user_ids_prefers_discovered_user_for_selected_chat():
+    discovered_targets = [
+        {"chat_id": "900100200", "chat_type": "private", "title": "private", "user_id": "900100200"},
+        {"chat_id": "999", "chat_type": "private", "title": "other", "user_id": "999"},
+    ]
+
+    defaults = _recommended_admin_user_ids(
+        current_admin_user_ids=["456"],
+        discovered_targets=discovered_targets,
+        selected_admin_chat_ids=["900100200"],
+    )
+
+    assert defaults == ["900100200"]
+
+
+def test_has_advanced_telegram_admin_settings_detects_only_real_advanced_values():
+    assert _has_advanced_telegram_admin_settings(
+        current_admin_chat_ids=["900100200"],
+        current_admin_user_ids=[],
+        recommended_admin_chat_ids=["900100200"],
+    ) is False
+
+    assert _has_advanced_telegram_admin_settings(
+        current_admin_chat_ids=["123", "900100200"],
+        current_admin_user_ids=[],
+        recommended_admin_chat_ids=["900100200"],
+    ) is True
+
+    assert _has_advanced_telegram_admin_settings(
+        current_admin_chat_ids=["900100200"],
+        current_admin_user_ids=["42"],
+        recommended_admin_chat_ids=["900100200"],
+    ) is True
+
+
+def test_configure_armorer_telegram_discovers_recent_chats_without_prompt(monkeypatch):
+    cfg = MagicMock()
+    cfg.find_vault_key.return_value = ""
+    saved_vault = {}
+    cfg.save_to_vault.side_effect = lambda key, value, **_kwargs: saved_vault.__setitem__(key, value)
+
+    guard = MagicMock()
+    saved_settings = {}
+    guard.get_proactive_security_settings.return_value = {
+        "telegram_alert_chat_id": "",
+        "telegram_admin_chat_ids": [],
+        "telegram_admin_user_ids": [],
+        "telegram_allow_unconfigured_admins": False,
+    }
+    guard.save_proactive_security_settings.side_effect = lambda updates: saved_settings.update(updates)
+    monkeypatch.setattr("armorer.main._user_guard", lambda *_args, **_kwargs: guard)
+
+    confirms = []
+
+    def fake_confirm(message, default=True):
+        confirms.append(message)
+        if "advanced Telegram access controls" in message:
+            return False
+        return True
+
+    monkeypatch.setattr("armorer.main._ui_confirm", fake_confirm)
+    monkeypatch.setattr("armorer.main._print_telegram_bot_setup_steps", lambda: None)
+    monkeypatch.setattr("armorer.main._inspect_named_container", lambda *_args, **_kwargs: {"running": True})
+
+    cache_responses = [
+        [],
+        [{"chat_id": "900100200", "chat_type": "private", "title": "private", "user_id": "900100200"}],
+    ]
+    monkeypatch.setattr(
+        "armorer.main._load_recent_telegram_targets_cache",
+        lambda *args, **kwargs: cache_responses.pop(0) if cache_responses else [],
+    )
+    monkeypatch.setattr("armorer.main.time.sleep", lambda *_args, **_kwargs: None)
+
+    selections = []
+
+    def fake_select(message, choices):
+        selections.append((message, choices))
+        return choices[0]
+
+    monkeypatch.setattr("armorer.main._ui_select", fake_select)
+    monkeypatch.setattr(
+        "armorer.main._ui_text",
+        lambda message, default=None: "123:abc" if "TELEGRAM_BOT_TOKEN" in message else default or "",
+    )
+
+    gateway = MagicMock()
+    gateway.get_me.return_value = {"username": "testbot"}
+    gateway.send_message.return_value = None
+    monkeypatch.setattr("armorer.main.TelegramGateway", lambda bot_token: gateway)
+
+    _configure_armorer_telegram(cfg)
+
+    assert all("Discover recent Telegram chats now?" not in message for message in confirms)
+    assert selections
+    assert saved_settings["telegram_alert_chat_id"] == "900100200"
+    assert saved_settings["telegram_admin_chat_ids"] == ["900100200"]
+    assert saved_settings["telegram_admin_user_ids"] == ["900100200"]
 
 
 @patch("armorer.main._chat_command_impl")
