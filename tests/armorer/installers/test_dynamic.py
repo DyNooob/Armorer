@@ -1,5 +1,6 @@
 import pytest
 import subprocess
+import typer
 from unittest.mock import MagicMock, patch
 from pathlib import Path
 from armorer.installers.dynamic import DynamicInstaller
@@ -38,14 +39,35 @@ def test_dynamic_installer_init(mock_profile):
 @patch("armorer.installers.dynamic.subprocess.run")
 def test_ensure_docker_running(mock_run, mock_profile):
     installer = DynamicInstaller("test", mock_profile, [])
-    mock_run.return_value = MagicMock(returncode=0)
+    mock_run.side_effect = [
+        MagicMock(returncode=0),  # docker info
+        MagicMock(returncode=0),  # docker compose version
+    ]
     installer._ensure_docker_running()
-    mock_run.assert_called_with(
-        ["docker", "info"],
-        check=True,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL
-    )
+    assert any(call.args[0] == ["docker", "info"] for call in mock_run.call_args_list)
+    assert any(call.args[0] == ["docker", "compose", "version"] for call in mock_run.call_args_list)
+
+
+def test_ensure_docker_running_fails_when_docker_missing(monkeypatch, mock_profile):
+    installer = DynamicInstaller("test", mock_profile, [], options={"confirm": False})
+    monkeypatch.setattr(installer, "_docker_info_reachable", lambda: False)
+    monkeypatch.setattr(installer, "_docker_compose_available", lambda: False)
+    monkeypatch.setattr("armorer.installers.dynamic.shutil.which", lambda name: None if name == "docker" else f"/usr/bin/{name}")
+
+    with pytest.raises(typer.Exit):
+        installer._ensure_docker_running()
+
+
+def test_ensure_docker_running_fails_when_compose_missing(monkeypatch, mock_profile):
+    installer = DynamicInstaller("test", mock_profile, [], options={"confirm": False})
+
+    monkeypatch.setattr(installer, "_docker_info_reachable", lambda: False)
+    monkeypatch.setattr(installer, "_docker_compose_available", lambda: False)
+    monkeypatch.setattr("armorer.installers.dynamic.shutil.which", lambda name: "/usr/bin/docker" if name == "docker" else f"/usr/bin/{name}")
+
+    with pytest.raises(typer.Exit):
+        installer._ensure_docker_running()
+
 
 def test_is_git_url(mock_profile):
     installer = DynamicInstaller("test", mock_profile, [])

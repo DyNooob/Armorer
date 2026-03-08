@@ -8,6 +8,7 @@ import threading
 import subprocess
 import typer
 import json
+import shutil
 from collections import deque
 from typing import List, Dict, Any, Optional
 from pydantic import BaseModel, Field, field_validator
@@ -747,8 +748,7 @@ class DynamicInstaller(BaseInstaller):
 
     # ── Docker ───────────────────────────────────────────────────────────────
 
-    def _ensure_docker_running(self):
-        label = "Checking Docker"
+    def _docker_info_reachable(self) -> bool:
         try:
             subprocess.run(
                 ["docker", "info"],
@@ -756,13 +756,46 @@ class DynamicInstaller(BaseInstaller):
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
-            _step_done(label)
+            return True
         except Exception:
-            _step_fail(label, "Docker is not reachable")
-            console.print(
-                "[bold red]    Docker Desktop / daemon must be running.[/bold red]"
+            return False
+
+    def _docker_compose_available(self) -> bool:
+        try:
+            result = subprocess.run(
+                ["docker", "compose", "version"],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
             )
-            raise typer.Exit(code=1)
+            return result.returncode == 0
+        except Exception:
+            return False
+
+    def _print_docker_prereq_help(self) -> None:
+        console.print("[bold red]    Docker is a prerequisite for Armorer installs.[/bold red]")
+        console.print("[dim]    Install Docker: https://docs.docker.com/get-docker/[/dim]")
+        if sys.platform.startswith("linux"):
+            console.print("[dim]    Linux Engine install guide: https://docs.docker.com/engine/install/[/dim]")
+            console.print("[dim]    After install/start: sudo systemctl start docker[/dim]")
+        console.print("[dim]    Verify with: docker info && docker compose version[/dim]")
+
+    def _ensure_docker_running(self):
+        label = "Checking Docker"
+        if self._docker_info_reachable() and self._docker_compose_available():
+            _step_done(label)
+            return
+
+        docker_cli_present = bool(shutil.which("docker"))
+        if not docker_cli_present:
+            _step_fail(label, "Docker CLI is not installed")
+        elif not self._docker_compose_available():
+            _step_fail(label, "Docker Compose plugin is missing")
+        else:
+            _step_fail(label, "Docker is not reachable")
+
+        self._print_docker_prereq_help()
+        raise typer.Exit(code=1)
 
     # ── URL detection ────────────────────────────────────────────────────────
 

@@ -595,7 +595,77 @@ def _user_guard(config_manager: Optional[ConfigManager] = None) -> ConversationG
 
 
 def _proactive_settings(config_manager: Optional[ConfigManager] = None) -> dict[str, Any]:
-    return _user_guard(config_manager).get_proactive_security_settings()
+    return _guard_proactive_settings(_user_guard(config_manager))
+
+
+def _guard_proactive_settings(guard: Any) -> dict[str, Any]:
+    getter = getattr(guard, "get_proactive_security_settings", None)
+    if callable(getter):
+        try:
+            data = getter()
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+
+    fallback: dict[str, Any] = {}
+    if hasattr(guard, "get_guard_settings"):
+        try:
+            raw = guard.get_guard_settings()
+            if isinstance(raw, dict):
+                fallback = raw
+        except Exception:
+            fallback = {}
+
+    return {
+        "proactive_security_enabled": bool(fallback.get("proactive_security_enabled", False)),
+        "proactive_security_prompted": bool(fallback.get("proactive_security_prompted", False)),
+        "telegram_alert_chat_id": str(fallback.get("telegram_alert_chat_id", "") or "").strip(),
+        "telegram_admin_chat_ids": list(fallback.get("telegram_admin_chat_ids", []) or []),
+        "telegram_admin_user_ids": list(fallback.get("telegram_admin_user_ids", []) or []),
+        "telegram_allow_unconfigured_admins": bool(fallback.get("telegram_allow_unconfigured_admins", False)),
+    }
+
+
+def _guard_save_proactive_settings(guard: Any, updates: dict[str, Any]) -> dict[str, Any]:
+    saver = getattr(guard, "save_proactive_security_settings", None)
+    if callable(saver):
+        return saver(updates)
+
+    settings = {}
+    if hasattr(guard, "get_guard_settings"):
+        try:
+            current = guard.get_guard_settings()
+            if isinstance(current, dict):
+                settings = current
+        except Exception:
+            settings = {}
+
+    if "proactive_security_enabled" in updates:
+        settings["proactive_security_enabled"] = bool(updates.get("proactive_security_enabled", False))
+    if "proactive_security_prompted" in updates:
+        settings["proactive_security_prompted"] = bool(updates.get("proactive_security_prompted", False))
+    if "telegram_alert_chat_id" in updates:
+        settings["telegram_alert_chat_id"] = str(updates.get("telegram_alert_chat_id", "") or "").strip()
+    if "telegram_admin_chat_ids" in updates:
+        raw = updates.get("telegram_admin_chat_ids", [])
+        if isinstance(raw, str):
+            raw = [item.strip() for item in raw.split(",") if item.strip()]
+        settings["telegram_admin_chat_ids"] = [str(item).strip() for item in raw if str(item).strip()]
+    if "telegram_admin_user_ids" in updates:
+        raw = updates.get("telegram_admin_user_ids", [])
+        if isinstance(raw, str):
+            raw = [item.strip() for item in raw.split(",") if item.strip()]
+        settings["telegram_admin_user_ids"] = [str(item).strip() for item in raw if str(item).strip()]
+    if "telegram_allow_unconfigured_admins" in updates:
+        settings["telegram_allow_unconfigured_admins"] = bool(updates.get("telegram_allow_unconfigured_admins", False))
+
+    if hasattr(guard, "save_guard_settings"):
+        try:
+            guard.save_guard_settings(settings)
+        except Exception:
+            pass
+    return _guard_proactive_settings(guard)
 
 
 def _telegram_recent_targets_file() -> Path:
@@ -763,7 +833,7 @@ def _has_advanced_telegram_admin_settings(
 
 def _configure_armorer_telegram(config_manager: ConfigManager) -> None:
     guard = _user_guard(config_manager)
-    proactive = guard.get_proactive_security_settings()
+    proactive = _guard_proactive_settings(guard)
     current_token = config_manager.find_vault_key("TELEGRAM_BOT_TOKEN")
     current_alert_chat = str(proactive.get("telegram_alert_chat_id") or "").strip()
     current_admin_chat_ids = list(proactive.get("telegram_admin_chat_ids", []) or [])
@@ -905,7 +975,8 @@ def _configure_armorer_telegram(config_manager: ConfigManager) -> None:
         )
         admin_user_ids = _split_csv_values(admin_users_input)
 
-    guard.save_proactive_security_settings(
+    _guard_save_proactive_settings(
+        guard,
         {
             "telegram_alert_chat_id": alert_chat,
             "telegram_admin_chat_ids": admin_chat_ids,
@@ -969,7 +1040,7 @@ def _maybe_onboard_proactive_security(
 
     subject = _proactive_security_subject(trigger, target_agent)
     guard = _user_guard(config_manager)
-    proactive = guard.get_proactive_security_settings()
+    proactive = _guard_proactive_settings(guard)
     prompted = bool(proactive.get("proactive_security_prompted", False))
     enabled = bool(proactive.get("proactive_security_enabled", False))
     telegram_ready = _telegram_proactive_security_ready(config_manager)
@@ -1007,7 +1078,8 @@ def _maybe_onboard_proactive_security(
         f"Enable proactive security for {subject} now? (Telegram alerts + approval requests)",
         default=True,
     ):
-        guard.save_proactive_security_settings(
+        _guard_save_proactive_settings(
+            guard,
             {
                 "proactive_security_prompted": True,
                 "proactive_security_enabled": False,
@@ -1029,7 +1101,8 @@ def _maybe_onboard_proactive_security(
         _configure_armorer_telegram(config_manager)
         telegram_ready = _telegram_proactive_security_ready(config_manager)
         if not telegram_ready:
-            guard.save_proactive_security_settings(
+            _guard_save_proactive_settings(
+                guard,
                 {
                     "proactive_security_prompted": True,
                     "proactive_security_enabled": False,
@@ -1038,7 +1111,8 @@ def _maybe_onboard_proactive_security(
             console.print("[yellow]Proactive security was not enabled because Telegram setup was not completed.[/yellow]")
             return
 
-    guard.save_proactive_security_settings(
+    _guard_save_proactive_settings(
+        guard,
         {
             "proactive_security_prompted": True,
             "proactive_security_enabled": True,
@@ -3707,7 +3781,7 @@ def config():
     _print_logo()
     config_manager = ConfigManager()
     guard = _user_guard(config_manager)
-    proactive = guard.get_proactive_security_settings()
+    proactive = _guard_proactive_settings(guard)
     telegram_ready = bool(config_manager.find_vault_key("TELEGRAM_BOT_TOKEN")) and bool(
         proactive.get("telegram_alert_chat_id") or proactive.get("telegram_admin_chat_ids")
     )

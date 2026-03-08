@@ -1,5 +1,11 @@
 # Troubleshooting Docker Deployments
 
+## Docker Prerequisite
+- Armorer installs require Docker Engine and `docker compose`.
+- Install docs: `https://docs.docker.com/get-docker/`
+- Linux Engine docs: `https://docs.docker.com/engine/install/`
+- Verify before install: `docker info` and `docker compose version`
+
 ## Container Exits Immediately
 - Check logs: `docker compose logs --tail 50 <service>`
 - Common causes:
