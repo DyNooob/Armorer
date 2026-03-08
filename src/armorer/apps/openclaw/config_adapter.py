@@ -18,10 +18,26 @@ _PROVIDER_ENV_KEYS = {
     "openrouter": "OPENROUTER_API_KEY",
 }
 
+_PROVIDER_WRITE_ALIASES = {
+    "gemini": "google",
+}
+
+_PROVIDER_READ_ALIASES = {
+    "google": "gemini",
+}
+
 _CHANNEL_ENV_KEYS = {
     "telegram": ["TELEGRAM_BOT_TOKEN"],
     "discord": ["DISCORD_BOT_TOKEN"],
     "slack": ["SLACK_BOT_TOKEN", "SLACK_APP_TOKEN"],
+}
+
+_WEB_ENV_KEYS = {
+    "brave": "BRAVE_API_KEY",
+    "perplexity": "PERPLEXITY_API_KEY",
+    "gemini": "GEMINI_API_KEY",
+    "grok": "XAI_API_KEY",
+    "kimi": "MOONSHOT_API_KEY",
 }
 
 
@@ -30,6 +46,7 @@ def _qualified_model(provider: str, model: str) -> str:
     model = str(model or "").strip()
     if not provider:
         return model
+    provider = _PROVIDER_WRITE_ALIASES.get(provider, provider)
     if "/" in model:
         return model
     return f"{provider}/{model}"
@@ -40,7 +57,8 @@ def _split_qualified_model(value: str) -> tuple[str, str]:
     if "/" not in text:
         return "", text
     provider, model = text.split("/", 1)
-    return provider.strip(), model.strip()
+    normalized_provider = _PROVIDER_READ_ALIASES.get(provider.strip(), provider.strip())
+    return normalized_provider, model.strip()
 
 
 def _normalize_ollama_runtime_url(value: str) -> str:
@@ -105,6 +123,34 @@ def _save_env_map(env_path: Path, env: Dict[str, str]) -> None:
     env_path.write_text("\n".join(output).rstrip() + "\n")
 
 
+def _sync_env_map(env_path: Path, updates: Dict[str, str], managed_keys: List[str]) -> None:
+    env_path.parent.mkdir(parents=True, exist_ok=True)
+    env = _load_env_map(env_path)
+    managed = {str(key).strip() for key in managed_keys if str(key).strip()}
+    for key in managed:
+        env.pop(key, None)
+    for key, value in updates.items():
+        key_name = str(key).strip()
+        if not key_name:
+            continue
+        normalized = str(value or "").strip()
+        if normalized:
+            env[key_name] = normalized
+    existing_order = [line.split("=", 1)[0].strip() for line in env_path.read_text().splitlines() if "=" in line] if env_path.exists() else []
+    ordered_keys: List[str] = []
+    seen = set()
+    for key in existing_order:
+        if key in env and key not in seen:
+            ordered_keys.append(key)
+            seen.add(key)
+    for key in env:
+        if key not in seen:
+            ordered_keys.append(key)
+            seen.add(key)
+    lines = [f"{key}={env[key]}" for key in ordered_keys]
+    env_path.write_text(("\n".join(lines) + "\n") if lines else "")
+
+
 def _load_json_dict(path: Path) -> Dict[str, Any]:
     if not path.exists():
         return {}
@@ -122,6 +168,9 @@ def _save_json_dict(path: Path, data: Dict[str, Any]) -> None:
 
 def load_openclaw_instance_config(install_dir: Path, app_state: Dict[str, Any] | None = None) -> OpenClawInstanceConfig:
     env = _load_env_map(install_dir / ".env")
+    runtime_env = _load_env_map(install_dir / ".openclaw" / ".env")
+    for key, value in runtime_env.items():
+        env.setdefault(key, value)
     data = _load_json_dict(install_dir / ".openclaw" / "openclaw.json")
     state = app_state or {}
 
@@ -247,6 +296,38 @@ def apply_openclaw_instance_config(
 
     _save_env_map(env_path, env)
 
+    runtime_env_updates: Dict[str, str] = {}
+    runtime_env_managed_keys: List[str] = list(_PROVIDER_ENV_KEYS.values()) + list(_WEB_ENV_KEYS.values())
+    provider_key = _PROVIDER_ENV_KEYS.get(config.primary_provider)
+    if provider_key:
+        provider_secret = str(secrets_map.get(provider_key) or env.get(provider_key) or "").strip()
+        if provider_secret:
+            runtime_env_updates[provider_key] = provider_secret
+    if config.primary_provider == "ollama":
+        runtime_env_managed_keys.extend(["OLLAMA_BASE_URL", "OLLAMA_API_KEY"])
+        ollama_base = str(secrets_map.get("OLLAMA_BASE_URL") or env.get("OLLAMA_BASE_URL") or "").strip()
+        ollama_key = str(env.get("OLLAMA_API_KEY") or "ollama-local").strip()
+        if ollama_base:
+            runtime_env_updates["OLLAMA_BASE_URL"] = ollama_base
+        if ollama_key:
+            runtime_env_updates["OLLAMA_API_KEY"] = ollama_key
+    for channel in _CHANNEL_ENV_KEYS:
+        for key_name in _CHANNEL_ENV_KEYS.get(channel, []):
+            runtime_env_managed_keys.append(key_name)
+            if channel in config.enabled_channels:
+                channel_secret = str(secrets_map.get(key_name) or env.get(key_name) or "").strip()
+                if channel_secret:
+                    runtime_env_updates[key_name] = channel_secret
+    web_env_key = _WEB_ENV_KEYS.get(config.web_search_provider)
+    if web_env_key:
+        web_secret = str(secrets_map.get(web_env_key) or env.get(web_env_key) or "").strip()
+        if web_secret:
+            runtime_env_updates[web_env_key] = web_secret
+    runtime_env_path = install_dir / ".openclaw" / ".env"
+    previous_runtime_env = runtime_env_path.read_text() if runtime_env_path.exists() else ""
+    _sync_env_map(runtime_env_path, runtime_env_updates, runtime_env_managed_keys)
+    current_runtime_env = runtime_env_path.read_text() if runtime_env_path.exists() else ""
+
     config_path = install_dir / ".openclaw" / "openclaw.json"
     data = _load_json_dict(config_path)
     gateway = data.setdefault("gateway", {})
@@ -347,10 +428,12 @@ def apply_openclaw_instance_config(
     config_dir.mkdir(parents=True, exist_ok=True)
     config_dir.chmod(0o700)
     config_path.chmod(0o600)
+    runtime_env_path.chmod(0o600)
 
     return {
         "app_config_state": asdict(config),
-        "managed_files": [".env", ".openclaw/openclaw.json"],
+        "managed_files": [".env", ".openclaw/.env", ".openclaw/openclaw.json"],
         "channels_enabled": list(config.enabled_channels),
         "skills_enabled": list(config.enabled_skills),
+        "runtime_env_changed": previous_runtime_env != current_runtime_env,
     }

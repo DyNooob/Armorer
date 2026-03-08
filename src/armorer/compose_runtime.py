@@ -104,3 +104,13 @@ def build_compose_service_command(
         cmd.append("--service-ports")
     cmd.extend([service_name, *run_args])
     return {"delegate": None, "cmd": cmd}
+
+
+def recreate_compose_service(install_dir: Path, service_name: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["docker", "compose", "up", "-d", "--force-recreate", service_name],
+        cwd=install_dir,
+        capture_output=True,
+        text=True,
+        check=False,
+    )

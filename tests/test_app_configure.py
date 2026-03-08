@@ -37,10 +37,14 @@ def test_apply_openclaw_instance_config_writes_env_and_json(mock_ports, tmp_path
     )
 
     env_text = (tmp_path / ".env").read_text()
+    runtime_env_text = (tmp_path / ".openclaw" / ".env").read_text()
     data = json.loads((tmp_path / ".openclaw" / "openclaw.json").read_text())
 
     assert "OPENAI_API_KEY=sk-test" in env_text
     assert "TELEGRAM_BOT_TOKEN=tg-token" in env_text
+    assert "OPENAI_API_KEY=sk-test" in runtime_env_text
+    assert "TELEGRAM_BOT_TOKEN=tg-token" in runtime_env_text
+    assert "BRAVE_API_KEY=brave-key" in runtime_env_text
     assert "OPENCLAW_GATEWAY_TOKEN=" in env_text
     assert "OPENCLAW_GATEWAY_BIND=lan" in env_text
     assert "MODEL_PROVIDER=openai" in env_text
@@ -81,17 +85,80 @@ def test_apply_openclaw_instance_config_writes_ollama_runtime_config(mock_ports,
     )
 
     env_text = (tmp_path / ".env").read_text()
+    runtime_env_text = (tmp_path / ".openclaw" / ".env").read_text()
     data = json.loads((tmp_path / ".openclaw" / "openclaw.json").read_text())
 
     assert "MODEL_PROVIDER=ollama" in env_text
     assert "Armorer_MODEL=armorer-qwen3.5-9b" in env_text
     assert "OLLAMA_BASE_URL=http://localhost:11434/v1/" in env_text
     assert "OLLAMA_API_KEY=ollama-local" in env_text
+    assert "OLLAMA_BASE_URL=http://localhost:11434/v1/" in runtime_env_text
+    assert "OLLAMA_API_KEY=ollama-local" in runtime_env_text
     assert data["agents"]["defaults"]["model"]["primary"] == "ollama/armorer-qwen3.5-9b"
     assert data["models"]["providers"]["ollama"]["baseUrl"] == "http://host.docker.internal:11434"
     assert data["models"]["providers"]["ollama"]["api"] == "ollama"
     assert data["models"]["providers"]["ollama"]["apiKey"] == "ollama-local"
     assert data["models"]["providers"]["ollama"]["models"][0]["id"] == "armorer-qwen3.5-9b"
+
+
+@patch("armorer.apps.openclaw.config_adapter.ensure_openclaw_instance_ports")
+def test_apply_openclaw_instance_config_maps_gemini_to_google_provider(mock_ports, tmp_path):
+    (tmp_path / ".env").write_text("OPENCLAW_CONFIG_DIR=./.openclaw\nOPENCLAW_WORKSPACE_DIR=./workspace\n")
+    cfg = OpenClawInstanceConfig(
+        access_mode="local",
+        primary_provider="gemini",
+        default_model="gemini-flash-lite-latest",
+        enabled_channels=[],
+        enabled_skills=[],
+        trusted_proxies=[],
+        skill_settings={},
+        web_search_provider="disabled",
+    )
+
+    apply_openclaw_instance_config(
+        tmp_path,
+        cfg,
+        secrets_map={"GEMINI_API_KEY": "gm-test"},
+    )
+
+    runtime_env_text = (tmp_path / ".openclaw" / ".env").read_text()
+    data = json.loads((tmp_path / ".openclaw" / "openclaw.json").read_text())
+
+    assert data["agents"]["defaults"]["model"]["primary"] == "google/gemini-flash-lite-latest"
+    assert "GEMINI_API_KEY=gm-test" in runtime_env_text
+
+
+@patch("armorer.apps.openclaw.config_adapter.ensure_openclaw_instance_ports")
+def test_apply_openclaw_instance_config_removes_stale_runtime_env_for_unselected_managed_keys(mock_ports, tmp_path):
+    (tmp_path / ".env").write_text("OPENCLAW_CONFIG_DIR=./.openclaw\nOPENCLAW_WORKSPACE_DIR=./workspace\n")
+    (tmp_path / ".openclaw").mkdir()
+    (tmp_path / ".openclaw" / ".env").write_text(
+        "OPENAI_API_KEY=old-openai\n"
+        "TELEGRAM_BOT_TOKEN=old-telegram\n"
+        "UNMANAGED_KEY=keep-me\n"
+    )
+    cfg = OpenClawInstanceConfig(
+        access_mode="local",
+        primary_provider="gemini",
+        default_model="gemini-flash-lite-latest",
+        enabled_channels=[],
+        enabled_skills=[],
+        trusted_proxies=[],
+        skill_settings={},
+        web_search_provider="disabled",
+    )
+
+    apply_openclaw_instance_config(
+        tmp_path,
+        cfg,
+        secrets_map={"GEMINI_API_KEY": "gm-test"},
+    )
+
+    runtime_env_text = (tmp_path / ".openclaw" / ".env").read_text()
+    assert "GEMINI_API_KEY=gm-test" in runtime_env_text
+    assert "OPENAI_API_KEY=" not in runtime_env_text
+    assert "TELEGRAM_BOT_TOKEN=" not in runtime_env_text
+    assert "UNMANAGED_KEY=keep-me" in runtime_env_text
 
 
 @patch("armorer.apps.openclaw.config_adapter.ensure_openclaw_instance_ports")
@@ -460,6 +527,8 @@ def test_openclaw_chat_tools_context_validate_apply(
 @patch("armorer.tools.app_setup.approve_openclaw_pairings")
 @patch("armorer.tools.app_setup.verify_openclaw_channels")
 @patch("armorer.tools.app_setup.bind_openclaw_channels")
+@patch("armorer.tools.app_setup.recreate_compose_service")
+@patch("armorer.tools.app_setup.load_compose_services")
 @patch("armorer.tools.app_setup.apply_openclaw_instance_config")
 @patch("armorer.tools.app_setup.validate_openclaw_selection")
 @patch("armorer.tools.app_setup.load_openclaw_instance_config")
@@ -471,6 +540,8 @@ def test_apply_openclaw_config_reuses_existing_credentials_in_runtime_apply(
     mock_load_config,
     mock_validate,
     mock_apply_instance,
+    mock_load_compose_services,
+    mock_recreate_compose_service,
     mock_bind_channels,
     mock_verify_channels,
     mock_approve_pairings,
@@ -524,7 +595,10 @@ def test_apply_openclaw_config_reuses_existing_credentials_in_runtime_apply(
         "managed_files": [".env", ".openclaw/openclaw.json"],
         "channels_enabled": ["telegram"],
         "skills_enabled": [],
+        "runtime_env_changed": True,
     }
+    mock_load_compose_services.return_value = {"openclaw-gateway": {}}
+    mock_recreate_compose_service.return_value = SimpleNamespace(returncode=0, stdout="", stderr="")
     mock_bind_channels.return_value = {"bound_channels": ["telegram"], "warnings": []}
     mock_verify_channels.return_value = {"statuses": {"telegram": {"verified": True}}, "warnings": []}
     mock_approve_pairings.return_value = {"statuses": {"telegram": {"approved": True}}, "warnings": []}
@@ -548,8 +622,10 @@ def test_apply_openclaw_config_reuses_existing_credentials_in_runtime_apply(
     assert effective_secrets["TELEGRAM_BOT_TOKEN"] == "tg-existing"
     assert mock_bind_channels.call_args.args[2]["GEMINI_API_KEY"] == "gm-existing"
     assert mock_bind_channels.call_args.args[2]["TELEGRAM_BOT_TOKEN"] == "tg-existing"
+    mock_recreate_compose_service.assert_called_once_with(install_dir, "openclaw-gateway")
     mock_approve_pairings.assert_called_once_with(install_dir, {"telegram": "PAIRME12"})
     assert result["pairing_approval"]["statuses"]["telegram"]["approved"] is True
+    assert result["runtime_restart"]["restarted"] is True
 
 
 @patch("armorer.tools.app_setup.approve_openclaw_pairings")
