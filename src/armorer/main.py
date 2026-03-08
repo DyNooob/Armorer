@@ -992,7 +992,7 @@ def _configure_armorer_telegram(config_manager: ConfigManager) -> None:
     )
 
     admin_chat_ids = default_admin_chat_ids[:]
-    admin_user_ids: List[str] = default_admin_chat_ids[:]
+    admin_user_ids: List[str] = default_admin_user_ids[:]
     if advanced_admin_config:
         admin_chats_input = _ui_text(
             "Advanced: admin chat IDs for controlling Armorer and approving guarded actions:",

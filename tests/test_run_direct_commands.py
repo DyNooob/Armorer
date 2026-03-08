@@ -421,6 +421,50 @@ def test_configure_armorer_telegram_discovers_recent_chats_without_prompt(monkey
     assert saved_settings["telegram_admin_user_ids"] == ["900100200"]
 
 
+def test_configure_armorer_telegram_uses_detected_user_id_for_private_chat(monkeypatch):
+    cfg = MagicMock()
+    cfg.find_vault_key.return_value = ""
+    cfg.save_to_vault.side_effect = lambda *_args, **_kwargs: None
+
+    guard = MagicMock()
+    saved_settings = {}
+    guard.get_proactive_security_settings.return_value = {
+        "telegram_alert_chat_id": "",
+        "telegram_admin_chat_ids": [],
+        "telegram_admin_user_ids": [],
+        "telegram_allow_unconfigured_admins": False,
+    }
+    guard.save_proactive_security_settings.side_effect = lambda updates: saved_settings.update(updates)
+    monkeypatch.setattr("armorer.main._user_guard", lambda *_args, **_kwargs: guard)
+    monkeypatch.setattr("armorer.main._print_telegram_bot_setup_steps", lambda: None)
+    monkeypatch.setattr("armorer.main._inspect_named_container", lambda *_args, **_kwargs: {"running": True})
+    monkeypatch.setattr("armorer.main.time.sleep", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(
+        "armorer.main._load_recent_telegram_targets_cache",
+        lambda *args, **kwargs: [{"chat_id": "900100200", "chat_type": "private", "title": "private", "user_id": "123456789"}],
+    )
+    monkeypatch.setattr(
+        "armorer.main._ui_confirm",
+        lambda message, default=True: False if "advanced Telegram access controls" in message else True,
+    )
+    monkeypatch.setattr("armorer.main._ui_select", lambda message, choices: choices[0])
+    monkeypatch.setattr(
+        "armorer.main._ui_text",
+        lambda message, default=None: "123:abc" if "TELEGRAM_BOT_TOKEN" in message else default or "",
+    )
+
+    gateway = MagicMock()
+    gateway.get_me.return_value = {"username": "testbot"}
+    gateway.send_message.return_value = None
+    monkeypatch.setattr("armorer.main.TelegramGateway", lambda bot_token: gateway)
+
+    _configure_armorer_telegram(cfg)
+
+    assert saved_settings["telegram_alert_chat_id"] == "900100200"
+    assert saved_settings["telegram_admin_chat_ids"] == ["900100200"]
+    assert saved_settings["telegram_admin_user_ids"] == ["123456789"]
+
+
 @patch("armorer.main._chat_command_impl")
 def test_slash_chat_alias_invokes_chat(mock_chat_impl):
     result = runner.invoke(app, ["/chat"])
