@@ -531,6 +531,18 @@ class TelegramCoreBridge:
                     return self.gateway.send_message(channel_id, "Access denied.")
                 return None
             return self._apply_guard_alert_feedback(action, app_name, channel_id)
+        if action == "agent-ignore":
+            message = callback.get("message") if isinstance(callback.get("message"), Mapping) else {}
+            chat = message.get("chat") if isinstance(message, Mapping) else {}
+            sender = callback.get("from") if isinstance(callback.get("from"), Mapping) else {}
+            channel_id = str(chat.get("id") or "")
+            user_id = str(sender.get("id") or "")
+            if not self._is_admin(user_id, channel_id):
+                self._audit("authz_denied_callback", channel_id=channel_id, user_id=user_id, action=action)
+                if channel_id:
+                    return self.gateway.send_message(channel_id, "Access denied.")
+                return None
+            return self.gateway.send_message(channel_id, "Ignored this alert. No action was taken.")
         prompt_map = {
             "agent-autosteer": f"/guard agent-autosteer {app_name}",
             "agent-shutdown": f"/guard agent-shutdown {app_name}",

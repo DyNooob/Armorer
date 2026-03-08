@@ -141,6 +141,36 @@ def test_telegram_core_bridge_callback_action_routes_to_core(tmp_path: Path):
     relay.submit_task.assert_called_once()
 
 
+def test_telegram_core_bridge_ignore_callback_routes_to_core(tmp_path: Path):
+    gateway = MagicMock()
+    relay = MagicMock()
+    relay.config_dir = tmp_path
+    bridge = TelegramCoreBridge(gateway=gateway, relay=relay, response_timeout=30)
+    bridge._allow_unconfigured_admins = True
+    bridge._admin_user_ids = set()
+    bridge._admin_chat_ids = set()
+    relay.submit_task.return_value = "task-cb"
+    relay.wait_for_response.return_value = {"id": "task-cb", "message": "Applied action.", "raw": {}}
+    gateway.send_message.return_value = {"ok": True}
+
+    update = {
+        "update_id": 102,
+        "callback_query": {
+            "id": "cb-4",
+            "data": "guard|agent-ignore|openclaw",
+            "from": {"id": 111},
+            "message": {"chat": {"id": 222}, "message_id": 7},
+        },
+    }
+    out = bridge.process_update(update)
+    assert out == {"ok": True}
+    gateway.answer_callback_query.assert_called_once()
+    relay.submit_task.assert_not_called()
+    gateway.send_message.assert_called_once()
+    sent_message = gateway.send_message.call_args.args[1]
+    assert "Ignored this alert" in sent_message
+
+
 def test_telegram_core_bridge_alert_less_callback_updates_guard_settings(tmp_path: Path):
     gateway = MagicMock()
     relay = MagicMock()

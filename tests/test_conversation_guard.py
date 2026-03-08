@@ -25,8 +25,6 @@ def test_guard_controls_shutdown_and_resume(tmp_path: Path):
     blocked2, prompt2, _ = guard.apply_controls(cid, "hello again")
     assert blocked2 is False
     assert "hello again" in prompt2
-
-
 def test_guard_controls_one_time_steer(tmp_path: Path):
     guard = ConversationGuard(config_dir=tmp_path)
     cid = "telegram:999"
@@ -152,6 +150,20 @@ def test_guard_alert_message_is_readable(tmp_path: Path):
     assert "\\n" not in text
     assert "\nInput:\n" in text
     assert "\nOutput:\n" in text
+    assert "• /guard shutdown agent:prindleclaw" in text
+    assert "• /guard steer agent:prindleclaw <instruction>" in text
+    assert "• /guard ignore agent:prindleclaw" not in text
+    assert "• /guard resume agent:prindleclaw" not in text
+    reply_markup = payload["reply_markup"]
+    assert isinstance(reply_markup, dict)
+    buttons = [
+        button["text"]
+        for row in reply_markup.get("inline_keyboard", [])
+        for button in row
+        if isinstance(button, dict)
+    ]
+    assert "Ignore" in buttons
+    assert "Resume" not in buttons
 
 
 def test_guard_alert_strips_untrusted_metadata_from_display(tmp_path: Path):

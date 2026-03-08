@@ -929,7 +929,6 @@ class ConversationGuard:
                 "Actions:",
                 f"• /guard steer {conversation_id} <instruction>",
                 f"• /guard shutdown {conversation_id}",
-                f"• /guard resume {conversation_id}",
             ]
         )
         msg = "\n".join(lines)
@@ -946,7 +945,7 @@ class ConversationGuard:
                         {"text": "Restart", "callback_data": f"guard|agent-restart|{app_name}"},
                     ],
                     [
-                        {"text": "Resume", "callback_data": f"guard|agent-resume|{app_name}"},
+                        {"text": "Ignore", "callback_data": f"guard|agent-ignore|{app_name}"},
                     ],
                     [
                         {"text": "See less of these", "callback_data": f"guard|alert-less|{primary_slug}"},
