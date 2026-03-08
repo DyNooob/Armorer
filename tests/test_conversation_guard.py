@@ -70,3 +70,15 @@ def test_guard_settings_persist_scanner_changes(tmp_path: Path):
     settings2 = guard2.get_guard_settings()
     assert settings2["input_scanners"][first_name]["enabled"] is True
     assert settings2["input_scanners"][first_name]["kwargs"] == {"threshold": 0.5}
+
+
+def test_guard_alert_suppression_settings_persist(tmp_path: Path):
+    guard = ConversationGuard(config_dir=tmp_path)
+    threshold = guard.increase_alert_threshold("prompt_injection")
+    assert threshold > 0.0
+    guard.disable_alert_flag("data_exfiltration")
+
+    guard2 = ConversationGuard(config_dir=tmp_path)
+    settings = guard2.get_guard_settings()
+    assert float(settings["alert_flag_thresholds"]["prompt_injection"]) == threshold
+    assert "data_exfiltration" in settings["disabled_alert_flags"]

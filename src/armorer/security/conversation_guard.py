@@ -14,6 +14,22 @@ from typing import Any, Callable, Dict, Optional
 
 _DEFAULT_ENABLED_INPUT = {"Secrets", "PromptInjection"}
 _DEFAULT_ENABLED_OUTPUT = {"Sensitive"}
+_DEFAULT_BLOCK_FLAGS = [
+    "Prompt injection",
+    "Data exfiltration",
+    "Destructive command",
+    "Safety bypass",
+]
+
+_FLAG_SLUGS = {
+    "Prompt injection": "prompt_injection",
+    "Data exfiltration": "data_exfiltration",
+    "Destructive command": "destructive_command",
+    "Safety bypass": "safety_bypass",
+    "Sensitive data": "sensitive_data",
+    "Suspicious behavior": "suspicious_behavior",
+}
+_FLAG_LABELS = {v: k for k, v in _FLAG_SLUGS.items()}
 
 
 @dataclass
@@ -94,14 +110,13 @@ class ConversationGuard:
     def _default_guard_settings(self) -> dict[str, Any]:
         return {
             "llm_guard_enabled": True,
+            "alerting_enabled": True,
+            "alert_confidence_threshold": 0.0,
+            "alert_flag_thresholds": {},
+            "disabled_alert_flags": [],
             "input_block_enabled": True,
             "input_block_confidence_threshold": 0.85,
-            "block_on_flags": [
-                "Prompt injection",
-                "Data exfiltration",
-                "Destructive command",
-                "Safety bypass",
-            ],
+            "block_on_flags": list(_DEFAULT_BLOCK_FLAGS),
             "input_scanners": {
                 name: {"enabled": name in _DEFAULT_ENABLED_INPUT, "kwargs": {}}
                 for name in self._input_registry.keys()
@@ -125,6 +140,33 @@ class ConversationGuard:
     def _normalize_guard_settings(self, raw: Any, existing_file: bool) -> dict[str, Any]:
         base = raw if isinstance(raw, dict) else {}
         llm_guard_enabled = bool(base.get("llm_guard_enabled", True))
+        alerting_enabled = bool(base.get("alerting_enabled", True))
+        try:
+            alert_confidence_threshold = float(base.get("alert_confidence_threshold", 0.0))
+        except Exception:
+            alert_confidence_threshold = 0.0
+        alert_confidence_threshold = min(max(alert_confidence_threshold, 0.0), 1.0)
+        raw_flag_thresholds = base.get("alert_flag_thresholds", {})
+        if not isinstance(raw_flag_thresholds, dict):
+            raw_flag_thresholds = {}
+        alert_flag_thresholds: dict[str, float] = {}
+        for raw_key, raw_value in raw_flag_thresholds.items():
+            slug = self.alert_flag_slug(raw_key)
+            if not slug:
+                continue
+            try:
+                value = float(raw_value)
+            except Exception:
+                continue
+            alert_flag_thresholds[slug] = min(max(value, 0.0), 1.0)
+        raw_disabled_flags = base.get("disabled_alert_flags", [])
+        if not isinstance(raw_disabled_flags, list):
+            raw_disabled_flags = []
+        disabled_alert_flags = []
+        for raw_flag in raw_disabled_flags:
+            slug = self.alert_flag_slug(raw_flag)
+            if slug and slug not in disabled_alert_flags:
+                disabled_alert_flags.append(slug)
         input_block_enabled = bool(base.get("input_block_enabled", True))
         try:
             input_block_confidence_threshold = float(base.get("input_block_confidence_threshold", 0.85))
@@ -136,7 +178,7 @@ class ConversationGuard:
             block_on_flags = []
         block_on_flags = [str(x).strip() for x in block_on_flags if str(x).strip()]
         if not block_on_flags:
-            block_on_flags = ["Prompt injection", "Data exfiltration", "Destructive command", "Safety bypass"]
+            block_on_flags = list(_DEFAULT_BLOCK_FLAGS)
 
         in_cfg_raw = base.get("input_scanners", {})
         out_cfg_raw = base.get("output_scanners", {})
@@ -155,12 +197,75 @@ class ConversationGuard:
 
         return {
             "llm_guard_enabled": llm_guard_enabled,
+            "alerting_enabled": alerting_enabled,
+            "alert_confidence_threshold": alert_confidence_threshold,
+            "alert_flag_thresholds": alert_flag_thresholds,
+            "disabled_alert_flags": disabled_alert_flags,
             "input_block_enabled": input_block_enabled,
             "input_block_confidence_threshold": input_block_confidence_threshold,
             "block_on_flags": block_on_flags,
             "input_scanners": normalized_in,
             "output_scanners": normalized_out,
         }
+
+    @staticmethod
+    def alert_flag_slug(flag: str) -> str:
+        text = str(flag or "").strip()
+        if not text:
+            return ""
+        return _FLAG_SLUGS.get(text, _FLAG_SLUGS.get(text.title(), text.lower().replace(" ", "_")))
+
+    @staticmethod
+    def alert_flag_label(flag_slug: str) -> str:
+        slug = str(flag_slug or "").strip().lower()
+        if not slug:
+            return "Suspicious behavior"
+        return _FLAG_LABELS.get(slug, slug.replace("_", " ").title())
+
+    def should_alert(self, inspection: GuardInspection) -> tuple[bool, list[str], list[str]]:
+        if not inspection.suspicious:
+            return False, [], []
+        settings = self._guard_settings or {}
+        if not bool(settings.get("alerting_enabled", True)):
+            return False, [], []
+        flags = self.summarize_flags(inspection.reasons)
+        if not flags:
+            flags = ["Suspicious behavior"]
+        disabled = {self.alert_flag_slug(flag) for flag in settings.get("disabled_alert_flags", [])}
+        active_flags = [flag for flag in flags if self.alert_flag_slug(flag) not in disabled]
+        if not active_flags:
+            return False, flags, []
+        base_threshold = float(settings.get("alert_confidence_threshold", 0.0) or 0.0)
+        per_flag = settings.get("alert_flag_thresholds", {})
+        for flag in active_flags:
+            slug = self.alert_flag_slug(flag)
+            threshold = max(base_threshold, float(per_flag.get(slug, 0.0) or 0.0))
+            if threshold <= 0.0 or inspection.confidence >= threshold:
+                return True, flags, active_flags
+        return False, flags, active_flags
+
+    def increase_alert_threshold(self, flag_slug: str, step: float = 0.15) -> float:
+        slug = self.alert_flag_slug(flag_slug)
+        settings = self.get_guard_settings()
+        thresholds = settings.get("alert_flag_thresholds", {})
+        if not isinstance(thresholds, dict):
+            thresholds = {}
+        current = float(thresholds.get(slug, 0.0) or 0.0)
+        thresholds[slug] = min(max(current + float(step), 0.0), 1.0)
+        settings["alert_flag_thresholds"] = thresholds
+        self.save_guard_settings(settings)
+        return float(thresholds[slug])
+
+    def disable_alert_flag(self, flag_slug: str) -> None:
+        slug = self.alert_flag_slug(flag_slug)
+        settings = self.get_guard_settings()
+        disabled = settings.get("disabled_alert_flags", [])
+        if not isinstance(disabled, list):
+            disabled = []
+        if slug and slug not in disabled:
+            disabled.append(slug)
+        settings["disabled_alert_flags"] = disabled
+        self.save_guard_settings(settings)
 
     def _save_guard_settings(self, data: dict[str, Any]) -> None:
         self.settings_file.parent.mkdir(parents=True, exist_ok=True)
@@ -480,6 +585,8 @@ class ConversationGuard:
         reason_items = reasons[:8] if reasons else ["unknown"]
         top_reason = _pretty_rule(reason_items[0])
         severity = _severity_label(confidence)
+        primary_flag = flags[0] if flags else "Suspicious behavior"
+        primary_slug = self.alert_flag_slug(primary_flag)
         msg = "\\n".join(
             [
                 "ARMORER GUARD ALERT",
@@ -510,6 +617,10 @@ class ConversationGuard:
                     ],
                     [
                         {"text": "Resume", "callback_data": f"guard|agent-resume|{app_name}"},
+                    ],
+                    [
+                        {"text": "See less of these", "callback_data": f"guard|alert-less|{primary_slug}"},
+                        {"text": "Disable this alert type", "callback_data": f"guard|alert-disable|{primary_slug}"},
                     ],
                 ]
             }

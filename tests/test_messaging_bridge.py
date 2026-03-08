@@ -3,6 +3,7 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 from armorer.messaging.bridge import InboxOutboxRelay, SignalCoreBridge, TelegramCoreBridge, _extract_core_message
+from armorer.security.conversation_guard import ConversationGuard
 
 
 def test_extract_core_message_json_payload():
@@ -136,6 +137,56 @@ def test_telegram_core_bridge_callback_action_routes_to_core():
     assert out == {"ok": True}
     gateway.answer_callback_query.assert_called_once()
     relay.submit_task.assert_called_once()
+
+
+def test_telegram_core_bridge_alert_less_callback_updates_guard_settings(tmp_path: Path):
+    gateway = MagicMock()
+    relay = MagicMock()
+    relay.config_dir = tmp_path
+    bridge = TelegramCoreBridge(gateway=gateway, relay=relay, response_timeout=30)
+    bridge._allow_unconfigured_admins = True
+    bridge._admin_user_ids = set()
+    bridge._admin_chat_ids = set()
+    gateway.send_message.return_value = {"ok": True}
+
+    update = {
+        "update_id": 100,
+        "callback_query": {
+            "id": "cb-2",
+            "data": "guard|alert-less|prompt_injection",
+            "from": {"id": 111},
+            "message": {"chat": {"id": 222}, "message_id": 7},
+        },
+    }
+    out = bridge.process_update(update)
+    assert out == {"ok": True}
+    settings = ConversationGuard(config_dir=tmp_path).get_guard_settings()
+    assert float(settings["alert_flag_thresholds"]["prompt_injection"]) > 0.0
+
+
+def test_telegram_core_bridge_alert_disable_callback_updates_guard_settings(tmp_path: Path):
+    gateway = MagicMock()
+    relay = MagicMock()
+    relay.config_dir = tmp_path
+    bridge = TelegramCoreBridge(gateway=gateway, relay=relay, response_timeout=30)
+    bridge._allow_unconfigured_admins = True
+    bridge._admin_user_ids = set()
+    bridge._admin_chat_ids = set()
+    gateway.send_message.return_value = {"ok": True}
+
+    update = {
+        "update_id": 101,
+        "callback_query": {
+            "id": "cb-3",
+            "data": "guard|alert-disable|data_exfiltration",
+            "from": {"id": 111},
+            "message": {"chat": {"id": 222}, "message_id": 7},
+        },
+    }
+    out = bridge.process_update(update)
+    assert out == {"ok": True}
+    settings = ConversationGuard(config_dir=tmp_path).get_guard_settings()
+    assert "data_exfiltration" in settings["disabled_alert_flags"]
 
 
 def test_telegram_core_bridge_blocks_non_admin():

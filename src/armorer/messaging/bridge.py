@@ -15,6 +15,7 @@ from typing import Any, Mapping, Optional
 from armorer.config import ConfigManager
 from armorer.messaging.signal import SignalGateway
 from armorer.messaging.telegram import TelegramGateway
+from armorer.security.conversation_guard import ConversationGuard
 
 logger = logging.getLogger(__name__)
 
@@ -339,6 +340,24 @@ class TelegramCoreBridge:
         reply_text = result.get("message") or "No response generated."
         return self.gateway.send_message(channel_id, reply_text, reply_to=reply_to)
 
+    def _apply_guard_alert_feedback(self, action: str, flag_slug: str, channel_id: str) -> Optional[dict[str, Any]]:
+        guard = ConversationGuard(config_dir=self.relay.config_dir)
+        slug = guard.alert_flag_slug(flag_slug)
+        label = guard.alert_flag_label(slug)
+        if action == "alert-less":
+            threshold = guard.increase_alert_threshold(slug)
+            return self.gateway.send_message(
+                channel_id,
+                f"Alert sensitivity lowered for {label}. Future alerts of this type now require confidence >= {threshold:.2f}.",
+            )
+        if action == "alert-disable":
+            guard.disable_alert_flag(slug)
+            return self.gateway.send_message(
+                channel_id,
+                f"Disabled guard alerts for {label}.",
+            )
+        return None
+
     def _load_state(self) -> None:
         try:
             if not self.state_file.exists():
@@ -454,6 +473,18 @@ class TelegramCoreBridge:
         if len(parts) < 3:
             return None
         _, action, app_name = parts[:3]
+        if action in {"alert-less", "alert-disable"}:
+            message = callback.get("message") if isinstance(callback.get("message"), Mapping) else {}
+            chat = message.get("chat") if isinstance(message, Mapping) else {}
+            sender = callback.get("from") if isinstance(callback.get("from"), Mapping) else {}
+            channel_id = str(chat.get("id") or "")
+            user_id = str(sender.get("id") or "")
+            if not self._is_admin(user_id, channel_id):
+                self._audit("authz_denied_callback", channel_id=channel_id, user_id=user_id, action=action)
+                if channel_id:
+                    return self.gateway.send_message(channel_id, "Access denied.")
+                return None
+            return self._apply_guard_alert_feedback(action, app_name, channel_id)
         prompt_map = {
             "agent-autosteer": f"/guard agent-autosteer {app_name}",
             "agent-shutdown": f"/guard agent-shutdown {app_name}",

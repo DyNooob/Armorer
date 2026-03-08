@@ -447,24 +447,26 @@ class ArmorerCoreHandler(FileSystemEventHandler):
             logger.warning("Failed to append guard session note for %s: %s", app.name, exc)
 
     def _handle_suspicious_agent_activity(self, app, source: str, snippet: str, inspection) -> None:
+        should_alert, _, active_flags = self.guard.should_alert(inspection)
         conversation_id = self._agent_conversation_id(app)
         steer = self._default_guard_steer(app, inspection)
         self.guard.set_control(conversation_id, "steer", steer)
         self._append_guard_session_note(app, "steer", steer)
-        self.guard.notify_suspicious(
-            self._guard_alert_channel_id(),
-            conversation_id,
-            source,
-            snippet,
-            inspection.reasons,
-            inspection.confidence,
-            app_name=app.name,
-        )
+        if should_alert:
+            self.guard.notify_suspicious(
+                self._guard_alert_channel_id(),
+                conversation_id,
+                source,
+                snippet,
+                inspection.reasons,
+                inspection.confidence,
+                app_name=app.name,
+            )
         flags = self.guard.summarize_flags(inspection.reasons)
         self._add_event(
             app.name,
             "guard_alert",
-            f"{source}: {', '.join(flags) if flags else 'Suspicious behavior'}",
+            f"{source}: {', '.join(active_flags or flags) if (active_flags or flags) else 'Suspicious behavior'}",
         )
 
     def _identify_app_by_service(self, service_name: str):
