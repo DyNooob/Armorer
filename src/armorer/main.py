@@ -331,7 +331,7 @@ def _check_self_dockerize():
         raise SystemExit(1)
     with console.status("[bold #7cf1c4]🛡️  Armorer is entering the sandbox..."):
         pass
-    docker_api_version = os.getenv("DOCKER_API_VERSION", "1.41")
+    docker_api_version = _detect_docker_api_version()
     cmd = [
         "docker", *docker_run_flags,
         "--name", f"armorer-session-{os.getpid()}",
@@ -344,15 +344,35 @@ def _check_self_dockerize():
         "-e", f"HOST_ARMORER_CONFIG={armorer_config}", # Pass host path to sibling
         "-e", "BYPASS_TOOL_CONSENT=true",
         "-e", "ARMORER_NO_DOCKER=1",
-        "-e", f"DOCKER_API_VERSION={docker_api_version}",
         "armorer-cli"
     ] + args
+    if docker_api_version:
+        cmd[cmd.index("armorer-cli"):cmd.index("armorer-cli")] = ["-e", f"DOCKER_API_VERSION={docker_api_version}"]
     console.print()
     try:
         os.execvp("docker", ["docker"] + cmd[1:])
     except Exception as e:
         console.print(f"[bold red]Failed to start Dockerized Armorer:[/bold red] {e}", markup=False)
         return
+
+
+def _detect_docker_api_version() -> Optional[str]:
+    explicit = (os.getenv("DOCKER_API_VERSION") or "").strip()
+    if explicit:
+        return explicit
+    try:
+        ver_res = subprocess.run(
+            ["docker", "version", "--format", "{{.Server.APIVersion}}"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except Exception:
+        return None
+    version = (ver_res.stdout or "").strip()
+    if ver_res.returncode == 0 and version:
+        return version
+    return None
 
 _normalize_slash_commands()
 _check_self_dockerize()
@@ -1179,17 +1199,10 @@ def _ensure_armorer_core():
     if not _ensure_self_docker_image(project_root, force_rebuild=is_dev):
         raise SystemExit(1)
     
-    # Detect host Docker API version to prevent incompatibility errors
-    docker_version = "1.41" # Safe default
-    try:
-        ver_res = subprocess.run(["docker", "version", "--format", "{{.Server.APIVersion}}"], capture_output=True, text=True)
-        if ver_res.returncode == 0:
-            docker_version = ver_res.stdout.strip()
-    except: pass
-
     # Fetch keys using ConfigManager (checks env, .env, and Keychain)
     config_manager = ConfigManager()
     proactive = _proactive_settings(config_manager)
+    docker_api_version = _detect_docker_api_version()
     
     with console.status("[bold #7cf1c4]Starting Armorer Core Service..."):
         cmd = [
@@ -1197,7 +1210,6 @@ def _ensure_armorer_core():
             "-v", "/var/run/docker.sock:/var/run/docker.sock",
             "-v", f"{host_installed}:/app/installed:rw",
             "-v", f"{host_config}:/root/.armorer:rw",
-            "-e", f"DOCKER_API_VERSION={docker_version}",
             "-e", f"HOST_PROJECT_ROOT={host_root}",
             "-e", f"MODEL_PROVIDER={config_manager.get_key('MODEL_PROVIDER') or 'openai'}",
             "-e", f"Armorer_MODEL={config_manager.get_key('Armorer_MODEL') or ''}",
@@ -1218,6 +1230,9 @@ def _ensure_armorer_core():
 
         if (host_source_dir / "armorer" / "core.py").exists():
             cmd.extend(["-v", f"{host_source_dir}:/app/src:ro"])
+
+        if docker_api_version:
+            cmd.extend(["-e", f"DOCKER_API_VERSION={docker_api_version}"])
 
         
         # Pass OLLAMA_BASE_URL if it exists
