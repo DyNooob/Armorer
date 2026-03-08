@@ -1,6 +1,10 @@
 id: openclaw
 repo_url: https://github.com/openclaw/openclaw.git
 compose_subdir: .
+monitoring_mode: hybrid
+monitor_targets:
+  - .openclaw/agents/**/*.jsonl
+  - .openclaw/logs/**/*.jsonl
 run:
   startup_services:
     - openclaw-gateway

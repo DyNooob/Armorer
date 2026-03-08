@@ -145,6 +145,7 @@ class TelegramCoreBridge:
         self.typing_interval = max(1.0, float(typing_interval))
         self.next_offset = 0
         self._recent_update_ids: deque[int] = deque(maxlen=512)
+        self._recent_targets_file = base_dir / "telegram_recent_targets.json"
         self._pending_confirmations_file = base_dir / "telegram_pending_confirmations.json"
         self._audit_file = base_dir / "security_audit.jsonl"
         self._rate_limit_events: dict[str, deque[float]] = {}
@@ -175,27 +176,16 @@ class TelegramCoreBridge:
             logger.warning("Failed writing security audit event: %s", exc)
 
     def _load_security_policy(self) -> None:
-        admin_users = (
-            self.config.get_key("ARMORER_TELEGRAM_ADMIN_USER_IDS")
-            or self.config.get_key("ARMORER_ADMIN_USER_IDS")
-            or ""
-        )
-        admin_chats = (
-            self.config.get_key("ARMORER_TELEGRAM_ADMIN_CHAT_IDS")
-            or self.config.get_key("ARMORER_ADMIN_CHAT_IDS")
-            or ""
-        )
-        alert_chat = self.config.get_key("TELEGRAM_ALERT_CHAT_ID") or ""
-        self._admin_user_ids = self._csv_set(admin_users)
-        self._admin_chat_ids = self._csv_set(admin_chats)
+        guard = ConversationGuard(config_dir=self.relay.config_dir)
+        proactive = guard.get_proactive_security_settings()
+        admin_users = proactive.get("telegram_admin_user_ids", []) or []
+        admin_chats = proactive.get("telegram_admin_chat_ids", []) or []
+        alert_chat = proactive.get("telegram_alert_chat_id", "") or ""
+        self._admin_user_ids = {str(item).strip() for item in admin_users if str(item).strip()}
+        self._admin_chat_ids = {str(item).strip() for item in admin_chats if str(item).strip()}
         if alert_chat:
             self._admin_chat_ids.add(str(alert_chat).strip())
-        open_mode = (
-            self.config.get_key("ARMORER_TELEGRAM_ALLOW_UNCONFIGURED_ADMINS")
-            or self.config.get_key("ARMORER_GATEWAY_ALLOW_UNCONFIGURED_ADMINS")
-            or "false"
-        )
-        self._allow_unconfigured_admins = str(open_mode).strip().lower() in {"1", "true", "on", "yes"}
+        self._allow_unconfigured_admins = bool(proactive.get("telegram_allow_unconfigured_admins", False))
 
         try:
             self._rate_limit_count = max(1, int(self.config.get_key("ARMORER_TELEGRAM_RATE_LIMIT_COUNT") or "15"))
@@ -387,14 +377,70 @@ class TelegramCoreBridge:
         except Exception as exc:
             logger.warning("Failed saving Telegram gateway state: %s", exc)
 
+    def _remember_recent_target(self, update: Mapping[str, Any], event) -> None:
+        try:
+            payload = (
+                update.get("message")
+                or update.get("edited_message")
+                or update.get("channel_post")
+                or update.get("edited_channel_post")
+            )
+            if not isinstance(payload, Mapping):
+                callback = update.get("callback_query") if isinstance(update, Mapping) else None
+                if isinstance(callback, Mapping):
+                    payload = callback.get("message")
+            if not isinstance(payload, Mapping):
+                payload = {}
+
+            chat = payload.get("chat") if isinstance(payload.get("chat"), Mapping) else {}
+            sender = payload.get("from") if isinstance(payload.get("from"), Mapping) else {}
+            chat_id = str(chat.get("id") or event.channel_id or "").strip()
+            if not chat_id:
+                return
+            row = {
+                "chat_id": chat_id,
+                "chat_type": str(chat.get("type") or "unknown").strip(),
+                "title": (
+                    str(chat.get("title") or "").strip()
+                    or (f"@{chat.get('username')}" if chat.get("username") else "")
+                    or (f"@{sender.get('username')}" if sender.get("username") else "")
+                    or "private chat"
+                ),
+                "user_id": str(sender.get("id") or event.user_id or "").strip(),
+                "updated_at": time.time(),
+            }
+            current: dict[str, dict[str, Any]] = {}
+            if self._recent_targets_file.exists():
+                try:
+                    raw = json.loads(self._recent_targets_file.read_text())
+                    if isinstance(raw, list):
+                        for item in raw:
+                            if isinstance(item, Mapping):
+                                key = str(item.get("chat_id") or "").strip()
+                                if key:
+                                    current[key] = dict(item)
+                except Exception:
+                    current = {}
+            current[chat_id] = row
+            ordered = sorted(current.values(), key=lambda item: float(item.get("updated_at", 0.0) or 0.0), reverse=True)[:50]
+            self._recent_targets_file.parent.mkdir(parents=True, exist_ok=True)
+            self._recent_targets_file.write_text(json.dumps(ordered, indent=2))
+        except Exception as exc:
+            logger.warning("Failed saving recent Telegram target cache: %s", exc)
+
     def process_update(self, update: Mapping[str, Any]) -> Optional[dict[str, Any]]:
         callback = update.get("callback_query") if isinstance(update, Mapping) else None
         if isinstance(callback, Mapping):
+            message = callback.get("message") if isinstance(callback.get("message"), Mapping) else {}
+            event = self.gateway.normalize_event(update)
+            if event is not None:
+                self._remember_recent_target(update, event)
             return self._process_callback_query(update, callback)
 
         event = self.gateway.normalize_event(update)
         if event is None:
             return None
+        self._remember_recent_target(update, event)
         if not event.text.strip():
             return None
         if not self._is_admin(event.user_id, event.channel_id):

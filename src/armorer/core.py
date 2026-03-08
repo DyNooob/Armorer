@@ -6,6 +6,7 @@ import uuid
 import re
 from typing import Any, Literal
 from pathlib import Path
+from pathlib import PurePosixPath
 from threading import Thread
 from watchdog.observers import Observer
 from watchdog.events import FileSystemEventHandler
@@ -294,10 +295,16 @@ def _build_executor_prompt(apps_context: str) -> str:
     - `get_agent_status(agent)`
     - `get_job_status(job_id)`
     - `get_guard_alert_settings()`
+    - `get_proactive_security_settings()`
     - `set_guard_alert_verbosity(alert_type, step?)`
     - `disable_guard_alert_type(alert_type)`
     - `enable_guard_alert_type(alert_type)`
     - `reset_guard_alert_preferences()`
+    - `set_proactive_security_enabled(enabled)`
+    - `set_proactive_security_alert_chat(chat_id)`
+    - `set_proactive_security_admin_chat_ids(chat_ids_csv)`
+    - `set_proactive_security_admin_user_ids(user_ids_csv)`
+    - `set_proactive_security_allow_unconfigured_admins(enabled)`
     - `armorer_cli(command)`
     - `get_openclaw_setup_context(agent)`
     - `validate_openclaw_selection(agent, config_patch, secrets)`
@@ -312,8 +319,8 @@ def _build_executor_prompt(apps_context: str) -> str:
     - If a background job starts successfully, stop there and return the tracking payload instead of waiting for full completion.
     - If a tool fails or system state disproves success, say that directly in your final answer instead of hiding the failure behind a vague lead-in.
     - When the verifier sends failed criteria or evidence, treat that evidence as concrete debugging input and address it directly.
-    - Guard alert preferences are user-scoped in the operator's personal Armorer config, not per-app repo files.
-    - If the user asks to tune proactive security noise, use the guard alert tools rather than editing files manually.
+    - Proactive security preferences are user-scoped in the operator's personal Armorer config under `~/.armorer`, not per-app repo files.
+    - If the user asks to tune proactive security noise or routing, use the proactive security tools rather than editing files manually.
     - Do not invent tools. Do not call tools named `track_job`, `job_response`, `ui_action`, `message`, `confirm`, `select`, or `text`.
 
     RESPONSE CONTRACT:
@@ -390,7 +397,10 @@ class ArmorerCoreHandler(FileSystemEventHandler):
 
         self.last_processed = {} # path -> timestamp
         self.is_processing = False
+        self._started_at = time.time()
         self._otel_offsets: dict[str, int] = {}
+        self._otel_offsets_file = config_dir / "otel_offsets.json"
+        self._load_otel_offsets()
         self._pending_decisions: dict[str, dict[str, Any]] = {}
         self.config_manager = ConfigManager()
         self.guard = ConversationGuard(config_dir=config_dir, notifier=self._send_guard_alert)
@@ -413,13 +423,14 @@ class ArmorerCoreHandler(FileSystemEventHandler):
             logger.warning("Failed to send guard alert to Telegram: %s", exc)
 
     def _guard_alert_channel_id(self) -> str:
-        alert_chat = str(self.config_manager.get_key("TELEGRAM_ALERT_CHAT_ID") or "").strip()
+        proactive = self.guard.get_proactive_security_settings()
+        alert_chat = str(proactive.get("telegram_alert_chat_id") or "").strip()
         if alert_chat:
             return alert_chat
-        admin_chats = str(self.config_manager.get_key("ARMORER_TELEGRAM_ADMIN_CHAT_IDS") or "").strip()
+        admin_chats = list(proactive.get("telegram_admin_chat_ids", []) or [])
         if not admin_chats:
             return ""
-        return next((item.strip() for item in admin_chats.split(",") if item.strip()), "")
+        return next((item.strip() for item in admin_chats if str(item).strip()), "")
 
     def _agent_conversation_id(self, app) -> str:
         return f"agent:{app.name}"
@@ -459,8 +470,9 @@ class ArmorerCoreHandler(FileSystemEventHandler):
         steer = self._default_guard_steer(app, inspection)
         self.guard.set_control(conversation_id, "steer", steer)
         self._append_guard_session_note(app, "steer", steer)
+        sent_alert = False
         if should_alert:
-            self.guard.notify_suspicious(
+            sent_alert = self.guard.notify_suspicious(
                 self._guard_alert_channel_id(),
                 conversation_id,
                 source,
@@ -470,11 +482,12 @@ class ArmorerCoreHandler(FileSystemEventHandler):
                 app_name=app.name,
             )
         flags = self.guard.summarize_flags(inspection.reasons)
-        self._add_event(
-            app.name,
-            "guard_alert",
-            f"{source}: {', '.join(active_flags or flags) if (active_flags or flags) else 'Suspicious behavior'}",
-        )
+        if should_alert and sent_alert:
+            self._add_event(
+                app.name,
+                "guard_alert",
+                f"{source}: {', '.join(active_flags or flags) if (active_flags or flags) else 'Suspicious behavior'}",
+            )
 
     def _identify_app_by_service(self, service_name: str):
         candidate = str(service_name or "").strip().lower()
@@ -739,6 +752,7 @@ class ArmorerCoreHandler(FileSystemEventHandler):
                 disable_guard_alert_type,
                 enable_guard_alert_type,
                 get_guard_alert_settings,
+                get_proactive_security_settings,
                 get_agent_config,
                 get_agent_details,
                 get_agent_status,
@@ -747,6 +761,11 @@ class ArmorerCoreHandler(FileSystemEventHandler):
                 list_agents,
                 list_agents_structured,
                 run_agent,
+                set_proactive_security_admin_chat_ids,
+                set_proactive_security_admin_user_ids,
+                set_proactive_security_alert_chat,
+                set_proactive_security_allow_unconfigured_admins,
+                set_proactive_security_enabled,
                 set_guard_alert_verbosity,
                 start_install_agent_job,
                 start_run_agent_job,
@@ -770,7 +789,10 @@ class ArmorerCoreHandler(FileSystemEventHandler):
                 redact_secret, update_app_metadata, file_read, file_write, shell,
                 install_agent, start_install_agent_job, run_agent, start_run_agent_job, stop_agent, uninstall_agent, start_uninstall_agent_job,
                 list_agents, list_agents_structured, get_agent_details, get_agent_config, get_agent_status, get_job_status, armorer_cli,
-                get_guard_alert_settings, set_guard_alert_verbosity, disable_guard_alert_type, enable_guard_alert_type, reset_guard_alert_preferences,
+                get_guard_alert_settings, get_proactive_security_settings,
+                set_guard_alert_verbosity, disable_guard_alert_type, enable_guard_alert_type, reset_guard_alert_preferences,
+                set_proactive_security_enabled, set_proactive_security_alert_chat, set_proactive_security_admin_chat_ids,
+                set_proactive_security_admin_user_ids, set_proactive_security_allow_unconfigured_admins,
                 get_openclaw_setup_context, validate_openclaw_selection, apply_openclaw_config,
                 search_knowledge, get_knowledge_topic, list_knowledge_topics,
                 workflow, think
@@ -778,7 +800,7 @@ class ArmorerCoreHandler(FileSystemEventHandler):
             verifier_tools = [
                 file_read, shell,
                 list_agents, list_agents_structured, get_agent_details, get_agent_config, get_agent_status, get_job_status, armorer_cli,
-                get_guard_alert_settings,
+                get_guard_alert_settings, get_proactive_security_settings,
                 get_openclaw_setup_context,
                 search_knowledge, get_knowledge_topic, list_knowledge_topics,
                 think,
@@ -859,17 +881,64 @@ class ArmorerCoreHandler(FileSystemEventHandler):
     def _identify_app(self, file_path: Path):
         apps = self.registry.list_apps()
         for app in apps:
-            if str(file_path.absolute()).startswith(os.path.abspath(app.install_path)):
+            candidates = {
+                os.path.abspath(str(app.install_path)),
+                os.path.abspath(self._translate_to_container_path(str(app.install_path))),
+            }
+            absolute_file = str(file_path.absolute())
+            if any(absolute_file.startswith(candidate) for candidate in candidates if candidate):
                 return app
         return None
 
     def _is_monitor_target(self, file_path: Path, app):
+        app_root = Path(self._translate_to_container_path(str(app.install_path)))
+        try:
+            relative_path = str(file_path.relative_to(app_root)).replace(os.sep, "/")
+        except Exception:
+            relative_path = str(file_path).replace(os.sep, "/")
+        file_name = file_path.name.lower()
+        if file_name == "sessions.json":
+            return False
         for target in app.monitor_targets:
-            if target in str(file_path):
+            normalized_target = str(target or "").strip()
+            if not normalized_target:
+                continue
+            if normalized_target in str(file_path):
                 return True
-        if "session" in str(file_path).lower() and file_path.suffix in ['.json', '.jsonl', '.log']:
+            try:
+                if PurePosixPath(relative_path).match(normalized_target):
+                    return True
+            except Exception:
+                pass
+        if "session" in str(file_path).lower() and file_path.suffix in ['.jsonl', '.log']:
             return True
         return False
+
+    def _load_otel_offsets(self) -> None:
+        try:
+            if not self._otel_offsets_file.exists():
+                self._otel_offsets = {}
+                return
+            raw = json.loads(self._otel_offsets_file.read_text())
+            if not isinstance(raw, dict):
+                self._otel_offsets = {}
+                return
+            offsets: dict[str, int] = {}
+            for key, value in raw.items():
+                try:
+                    offsets[str(key)] = max(0, int(value))
+                except Exception:
+                    continue
+            self._otel_offsets = offsets
+        except Exception:
+            self._otel_offsets = {}
+
+    def _save_otel_offsets(self) -> None:
+        try:
+            self._otel_offsets_file.parent.mkdir(parents=True, exist_ok=True)
+            self._otel_offsets_file.write_text(json.dumps(self._otel_offsets, indent=2, sort_keys=True))
+        except Exception as exc:
+            logger.warning("Failed saving OTEL offsets: %s", exc)
 
     def _inspect_and_sanitize(self, file_path: str, app):
         try:
@@ -917,7 +986,20 @@ class ArmorerCoreHandler(FileSystemEventHandler):
         try:
             for otel_file in self.otel_events_dir.glob("*.jsonl"):
                 lines = otel_file.read_text().splitlines()
-                start = self._otel_offsets.get(str(otel_file), 0)
+                offset_key = str(otel_file)
+                start = self._otel_offsets.get(offset_key, 0)
+                if start < 0:
+                    start = 0
+                if offset_key not in self._otel_offsets:
+                    try:
+                        if otel_file.stat().st_mtime < self._started_at:
+                            self._otel_offsets[offset_key] = len(lines)
+                            self._save_otel_offsets()
+                            continue
+                    except Exception:
+                        pass
+                if start > len(lines):
+                    start = 0
                 if start >= len(lines):
                     continue
                 for line in lines[start:]:
@@ -949,7 +1031,8 @@ class ArmorerCoreHandler(FileSystemEventHandler):
                             snippet=snippet,
                             inspection=inspection,
                         )
-                self._otel_offsets[str(otel_file)] = len(lines)
+                self._otel_offsets[offset_key] = len(lines)
+                self._save_otel_offsets()
         except Exception as exc:
             logger.error("OTEL oversight error: %s", exc)
 

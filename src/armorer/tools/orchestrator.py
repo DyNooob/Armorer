@@ -36,6 +36,7 @@ def _guard() -> ConversationGuard:
 
 def _format_guard_settings(guard: ConversationGuard) -> Dict[str, Any]:
     settings = guard.get_guard_settings()
+    proactive = guard.get_proactive_security_settings()
     disabled = [guard.alert_flag_label(flag) for flag in settings.get("disabled_alert_flags", [])]
     thresholds = {
         guard.alert_flag_label(flag): float(value)
@@ -46,6 +47,12 @@ def _format_guard_settings(guard: ConversationGuard) -> Dict[str, Any]:
         "settings_file": str(guard.settings_file),
         "llm_guard_enabled": bool(settings.get("llm_guard_enabled", True)),
         "alerting_enabled": bool(settings.get("alerting_enabled", True)),
+        "proactive_security_enabled": bool(proactive.get("proactive_security_enabled", False)),
+        "proactive_security_prompted": bool(proactive.get("proactive_security_prompted", False)),
+        "telegram_alert_chat_id": proactive.get("telegram_alert_chat_id", ""),
+        "telegram_admin_chat_ids": list(proactive.get("telegram_admin_chat_ids", []) or []),
+        "telegram_admin_user_ids": list(proactive.get("telegram_admin_user_ids", []) or []),
+        "telegram_allow_unconfigured_admins": bool(proactive.get("telegram_allow_unconfigured_admins", False)),
         "alert_confidence_threshold": float(settings.get("alert_confidence_threshold", 0.0) or 0.0),
         "per_alert_thresholds": thresholds,
         "disabled_alert_types": disabled,
@@ -61,6 +68,85 @@ def _format_guard_settings(guard: ConversationGuard) -> Dict[str, Any]:
 def get_guard_alert_settings() -> Dict[str, Any]:
     """Get the current user-scoped proactive security guard alert settings."""
     return _format_guard_settings(_guard())
+
+
+@tool
+def get_proactive_security_settings() -> Dict[str, Any]:
+    """Get the current user-scoped proactive security settings and Telegram routing."""
+    return _format_guard_settings(_guard())
+
+
+@tool
+def set_proactive_security_enabled(enabled: bool) -> Dict[str, Any]:
+    """Enable or disable proactive security for the current user."""
+    guard = _guard()
+    proactive = guard.save_proactive_security_settings(
+        {
+            "proactive_security_enabled": bool(enabled),
+            "proactive_security_prompted": True,
+        }
+    )
+    payload = _format_guard_settings(guard)
+    payload["message"] = (
+        f"Proactive security {'enabled' if proactive['proactive_security_enabled'] else 'disabled'} "
+        f"for the current user."
+    )
+    return payload
+
+
+@tool
+def set_proactive_security_alert_chat(chat_id: str) -> Dict[str, Any]:
+    """Set the Telegram chat that should receive proactive security alerts for the current user."""
+    guard = _guard()
+    proactive = guard.save_proactive_security_settings({"telegram_alert_chat_id": str(chat_id or "").strip()})
+    payload = _format_guard_settings(guard)
+    payload["message"] = (
+        f"Proactive security alert chat set to {proactive.get('telegram_alert_chat_id') or 'unset'}."
+    )
+    return payload
+
+
+@tool
+def set_proactive_security_admin_chat_ids(chat_ids_csv: str) -> Dict[str, Any]:
+    """Set the allowed Telegram admin chat ids for the current user as a comma-separated list."""
+    guard = _guard()
+    ids = [item.strip() for item in str(chat_ids_csv or "").split(",") if item.strip()]
+    proactive = guard.save_proactive_security_settings({"telegram_admin_chat_ids": ids})
+    payload = _format_guard_settings(guard)
+    payload["message"] = (
+        "Updated proactive security admin chat ids to "
+        f"{', '.join(proactive.get('telegram_admin_chat_ids', [])) or 'none'}."
+    )
+    return payload
+
+
+@tool
+def set_proactive_security_admin_user_ids(user_ids_csv: str) -> Dict[str, Any]:
+    """Set the allowed Telegram admin user ids for the current user as a comma-separated list."""
+    guard = _guard()
+    ids = [item.strip() for item in str(user_ids_csv or "").split(",") if item.strip()]
+    proactive = guard.save_proactive_security_settings({"telegram_admin_user_ids": ids})
+    payload = _format_guard_settings(guard)
+    payload["message"] = (
+        "Updated proactive security admin user ids to "
+        f"{', '.join(proactive.get('telegram_admin_user_ids', [])) or 'none'}."
+    )
+    return payload
+
+
+@tool
+def set_proactive_security_allow_unconfigured_admins(enabled: bool) -> Dict[str, Any]:
+    """Allow or disallow Telegram admin access when no explicit allowlist is configured for the current user."""
+    guard = _guard()
+    proactive = guard.save_proactive_security_settings(
+        {"telegram_allow_unconfigured_admins": bool(enabled)}
+    )
+    payload = _format_guard_settings(guard)
+    payload["message"] = (
+        "Updated Telegram unconfigured-admin policy to "
+        f"{'enabled' if proactive.get('telegram_allow_unconfigured_admins') else 'disabled'}."
+    )
+    return payload
 
 
 @tool

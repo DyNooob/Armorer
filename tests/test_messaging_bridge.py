@@ -38,9 +38,10 @@ def test_relay_submit_task_adds_signature_when_configured(tmp_path: Path):
     assert len(task_data["signature"]) == 64
 
 
-def test_telegram_core_bridge_process_update():
+def test_telegram_core_bridge_process_update(tmp_path: Path):
     gateway = MagicMock()
     relay = MagicMock()
+    relay.config_dir = tmp_path
     bridge = TelegramCoreBridge(gateway=gateway, relay=relay, response_timeout=30)
     bridge._allow_unconfigured_admins = True
     bridge._admin_user_ids = set()
@@ -113,9 +114,10 @@ def test_telegram_core_bridge_persists_offset_and_dedup(tmp_path: Path):
     assert bridge2.next_offset == 2002
 
 
-def test_telegram_core_bridge_callback_action_routes_to_core():
+def test_telegram_core_bridge_callback_action_routes_to_core(tmp_path: Path):
     gateway = MagicMock()
     relay = MagicMock()
+    relay.config_dir = tmp_path
     bridge = TelegramCoreBridge(gateway=gateway, relay=relay, response_timeout=30)
     bridge._allow_unconfigured_admins = True
     bridge._admin_user_ids = set()
@@ -189,9 +191,10 @@ def test_telegram_core_bridge_alert_disable_callback_updates_guard_settings(tmp_
     assert "data_exfiltration" in settings["disabled_alert_flags"]
 
 
-def test_telegram_core_bridge_blocks_non_admin():
+def test_telegram_core_bridge_blocks_non_admin(tmp_path: Path):
     gateway = MagicMock()
     relay = MagicMock()
+    relay.config_dir = tmp_path
     bridge = TelegramCoreBridge(gateway=gateway, relay=relay, response_timeout=30)
     bridge._admin_user_ids = {"123"}
     bridge._admin_chat_ids = {"123"}
@@ -210,9 +213,43 @@ def test_telegram_core_bridge_blocks_non_admin():
     relay.submit_task.assert_not_called()
 
 
-def test_telegram_core_bridge_requires_confirmation_for_dangerous_prompt():
+def test_telegram_core_bridge_caches_recent_targets_even_when_denied(tmp_path: Path):
     gateway = MagicMock()
     relay = MagicMock()
+    relay.config_dir = tmp_path
+    bridge = TelegramCoreBridge(gateway=gateway, relay=relay, response_timeout=30)
+    bridge._admin_user_ids = {"123"}
+    bridge._admin_chat_ids = {"123"}
+
+    event = MagicMock()
+    event.text = "hello"
+    event.event_id = "1001"
+    event.channel_id = "777"
+    event.user_id = "9911"
+    event.message_id = "42"
+    gateway.normalize_event.return_value = event
+    gateway.send_message.return_value = {"ok": True}
+
+    update = {
+        "update_id": 1001,
+        "message": {
+            "message_id": 42,
+            "chat": {"id": 777, "type": "private"},
+            "from": {"id": 9911, "username": "tester"},
+            "text": "hello",
+        },
+    }
+    out = bridge.process_update(update)
+    assert out == {"ok": True}
+    cache = json.loads((tmp_path / "telegram_recent_targets.json").read_text())
+    assert cache[0]["chat_id"] == "777"
+    assert cache[0]["user_id"] == "9911"
+
+
+def test_telegram_core_bridge_requires_confirmation_for_dangerous_prompt(tmp_path: Path):
+    gateway = MagicMock()
+    relay = MagicMock()
+    relay.config_dir = tmp_path
     bridge = TelegramCoreBridge(gateway=gateway, relay=relay, response_timeout=30)
     bridge._admin_user_ids = set()
     bridge._admin_chat_ids = set()
