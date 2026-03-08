@@ -293,6 +293,11 @@ def _build_executor_prompt(apps_context: str) -> str:
     - `get_agent_config(agent)`
     - `get_agent_status(agent)`
     - `get_job_status(job_id)`
+    - `get_guard_alert_settings()`
+    - `set_guard_alert_verbosity(alert_type, step?)`
+    - `disable_guard_alert_type(alert_type)`
+    - `enable_guard_alert_type(alert_type)`
+    - `reset_guard_alert_preferences()`
     - `armorer_cli(command)`
     - `get_openclaw_setup_context(agent)`
     - `validate_openclaw_selection(agent, config_patch, secrets)`
@@ -307,6 +312,8 @@ def _build_executor_prompt(apps_context: str) -> str:
     - If a background job starts successfully, stop there and return the tracking payload instead of waiting for full completion.
     - If a tool fails or system state disproves success, say that directly in your final answer instead of hiding the failure behind a vague lead-in.
     - When the verifier sends failed criteria or evidence, treat that evidence as concrete debugging input and address it directly.
+    - Guard alert preferences are user-scoped in the operator's personal Armorer config, not per-app repo files.
+    - If the user asks to tune proactive security noise, use the guard alert tools rather than editing files manually.
     - Do not invent tools. Do not call tools named `track_job`, `job_response`, `ui_action`, `message`, `confirm`, `select`, or `text`.
 
     RESPONSE CONTRACT:
@@ -729,6 +736,9 @@ class ArmorerCoreHandler(FileSystemEventHandler):
             from armorer.tools.knowledge import search_knowledge, get_knowledge_topic, list_knowledge_topics
             from armorer.tools.orchestrator import (
                 armorer_cli,
+                disable_guard_alert_type,
+                enable_guard_alert_type,
+                get_guard_alert_settings,
                 get_agent_config,
                 get_agent_details,
                 get_agent_status,
@@ -737,10 +747,12 @@ class ArmorerCoreHandler(FileSystemEventHandler):
                 list_agents,
                 list_agents_structured,
                 run_agent,
+                set_guard_alert_verbosity,
                 start_install_agent_job,
                 start_run_agent_job,
                 start_uninstall_agent_job,
                 stop_agent,
+                reset_guard_alert_preferences,
                 uninstall_agent,
             )
             from armorer.tools.app_setup import apply_openclaw_config, get_openclaw_setup_context, validate_openclaw_selection
@@ -758,6 +770,7 @@ class ArmorerCoreHandler(FileSystemEventHandler):
                 redact_secret, update_app_metadata, file_read, file_write, shell,
                 install_agent, start_install_agent_job, run_agent, start_run_agent_job, stop_agent, uninstall_agent, start_uninstall_agent_job,
                 list_agents, list_agents_structured, get_agent_details, get_agent_config, get_agent_status, get_job_status, armorer_cli,
+                get_guard_alert_settings, set_guard_alert_verbosity, disable_guard_alert_type, enable_guard_alert_type, reset_guard_alert_preferences,
                 get_openclaw_setup_context, validate_openclaw_selection, apply_openclaw_config,
                 search_knowledge, get_knowledge_topic, list_knowledge_topics,
                 workflow, think
@@ -765,6 +778,7 @@ class ArmorerCoreHandler(FileSystemEventHandler):
             verifier_tools = [
                 file_read, shell,
                 list_agents, list_agents_structured, get_agent_details, get_agent_config, get_agent_status, get_job_status, armorer_cli,
+                get_guard_alert_settings,
                 get_openclaw_setup_context,
                 search_knowledge, get_knowledge_topic, list_knowledge_topics,
                 think,

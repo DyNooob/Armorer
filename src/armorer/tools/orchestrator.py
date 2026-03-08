@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional
 
 from armorer.agent_sdk import tool
 from armorer.registry import AppRegistry
+from armorer.security.conversation_guard import ConversationGuard
 
 
 _JOB_LOCK = Lock()
@@ -27,6 +28,93 @@ def _queue_dir(name: str) -> Path:
     root = Path.home() / ".armorer" / name
     root.mkdir(parents=True, exist_ok=True)
     return root
+
+
+def _guard() -> ConversationGuard:
+    return ConversationGuard(config_dir=Path.home() / ".armorer")
+
+
+def _format_guard_settings(guard: ConversationGuard) -> Dict[str, Any]:
+    settings = guard.get_guard_settings()
+    disabled = [guard.alert_flag_label(flag) for flag in settings.get("disabled_alert_flags", [])]
+    thresholds = {
+        guard.alert_flag_label(flag): float(value)
+        for flag, value in (settings.get("alert_flag_thresholds", {}) or {}).items()
+    }
+    return {
+        "ok": True,
+        "settings_file": str(guard.settings_file),
+        "llm_guard_enabled": bool(settings.get("llm_guard_enabled", True)),
+        "alerting_enabled": bool(settings.get("alerting_enabled", True)),
+        "alert_confidence_threshold": float(settings.get("alert_confidence_threshold", 0.0) or 0.0),
+        "per_alert_thresholds": thresholds,
+        "disabled_alert_types": disabled,
+        "message": (
+            f"Guard settings are user-scoped in {guard.settings_file}. "
+            f"Disabled alert types: {', '.join(disabled) if disabled else 'none'}. "
+            f"Per-alert thresholds: {thresholds if thresholds else 'default only'}."
+        ),
+    }
+
+
+@tool
+def get_guard_alert_settings() -> Dict[str, Any]:
+    """Get the current user-scoped proactive security guard alert settings."""
+    return _format_guard_settings(_guard())
+
+
+@tool
+def set_guard_alert_verbosity(alert_type: str, step: float = 0.15) -> Dict[str, Any]:
+    """Reduce guard alert frequency for one alert type by increasing its threshold."""
+    guard = _guard()
+    threshold = guard.increase_alert_threshold(alert_type, step=step)
+    label = guard.alert_flag_label(alert_type)
+    payload = _format_guard_settings(guard)
+    payload["message"] = (
+        f"Reduced alert frequency for {label}. "
+        f"Future alerts of this type now require confidence >= {threshold:.2f}."
+    )
+    return payload
+
+
+@tool
+def disable_guard_alert_type(alert_type: str) -> Dict[str, Any]:
+    """Disable one proactive-security alert type for the current user."""
+    guard = _guard()
+    label = guard.alert_flag_label(alert_type)
+    guard.disable_alert_flag(alert_type)
+    payload = _format_guard_settings(guard)
+    payload["message"] = f"Disabled proactive-security alerts for {label}."
+    return payload
+
+
+@tool
+def enable_guard_alert_type(alert_type: str) -> Dict[str, Any]:
+    """Re-enable one proactive-security alert type for the current user."""
+    guard = _guard()
+    slug = guard.alert_flag_slug(alert_type)
+    settings = guard.get_guard_settings()
+    disabled = [flag for flag in settings.get("disabled_alert_flags", []) if guard.alert_flag_slug(flag) != slug]
+    settings["disabled_alert_flags"] = disabled
+    guard.save_guard_settings(settings)
+    payload = _format_guard_settings(guard)
+    payload["message"] = f"Enabled proactive-security alerts for {guard.alert_flag_label(slug)}."
+    return payload
+
+
+@tool
+def reset_guard_alert_preferences() -> Dict[str, Any]:
+    """Reset proactive-security alert thresholds and disabled alert types to defaults for the current user."""
+    guard = _guard()
+    settings = guard.get_guard_settings()
+    settings["alert_flag_thresholds"] = {}
+    settings["disabled_alert_flags"] = []
+    settings["alert_confidence_threshold"] = 0.0
+    settings["alerting_enabled"] = True
+    guard.save_guard_settings(settings)
+    payload = _format_guard_settings(guard)
+    payload["message"] = "Reset proactive-security alert preferences to defaults."
+    return payload
 
 
 def _clear_queue_files(directory: Path) -> int:
