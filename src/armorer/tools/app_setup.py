@@ -17,6 +17,7 @@ from armorer.apps.openclaw import (
     runtime_openclaw_bin_exists,
     verify_openclaw_channels,
 )
+from armorer.compose_runtime import load_compose_services, recreate_compose_service
 from armorer.apps.openclaw.credential_help import CREDENTIAL_HELP
 from armorer.config import ConfigManager
 from armorer.registry import AppRegistry
@@ -532,6 +533,18 @@ def apply_openclaw_config(
         secrets_map=effective_secrets,
         managed_skill_keys=managed_skill_keys,
     )
+    runtime_restart = {"restarted": False, "warnings": []}
+    if result.get("runtime_env_changed"):
+        services = load_compose_services(install_dir)
+        if "openclaw-gateway" in services:
+            restart_result = recreate_compose_service(install_dir, "openclaw-gateway")
+            if restart_result.returncode == 0:
+                runtime_restart["restarted"] = True
+            else:
+                err = (restart_result.stderr or restart_result.stdout or "").strip()
+                runtime_restart["warnings"].append(
+                    f"Runtime env changed, but Armorer could not restart openclaw-gateway automatically: {err.splitlines()[-1] if err else 'unknown error'}"
+                )
     if bind_channels:
         channel_bind = bind_openclaw_channels(install_dir, list(proposed.enabled_channels), effective_secrets)
         channels_to_verify = list(channel_bind.get("bound_channels", []) or [])
@@ -548,6 +561,7 @@ def apply_openclaw_config(
     registry.add_app(app_meta)
 
     warnings = list(validation.get("warnings") or [])
+    warnings.extend(runtime_restart.get("warnings", []))
     warnings.extend(channel_bind.get("warnings", []))
     warnings.extend(channel_verify.get("warnings", []))
     warnings.extend(pairing_result.get("warnings", []))
@@ -561,6 +575,7 @@ def apply_openclaw_config(
             f"Skills enabled: {', '.join(prepared_skills) or 'none'}."
         ),
         "warnings": warnings,
+        "runtime_restart": runtime_restart,
         "channels_bound": bind_channels,
         "channel_binding": channel_bind,
         "channel_verification": channel_verify,
