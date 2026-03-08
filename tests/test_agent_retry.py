@@ -20,7 +20,6 @@ def _make_agent() -> BaseAgent:
     agent._allow_hosted_fallback = False
     agent.policy_guard = PolicyGuard.default()
     agent._config_manager = None
-    agent._telemetry = False
     return agent
 
 

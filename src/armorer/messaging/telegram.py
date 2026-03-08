@@ -131,6 +131,11 @@ class TelegramGateway(MessagingGateway):
             "raw": data,
         }
 
+    def get_me(self) -> dict[str, Any]:
+        data = self._api_post("getMe", {})
+        result = data.get("result", {}) if isinstance(data, dict) else {}
+        return result if isinstance(result, dict) else {}
+
     def send_document(
         self,
         channel_id: str,
