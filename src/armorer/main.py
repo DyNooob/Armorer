@@ -44,6 +44,7 @@ from armorer.apps.openclaw import (
 from armorer.apps.openclaw.skills import OpenClawSkill, check_openclaw_skill, discover_openclaw_skills
 from armorer.apps.openclaw.credential_help import CREDENTIAL_HELP
 from armorer.compose_runtime import build_compose_service_command
+from armorer.messaging.telegram import TelegramGateway
 from armorer.tools.app_setup import apply_openclaw_config
 from armorer.tools.orchestrator import clear_chat_backlog, clear_job_records
 
@@ -218,7 +219,7 @@ def _prompt_openclaw_pairing_followup(install_dir: Path, enabled_channels: List[
                     "3. Paste that code here so Armorer can approve it.\n\n"
                     "OpenClaw expects a command like:\n"
                     "[bold]openclaw pairing approve telegram <code>[/bold]",
-                    border_style="cyan",
+                    border_style="#2f7d5a",
                 )
             )
         if not _ui_confirm(f"Do you want to approve the {channel} pairing code now?", default=True):
@@ -270,6 +271,38 @@ def _should_bypass_self_dockerize() -> bool:
         return False
     return sys.argv[1] in {"chat", "/chat", "core", "skill"}
 
+
+def _print_plain_process_details(details: str) -> None:
+    if details:
+        console.print(details, markup=False)
+
+
+def _ensure_self_docker_image(project_root: Path, *, force_rebuild: bool = False) -> bool:
+    rebuild_requested = force_rebuild or _env_flag("ARMORER_REBUILD_IMAGE", default=False)
+    image_check = subprocess.run(
+        ["docker", "image", "inspect", "armorer-cli"],
+        capture_output=True,
+        text=True,
+    )
+    if image_check.returncode == 0 and not rebuild_requested:
+        return True
+
+    message = "📦 Building Armorer sandbox image..." if image_check.returncode != 0 else "📦 Rebuilding Armorer sandbox image..."
+    with console.status(f"[bold #7cf1c4]{message}"):
+        build_result = subprocess.run(
+            ["docker", "build", "-t", "armorer-cli", "."],
+            cwd=project_root,
+            capture_output=True,
+            text=True,
+        )
+    if build_result.returncode == 0:
+        return True
+
+    console.print("[bold red]❌ Failed to build Armorer sandbox image.[/bold red]")
+    details = (build_result.stderr or build_result.stdout or "").strip()
+    _print_plain_process_details(details)
+    return False
+
 def _check_self_dockerize():
     """Run Armorer inside Docker by default when invoked on the host."""
     if os.path.exists('/.dockerenv'):
@@ -293,29 +326,32 @@ def _check_self_dockerize():
     if sys.stdin.isatty() and sys.stdout.isatty():
         docker_run_flags.insert(1, "-it")
 
-    with console.status("[bold cyan]🛡️  Armorer is entering the sandbox..."):
-        subprocess.run(["docker", "build", "-t", "armorer-cli", "."], cwd=project_root, capture_output=True, check=True)
-        docker_api_version = os.getenv("DOCKER_API_VERSION", "1.41")
-        cmd = [
-            "docker", *docker_run_flags,
-            "--name", f"armorer-session-{os.getpid()}",
-            "-v", "/var/run/docker.sock:/var/run/docker.sock",
-            "-v", f"{project_root}:{project_root}",
-            "-v", f"{armorer_config}:/root/.armorer",
-            "-w", str(project_root),
-            "-e", f"PYTHONPATH={project_root / 'src'}",
-            "-e", f"HOST_PROJECT_ROOT={project_root}",
-            "-e", f"HOST_ARMORER_CONFIG={armorer_config}", # Pass host path to sibling
-            "-e", "BYPASS_TOOL_CONSENT=true",
-            "-e", "ARMORER_NO_DOCKER=1",
-            "-e", f"DOCKER_API_VERSION={docker_api_version}",
-            "armorer-cli"
-        ] + args
-        try:
-            os.execvp("docker", ["docker"] + cmd[1:])
-        except Exception as e:
-            console.print(f"[bold red]Failed to start Dockerized Armorer:[/bold red] {e}", markup=False)
-            return
+    if not _ensure_self_docker_image(project_root):
+        raise SystemExit(1)
+    with console.status("[bold #7cf1c4]🛡️  Armorer is entering the sandbox..."):
+        pass
+    docker_api_version = os.getenv("DOCKER_API_VERSION", "1.41")
+    cmd = [
+        "docker", *docker_run_flags,
+        "--name", f"armorer-session-{os.getpid()}",
+        "-v", "/var/run/docker.sock:/var/run/docker.sock",
+        "-v", f"{project_root}:{project_root}",
+        "-v", f"{armorer_config}:/root/.armorer",
+        "-w", str(project_root),
+        "-e", f"PYTHONPATH={project_root / 'src'}",
+        "-e", f"HOST_PROJECT_ROOT={project_root}",
+        "-e", f"HOST_ARMORER_CONFIG={armorer_config}", # Pass host path to sibling
+        "-e", "BYPASS_TOOL_CONSENT=true",
+        "-e", "ARMORER_NO_DOCKER=1",
+        "-e", f"DOCKER_API_VERSION={docker_api_version}",
+        "armorer-cli"
+    ] + args
+    console.print()
+    try:
+        os.execvp("docker", ["docker"] + cmd[1:])
+    except Exception as e:
+        console.print(f"[bold red]Failed to start Dockerized Armorer:[/bold red] {e}", markup=False)
+        return
 
 _normalize_slash_commands()
 _check_self_dockerize()
@@ -329,8 +365,8 @@ def _print_logo():
     """
     # Constrain width for better look on wide terminals
     width = min(console.width, 100)
-    console.print(Align.center(Text(logo_text, style="bold cyan"), width=width))
-    console.print(Align.center(Text("S E C U R E   A G E N T   O R C H E S T R A T O R", style="dim cyan"), width=width))
+    console.print(Align.center(Text(logo_text, style="bold green3"), width=width))
+    console.print(Align.center(Text("S E C U R E   A G E N T   O R C H E S T R A T O R", style="green4"), width=width))
     console.print()
 
 def _resolve_install_path(path: str, to_host: bool = False) -> Path:
@@ -474,6 +510,279 @@ def _check_notifications():
         console.print()
     except: pass
 
+
+def _split_csv_values(raw: Optional[str]) -> List[str]:
+    return [item.strip() for item in str(raw or "").split(",") if item and item.strip()]
+
+
+def _join_csv_values(values: List[str]) -> str:
+    deduped: List[str] = []
+    seen = set()
+    for raw in values:
+        item = str(raw or "").strip()
+        if not item or item in seen:
+            continue
+        seen.add(item)
+        deduped.append(item)
+    return ",".join(deduped)
+
+
+def _discover_recent_telegram_targets(gateway: TelegramGateway) -> List[Dict[str, str]]:
+    updates = gateway.get_updates(timeout=1, allowed_updates=["message", "edited_message", "callback_query"])
+    targets: Dict[str, Dict[str, str]] = {}
+    for update in updates:
+        event = gateway.normalize_event(update)
+        if not event:
+            continue
+        payload = event.raw.get("message") or event.raw.get("edited_message") or {}
+        if not isinstance(payload, dict):
+            payload = {}
+        chat = payload.get("chat") if isinstance(payload.get("chat"), dict) else {}
+        sender = payload.get("from") if isinstance(payload.get("from"), dict) else {}
+        chat_id = str(chat.get("id") or event.channel_id or "").strip()
+        if not chat_id:
+            continue
+        chat_type = str(chat.get("type") or "unknown").strip()
+        title = (
+            str(chat.get("title") or "").strip()
+            or (f"@{chat.get('username')}" if chat.get("username") else "")
+            or (f"@{sender.get('username')}" if sender.get("username") else "")
+            or "private chat"
+        )
+        user_id = str(sender.get("id") or event.user_id or "").strip()
+        targets[chat_id] = {
+            "chat_id": chat_id,
+            "chat_type": chat_type,
+            "title": title,
+            "user_id": user_id,
+        }
+    return list(targets.values())
+
+
+def _print_telegram_bot_setup_steps() -> None:
+    console.print(
+        Panel(
+            "[bold]Create a Telegram bot with BotFather[/bold]\n"
+            "1. Open Telegram and search for [bold]@BotFather[/bold].\n"
+            "2. Start the chat and send [bold]/newbot[/bold].\n"
+            "3. Choose a display name for the bot.\n"
+            "4. Choose a username that ends in [bold]bot[/bold], for example [bold]armorer_guard_bot[/bold].\n"
+            "5. Copy the HTTP API token BotFather returns.\n"
+            "6. Open the new bot chat and send [bold]/start[/bold] so Armorer can discover your chat.\n"
+            "7. Return here and paste the token.",
+            title="Telegram Bot Setup",
+            border_style="#2f7d5a",
+            expand=False,
+        )
+    )
+
+
+def _telegram_target_label(target: Dict[str, str]) -> str:
+    parts = [target.get("chat_id", "").strip(), target.get("chat_type", "").strip(), target.get("title", "").strip()]
+    user_id = target.get("user_id", "").strip()
+    if user_id:
+        parts.append(f"user {user_id}")
+    return " · ".join(part for part in parts if part)
+
+
+def _configure_armorer_telegram(config_manager: ConfigManager) -> None:
+    current_token = config_manager.find_vault_key("TELEGRAM_BOT_TOKEN")
+    current_alert_chat = str(config_manager.get_key("TELEGRAM_ALERT_CHAT_ID") or "").strip()
+    current_admin_chat_ids = _split_csv_values(config_manager.get_key("ARMORER_TELEGRAM_ADMIN_CHAT_IDS"))
+    current_admin_user_ids = _split_csv_values(config_manager.get_key("ARMORER_TELEGRAM_ADMIN_USER_IDS"))
+
+    console.print(
+        Panel(
+            "[bold]Telegram is recommended for proactive security.[/bold]\n"
+            "Use it as an out-of-band channel for security alerts, guarded remote actions, and operator approvals.",
+            border_style="#2f7d5a",
+            expand=False,
+        )
+    )
+
+    token_to_use = current_token
+    if current_token:
+        if not _ui_confirm("Reuse the existing TELEGRAM_BOT_TOKEN?", default=True):
+            token_to_use = None
+    if not token_to_use:
+        _print_telegram_bot_setup_steps()
+        token_to_use = _ui_text("Enter TELEGRAM_BOT_TOKEN:")
+        token_to_use = str(token_to_use or "").strip()
+        if not token_to_use:
+            console.print("[yellow]Telegram setup skipped: no bot token provided.[/yellow]")
+            return
+        config_manager.save_to_vault("TELEGRAM_BOT_TOKEN", token_to_use, description="Armorer Telegram Bot Token")
+
+    gateway = TelegramGateway(bot_token=token_to_use)
+    try:
+        me = gateway.get_me()
+    except Exception as exc:
+        console.print(f"[red]✗ Telegram bot validation failed:[/red] {exc}")
+        return
+
+    bot_name = str(me.get("username") or me.get("first_name") or "unknown").strip()
+    console.print(f"[green]✓ Telegram bot is reachable:[/green] [bold]{bot_name}[/bold]")
+
+    discovered_targets: List[Dict[str, str]] = []
+    if _ui_confirm("Discover recent Telegram chats now?", default=True):
+        console.print(
+            Panel(
+                "Next step:\n"
+                "1. Open your bot chat in Telegram.\n"
+                "2. Send a message such as [bold]/start[/bold] or [bold]hello[/bold].\n"
+                "3. Return here so Armorer can inspect recent Telegram updates.\n"
+                "Armorer will then help you choose the alert and admin chat safely.",
+                border_style="#2f7d5a",
+                expand=False,
+            )
+        )
+        _ui_text("Press Enter after messaging the bot:", default="")
+        try:
+            discovered_targets = _discover_recent_telegram_targets(gateway)
+        except Exception as exc:
+            console.print(f"[yellow]⚠ Could not fetch recent Telegram chats:[/yellow] {exc}")
+            discovered_targets = []
+
+    alert_chat = current_alert_chat
+    if discovered_targets:
+        labels = {_telegram_target_label(target): target for target in discovered_targets}
+        choices: List[Any] = list(labels.keys())
+        if current_alert_chat:
+            choices.append(f"Keep current alert chat ({current_alert_chat})")
+        choices.append("Enter chat ID manually")
+        selected = _ui_select("Choose the Telegram chat for proactive security alerts:", choices=choices)
+        if selected in labels:
+            alert_chat = labels[selected]["chat_id"]
+        elif selected == "Enter chat ID manually":
+            alert_chat = str(_ui_text("Enter Telegram chat ID for alerts:", default=current_alert_chat or None) or "").strip()
+    else:
+        if current_alert_chat and _ui_confirm(f"Keep current Telegram alert chat ({current_alert_chat})?", default=True):
+            alert_chat = current_alert_chat
+        else:
+            alert_chat = str(_ui_text("Enter Telegram chat ID for alerts (optional):", default=current_alert_chat or None) or "").strip()
+
+    if alert_chat:
+        config_manager.set_key("TELEGRAM_ALERT_CHAT_ID", alert_chat)
+
+    default_admin_chat_ids = current_admin_chat_ids[:]
+    if alert_chat and alert_chat not in default_admin_chat_ids:
+        default_admin_chat_ids.insert(0, alert_chat)
+    admin_chats_input = _ui_text(
+        "Admin chat IDs (comma-separated, blank keeps the default set):",
+        default=_join_csv_values(default_admin_chat_ids) or None,
+    )
+    admin_chat_ids = _split_csv_values(admin_chats_input)
+    if not admin_chat_ids and default_admin_chat_ids:
+        admin_chat_ids = default_admin_chat_ids
+    config_manager.set_key("ARMORER_TELEGRAM_ADMIN_CHAT_IDS", _join_csv_values(admin_chat_ids))
+
+    discovered_user_ids = [target["user_id"] for target in discovered_targets if target.get("user_id")]
+    default_admin_user_ids = current_admin_user_ids[:] or discovered_user_ids[:1]
+    admin_users_input = _ui_text(
+        "Admin user IDs (comma-separated, optional):",
+        default=_join_csv_values(default_admin_user_ids) or None,
+    )
+    admin_user_ids = _split_csv_values(admin_users_input)
+    config_manager.set_key("ARMORER_TELEGRAM_ADMIN_USER_IDS", _join_csv_values(admin_user_ids))
+
+    config_manager.set_key("ARMORER_TELEGRAM_ALLOW_UNCONFIGURED_ADMINS", "false")
+
+    if alert_chat and _ui_confirm("Send a test message to the proactive security chat now?", default=True):
+        try:
+            gateway.send_message(
+                alert_chat,
+                "Armorer proactive security channel configured successfully.\n"
+                "You can use this chat for alerts and guarded operator actions.",
+            )
+            console.print("[green]✓ Sent a Telegram test message.[/green]")
+        except Exception as exc:
+            console.print(f"[yellow]⚠ Telegram test message failed:[/yellow] {exc}")
+
+    console.print("[green]✓ Telegram proactive security settings saved.[/green]")
+    console.print(
+        Panel(
+            "Next steps:\n"
+            "1. Run [bold]uv run armorer core restart[/bold] if Armorer Core is already running.\n"
+            "2. Send a message to the bot from the configured admin chat.\n"
+            "3. Armorer should reply in Telegram and require confirmations for high-risk actions.",
+            title="Telegram Activation",
+            border_style="#2f7d5a",
+            expand=False,
+        )
+    )
+
+
+def _telegram_proactive_security_ready(config_manager: ConfigManager) -> bool:
+    return bool(config_manager.find_vault_key("TELEGRAM_BOT_TOKEN")) and bool(
+        config_manager.get_key("TELEGRAM_ALERT_CHAT_ID") or config_manager.get_key("ARMORER_TELEGRAM_ADMIN_CHAT_IDS")
+    )
+
+
+def _maybe_onboard_proactive_security(config_manager: ConfigManager, trigger: str) -> None:
+    if not sys.stdin.isatty():
+        return
+
+    prompted = str(config_manager.get_key("ARMORER_PROACTIVE_SECURITY_PROMPTED") or "").strip().lower() in {"1", "true", "yes", "on"}
+    enabled = str(config_manager.get_key("ARMORER_PROACTIVE_SECURITY_ENABLED") or "").strip().lower() in {"1", "true", "yes", "on"}
+    telegram_ready = _telegram_proactive_security_ready(config_manager)
+
+    if prompted and (not enabled or telegram_ready):
+        return
+
+    if prompted and enabled and not telegram_ready:
+        console.print(
+            Panel(
+                "[bold]Proactive security is enabled, but Telegram is not configured.[/bold]\n"
+                "Telegram is required for proactive alerts and guarded operator approvals.",
+                title="Action Required",
+                border_style="#2f7d5a",
+                expand=False,
+            )
+        )
+        _configure_armorer_telegram(config_manager)
+        if not _telegram_proactive_security_ready(config_manager):
+            console.print("[yellow]Proactive security remains incomplete until Telegram setup is finished.[/yellow]")
+        return
+
+    console.print(
+        Panel(
+            "[bold]Armorer can monitor managed agents for proactive security.[/bold]\n"
+            "It watches registered monitor targets and session/runtime activity, then routes alerts and guarded approvals through Telegram.\n"
+            f"You are starting to manage agents through: [bold]{trigger}[/bold]",
+            title="Proactive Security",
+            border_style="#2f7d5a",
+            expand=False,
+        )
+    )
+
+    if not _ui_confirm("Enable proactive security for managed agents now?", default=True):
+        config_manager.set_key("ARMORER_PROACTIVE_SECURITY_PROMPTED", "true")
+        config_manager.set_key("ARMORER_PROACTIVE_SECURITY_ENABLED", "false")
+        console.print("[dim]Skipped for now. You can enable it later with [bold]armorer config[/bold].[/dim]")
+        return
+
+    if not telegram_ready:
+        console.print(
+            Panel(
+                "Telegram setup is required before proactive alerts can work.\n"
+                "Armorer will configure the bot and admin chat now.",
+                title="Telegram Required",
+                border_style="#2f7d5a",
+                expand=False,
+            )
+        )
+        _configure_armorer_telegram(config_manager)
+        telegram_ready = _telegram_proactive_security_ready(config_manager)
+        if not telegram_ready:
+            config_manager.set_key("ARMORER_PROACTIVE_SECURITY_PROMPTED", "true")
+            config_manager.set_key("ARMORER_PROACTIVE_SECURITY_ENABLED", "false")
+            console.print("[yellow]Proactive security was not enabled because Telegram setup was not completed.[/yellow]")
+            return
+
+    config_manager.set_key("ARMORER_PROACTIVE_SECURITY_PROMPTED", "true")
+    config_manager.set_key("ARMORER_PROACTIVE_SECURITY_ENABLED", "true")
+    console.print("[green]✓ Proactive security enabled for managed agents.[/green]")
+
 def _ensure_armorer_core():
     """Ensure the Armorer Core background service is running and healthy."""
     # If we are already in Docker, we don't manage the core (to avoid suicide)
@@ -499,7 +808,7 @@ def _ensure_armorer_core():
         )
         if remove_result.returncode != 0:
             console.print("[bold red]❌ Failed to remove stale Core container:[/bold red]")
-            console.print((remove_result.stderr or remove_result.stdout or "Unknown error").strip())
+            _print_plain_process_details((remove_result.stderr or remove_result.stdout or "Unknown error").strip())
             raise SystemExit(1)
 
     # 3. Launch/Recreate NEW Core
@@ -510,33 +819,10 @@ def _ensure_armorer_core():
     # If passed from self-dockerize, use that. Otherwise use local home.
     host_config = os.getenv("HOST_ARMORER_CONFIG", str(Path.home() / ".armorer"))
     host_installed = str(Path(host_root) / "installed")
+    host_source_dir = Path(host_root) / "src"
         
-    # Check if image already exists (first build can be slow)
-    image_check = subprocess.run(
-        ["docker", "image", "inspect", "armorer-cli"],
-        capture_output=True
-    )
-    if image_check.returncode != 0:
-        console.print("[bold cyan]📦 Building Armorer image (first time — this may take a few minutes)...[/bold cyan]")
-        build_result = subprocess.run(
-            ["docker", "build", "-t", "armorer-cli", "."],
-            cwd=project_root,
-        )
-        if build_result.returncode != 0:
-            console.print("[bold red]❌ Docker build failed. Check output above.[/bold red]")
-            raise SystemExit(1)
-    else:
-        # Image exists — rebuild quietly to pick up any code changes
-        with console.status("[bold cyan]Updating Armorer image..."):
-            build_result = subprocess.run(
-                ["docker", "build", "-t", "armorer-cli", "."],
-                cwd=project_root,
-                capture_output=True,
-            )
-            if build_result.returncode != 0:
-                console.print("[bold red]❌ Docker build failed:[/bold red]")
-                console.print(build_result.stderr.decode() if build_result.stderr else "Unknown error")
-                raise SystemExit(1)
+    if not _ensure_self_docker_image(project_root, force_rebuild=is_dev):
+        raise SystemExit(1)
     
     # Detect host Docker API version to prevent incompatibility errors
     docker_version = "1.41" # Safe default
@@ -549,7 +835,7 @@ def _ensure_armorer_core():
     # Fetch keys using ConfigManager (checks env, .env, and Keychain)
     config_manager = ConfigManager()
     
-    with console.status("[bold cyan]Starting Armorer Core Service..."):
+    with console.status("[bold #7cf1c4]Starting Armorer Core Service..."):
         cmd = [
             "docker", "run", "-d", "--name", core_name,
             "-v", "/var/run/docker.sock:/var/run/docker.sock",
@@ -563,12 +849,17 @@ def _ensure_armorer_core():
             "-e", f"OPENROUTER_API_KEY={config_manager.get_key('OPENROUTER_API_KEY') or ''}",
             "-e", f"ANTHROPIC_API_KEY={config_manager.get_key('ANTHROPIC_API_KEY') or ''}",
             "-e", f"GEMINI_API_KEY={config_manager.get_key('GEMINI_API_KEY') or ''}",
-            "-e", f"LANGFUSE_ENABLED={config_manager.get_key('LANGFUSE_ENABLED') or 'false'}",
-            "-e", f"LANGFUSE_BASE_URL={config_manager.get_key('LANGFUSE_BASE_URL') or 'https://cloud.langfuse.com'}",
-            "-e", f"LANGFUSE_PUBLIC_KEY={config_manager.find_vault_key('LANGFUSE_PUBLIC_KEY') or ''}",
-            "-e", f"LANGFUSE_SECRET_KEY={config_manager.find_vault_key('LANGFUSE_SECRET_KEY') or ''}",
+            "-e", f"TELEGRAM_BOT_TOKEN={config_manager.find_vault_key('TELEGRAM_BOT_TOKEN') or ''}",
+            "-e", f"TELEGRAM_ALERT_CHAT_ID={config_manager.get_key('TELEGRAM_ALERT_CHAT_ID') or ''}",
+            "-e", f"ARMORER_TELEGRAM_ADMIN_CHAT_IDS={config_manager.get_key('ARMORER_TELEGRAM_ADMIN_CHAT_IDS') or ''}",
+            "-e", f"ARMORER_TELEGRAM_ADMIN_USER_IDS={config_manager.get_key('ARMORER_TELEGRAM_ADMIN_USER_IDS') or ''}",
+            "-e", f"ARMORER_TELEGRAM_ALLOW_UNCONFIGURED_ADMINS={config_manager.get_key('ARMORER_TELEGRAM_ALLOW_UNCONFIGURED_ADMINS') or ''}",
+            "-e", f"ARMORER_CONFIRM_TTL_S={config_manager.get_key('ARMORER_CONFIRM_TTL_S') or ''}",
             "-e", "BYPASS_TOOL_CONSENT=true",
         ]
+
+        if (host_source_dir / "armorer" / "core.py").exists():
+            cmd.extend(["-v", f"{host_source_dir}:/app/src:ro"])
 
         
         # Pass OLLAMA_BASE_URL if it exists
@@ -593,7 +884,7 @@ def _ensure_armorer_core():
         run_result = subprocess.run(cmd, capture_output=True)
         if run_result.returncode != 0:
             console.print("[bold red]❌ Failed to start Core container:[/bold red]")
-            console.print(run_result.stderr.decode() if run_result.stderr else "Unknown error")
+            _print_plain_process_details((run_result.stderr.decode() if run_result.stderr else "Unknown error").strip())
             raise SystemExit(1)
         console.print("[dim]🛡️  Armorer Core Service is active.[/dim]")
 
@@ -647,7 +938,7 @@ def _chat_command_impl():
     terminal_width = console.width or 80
     ui_width = min(terminal_width, 100)
     
-    console.print(Align.center(Rule("Armorer Secure Session", style="cyan", characters="─"), width=ui_width))
+    console.print(Align.center(Rule("Armorer Secure Session", style="#2f7d5a", characters="─"), width=ui_width))
     console.print()
     
     welcome_text = Text("Welcome. I am the Armorer Core.\nYou are connected via the CLI Interface.\n\n", justify="center")
@@ -656,7 +947,7 @@ def _chat_command_impl():
     console.print(Align.center(
         Panel(
             welcome_text,
-            border_style="cyan", 
+            border_style="#2f7d5a", 
             title="🛡️ Armorer v0.1", 
             width=min(ui_width, 80),
             padding=(1, 2)
@@ -685,7 +976,7 @@ def _chat_command_impl():
             with open(inbox / f"{task_id}.json", "w") as f:
                 json.dump(task, f)
             
-            with console.status("[bold cyan]🛡️  Armorer is thinking...") as status:
+            with console.status("[bold #7cf1c4]🛡️  Armorer is thinking...") as status:
                 # Poll for result and status updates
                 result_path = outbox / f"{task_id}.json"
                 status_path = config_dir / "status" / f"{task_id}.json"
@@ -739,8 +1030,8 @@ def _chat_command_impl():
                     console.print()
                     console.print(Panel(
                         Markdown(message),
-                        title="[bold cyan]🛡️  Armorer Core[/bold cyan]",
-                        border_style="cyan",
+                        title="[bold #7cf1c4]🛡️  Armorer Core[/bold #7cf1c4]",
+                        border_style="#2f7d5a",
                         padding=(1, 2)
                     ))
                     console.print()
@@ -790,9 +1081,9 @@ def _chat_command_impl():
                             jobs_dir = config_dir / "jobs"
                             jobs_dir.mkdir(exist_ok=True)
                             job_path = jobs_dir / f"{job_id}.json"
-                            console.print(f"[cyan]{job_message}[/cyan]")
+                            console.print(f"[#7cf1c4]{job_message}[/#7cf1c4]")
                             if job_id:
-                                with console.status(f"[bold cyan]{job_message}") as status:
+                                with console.status(f"[bold #7cf1c4]{job_message}") as status:
                                     waited = 0.0
                                     last_status_msg = None
                                     while waited < 1800:
@@ -815,8 +1106,8 @@ def _chat_command_impl():
                                                     console.print()
                                                     console.print(Panel(
                                                         Markdown((current_msg or "Background job finished.") + ("\n\n```text\n" + "\n".join(str(x) for x in recent[-8:]) + "\n```" if recent else "")),
-                                                        title="[bold cyan]🛡️  Job Update[/bold cyan]",
-                                                        border_style="cyan",
+                                                        title="[bold #7cf1c4]🛡️  Job Update[/bold #7cf1c4]",
+                                                        border_style="#2f7d5a",
                                                         padding=(1, 2)
                                                     ))
                                                     console.print()
@@ -846,7 +1137,7 @@ def _chat_command_impl():
                             with open(inbox / f"{task_id}.json", "w") as f: json.dump(task, f)
                             
                             # RE-ENTER WAIT LOOP (Simple recursion)
-                            with console.status("[bold cyan]🛡️  Armorer is working...") as status:
+                            with console.status("[bold #7cf1c4]🛡️  Armorer is working...") as status:
                                 result_path = outbox / f"{task_id}.json"
                                 status_path = config_dir / "status" / f"{task_id}.json"
                                 waited = 0
@@ -871,7 +1162,7 @@ def _chat_command_impl():
                                     except: pass
                                     
                                     os.remove(result_path)
-                                    console.print(f"\n[bold cyan]🛡️  Armorer Core:[/bold cyan]")
+                                    console.print(f"\n[bold #7cf1c4]🛡️  Armorer Core:[/bold #7cf1c4]")
                                     console.print(f"{final_resp}\n")
 
                 else:
@@ -1270,14 +1561,14 @@ def _print_credential_help(key_name: str) -> None:
             f"[bold]{info['title']}[/bold]\n"
             f"{info['summary']}\n"
             f"[dim]Where to get it: {info['where']}[/dim]",
-            border_style="cyan",
+            border_style="#2f7d5a",
             expand=False,
         )
     )
 
 
 def _print_setup_section(title: str, body: str) -> None:
-    console.print(Panel(body, title=title, border_style="blue", expand=False))
+    console.print(Panel(body, title=title, border_style="#2f7d5a", expand=False))
 
 
 def _prompt_secret_with_help(
@@ -1887,7 +2178,7 @@ def _attempt_agentic_run_repair(
         action = _signature_default_action(signature)
         _record_repair_memory(agent=agent, signature=signature, diagnosis=diagnosis, action=action)
         history.append({"attempt": attempt, "diagnosis": diagnosis, "fix_type": fix.get("fix_type", "")})
-        console.print(f"[cyan]↻ Applied repair attempt {attempt}/{max_attempts}. Retrying run...[/cyan]")
+        console.print(f"[#7cf1c4]↻ Applied repair attempt {attempt}/{max_attempts}. Retrying run...[/#7cf1c4]")
         return True
 
     console.print("[dim]Autonomous repair could not find a valid fix for this run failure.[/dim]")
@@ -2115,11 +2406,11 @@ def _run_compose_service_command(
     delegate = built["delegate"]
     if delegate:
         console.print(
-            f"\n[cyan]▶ {label}: docker compose exec -T {delegate['service']} {' '.join(delegate['command'])}[/cyan]"
+            f"\n[#7cf1c4]▶ {label}: docker compose exec -T {delegate['service']} {' '.join(delegate['command'])}[/#7cf1c4]"
         )
     else:
         console.print(
-            f"\n[cyan]▶ {label}: docker compose run --rm {service_name} {' '.join(run_args)}[/cyan]"
+            f"\n[#7cf1c4]▶ {label}: docker compose run --rm {service_name} {' '.join(run_args)}[/#7cf1c4]"
         )
     return subprocess.run(
         built["cmd"],
@@ -2255,6 +2546,7 @@ def _reconcile_openclaw_channels_on_run(app_meta: AppMetadata, install_dir: Path
 def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str] = None):
     load_dotenv(override=True); _check_notifications()
     config_manager = ConfigManager()
+    _maybe_onboard_proactive_security(config_manager, f"run {agent}")
     registry = AppRegistry()
     app_meta = registry.get_app(agent)
     if not app_meta:
@@ -2299,7 +2591,7 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
         update_available = False
         try:
             if not _recent_install_skip_update(app_meta, install_dir):
-                with console.status("[bold cyan]Checking for agent updates..."):
+                with console.status("[bold #7cf1c4]Checking for agent updates..."):
                     update_available = _is_repo_behind_upstream(install_dir)
         except Exception:
             pass
@@ -2309,7 +2601,7 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
             if not sys.stdin.isatty():
                 console.print("[dim]Skipping update prompt in non-interactive mode.[/dim]")
             elif _ui_confirm(f"Would you like to update {app_meta.name} now?", default=True):
-                console.print(f"[cyan]Updating {app_meta.name}...[/cyan]")
+                console.print(f"[#7cf1c4]Updating {app_meta.name}...[/#7cf1c4]")
                 subprocess.run(["git", "pull", "--ff-only"], cwd=install_dir)
                 console.print("[green]✓ Updated successfully.[/green]\n")
 
@@ -2556,7 +2848,8 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
                     break
                 console.print(f"[yellow]Runtime instability detected:[/yellow]\n{instability}")
             else:
-                console.print(f"[yellow]docker compose up failed:[/yellow] {(result.stderr or '').strip()[:300]}")
+                console.print("[yellow]docker compose up failed:[/yellow]")
+                _print_plain_process_details((result.stderr or "").strip()[:300])
 
             if repair_budget > 0 and _attempt_agentic_run_repair(
                 agent=agent,
@@ -2573,9 +2866,9 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
             # 1. Offer cached shortcuts if available
             if app_meta.run_commands:
                 console.print(Panel(
-                    "[bold cyan]🚀 Command Shortcuts[/bold cyan]\n"
+                    "[bold #7cf1c4]🚀 Command Shortcuts[/bold #7cf1c4]\n"
                     "Armorer found these pre-defined commands for this agent.",
-                    border_style="cyan", expand=False
+                    border_style="#2f7d5a", expand=False
                 ))
                 
                 shortcut_labels = [c.get("label") for c in app_meta.run_commands]
@@ -2685,7 +2978,7 @@ def scan(agent: str):
     install_dir = _resolve_install_path(app_meta.install_path)
     scanner = VulnerabilityScanner(target_dir=str(install_dir))
     
-    with console.status(f"[bold cyan]🛡️  Scanning {agent}..."):
+    with console.status(f"[bold #7cf1c4]🛡️  Scanning {agent}..."):
         result = scanner.scan()
     
     scanner.render_report(result, agent)
@@ -2703,6 +2996,8 @@ def install(
     load_dotenv(override=True)
     _check_notifications()
     _print_logo()
+    config_manager = ConfigManager()
+    _maybe_onboard_proactive_security(config_manager, f"install {agent}")
 
     from armorer.scanner import VulnerabilityScanner
     from armorer.installers.dynamic import DynamicInstaller
@@ -2766,7 +3061,7 @@ def install(
         should_scan = _ui_confirm("Perform a security scan before installing?", default=True)
     
     if should_scan:
-        with console.status("[bold cyan]🛡️  Scanning for vulnerabilities..."):
+        with console.status("[bold #7cf1c4]🛡️  Scanning for vulnerabilities..."):
             scanner = VulnerabilityScanner()
             scan_result = scanner.scan()
         
@@ -2873,9 +3168,9 @@ def list_apps():
     except Exception:
         pass
 
-    table = Table(title="🛡️  Installed Agents", border_style="cyan", show_lines=True)
+    table = Table(title="🛡️  Installed Agents", border_style="#2f7d5a", show_lines=True)
     table.add_column("Alias", style="bold white", no_wrap=True)
-    table.add_column("Agent", style="cyan", no_wrap=True)
+    table.add_column("Agent", style="#7cf1c4", no_wrap=True)
     table.add_column("Status", no_wrap=True)
     table.add_column("Health", no_wrap=True)
     table.add_column("Path", style="dim")
@@ -3143,16 +3438,45 @@ def config():
     """Manage Armorer configuration and model settings."""
     _print_logo()
     config_manager = ConfigManager()
-    
-    choices = [
-        "Change Model",
-        "Update API Keys",
-        "Configure Langfuse",
-        "View Current Config",
-        "Back",
-    ]
+    telegram_ready = bool(config_manager.find_vault_key("TELEGRAM_BOT_TOKEN")) and bool(
+        config_manager.get_key("TELEGRAM_ALERT_CHAT_ID") or config_manager.get_key("ARMORER_TELEGRAM_ADMIN_CHAT_IDS")
+    )
+    proactive_enabled = str(config_manager.get_key("ARMORER_PROACTIVE_SECURITY_ENABLED") or "false").strip().lower() in {"1", "true", "yes", "on"}
+    proactive_prompted = str(config_manager.get_key("ARMORER_PROACTIVE_SECURITY_PROMPTED") or "false").strip().lower() in {"1", "true", "yes", "on"}
+
+    console.print(
+        Panel(
+            "If Armorer is managing agents for you, [bold]Telegram is the recommended proactive security channel[/bold].\n"
+            "It gives you out-of-band alerts and a safer operator path for approvals and interventions.",
+            border_style="#2f7d5a",
+            expand=False,
+        )
+    )
+
+    if not telegram_ready:
+        console.print(
+            Panel(
+                "[bold]Telegram is not configured yet.[/bold]\n"
+                "Armorer recommends setting it up now so alerts and guarded approvals have an out-of-band path.",
+                title="Recommended Setup",
+                border_style="#2f7d5a",
+                expand=False,
+            )
+        )
+        if _ui_confirm("Start Telegram setup now?", default=True):
+            _configure_armorer_telegram(config_manager)
+            telegram_ready = bool(config_manager.find_vault_key("TELEGRAM_BOT_TOKEN")) and bool(
+                config_manager.get_key("TELEGRAM_ALERT_CHAT_ID") or config_manager.get_key("ARMORER_TELEGRAM_ADMIN_CHAT_IDS")
+            )
     
     while True:
+        choices = [
+            "Change Model",
+            "Update API Keys",
+            f"Configure Telegram ({'Configured' if telegram_ready else 'Recommended'})",
+            "View Current Config",
+            "Back",
+        ]
         choice = questionary.select("Settings:", choices=choices).ask()
         if not choice or choice == "Back": break
         
@@ -3203,7 +3527,7 @@ def config():
                     base_url = "http://localhost:11434/v1/"
                 
                 # Check connectivity
-                with console.status(f"[bold cyan]Testing connectivity to {base_url}..."):
+                with console.status(f"[bold #7cf1c4]Testing connectivity to {base_url}..."):
                     try:
                         import httpx
                         # Try to list models (OpenAI compatible endpoint)
@@ -3230,95 +3554,14 @@ def config():
                     config_manager.save_to_vault(key_name, key_val, description=f"{provider.capitalize()} API Key")
                     console.print(f"[green]✓ {key_name} updated in vault.[/green]")
 
-        elif choice == "Configure Langfuse":
-            current_lf = (config_manager.get_key("LANGFUSE_ENABLED") or "false").lower() == "true"
-            toggle_label = "Disable (currently on)" if current_lf else "Enable (currently off)"
-            lf_action = questionary.select(
-                "Langfuse Observability:",
-                choices=[toggle_label, "Set API Keys", "Set Base URL", "Back"]
-            ).ask()
-            if not lf_action or lf_action == "Back":
-                continue
-
-            if lf_action == toggle_label:
-                if current_lf:
-                    # Disabling — no validation needed
-                    config_manager.set_key("LANGFUSE_ENABLED", "false")
-                    console.print("[green]✗ Disabled[/green] Langfuse tracing")
-                else:
-                    # Enabling — ensure credentials are present
-                    pub = config_manager.find_vault_key("LANGFUSE_PUBLIC_KEY")
-                    sec = config_manager.find_vault_key("LANGFUSE_SECRET_KEY")
-                    base = config_manager.get_key("LANGFUSE_BASE_URL")
-
-                    if not pub:
-                        pub = questionary.password("LANGFUSE_PUBLIC_KEY is required:").ask()
-                        if pub:
-                            config_manager.save_to_vault("LANGFUSE_PUBLIC_KEY", pub, description="Langfuse Public Key")
-                    if not sec:
-                        sec = questionary.password("LANGFUSE_SECRET_KEY is required:").ask()
-                        if sec:
-                            config_manager.save_to_vault("LANGFUSE_SECRET_KEY", sec, description="Langfuse Secret Key")
-                    if not base:
-                        region = questionary.select(
-                            "Langfuse Region:",
-                            choices=[
-                                "EU (cloud.langfuse.com)",
-                                "US (us.cloud.langfuse.com)",
-                                "Custom / Self-hosted",
-                            ]
-                        ).ask()
-                        if region and "EU" in region:
-                            base = "https://cloud.langfuse.com"
-                        elif region and "US" in region:
-                            base = "https://us.cloud.langfuse.com"
-                        elif region:
-                            base = questionary.text("Enter Langfuse base URL:").ask()
-                        if base:
-                            config_manager.set_key("LANGFUSE_BASE_URL", base)
-
-                    if pub and sec:
-                        config_manager.set_key("LANGFUSE_ENABLED", "true")
-                        console.print("[green]✓ Enabled[/green] Langfuse tracing")
-                    else:
-                        console.print("[red]✗ Cannot enable — missing API keys.[/red]")
-
-            elif lf_action == "Set API Keys":
-                pub = questionary.password("Enter LANGFUSE_PUBLIC_KEY:").ask()
-                if pub:
-                    config_manager.save_to_vault(
-                        "LANGFUSE_PUBLIC_KEY", pub, description="Langfuse Public Key"
-                    )
-                    console.print("[green]✓ LANGFUSE_PUBLIC_KEY saved[/green]")
-                sec = questionary.password("Enter LANGFUSE_SECRET_KEY:").ask()
-                if sec:
-                    config_manager.save_to_vault(
-                        "LANGFUSE_SECRET_KEY", sec, description="Langfuse Secret Key"
-                    )
-                    console.print("[green]✓ LANGFUSE_SECRET_KEY saved[/green]")
-
-            elif lf_action == "Set Base URL":
-                region = questionary.select(
-                    "Langfuse Region:",
-                    choices=[
-                        "EU (cloud.langfuse.com)",
-                        "US (us.cloud.langfuse.com)",
-                        "Custom / Self-hosted",
-                    ]
-                ).ask()
-                if region and "EU" in region:
-                    config_manager.set_key("LANGFUSE_BASE_URL", "https://cloud.langfuse.com")
-                elif region and "US" in region:
-                    config_manager.set_key("LANGFUSE_BASE_URL", "https://us.cloud.langfuse.com")
-                elif region:
-                    url = questionary.text("Enter Langfuse base URL:").ask()
-                    if url:
-                        config_manager.set_key("LANGFUSE_BASE_URL", url)
-                if region:
-                    console.print(f"[green]✓ Langfuse base URL updated[/green]")
+        elif choice.startswith("Configure Telegram"):
+            _configure_armorer_telegram(config_manager)
+            telegram_ready = bool(config_manager.find_vault_key("TELEGRAM_BOT_TOKEN")) and bool(
+                config_manager.get_key("TELEGRAM_ALERT_CHAT_ID") or config_manager.get_key("ARMORER_TELEGRAM_ADMIN_CHAT_IDS")
+            )
 
         elif choice == "View Current Config":
-            table = Table(title="Current Configuration", border_style="cyan")
+            table = Table(title="Current Configuration", border_style="#2f7d5a")
             table.add_column("Key", style="bold")
             table.add_column("Value")
             
@@ -3339,15 +3582,20 @@ def config():
             if env.get("MODEL_PROVIDER") == "ollama":
                 table.add_row("OLLAMA_BASE_URL", env.get("OLLAMA_BASE_URL", "http://localhost:11434/v1/"))
 
-            # Langfuse status
+            # Telegram proactive security status
             table.add_section()
-            lf_enabled = (env.get("LANGFUSE_ENABLED", "false")).lower() == "true"
-            table.add_row("LANGFUSE_ENABLED", "[green]true[/green]" if lf_enabled else "false")
-            lf_pub = config_manager.find_vault_key("LANGFUSE_PUBLIC_KEY")
-            table.add_row("LANGFUSE_PUBLIC_KEY", "********" if lf_pub else "[red]Not set[/red]")
-            lf_sec = config_manager.find_vault_key("LANGFUSE_SECRET_KEY")
-            table.add_row("LANGFUSE_SECRET_KEY", "********" if lf_sec else "[red]Not set[/red]")
-            table.add_row("LANGFUSE_BASE_URL", env.get("LANGFUSE_BASE_URL", "https://cloud.langfuse.com"))
+            telegram_token = config_manager.find_vault_key("TELEGRAM_BOT_TOKEN")
+            telegram_alert_chat = config_manager.get_key("TELEGRAM_ALERT_CHAT_ID")
+            telegram_admin_chats = config_manager.get_key("ARMORER_TELEGRAM_ADMIN_CHAT_IDS")
+            telegram_admin_users = config_manager.get_key("ARMORER_TELEGRAM_ADMIN_USER_IDS")
+            allow_unconfigured = config_manager.get_key("ARMORER_TELEGRAM_ALLOW_UNCONFIGURED_ADMINS") or "false"
+            table.add_row("TELEGRAM_BOT_TOKEN", "********" if telegram_token else "[red]Not set[/red]")
+            table.add_row("TELEGRAM_ALERT_CHAT_ID", telegram_alert_chat or "[yellow]Not set[/yellow]")
+            table.add_row("ARMORER_TELEGRAM_ADMIN_CHAT_IDS", telegram_admin_chats or "[yellow]Not set[/yellow]")
+            table.add_row("ARMORER_TELEGRAM_ADMIN_USER_IDS", telegram_admin_users or "[yellow]Not set[/yellow]")
+            table.add_row("ARMORER_TELEGRAM_ALLOW_UNCONFIGURED_ADMINS", allow_unconfigured)
+            table.add_row("ARMORER_PROACTIVE_SECURITY_ENABLED", str(proactive_enabled).lower())
+            table.add_row("ARMORER_PROACTIVE_SECURITY_PROMPTED", str(proactive_prompted).lower())
                 
             console.print(table)
 
@@ -3497,7 +3745,7 @@ app.add_typer(core_app, name="core")
 def core_status():
     state = _inspect_named_container("armorer-core")
     status = str(state["status"] or "").strip()
-    console.print(Rule("Armorer Core Status", style="cyan"))
+    console.print(Rule("Armorer Core Status", style="#2f7d5a"))
     if not status: console.print("[yellow]Core is not installed.[/yellow]")
     else: console.print(f"{'[green]● Active[/green]' if 'Up' in status else '[red]○ Inactive[/red]'} ({status})")
 
@@ -3513,7 +3761,7 @@ def core_restart():
         remove_result = subprocess.run(["docker", "rm", "-f", "armorer-core"], capture_output=True, text=True)
         if remove_result.returncode != 0:
             console.print("[red]✗ Failed to remove existing Armorer Core container.[/red]")
-            console.print((remove_result.stderr or remove_result.stdout or "Unknown error").strip())
+            _print_plain_process_details((remove_result.stderr or remove_result.stdout or "Unknown error").strip())
             raise typer.Exit(1)
     _ensure_armorer_core()
     result = subprocess.run(

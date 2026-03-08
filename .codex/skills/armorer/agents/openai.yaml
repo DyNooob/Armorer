@@ -1,7 +1,7 @@
 interface:
-  display_name: "Armorer Operator"
-  short_description: "Operate apps through Armorer"
-  default_prompt: "Use $armorer to install, run, configure, or inspect an app through Armorer instead of ad hoc shell commands."
+  display_name: "Armorer Setup Agent"
+  short_description: "Friendly end-to-end setup via Armorer"
+  default_prompt: "Use $armorer to act as an Armorer agent: complete setup end-to-end, use non-technical language, and verify readiness before reporting success."
 
 policy:
   allow_implicit_invocation: true

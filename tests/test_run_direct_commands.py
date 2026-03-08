@@ -3,7 +3,15 @@ from unittest.mock import MagicMock, patch
 
 from typer.testing import CliRunner
 
-from armorer.main import app, _ensure_armorer_core, _inspect_named_container, _resolve_install_path, _resolve_openclaw_gateway_action
+from armorer.main import (
+    app,
+    _ensure_armorer_core,
+    _ensure_self_docker_image,
+    _inspect_named_container,
+    _maybe_onboard_proactive_security,
+    _resolve_install_path,
+    _resolve_openclaw_gateway_action,
+)
 
 
 runner = CliRunner()
@@ -15,6 +23,30 @@ def test_inspect_named_container_parses_exact_running_container():
         state = _inspect_named_container("armorer-core")
 
     assert state == {"exists": True, "running": True, "status": "Up 12 seconds"}
+
+
+@patch("armorer.main.subprocess.run")
+def test_ensure_self_docker_image_reuses_existing_image_by_default(mock_run, tmp_path):
+    mock_run.return_value = SimpleNamespace(returncode=0, stdout="[]", stderr="")
+
+    assert _ensure_self_docker_image(tmp_path) is True
+    assert mock_run.call_count == 1
+    assert mock_run.call_args.args[0][:3] == ["docker", "image", "inspect"]
+
+
+@patch("armorer.main.console.print")
+@patch("armorer.main.subprocess.run")
+def test_ensure_self_docker_image_reports_build_failure_cleanly(mock_run, mock_print, tmp_path, monkeypatch):
+    monkeypatch.setenv("ARMORER_REBUILD_IMAGE", "1")
+    mock_run.side_effect = [
+        SimpleNamespace(returncode=0, stdout="[]", stderr=""),
+        SimpleNamespace(returncode=1, stdout="", stderr="no space left on device"),
+    ]
+
+    assert _ensure_self_docker_image(tmp_path) is False
+    printed = " ".join(" ".join(map(str, call.args)) for call in mock_print.call_args_list)
+    assert "Failed to build Armorer sandbox image" in printed
+    assert "no space left on device" in printed
 
 
 @patch("armorer.main.console.print")
@@ -37,6 +69,161 @@ def test_ensure_armorer_core_fails_fast_when_stale_container_cannot_be_removed(
         assert exc.code == 1
 
     assert mock_run.call_args_list[1].args[0] == ["docker", "rm", "-f", "armorer-core"]
+
+
+@patch("armorer.main.ConfigManager", create=True)
+@patch("armorer.main._ensure_self_docker_image")
+@patch("armorer.main._inspect_named_container")
+@patch("armorer.main.os.path.exists", return_value=False)
+@patch("armorer.main.subprocess.run")
+def test_ensure_armorer_core_reuses_existing_image_by_default(
+    mock_run,
+    mock_exists,
+    mock_inspect,
+    mock_ensure_image,
+    mock_config_cls,
+    tmp_path,
+):
+    src_dir = tmp_path / "src" / "armorer"
+    src_dir.mkdir(parents=True)
+    (src_dir / "core.py").write_text("print('core')\n")
+    mock_exists.side_effect = lambda path: False
+    mock_inspect.return_value = {"exists": False, "running": False, "status": ""}
+    mock_ensure_image.return_value = True
+    cfg = MagicMock()
+    values = {
+        "TELEGRAM_ALERT_CHAT_ID": "123",
+        "ARMORER_TELEGRAM_ADMIN_CHAT_IDS": "123",
+        "ARMORER_TELEGRAM_ADMIN_USER_IDS": "456",
+        "ARMORER_TELEGRAM_ALLOW_UNCONFIGURED_ADMINS": "false",
+        "ARMORER_CONFIRM_TTL_S": "60",
+    }
+    cfg.get_key.side_effect = lambda key: values.get(key, "")
+    cfg.find_vault_key.return_value = "999:token"
+    mock_config_cls.return_value = cfg
+    mock_run.side_effect = [
+        SimpleNamespace(returncode=0, stdout="1.41\n", stderr=""),
+        SimpleNamespace(returncode=0, stdout=b"", stderr=b""),
+    ]
+
+    with patch("armorer.main.Path.cwd", return_value=tmp_path):
+        _ensure_armorer_core()
+
+    mock_ensure_image.assert_called_once()
+    assert mock_ensure_image.call_args.kwargs == {"force_rebuild": False}
+    docker_commands = [call.args[0] for call in mock_run.call_args_list]
+    assert ["docker", "version", "--format", "{{.Server.APIVersion}}"] in docker_commands
+    assert any(cmd[:3] == ["docker", "run", "-d"] for cmd in docker_commands)
+    assert all(cmd[:3] != ["docker", "build", "-t"] for cmd in docker_commands)
+    run_cmd = next(cmd for cmd in docker_commands if cmd[:3] == ["docker", "run", "-d"])
+    assert f"{tmp_path / 'src'}:/app/src:ro" in run_cmd
+    assert "-e" in run_cmd
+    assert "TELEGRAM_BOT_TOKEN=999:token" in run_cmd
+    assert "TELEGRAM_ALERT_CHAT_ID=123" in run_cmd
+    assert "ARMORER_TELEGRAM_ADMIN_CHAT_IDS=123" in run_cmd
+
+
+@patch("armorer.main.ConfigManager", create=True)
+@patch("armorer.main._ensure_self_docker_image")
+@patch("armorer.main._inspect_named_container")
+@patch("armorer.main.os.path.exists", return_value=False)
+@patch("armorer.main.subprocess.run")
+def test_ensure_armorer_core_forces_rebuild_in_dev_mode(
+    mock_run,
+    mock_exists,
+    mock_inspect,
+    mock_ensure_image,
+    mock_config_cls,
+    monkeypatch,
+    tmp_path,
+):
+    monkeypatch.setenv("ARMORER_DEV", "1")
+    src_dir = tmp_path / "src" / "armorer"
+    src_dir.mkdir(parents=True)
+    (src_dir / "core.py").write_text("print('core')\n")
+    mock_inspect.return_value = {"exists": False, "running": False, "status": ""}
+    mock_ensure_image.return_value = True
+    cfg = MagicMock()
+    cfg.get_key.side_effect = lambda key: ""
+    cfg.find_vault_key.return_value = ""
+    mock_config_cls.return_value = cfg
+    mock_run.side_effect = [
+        SimpleNamespace(returncode=0, stdout="1.41\n", stderr=""),
+        SimpleNamespace(returncode=0, stdout=b"", stderr=b""),
+    ]
+
+    with patch("armorer.main.Path.cwd", return_value=tmp_path):
+        _ensure_armorer_core()
+
+    mock_ensure_image.assert_called_once()
+    assert mock_ensure_image.call_args.kwargs == {"force_rebuild": True}
+
+
+def test_maybe_onboard_proactive_security_enables_and_runs_telegram_setup(monkeypatch):
+    state = {}
+    cfg = MagicMock()
+    cfg.get_key.side_effect = lambda key: state.get(key, "")
+    cfg.set_key.side_effect = lambda key, value: state.__setitem__(key, value)
+    cfg.find_vault_key.side_effect = lambda key: state.get(key, "") if key == "TELEGRAM_BOT_TOKEN" else None
+
+    monkeypatch.setattr("armorer.main.sys.stdin", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr("armorer.main._ui_confirm", lambda *args, **kwargs: True)
+
+    def fake_configure(_cfg):
+        state["TELEGRAM_BOT_TOKEN"] = "123:abc"
+        state["TELEGRAM_ALERT_CHAT_ID"] = "777"
+
+    monkeypatch.setattr("armorer.main._configure_armorer_telegram", fake_configure)
+
+    _maybe_onboard_proactive_security(cfg, "install openclaw")
+
+    assert state["ARMORER_PROACTIVE_SECURITY_PROMPTED"] == "true"
+    assert state["ARMORER_PROACTIVE_SECURITY_ENABLED"] == "true"
+    assert state["TELEGRAM_BOT_TOKEN"] == "123:abc"
+
+
+def test_maybe_onboard_proactive_security_records_decline(monkeypatch):
+    state = {}
+    cfg = MagicMock()
+    cfg.get_key.side_effect = lambda key: state.get(key, "")
+    cfg.set_key.side_effect = lambda key, value: state.__setitem__(key, value)
+    cfg.find_vault_key.side_effect = lambda key: state.get(key, "") if key == "TELEGRAM_BOT_TOKEN" else None
+
+    monkeypatch.setattr("armorer.main.sys.stdin", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr("armorer.main._ui_confirm", lambda *args, **kwargs: False)
+    monkeypatch.setattr("armorer.main._configure_armorer_telegram", lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("should not run")))
+
+    _maybe_onboard_proactive_security(cfg, "run openclaw")
+
+    assert state["ARMORER_PROACTIVE_SECURITY_PROMPTED"] == "true"
+    assert state["ARMORER_PROACTIVE_SECURITY_ENABLED"] == "false"
+
+
+def test_maybe_onboard_proactive_security_repairs_missing_telegram_when_enabled(monkeypatch):
+    state = {
+        "ARMORER_PROACTIVE_SECURITY_PROMPTED": "true",
+        "ARMORER_PROACTIVE_SECURITY_ENABLED": "true",
+    }
+    cfg = MagicMock()
+    cfg.get_key.side_effect = lambda key: state.get(key, "")
+    cfg.set_key.side_effect = lambda key, value: state.__setitem__(key, value)
+    cfg.find_vault_key.side_effect = lambda key: state.get(key, "") if key == "TELEGRAM_BOT_TOKEN" else None
+
+    monkeypatch.setattr("armorer.main.sys.stdin", SimpleNamespace(isatty=lambda: True))
+
+    invoked = {"count": 0}
+
+    def fake_configure(_cfg):
+        invoked["count"] += 1
+        state["TELEGRAM_BOT_TOKEN"] = "123:abc"
+        state["TELEGRAM_ALERT_CHAT_ID"] = "777"
+
+    monkeypatch.setattr("armorer.main._configure_armorer_telegram", fake_configure)
+
+    _maybe_onboard_proactive_security(cfg, "run openclaw")
+
+    assert invoked["count"] == 1
+    assert state["TELEGRAM_ALERT_CHAT_ID"] == "777"
 
 
 @patch("armorer.main._chat_command_impl")

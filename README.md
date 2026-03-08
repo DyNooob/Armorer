@@ -180,20 +180,8 @@ Armorer's repair agent uses multiple tools autonomously:
 -   **Google Grounding Search** — research unfamiliar errors with cited web results
 -   **Paginated Log Reader** — navigate error logs in batches instead of truncated snippets
 
-## 📊 Langfuse Observability (Optional)
-
-Trace every LLM call, tool invocation, and agent decision in [Langfuse](https://langfuse.com). Install the optional extras and configure via the CLI:
-
-```bash
-pip install armorer[langfuse]
-armorer config  # → Configure Model/Provider/Langfuse
-```
-
 ### 🦙 Ollama Support (Local LLMs)
 Armorer supports local LLMs via Ollama. 
 1. Run `armorer config`
 2. Select **Change Model** -> **ollama**
 3. Enter your model name (e.g., `llama3.2`) and local base URL.
-
-
-See [docs/langfuse.md](docs/langfuse.md) for full setup details.

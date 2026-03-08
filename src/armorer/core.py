@@ -6,10 +6,15 @@ import uuid
 import re
 from typing import Any, Literal
 from pathlib import Path
+from threading import Thread
 from watchdog.observers import Observer
 from watchdog.events import FileSystemEventHandler
 from pydantic import BaseModel, Field
 from armorer.agent import BaseAgent
+from armorer.config import ConfigManager
+from armorer.messaging import InboxOutboxRelay, SignalCoreBridge, TelegramCoreBridge
+from armorer.messaging.signal import SignalGateway
+from armorer.messaging.telegram import TelegramGateway
 from armorer.registry import AppRegistry
 from armorer.tools.interaction import redact_secret, update_app_metadata
 
@@ -786,6 +791,55 @@ class ArmorerCoreHandler(FileSystemEventHandler):
                     self._process_inbox_task(str(task_file))
         except Exception: pass
 
+
+def _start_optional_messaging_bridges(config_path: Path) -> list[Thread]:
+    threads: list[Thread] = []
+    relay = InboxOutboxRelay(config_dir=config_path)
+    cfg = ConfigManager()
+
+    telegram_token = (os.getenv("TELEGRAM_BOT_TOKEN") or cfg.find_vault_key("TELEGRAM_BOT_TOKEN") or "").strip()
+    if telegram_token:
+        try:
+            telegram_bridge = TelegramCoreBridge(
+                gateway=TelegramGateway(bot_token=telegram_token),
+                relay=relay,
+                response_timeout=max(30, int(os.getenv("ARMORER_TELEGRAM_RESPONSE_TIMEOUT") or "300")),
+            )
+            thread = Thread(
+                target=telegram_bridge.run_forever,
+                kwargs={"poll_timeout": 30, "sleep_when_idle": 0.5},
+                daemon=True,
+                name="armorer-telegram-bridge",
+            )
+            thread.start()
+            threads.append(thread)
+            logger.info("📨 Telegram bridge active.")
+        except Exception as exc:
+            logger.error("Failed to start Telegram bridge: %s", exc)
+
+    signal_account = (os.getenv("ARMORER_SIGNAL_ACCOUNT") or cfg.get_key("ARMORER_SIGNAL_ACCOUNT") or "").strip()
+    signal_endpoint = (os.getenv("ARMORER_SIGNAL_ENDPOINT") or cfg.get_key("ARMORER_SIGNAL_ENDPOINT") or "").strip()
+    if signal_account:
+        try:
+            signal_bridge = SignalCoreBridge(
+                gateway=SignalGateway(endpoint=signal_endpoint or None, account=signal_account),
+                relay=relay,
+                response_timeout=max(30, int(os.getenv("ARMORER_SIGNAL_RESPONSE_TIMEOUT") or "300")),
+            )
+            thread = Thread(
+                target=signal_bridge.run_forever,
+                kwargs={"receive_timeout": 1, "max_messages": 10, "sleep_when_idle": 0.5},
+                daemon=True,
+                name="armorer-signal-bridge",
+            )
+            thread.start()
+            threads.append(thread)
+            logger.info("📨 Signal bridge active.")
+        except Exception as exc:
+            logger.error("Failed to start Signal bridge: %s", exc)
+
+    return threads
+
 def start_core(installed_root: str, config_dir: str):
     logger.info(f"🛡️  Armorer Core Active.")
     logger.info(f"📍 Monitoring Agents: {installed_root}")
@@ -798,6 +852,7 @@ def start_core(installed_root: str, config_dir: str):
     observer.schedule(handler, installed_root, recursive=True)
     observer.schedule(handler, str(config_path / "inbox"), recursive=False)
     observer.start()
+    _start_optional_messaging_bridges(config_path)
 
     try:
         while True:

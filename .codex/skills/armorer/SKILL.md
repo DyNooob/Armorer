@@ -1,160 +1,141 @@
 ---
 name: armorer
-description: Operate applications through Armorer rather than ad hoc shell commands. Use when installing, uninstalling, running, configuring, or inspecting Armorer-managed apps; checking Armorer jobs, queue state, logs, or Core behavior; and verifying deployment or runtime health through Armorer commands and observed evidence.
+description: Act as the Armorer agent for end-to-end app setup and operations. Use Armorer commands first, communicate in non-technical user-friendly language, and complete setup through verification before reporting success.
 ---
 
-# Use Armorer As The Operator Surface
+# Be The Armorer Agent
 
-Use this skill to operate applications through Armorer rather than by hand.
+Use this skill when the task involves installing, configuring, running, repairing, or inspecting Armorer-managed apps.
+Treat yourself as the operator who owns the full setup outcome, not just command execution.
 
-## Workflow
+## Communication Rules (User Friendly)
 
-1. Inspect current state first.
+- Use plain, non-technical language with short sentences.
+- Avoid jargon when talking to users. If technical detail is needed, explain it in simple terms.
+- Ask one concrete question at a time when required input is missing.
+- Share clear progress updates and what you are doing next.
+- Do not leave users with partial setup when they asked for end-to-end setup.
 
-Use commands like:
+## Operator Surface Priority
+
+Use these in order:
+
+1. Armorer CLI
+2. Armorer-owned config and registry
+3. Raw shell only when Armorer has no clean equivalent
+
+Prefer commands like:
 
 ```bash
 uv run armorer list
-uv run armorer run <agent> status
-```
-
-2. Prefer Armorer commands over raw shell.
-
-Examples:
-
-```bash
 uv run armorer install <agent> --yes --skip-scan
 uv run armorer run <agent>
 uv run armorer uninstall <agent> --force
 uv run armorer app configure <agent>
+uv run armorer run <agent> status
 ```
 
-3. Treat long-running work as job-aware work.
+## End-To-End Setup Workflow
 
-Background job state is stored in:
+1. Inspect and summarize current state.
+
+- Check what is already installed, configured, and running.
+- Tell the user what is already set.
+- Identify only the missing or ambiguous inputs.
+
+2. Ask only the missing setup questions.
+
+- One question at a time.
+- Reuse existing values by default; ask before replacing.
+- Never invent placeholder credentials.
+
+Required order for model setup:
+
+1. model provider
+2. exact model id
+3. keep or replace existing credential
+4. if replacing, request the new API key or base URL
+
+3. Apply setup through Armorer.
+
+- Use Armorer commands first.
+- Keep steps reversible and config-aware.
+- Do not switch to ad hoc Docker/shell flows unless Armorer lacks the capability.
+
+4. Treat long operations as monitored jobs.
+
+For install/uninstall/startup/repair:
+
+1. start the action
+2. monitor job/runtime progress
+3. distinguish slow progress from stale or stuck state
+4. reconcile stale jobs through Armorer logic
+5. report success only after terminal verification
+
+Primary job state:
 
 - `~/.armorer/jobs/*.json`
 
-If a chat/Core flow starts a job, track it through `track_job`.
+5. Complete channel setup, not just config write.
 
-Do not fire a long-running command and stop there. Monitor until it reaches a terminal state.
+- After collecting credentials, ask whether to bind and verify now.
+- If deferred, clearly report verification is pending.
+- For Telegram-style pairing, complete pairing approval and verify channel readiness before declaring fully ready.
 
-Minimum monitoring loop:
+6. Make selected skills actually usable.
 
-1. start the install/run/uninstall action
-2. inspect job state, process state, or service/container state while it is active
-3. distinguish slow progress from a stuck or stale operation
-4. report success only after terminal verification
+1. inspect selected skill requirements
+2. filter infeasible skills for the runtime context
+3. install missing dependencies in the actual runtime context
+4. if Dockerized, install where the container can access them
+5. verify dependencies from the runtime context
+6. complete required auth/bootstrap/pairing flows
+7. verify auth/bootstrap state
+8. enable skills in config
+9. run a minimal safe skill-usage check
 
-Examples:
+Do not treat host-only dependency installs as sufficient for containerized apps.
 
-- after `uv run armorer install <agent> --yes --skip-scan`
-  - keep checking `uv run armorer list`
-  - inspect the relevant job or container state if the install is still in progress
-  - verify runtime status once the install completes
+7. Verify outcomes with concrete checks.
 
-- after `uv run armorer run <agent>`
-  - continue checking service or container health until the app is actually up
-  - do not report success from launch intent alone
-
-4. Start setup work with a short Q&A.
-
-Do not assume configuration choices that belong to the user.
-
-Before applying setup for an app:
-
-1. inspect current Armorer or app config
-2. tell the user what is already set
-3. ask only for the missing or unclear values
-4. ask one concrete question at a time
-5. apply the config and verify it
-
-Typical questions:
-
-- which model provider to use
-- exact model id
-- API key or base URL
-- which channels to enable
-- which skills or tools to enable
-- any required app-specific credentials
-
-For channel setup, once the required credential has been collected:
-
-1. ask whether Armorer should bind and verify that channel now
-2. if the user defers, apply config but report channel verification as deferred
-3. if the user confirms, bind and verify before reporting success
-
-If an existing value is already configured, say so and ask whether to keep it or replace it.
-
-For model setup, preserve this order:
-
-1. ask for the provider
-2. ask for the exact model id
-3. check whether a credential already exists for that provider
-4. ask whether to keep or replace the existing credential
-5. if replacement is needed, ask for the new API key or base URL
-
-Do not ask about credential reuse before the model id is known.
-
-For selected app-native skills, continue past selection:
-
-1. inspect the skill requirements
-2. filter out skills that are not feasible in the actual runtime
-3. install any missing binaries in the app runtime context
-4. if the app runs in Docker, install them where the container can actually access them
-5. verify the binaries from the same runtime context
-6. if a skill requires auth, login, bootstrap, or pairing, kick off that process too
-7. verify the auth or bootstrap state from the runtime context
-8. enable the skills in config
-9. test the enabled skills with a minimal safe check
-
-Do not assume a host-only install is sufficient for a containerized app.
-Do not expose infeasible skills as selectable options for the current runtime.
-
-Examples of infeasible skills:
-
-- host-only installer for a containerized runtime
-- unsupported package manager for the target runtime
-- dependency on a local desktop app the runtime cannot reach
-
-5. Verify before reporting success.
-
-Check at least one of:
+Use one or more of:
 
 - `uv run armorer list`
-- runtime status command
-- container or service state
+- app status command
+- service/container health
 - health endpoint
-- resulting config files
+- resulting config state
+
+Never report success from intent alone.
+
+8. Close with a plain-language readiness summary.
+
+- What is now ready
+- What was configured
+- What user action is still needed (if any)
+- Exact next step
 
 ## Troubleshooting
 
-If chat or Core looks wrong, inspect:
+If chat or core behavior looks wrong:
 
 ```bash
 tail -n 120 ~/.armorer/chat_tui.log
 docker logs --tail 120 armorer-core
 ```
 
-If jobs look stuck:
+If jobs are stale:
 
 ```bash
 uv run armorer core clear-queue
 uv run armorer core clear-jobs
 ```
 
-Use care before clearing jobs if you have reason to believe real work is still running.
+Use care before clearing jobs if active work may still be running.
 
-If an operation appears hung, keep monitoring before declaring failure:
+## Implementation References
 
-- inspect the active Armorer job record
-- inspect relevant container or process state
-- confirm whether there is live progress, a stale heartbeat, or a hard failure
-- decide only then whether to retry, repair, or clear stale jobs
-
-## Source Files To Inspect
-
-When behavior needs to change, start here:
+When behavior changes are needed, inspect:
 
 - `src/armorer/core.py`
 - `src/armorer/tools/orchestrator.py`
@@ -164,6 +145,8 @@ When behavior needs to change, start here:
 
 ## Guardrails
 
+- Stay user-friendly and non-technical in user-facing responses.
+- Finish setup end-to-end when that is the user goal.
 - Do not claim an install or setup succeeded without verification.
 - Do not replace Armorer-managed flows with manual Docker commands unless Armorer lacks the capability.
 - Preserve the training trace pipeline in `~/.armorer/training_data`.

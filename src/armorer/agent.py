@@ -481,8 +481,6 @@ class ManagedAgent:
 class BaseAgent:
     """OpenAI Agents SDK wrapper used by Armorer."""
 
-    _telemetry_initialized = False
-
     def __init__(self, provider: Optional[str] = None, model_name: Optional[str] = None):
         from armorer.config import ConfigManager
 
@@ -501,7 +499,6 @@ class BaseAgent:
                 self.model_name = "gpt-4o-mini"
 
         self._persistent_agent: Optional[ManagedAgent] = None
-        self._telemetry = None
         self.policy_guard = PolicyGuard.default()
         self._config_manager = cm
         self._strong_local_model = cm.get_key("ARMORER_STRONG_LOCAL_MODEL") or ""
@@ -552,14 +549,6 @@ class BaseAgent:
     def _create_model(self):
         return self._create_model_for(self.provider, self.model_name)
 
-    def _setup_langfuse(self):
-        if self._telemetry is not None:
-            return
-
-        # OpenAI Agents SDK tracing export is not yet wired for Langfuse in this backend.
-        # Keep runtime deterministic and disable tracing to avoid noisy auth loops.
-        self._telemetry = False
-
     def _wrap_tools(self, tools: List[Any]) -> List[Any]:
         wrapped = []
         for t in tools:
@@ -590,8 +579,6 @@ class BaseAgent:
             self.model_name = chosen_model
             chosen_model = self._create_model()
             self.model_name = old
-
-        self._setup_langfuse()
 
         if tools is None:
             tool_fns = [
@@ -633,7 +620,7 @@ class BaseAgent:
         )
 
     def _run_with_agent(self, managed: ManagedAgent, user_input: str, structured_output_model: Optional[Any] = None):
-        set_tracing_disabled(not bool(self._telemetry))
+        set_tracing_disabled(True)
         agent = Agent(
             name=managed.name,
             instructions=managed.system_prompt,
