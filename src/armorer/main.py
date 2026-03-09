@@ -731,6 +731,21 @@ def _load_recent_telegram_targets_cache(min_updated_at: Optional[float] = None) 
     return targets
 
 
+def _wait_for_telegram_targets_from_live_bridge(
+    started_at: float,
+    timeout_seconds: float = 15.0,
+) -> tuple[List[Dict[str, str]], bool]:
+    deadline = time.time() + timeout_seconds
+    with console.status("[bold green3]Waiting for a new Telegram message..."):
+        while time.time() < deadline:
+            fresh_targets = _load_recent_telegram_targets_cache(min_updated_at=started_at)
+            if fresh_targets:
+                return fresh_targets, True
+            time.sleep(1.0)
+    cached_targets = _load_recent_telegram_targets_cache()
+    return cached_targets, False
+
+
 def _discover_recent_telegram_targets(gateway: TelegramGateway) -> List[Dict[str, str]]:
     updates = gateway.get_updates(timeout=1, allowed_updates=["message", "edited_message", "callback_query"])
     targets: Dict[str, Dict[str, str]] = {}
@@ -923,17 +938,19 @@ def _configure_armorer_telegram(config_manager: ConfigManager) -> None:
                 expand=False,
             )
         )
-        deadline = time.time() + 15.0
-        with console.status("[bold green3]Waiting for a new Telegram message..."):
-            while time.time() < deadline:
-                discovered_targets = _load_recent_telegram_targets_cache(min_updated_at=discovery_started_at)
-                if discovered_targets:
-                    break
-                time.sleep(1.0)
+        discovered_targets, saw_fresh_message = _wait_for_telegram_targets_from_live_bridge(
+            started_at=discovery_started_at
+        )
         if not discovered_targets:
             console.print(
                 "[yellow]⚠ No new Telegram chats were seen after setup started. "
-                "Send a fresh message to the bot, wait a moment, then rerun Telegram setup.[/yellow]"
+                "No recent chat was available in the live bridge cache either. "
+                "Send a message to the bot, wait a moment, then rerun Telegram setup or enter the chat ID manually.[/yellow]"
+            )
+        elif not saw_fresh_message:
+            console.print(
+                "[yellow]⚠ No new Telegram chats were seen after setup started. "
+                "Using the most recent chat cached by the live bridge instead.[/yellow]"
             )
     else:
         console.print(
@@ -2776,15 +2793,7 @@ def _run_compose_service_command(
         run_args,
         use_service_ports=True,
     )
-    delegate = built["delegate"]
-    if delegate:
-        console.print(
-            f"\n[#7cf1c4]▶ {label}: docker compose exec -T {delegate['service']} {' '.join(delegate['command'])}[/#7cf1c4]"
-        )
-    else:
-        console.print(
-            f"\n[#7cf1c4]▶ {label}: docker compose run --rm {service_name} {' '.join(run_args)}[/#7cf1c4]"
-        )
+    console.print(f"\n[#7cf1c4]▶ {label}: {' '.join(built['cmd'])}[/#7cf1c4]")
     return subprocess.run(
         built["cmd"],
         cwd=install_dir,
@@ -2982,17 +2991,16 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
     if not compose_file.exists() and not (install_dir / "docker-compose.yaml").exists():
         console.print(f"[red]Error: No docker-compose file found in:[/red] {install_dir}")
         raise typer.Exit(1)
+    import yaml
+    with open(compose_file if compose_file.exists() else (install_dir / "docker-compose.yaml")) as f:
+        compose_data = yaml.safe_load(f) or {}
+    services_data = compose_data.get("services", {})
+    services = list(services_data.keys())
+    if not services:
+        console.print("[red]Error: No services found in docker-compose file.[/red]")
+        raise typer.Exit(1)
 
     if ctx.args and not mode and not change:
-        import yaml
-        with open(compose_file if compose_file.exists() else (install_dir / "docker-compose.yaml")) as f:
-            compose_data = yaml.safe_load(f) or {}
-        services_data = compose_data.get("services", {})
-        services = list(services_data.keys())
-        if not services:
-            console.print("[red]Error: No services found in docker-compose file.[/red]")
-            raise typer.Exit(1)
-
         cmd_data = _match_run_command(app_meta.run_commands or [], ctx.args)
         if cmd_data:
             service_name = cmd_data.get("service")
@@ -3281,18 +3289,6 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
                     return
 
             # 2. Standard interactive flow (if no shortcut selected)
-            import yaml
-            compose_path = install_dir / "docker-compose.yml"
-            if not compose_path.exists():
-                compose_path = install_dir / "docker-compose.yaml"
-            with open(compose_path) as f:
-                compose_data = yaml.safe_load(f)
-            services_data = compose_data.get("services", {})
-            services = list(services_data.keys())
-            if not services:
-                console.print("[red]Error: No services found in docker-compose file.[/red]")
-                raise typer.Exit(1)
-
             service_name = _pick_interactive_service(services_data, services, ctx.args)
 
             # Stop any background containers first to avoid port conflicts
