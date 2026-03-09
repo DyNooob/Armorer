@@ -2674,6 +2674,23 @@ def _ordered_run_commands_for_menu(app_meta: AppMetadata, run_commands: List[Dic
     return sorted(commands, key=_openclaw_priority)
 
 
+def _decorate_run_command_for_menu(app_meta: AppMetadata, install_dir: Path, cmd_data: Dict[str, Any]) -> Dict[str, Any]:
+    decorated = dict(cmd_data)
+    agent_id = (app_meta.agent_id or _infer_agent_id(app_meta.name)).strip().lower()
+    command = str(decorated.get("command", "") or "").strip().lower()
+    if agent_id != "openclaw" or command != "gateway":
+        return decorated
+
+    is_running = _compose_service_is_running(install_dir, "openclaw-gateway")
+    decorated["label"] = "Stop Gateway" if is_running else "Start Gateway"
+    state = "running" if is_running else "stopped"
+    action = "Stop" if is_running else "Start"
+    decorated["description"] = (
+        f"Status: {state}. {action} the OpenClaw gateway used for Telegram, Discord, Slack, and other channel traffic."
+    )
+    return decorated
+
+
 def _collect_compose_diagnostics(install_dir: Path, seed_error: str = "") -> str:
     chunks: List[str] = []
     if seed_error:
@@ -3136,7 +3153,7 @@ def _merge_run_commands(app_meta: AppMetadata, playbook_commands: List[Dict[str,
 def _dispatch_special_run_command(cmd_data: Dict[str, Any], agent: str) -> bool:
     action = str(cmd_data.get("armorer_action") or "").strip().lower()
     if action == "app_configure":
-        app_configure(agent)
+        _app_configure_impl(agent)
         return True
     return False
 
@@ -3155,66 +3172,31 @@ def _resolve_openclaw_gateway_action(
     if not run_args or run_args[0] != "gateway":
         return None
 
-    running = subprocess.run(
-        ["docker", "compose", "ps", "--status", "running", "-q", "openclaw-gateway"],
+    del ctx, registry, command_label
+    is_running = _compose_service_is_running(install_dir, "openclaw-gateway")
+    cmd = ["docker", "compose", "stop", "openclaw-gateway"] if is_running else ["docker", "compose", "up", "-d", "openclaw-gateway"]
+    action = "Stopping" if is_running else "Starting"
+    result = subprocess.run(
+        cmd,
         cwd=install_dir,
-        capture_output=True,
+        capture_output=not sys.stdin.isatty(),
         text=True,
     )
-    if not running.stdout.strip():
-        return None
+    if result.returncode != 0:
+        detail = ((result.stderr or "").strip() or (result.stdout or "").strip() or "unknown error")
+        console.print(f"[red]{action} OpenClaw gateway failed: {detail}[/red]")
+        raise typer.Exit(result.returncode or 1)
 
-    if not sys.stdin.isatty():
-        return {"run_args": ["status"], "command_label": "Status"}
-
-    ui_width = max(60, min(console.width - 6, 108))
-    choice = _ui_select(
-        f"{app_meta.name} is already running. What would you like to do?",
-        choices=[
-            {
-                "name": _format_action_choice_title(
-                    "Use this OpenClaw",
-                    "Open the current OpenClaw and show its status.",
-                    tag="run",
-                    width=ui_width,
-                ),
-                "value": "use_existing",
-            },
-            {
-                "name": _format_action_choice_title(
-                    "Create another OpenClaw",
-                    "Set up a separate OpenClaw with its own ports.",
-                    tag="custom",
-                    width=ui_width,
-                ),
-                "value": "create_new",
-            },
-            {
-                "name": _format_action_choice_title(
-                    "Cancel",
-                    "Go back without changing anything.",
-                    tag="control",
-                    width=ui_width,
-                ),
-                "value": "cancel",
-            },
-        ],
-        default="use_existing",
-    )
-
-    if choice == "use_existing":
-        return {"run_args": ["status"], "command_label": "Status"}
-    if choice == "create_new":
-        agent_id = app_meta.agent_id or _infer_agent_id(agent)
-        default_alias = _next_instance_alias(registry, agent_id)
-        alias = _ui_text("Name for the new OpenClaw:", default=default_alias) or default_alias
-        install(ctx, agent_id, yes=True, skip_scan=True, alias=alias.strip())
-        return {"handled": True}
-    raise typer.Exit(0)
+    state_text = "stopped" if is_running else "running"
+    console.print(f"[green]OpenClaw gateway is now {state_text}.[/green]")
+    return {"handled": True}
 
 
 def _reconcile_openclaw_channels_on_run(app_meta: AppMetadata, install_dir: Path, run_args: Optional[List[str]] = None) -> None:
     if (app_meta.agent_id or app_meta.name) != "openclaw":
+        return
+    tokens = [str(arg).strip().lower() for arg in (run_args or []) if str(arg).strip()]
+    if tokens[:1] == ["gateway"]:
         return
     if _is_status_like_command(run_args or []):
         return
@@ -3381,7 +3363,8 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
         # 1. If we have verified run commands (e.g. "Setup Wizard", "Onboard"), offer them
         if app_meta.run_commands:
             last_section = None
-            for cmd in _ordered_run_commands_for_menu(app_meta, app_meta.run_commands):
+            for raw_cmd in _ordered_run_commands_for_menu(app_meta, app_meta.run_commands):
+                cmd = _decorate_run_command_for_menu(app_meta, install_dir, raw_cmd)
                 label = str(cmd.get("label", ""))
                 desc = _describe_run_command(cmd)
                 choice_value = f"run::{label}"
@@ -4299,18 +4282,16 @@ def config():
             console.print(table)
 
 
-@app_mgmt.command("config")
-@app_mgmt.command("configure")
-def app_configure(
+def _app_configure_impl(
     agent: str,
-    provider: Optional[str] = typer.Option(None, "--provider", help="Set the model provider."),
-    model: Optional[str] = typer.Option(None, "--model", help="Set the model id."),
-    channel: Optional[List[str]] = typer.Option(None, "--channel", help="Enable channels. Repeatable. Use 'none' to clear all."),
-    skill: Optional[List[str]] = typer.Option(None, "--skill", help="Enable skills. Repeatable. Use 'none' to clear all."),
-    web_search_provider: Optional[str] = typer.Option(None, "--web-search-provider", help="Set the web search provider or 'disabled'."),
-    secret: Optional[List[str]] = typer.Option(None, "--secret", help="Provide KEY=VALUE secrets or runtime config values. Repeatable."),
-    pairing_code: Optional[List[str]] = typer.Option(None, "--pairing-code", help="Provide CHANNEL=CODE pairing approvals after binding. Repeatable."),
-    bind_now: Optional[bool] = typer.Option(None, "--bind-now/--skip-bind", help="Bind and verify selected channels immediately after applying config."),
+    provider: Optional[str] = None,
+    model: Optional[str] = None,
+    channel: Optional[List[str]] = None,
+    skill: Optional[List[str]] = None,
+    web_search_provider: Optional[str] = None,
+    secret: Optional[List[str]] = None,
+    pairing_code: Optional[List[str]] = None,
+    bind_now: Optional[bool] = None,
 ):
     """Configure an installed application inside Armorer."""
     load_dotenv(override=True)
@@ -4380,6 +4361,32 @@ def app_configure(
             result["pairing_approval"] = pairing_result
             result["warnings"] = list(result.get("warnings") or []) + list(pairing_result.get("warnings") or [])
     _render_openclaw_apply_result(result)
+
+
+@app_mgmt.command("config")
+@app_mgmt.command("configure")
+def app_configure(
+    agent: str,
+    provider: Optional[str] = typer.Option(None, "--provider", help="Set the model provider."),
+    model: Optional[str] = typer.Option(None, "--model", help="Set the model id."),
+    channel: Optional[List[str]] = typer.Option(None, "--channel", help="Enable channels. Repeatable. Use 'none' to clear all."),
+    skill: Optional[List[str]] = typer.Option(None, "--skill", help="Enable skills. Repeatable. Use 'none' to clear all."),
+    web_search_provider: Optional[str] = typer.Option(None, "--web-search-provider", help="Set the web search provider or 'disabled'."),
+    secret: Optional[List[str]] = typer.Option(None, "--secret", help="Provide KEY=VALUE secrets or runtime config values. Repeatable."),
+    pairing_code: Optional[List[str]] = typer.Option(None, "--pairing-code", help="Provide CHANNEL=CODE pairing approvals after binding. Repeatable."),
+    bind_now: Optional[bool] = typer.Option(None, "--bind-now/--skip-bind", help="Bind and verify selected channels immediately after applying config."),
+):
+    _app_configure_impl(
+        agent=agent,
+        provider=provider,
+        model=model,
+        channel=channel,
+        skill=skill,
+        web_search_provider=web_search_provider,
+        secret=secret,
+        pairing_code=pairing_code,
+        bind_now=bind_now,
+    )
 
 
 @skill_app.command("install")

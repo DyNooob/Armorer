@@ -6,6 +6,7 @@ from typer.testing import CliRunner
 from armorer.main import (
     app,
     _configure_armorer_telegram,
+    _decorate_run_command_for_menu,
     _ensure_armorer_core,
     _ensure_self_docker_image,
     _format_action_choice_title,
@@ -82,6 +83,22 @@ def test_has_newer_openclaw_release_compares_release_tags(mock_local_tag, mock_r
 
     mock_remote_tag.return_value = "v1.2.0"
     assert _has_newer_openclaw_release(tmp_path) is False
+
+
+@patch("armorer.main._compose_service_is_running")
+def test_decorate_run_command_for_menu_shows_gateway_state(mock_gateway_running, tmp_path):
+    app_meta = _make_app_meta(str(tmp_path))
+    cmd = app_meta.run_commands[0]
+    mock_gateway_running.return_value = False
+
+    start_cmd = _decorate_run_command_for_menu(app_meta, tmp_path, cmd)
+    assert start_cmd["label"] == "Start Gateway"
+    assert "Status: stopped." in start_cmd["description"]
+
+    mock_gateway_running.return_value = True
+    stop_cmd = _decorate_run_command_for_menu(app_meta, tmp_path, cmd)
+    assert stop_cmd["label"] == "Stop Gateway"
+    assert "Status: running." in stop_cmd["description"]
 
 
 def test_inspect_named_container_parses_exact_running_container():
@@ -825,7 +842,7 @@ def test_build_compose_service_command_skips_deps_for_setup_commands(tmp_path):
 @patch("armorer.main.ConfigManager", create=True)
 @patch("armorer.main.AppRegistry", create=True)
 @patch("armorer.main.subprocess.run")
-def test_run_direct_shortcut_bypasses_menu(
+def test_run_gateway_starts_service_when_not_running(
     mock_run,
     mock_registry_cls,
     mock_config,
@@ -858,9 +875,10 @@ services:
     registry = MagicMock()
     registry.get_app.return_value = app_meta
     mock_registry_cls.return_value = registry
-    mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
-    mock_bind_channels.return_value = {"bound_channels": ["telegram"], "warnings": []}
-    mock_verify_channels.return_value = {"statuses": {"telegram": {"verified": True}}, "warnings": []}
+    mock_run.side_effect = [
+        MagicMock(returncode=0, stdout="", stderr=""),
+        MagicMock(returncode=0, stdout="", stderr=""),
+    ]
     cfg = MagicMock()
     cfg.find_vault_key.return_value = "123:abc"
     cfg.get_key.return_value = "123:abc"
@@ -870,12 +888,12 @@ services:
 
     assert result.exit_code == 0
     assert "Bypassing interactive menu" in result.stdout
-    mock_bind_channels.assert_called_once()
-    mock_verify_channels.assert_called_once()
     assert mock_run.call_count == 2
     args, kwargs = mock_run.call_args
-    assert args[0] == ["docker", "compose", "run", "--rm", "--service-ports", "openclaw-cli", "gateway"]
+    assert args[0] == ["docker", "compose", "up", "-d", "openclaw-gateway"]
     assert kwargs["cwd"] == tmp_path
+    mock_bind_channels.assert_not_called()
+    mock_verify_channels.assert_not_called()
 
 
 @patch("armorer.main._ui_select")
@@ -1153,7 +1171,7 @@ services:
     ]
 
 
-@patch("armorer.main.app_configure")
+@patch("armorer.main._app_configure_impl")
 @patch("armorer.main._ui_select")
 @patch("armorer.main._ensure_runtime_local_images")
 @patch("armorer.main._ensure_runtime_path_env_defaults")
@@ -1169,7 +1187,7 @@ def test_run_menu_can_dispatch_armorer_managed_config(
     mock_runtime_defaults,
     mock_runtime_images,
     mock_ui_select,
-    mock_app_configure,
+    mock_app_configure_impl,
     tmp_path,
 ):
     (tmp_path / "docker-compose.yml").write_text(
@@ -1194,7 +1212,7 @@ services:
 
     assert result.exit_code == 0
     assert mock_ui_select.call_args.kwargs["default"] == "run::Armorer Config"
-    mock_app_configure.assert_called_once_with("openclaw")
+    mock_app_configure_impl.assert_called_once_with("openclaw")
 
 
 @patch("armorer.main._prefill_from_vault_checklist")
@@ -1205,15 +1223,13 @@ services:
 @patch("armorer.main.load_dotenv")
 @patch("armorer.main.ConfigManager", create=True)
 @patch("armorer.main.AppRegistry", create=True)
-@patch("armorer.main._ui_select")
 @patch("armorer.main.verify_openclaw_channels")
 @patch("armorer.main.bind_openclaw_channels")
 @patch("armorer.main.subprocess.run")
-def test_gateway_shortcut_uses_existing_gateway_when_running(
+def test_gateway_shortcut_stops_gateway_when_running(
     mock_run,
     mock_bind_channels,
     mock_verify_channels,
-    mock_ui_select,
     mock_registry_cls,
     mock_config,
     mock_load_dotenv,
@@ -1242,9 +1258,7 @@ services:
     registry = MagicMock()
     registry.get_app.return_value = app_meta
     mock_registry_cls.return_value = registry
-    mock_ui_select.return_value = "use_existing"
     mock_run.side_effect = [
-        MagicMock(returncode=0, stdout="container-id\n", stderr=""),
         MagicMock(returncode=0, stdout="container-id\n", stderr=""),
         MagicMock(returncode=0, stdout="", stderr=""),
     ]
@@ -1253,7 +1267,7 @@ services:
 
     assert result.exit_code == 0
     args, kwargs = mock_run.call_args
-    assert args[0] == ["docker", "compose", "exec", "-T", "openclaw-gateway", "node", "dist/index.js", "status"]
+    assert args[0] == ["docker", "compose", "stop", "openclaw-gateway"]
     assert kwargs["cwd"] == tmp_path
     mock_bind_channels.assert_not_called()
     mock_verify_channels.assert_not_called()
@@ -1324,17 +1338,9 @@ services:
     mock_ui_select.assert_not_called()
 
 
-@patch("armorer.main.install")
-@patch("armorer.main._ui_text")
-@patch("armorer.main.sys.stdin.isatty", return_value=True)
-@patch("armorer.main._ui_select")
 @patch("armorer.main.subprocess.run")
-def test_gateway_shortcut_can_create_new_instance_when_running(
+def test_resolve_openclaw_gateway_action_stops_running_gateway(
     mock_run,
-    mock_ui_select,
-    mock_stdin_tty,
-    mock_ui_text,
-    mock_install,
     tmp_path,
 ):
     (tmp_path / "docker-compose.yml").write_text(
@@ -1352,10 +1358,10 @@ services:
     )
     app_meta = _make_app_meta(str(tmp_path))
     registry = MagicMock()
-    registry.list_apps.return_value = [app_meta]
-    mock_ui_select.return_value = "create_new"
-    mock_ui_text.return_value = "openclaw_2"
-    mock_run.return_value = MagicMock(returncode=0, stdout="container-id\n", stderr="")
+    mock_run.side_effect = [
+        MagicMock(returncode=0, stdout="container-id\n", stderr=""),
+        MagicMock(returncode=0, stdout="", stderr=""),
+    ]
     ctx = MagicMock()
 
     result = _resolve_openclaw_gateway_action(
@@ -1363,8 +1369,6 @@ services:
     )
 
     assert result == {"handled": True}
-    mock_install.assert_called_once()
-    _, kwargs = mock_install.call_args
-    assert kwargs["alias"] == "openclaw_2"
-    assert kwargs["yes"] is True
-    assert kwargs["skip_scan"] is True
+    args, kwargs = mock_run.call_args
+    assert args[0] == ["docker", "compose", "stop", "openclaw-gateway"]
+    assert kwargs["cwd"] == tmp_path
