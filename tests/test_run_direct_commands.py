@@ -8,7 +8,12 @@ from armorer.main import (
     _configure_armorer_telegram,
     _ensure_armorer_core,
     _ensure_self_docker_image,
+    _format_action_choice_title,
+    _has_newer_openclaw_release,
     _has_advanced_telegram_admin_settings,
+    _latest_remote_release_tag,
+    _menu_section_separator,
+    _release_tag_sort_key,
     _inspect_named_container,
     _load_recent_telegram_targets_cache,
     _maybe_onboard_proactive_security,
@@ -17,12 +22,66 @@ from armorer.main import (
     _recommended_admin_user_ids,
     _resolve_install_path,
     _resolve_openclaw_gateway_action,
+    _select_model_id_for_provider,
+    _provider_model_suggestions,
     _wait_for_telegram_targets_from_live_bridge,
 )
 from armorer.compose_runtime import build_compose_service_command
 
 
 runner = CliRunner()
+
+
+def test_format_action_choice_title_hides_internal_category_tags():
+    title = _format_action_choice_title(
+        "Gateway",
+        "Start the OpenClaw gateway used for Telegram and other channels.",
+        tag="run",
+        width=90,
+    )
+
+    assert "[run]" not in title
+    assert "[setup]" not in title
+    assert "Gateway" in title
+
+
+def test_menu_section_separator_uses_visual_divider():
+    separator = _menu_section_separator("Gateway")
+
+    assert str(separator) == "━━ Gateway ━━"
+
+
+def test_release_tag_sort_key_parses_semver_tags():
+    assert _release_tag_sort_key("v1.2.3") == (1, 2, 3)
+    assert _release_tag_sort_key("1.2.0") == (1, 2, 0)
+    assert _release_tag_sort_key("nightly") is None
+
+
+@patch("armorer.main.subprocess.run")
+def test_latest_remote_release_tag_ignores_prerelease_tags(mock_run, tmp_path):
+    mock_run.return_value = SimpleNamespace(
+        returncode=0,
+        stdout=(
+            "abc refs/tags/v1.2.0\n"
+            "def refs/tags/v1.3.0-rc1\n"
+            "ghi refs/tags/v1.1.9\n"
+        ),
+        stderr="",
+    )
+
+    assert _latest_remote_release_tag(tmp_path) == "v1.2.0"
+
+
+@patch("armorer.main._latest_remote_release_tag")
+@patch("armorer.main._latest_local_release_tag")
+def test_has_newer_openclaw_release_compares_release_tags(mock_local_tag, mock_remote_tag, tmp_path):
+    mock_local_tag.return_value = "v1.2.0"
+    mock_remote_tag.return_value = "v1.3.0"
+
+    assert _has_newer_openclaw_release(tmp_path) is True
+
+    mock_remote_tag.return_value = "v1.2.0"
+    assert _has_newer_openclaw_release(tmp_path) is False
 
 
 def test_inspect_named_container_parses_exact_running_container():
@@ -309,6 +368,47 @@ def test_load_recent_telegram_targets_cache_filters_old_entries(tmp_path, monkey
     ]
 
 
+def test_provider_model_suggestions_include_current_openai_and_gemini_ids():
+    assert "gpt-5.4" in _provider_model_suggestions("openai")
+    assert "gpt-5-mini" in _provider_model_suggestions("openai")
+    assert "gemini-3.1-pro-preview" in _provider_model_suggestions("gemini")
+    assert "gemini-3.1-flash-lite-preview" in _provider_model_suggestions("gemini")
+    assert "gemini-3-flash-preview" in _provider_model_suggestions("gemini")
+
+
+def test_select_model_id_for_provider_uses_curated_suggestion():
+    model = _select_model_id_for_provider(
+        "openai",
+        "",
+        select_fn=lambda _message, choices, default=None: default or choices[0],
+        text_fn=lambda _message, default=None: default or "",
+    )
+
+    assert model == "gpt-5.4"
+
+
+def test_select_model_id_for_provider_allows_custom_model():
+    model = _select_model_id_for_provider(
+        "anthropic",
+        "",
+        select_fn=lambda _message, choices, default=None: "Enter custom model ID",
+        text_fn=lambda _message, default=None: "claude-custom-lab",
+    )
+
+    assert model == "claude-custom-lab"
+
+
+def test_select_model_id_for_provider_keeps_ollama_manual():
+    model = _select_model_id_for_provider(
+        "ollama",
+        "qwen2.5-coder:14b",
+        select_fn=lambda _message, choices, default=None: (_ for _ in ()).throw(AssertionError("should not select curated choices")),
+        text_fn=lambda _message, default=None: "llama3.3:70b",
+    )
+
+    assert model == "llama3.3:70b"
+
+
 def test_wait_for_telegram_targets_from_live_bridge_prefers_fresh_targets(monkeypatch):
     cache_responses = [
         [],
@@ -578,6 +678,54 @@ def test_configure_armorer_telegram_uses_cached_chats_when_no_fresh_message_arri
     assert saved_settings["telegram_admin_user_ids"] == ["900100200"]
 
 
+def test_configure_armorer_telegram_explains_matching_private_chat_and_user_ids(monkeypatch):
+    cfg = MagicMock()
+    cfg.find_vault_key.return_value = ""
+    cfg.save_to_vault.side_effect = lambda *_args, **_kwargs: None
+
+    guard = MagicMock()
+    saved_settings = {}
+    guard.get_proactive_security_settings.return_value = {
+        "telegram_alert_chat_id": "",
+        "telegram_admin_chat_ids": [],
+        "telegram_admin_user_ids": [],
+        "telegram_allow_unconfigured_admins": False,
+    }
+    guard.save_proactive_security_settings.side_effect = lambda updates: saved_settings.update(updates)
+    monkeypatch.setattr("armorer.main._user_guard", lambda *_args, **_kwargs: guard)
+    monkeypatch.setattr("armorer.main._print_telegram_bot_setup_steps", lambda: None)
+    monkeypatch.setattr("armorer.main._inspect_named_container", lambda *_args, **_kwargs: {"running": True})
+    monkeypatch.setattr(
+        "armorer.main._wait_for_telegram_targets_from_live_bridge",
+        lambda *args, **kwargs: (
+            [{"chat_id": "6775341584", "chat_type": "private", "title": "private chat", "user_id": "6775341584"}],
+            True,
+        ),
+    )
+    monkeypatch.setattr(
+        "armorer.main._ui_confirm",
+        lambda message, default=True: False if "advanced Telegram access controls" in message else True,
+    )
+    monkeypatch.setattr("armorer.main._ui_select", lambda message, choices: choices[0])
+    monkeypatch.setattr(
+        "armorer.main._ui_text",
+        lambda message, default=None: "123:abc" if "TELEGRAM_BOT_TOKEN" in message else default or "",
+    )
+
+    gateway = MagicMock()
+    gateway.get_me.return_value = {"username": "testbot"}
+    gateway.send_message.return_value = None
+    monkeypatch.setattr("armorer.main.TelegramGateway", lambda bot_token: gateway)
+
+    printed = []
+    monkeypatch.setattr("armorer.main.console.print", lambda *args, **kwargs: printed.append(" ".join(str(arg) for arg in args)))
+
+    _configure_armorer_telegram(cfg)
+
+    assert any("detected user ID matches the chat ID" in line for line in printed)
+    assert saved_settings["telegram_admin_user_ids"] == ["6775341584"]
+
+
 @patch("armorer.main._chat_command_impl")
 def test_slash_chat_alias_invokes_chat(mock_chat_impl):
     result = runner.invoke(app, ["/chat"])
@@ -597,7 +745,7 @@ def _make_app_meta(install_path: str):
                 "service": "openclaw-cli",
                 "command": "gateway",
                 "category": "run",
-                "description": "Use this OpenClaw now or create another one.",
+                "description": "Start the OpenClaw gateway used to communicate through channels like Telegram, Discord, and Slack.",
             }
         ],
         run_preference=None,
@@ -854,7 +1002,7 @@ services:
     registry.get_app.return_value = app_meta
     mock_registry_cls.return_value = registry
     mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
-    mock_ui_select.return_value = "run::Config"
+    mock_ui_select.return_value = "run::OpenClaw Config"
 
     result = runner.invoke(app, ["run", "openclaw"])
 
@@ -874,6 +1022,10 @@ services:
 
 
 @patch("armorer.main._ui_select")
+@patch("armorer.main._ui_confirm")
+@patch("armorer.main._has_newer_openclaw_release")
+@patch("armorer.main._recent_install_skip_update", return_value=False)
+@patch("armorer.main.sys.stdin.isatty", return_value=True)
 @patch("armorer.main.resolve_playbook")
 @patch("armorer.main._ensure_runtime_local_images")
 @patch("armorer.main._ensure_runtime_path_env_defaults")
@@ -889,6 +1041,10 @@ def test_run_refreshes_cached_playbook_commands(
     mock_runtime_defaults,
     mock_runtime_images,
     mock_resolve_playbook,
+    mock_stdin_tty,
+    mock_recent_install_skip,
+    mock_has_newer_release,
+    mock_ui_confirm,
     mock_ui_select,
     tmp_path,
 ):
@@ -913,9 +1069,11 @@ services:
             "description": "Check gateway status quickly.",
         }
     ]
+    (tmp_path / ".git").mkdir()
     registry = MagicMock()
     registry.get_app.return_value = app_meta
     mock_registry_cls.return_value = registry
+    mock_has_newer_release.return_value = False
     mock_resolve_playbook.return_value = SimpleNamespace(
         run_commands=[
             SimpleNamespace(
@@ -930,14 +1088,21 @@ services:
                 service="openclaw-cli",
                 command="gateway",
                 category="run",
-                description="Use this OpenClaw now or create another one.",
+                description="Start the OpenClaw gateway used to communicate through channels like Telegram, Discord, and Slack.",
             ),
             SimpleNamespace(
                 label="TUI",
                 service="openclaw-cli",
                 command="tui",
                 category="run",
-                description="Open the text-based OpenClaw screen.",
+                description="Open the text-based OpenClaw interface.",
+            ),
+            SimpleNamespace(
+                label="Help",
+                service="openclaw-cli",
+                command="--help",
+                category="help",
+                description="Show OpenClaw CLI help and the available commands.",
             ),
         ]
     )
@@ -946,30 +1111,90 @@ services:
     result = runner.invoke(app, ["run", "openclaw"])
 
     assert result.exit_code == 0
+    mock_ui_confirm.assert_not_called()
     registry.add_app.assert_called_once()
     assert app_meta.run_commands == [
         {
-            "label": "Config",
+            "label": "Armorer Config",
+            "service": "armorer",
+            "command": "armorer-configure",
+            "category": "setup",
+            "description": "Recommended: configure models, channels, skills, and secrets through Armorer.",
+            "armorer_action": "app_configure",
+        },
+        {
+            "label": "OpenClaw Config",
             "service": "openclaw-cli",
             "command": "configure",
             "category": "setup",
-            "description": "Configure OpenClaw inside its own CLI.",
+            "description": "OpenClaw's own in-container configuration flow.",
         },
         {
             "label": "Gateway",
             "service": "openclaw-cli",
             "command": "gateway",
             "category": "run",
-            "description": "Use this OpenClaw now or create another one.",
+            "description": "Start the OpenClaw gateway used to communicate through channels like Telegram, Discord, and Slack.",
         },
         {
             "label": "TUI",
             "service": "openclaw-cli",
             "command": "tui",
             "category": "run",
-            "description": "Open the text-based OpenClaw screen.",
+            "description": "Open the text-based OpenClaw interface.",
+        },
+        {
+            "label": "Help",
+            "service": "openclaw-cli",
+            "command": "--help",
+            "category": "help",
+            "description": "Show OpenClaw CLI help and the available commands.",
         },
     ]
+
+
+@patch("armorer.main.app_configure")
+@patch("armorer.main._ui_select")
+@patch("armorer.main._ensure_runtime_local_images")
+@patch("armorer.main._ensure_runtime_path_env_defaults")
+@patch("armorer.main._check_notifications")
+@patch("armorer.main.load_dotenv")
+@patch("armorer.main.ConfigManager", create=True)
+@patch("armorer.main.AppRegistry", create=True)
+def test_run_menu_can_dispatch_armorer_managed_config(
+    mock_registry_cls,
+    mock_config,
+    mock_load_dotenv,
+    mock_check_notifications,
+    mock_runtime_defaults,
+    mock_runtime_images,
+    mock_ui_select,
+    mock_app_configure,
+    tmp_path,
+):
+    (tmp_path / "docker-compose.yml").write_text(
+        """
+services:
+  openclaw-cli:
+    image: openclaw:local
+    entrypoint:
+      - node
+      - dist/index.js
+    tty: true
+"""
+    )
+    app_meta = _make_app_meta(str(tmp_path))
+    app_meta.run_commands = []
+    registry = MagicMock()
+    registry.get_app.return_value = app_meta
+    mock_registry_cls.return_value = registry
+    mock_ui_select.return_value = "run::Armorer Config"
+
+    result = runner.invoke(app, ["run", "openclaw"])
+
+    assert result.exit_code == 0
+    assert mock_ui_select.call_args.kwargs["default"] == "run::Armorer Config"
+    mock_app_configure.assert_called_once_with("openclaw")
 
 
 @patch("armorer.main._prefill_from_vault_checklist")

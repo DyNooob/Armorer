@@ -4,6 +4,7 @@ import json
 import logging
 import hmac
 import hashlib
+import os
 import re
 import time
 import uuid
@@ -135,6 +136,7 @@ class TelegramCoreBridge:
         response_timeout: int = 300,
         state_file: Optional[Path] = None,
         typing_interval: float = 4.0,
+        owner_name: str = "core",
     ):
         self.gateway = gateway
         self.relay = relay
@@ -146,8 +148,12 @@ class TelegramCoreBridge:
         self.next_offset = 0
         self._recent_update_ids: deque[int] = deque(maxlen=512)
         self._recent_targets_file = base_dir / "telegram_recent_targets.json"
+        self._owner_file = base_dir / "telegram_polling_owner.json"
         self._pending_confirmations_file = base_dir / "telegram_pending_confirmations.json"
         self._audit_file = base_dir / "security_audit.jsonl"
+        self._owner_name = str(owner_name or "core").strip() or "core"
+        self._owner_id = f"{self._owner_name}:{os.getpid()}"
+        self._polling_disabled_reason = ""
         self._rate_limit_events: dict[str, deque[float]] = {}
         self._pending_confirmations: dict[str, dict[str, Any]] = {}
         self._admin_user_ids: set[str] = set()
@@ -159,6 +165,61 @@ class TelegramCoreBridge:
         self._load_state()
         self._load_security_policy()
         self._load_confirmations()
+
+    def _token_fingerprint(self) -> str:
+        token = str(getattr(self.gateway, "bot_token", "") or "").strip()
+        if not token:
+            return ""
+        return hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
+
+    def _read_owner_state(self) -> dict[str, Any]:
+        try:
+            if not self._owner_file.exists():
+                return {}
+            raw = json.loads(self._owner_file.read_text())
+            return raw if isinstance(raw, dict) else {}
+        except Exception:
+            return {}
+
+    def _write_owner_state(self) -> None:
+        payload = {
+            "provider": "telegram",
+            "owner_name": self._owner_name,
+            "owner_id": self._owner_id,
+            "pid": os.getpid(),
+            "token_fingerprint": self._token_fingerprint(),
+            "heartbeat_at": time.time(),
+        }
+        self._owner_file.parent.mkdir(parents=True, exist_ok=True)
+        self._owner_file.write_text(json.dumps(payload, sort_keys=True))
+
+    def _owner_conflict(self, current: Mapping[str, Any]) -> bool:
+        if not current:
+            return False
+        same_owner = str(current.get("owner_id") or "").strip() == self._owner_id
+        if same_owner:
+            return False
+        same_token = str(current.get("token_fingerprint") or "").strip() == self._token_fingerprint()
+        if not same_token:
+            return False
+        heartbeat_at = float(current.get("heartbeat_at") or 0.0)
+        return heartbeat_at >= (time.time() - 90.0)
+
+    def _ensure_poller_ownership(self) -> None:
+        current = self._read_owner_state()
+        if self._owner_conflict(current):
+            owner_name = str(current.get("owner_name") or "another process").strip()
+            raise RuntimeError(
+                f"Telegram polling is already owned by {owner_name}. "
+                "Only one Armorer Telegram poller may run for a bot token at a time."
+            )
+        self._write_owner_state()
+
+    def _disable_polling(self, reason: str) -> None:
+        if self._polling_disabled_reason:
+            return
+        self._polling_disabled_reason = str(reason or "disabled").strip() or "disabled"
+        logger.error("Telegram bridge disabled: %s", self._polling_disabled_reason)
 
     @staticmethod
     def _csv_set(raw: Optional[str]) -> set[str]:
@@ -582,6 +643,13 @@ class TelegramCoreBridge:
             stop_event.wait(self.typing_interval)
 
     def run_once(self, poll_timeout: int = 30) -> int:
+        if self._polling_disabled_reason:
+            return 0
+        try:
+            self._ensure_poller_ownership()
+        except Exception as exc:
+            self._disable_polling(str(exc))
+            return 0
         try:
             updates = self.gateway.get_updates(
                 offset=self.next_offset if self.next_offset > 0 else None,
@@ -589,6 +657,10 @@ class TelegramCoreBridge:
                 allowed_updates=["message", "edited_message", "channel_post", "edited_channel_post", "callback_query"],
             )
         except Exception as exc:
+            if "error_code\":409" in str(exc) or "terminated by other getUpdates request" in str(exc):
+                self._disable_polling(
+                    "Telegram getUpdates conflict detected. Another bot poller is already active for this token."
+                )
             logger.error("Telegram polling failed: %s", exc)
             return 0
         processed = 0

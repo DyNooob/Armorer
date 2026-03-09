@@ -1,6 +1,7 @@
 import pytest
 from typer.testing import CliRunner
-from armorer.main import app
+from armorer.apps.openclaw import OpenClawInstanceConfig
+from armorer.main import app, install
 from unittest.mock import patch, MagicMock
 
 runner = CliRunner()
@@ -59,3 +60,76 @@ def test_install_interactive_no_scan(mock_confirm, mock_registry, mock_config, m
     mock_scanner.assert_not_called()
     # Verify installer WAS called
     mock_installer.assert_called()
+
+
+@patch("armorer.main.load_dotenv")
+@patch("armorer.main._print_logo")
+@patch("armorer.main._check_notifications")
+@patch("armorer.main._instances_for_agent")
+@patch("armorer.main._maybe_onboard_proactive_security")
+@patch("armorer.main.apply_openclaw_config")
+@patch("armorer.main._configure_openclaw_instance")
+@patch("armorer.main._resolve_install_path")
+@patch("armorer.main._resolve_registered_app")
+@patch("armorer.main.AppRegistry", create=True)
+@patch("armorer.main.sys.stdin")
+@patch("armorer.main._infer_agent_id")
+@patch("armorer.installers.dynamic.DynamicInstaller")
+@patch("armorer.main.ConfigManager", create=True)
+def test_install_openclaw_runs_setup_immediately_after_install(
+    mock_config,
+    mock_installer,
+    mock_infer_agent_id,
+    mock_stdin,
+    mock_registry_cls,
+    mock_resolve_registered_app,
+    mock_resolve_install_path,
+    mock_configure_openclaw,
+    mock_apply_openclaw_config,
+    mock_maybe_onboard,
+    mock_instances_for_agent,
+    mock_check_notifications,
+    mock_print_logo,
+    mock_load_dotenv,
+    tmp_path,
+):
+    install_dir = tmp_path / "openclaw"
+    install_dir.mkdir()
+    mock_installer_instance = MagicMock()
+    mock_installer.return_value = mock_installer_instance
+    mock_installer_instance.instance_name = "openclaw"
+    mock_installer_instance.install.return_value = None
+    mock_infer_agent_id.return_value = "openclaw"
+    mock_stdin.isatty.return_value = True
+    mock_instances_for_agent.return_value = []
+
+    app_meta = MagicMock()
+    app_meta.name = "openclaw"
+    app_meta.install_path = str(install_dir)
+    mock_resolve_registered_app.return_value = app_meta
+    mock_resolve_install_path.return_value = install_dir
+    mock_configure_openclaw.return_value = (
+        OpenClawInstanceConfig(
+            access_mode="local",
+            primary_provider="openai",
+            default_model="gpt-4o",
+            enabled_channels=[],
+            enabled_skills=[],
+            trusted_proxies=[],
+            skill_settings={},
+            web_search_provider="disabled",
+        ),
+        {"__ARMORER_BIND_CHANNELS__": "true"},
+    )
+    mock_apply_openclaw_config.return_value = {
+        "ok": True,
+        "warnings": [],
+        "result": {"app_config_state": {}, "channels_enabled": [], "skills_enabled": []},
+        "channel_verification": {"statuses": {}, "warnings": []},
+    }
+
+    with patch("armorer.main._ui_select", return_value="Nothing for now"):
+        install(MagicMock(args=[]), "openclaw", yes=False, skip_scan=True, alias=None, use=None)
+
+    mock_configure_openclaw.assert_called_once_with(app_meta, install_dir)
+    mock_apply_openclaw_config.assert_called_once()

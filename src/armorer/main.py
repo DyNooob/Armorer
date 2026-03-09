@@ -821,6 +821,28 @@ def _telegram_target_label(target: Dict[str, str]) -> str:
     return " · ".join(part for part in parts if part)
 
 
+def _print_private_telegram_id_note(
+    discovered_targets: List[Dict[str, str]],
+    selected_admin_chat_ids: List[str],
+    selected_admin_user_ids: List[str],
+) -> None:
+    selected_chats = {str(chat_id or "").strip() for chat_id in selected_admin_chat_ids if str(chat_id or "").strip()}
+    selected_users = {str(user_id or "").strip() for user_id in selected_admin_user_ids if str(user_id or "").strip()}
+    for target in discovered_targets:
+        chat_id = str(target.get("chat_id") or "").strip()
+        user_id = str(target.get("user_id") or "").strip()
+        chat_type = str(target.get("chat_type") or "").strip().lower()
+        if not chat_id or chat_id not in selected_chats:
+            continue
+        if chat_type != "private" or not user_id or user_id != chat_id or user_id not in selected_users:
+            continue
+        console.print(
+            "[dim]Note: for some Telegram private bot chats, the detected user ID matches the chat ID. "
+            "That is expected for this DM and Armorer is using the detected user ID, not copying the chat ID by mistake.[/dim]"
+        )
+        return
+
+
 def _recommended_admin_chat_ids(
     alert_chat: str,
     current_admin_chat_ids: List[str],
@@ -1010,6 +1032,11 @@ def _configure_armorer_telegram(config_manager: ConfigManager) -> None:
 
     admin_chat_ids = default_admin_chat_ids[:]
     admin_user_ids: List[str] = default_admin_user_ids[:]
+    _print_private_telegram_id_note(
+        discovered_targets=discovered_targets,
+        selected_admin_chat_ids=admin_chat_ids,
+        selected_admin_user_ids=admin_user_ids,
+    )
     if advanced_admin_config:
         admin_chats_input = _ui_text(
             "Advanced: admin chat IDs for controlling Armorer and approving guarded actions:",
@@ -1921,12 +1948,117 @@ def _next_instance_alias(registry: AppRegistry, agent_id: str) -> str:
 
 def _openclaw_default_model(provider: str) -> str:
     return {
-        "openai": "gpt-4o",
-        "anthropic": "claude-sonnet-4-20250514",
-        "gemini": "gemini-2.0-flash",
-        "openrouter": "qwen/qwen-2.5-coder-32b-instruct",
+        "openai": "gpt-5.4",
+        "anthropic": "claude-opus-4-1-20250805",
+        "gemini": "gemini-3.1-pro-preview",
+        "openrouter": "openrouter/auto",
         "ollama": "llama3",
-    }.get(provider, "gpt-4o")
+        "bedrock": "anthropic.claude-opus-4-5-20251101-v1:0",
+    }.get(provider, "gpt-5.4")
+
+
+_PROVIDER_MODEL_SUGGESTIONS: Dict[str, List[str]] = {
+    # Refreshed from official provider docs on 2026-03-09.
+    "openai": [
+        "gpt-5.4",
+        "gpt-5.4-pro",
+        "gpt-5-mini",
+        "gpt-5-nano",
+        "gpt-4.1",
+    ],
+    "anthropic": [
+        "claude-opus-4-1-20250805",
+        "claude-sonnet-4-20250514",
+        "claude-3-7-sonnet-latest",
+        "claude-3-5-haiku-latest",
+    ],
+    "gemini": [
+        "gemini-3-pro-preview",
+        "gemini-3.1-pro-preview",
+        "gemini-3-flash-preview",
+        "gemini-3.1-flash-lite-preview",
+        "gemini-2.5-pro",
+        "gemini-2.5-flash",
+    ],
+    "openrouter": [
+        "openrouter/auto",
+        "anthropic/claude-opus-4.6",
+        "anthropic/claude-sonnet-4.5",
+        "openai/gpt-5.1",
+        "google/gemini-3-pro-preview",
+    ],
+    "bedrock": [
+        "anthropic.claude-opus-4-5-20251101-v1:0",
+        "anthropic.claude-opus-4-1-20250805-v1:0",
+        "anthropic.claude-sonnet-4-5-20250929-v1:0",
+        "anthropic.claude-haiku-4-5-20251001-v1:0",
+        "anthropic.claude-sonnet-4-20250514-v1:0",
+    ],
+}
+
+
+def _provider_model_suggestions(provider: str) -> List[str]:
+    return list(_PROVIDER_MODEL_SUGGESTIONS.get(str(provider or "").strip().lower(), []))
+
+
+def _provider_model_help(provider: str) -> Optional[str]:
+    provider = str(provider or "").strip().lower()
+    if provider == "ollama":
+        return "Enter your Ollama model ID manually. Ollama installs are local, so Armorer does not try to guess the right model."
+    suggestions = _provider_model_suggestions(provider)
+    if not suggestions:
+        return None
+    return "Suggested current model IDs from the provider's official docs. You can also enter a custom model ID."
+
+
+def _select_model_id_for_provider(
+    provider: str,
+    current_model: str,
+    *,
+    select_fn,
+    text_fn,
+) -> str:
+    provider = str(provider or "").strip().lower()
+    current_model = str(current_model or "").strip()
+    default_model = _openclaw_default_model(provider)
+
+    if provider == "ollama":
+        entered = text_fn(
+            "Enter Ollama model ID",
+            default=current_model or default_model,
+        )
+        entered = str(entered or "").strip()
+        return entered or current_model or default_model
+
+    suggestions = _provider_model_suggestions(provider)
+    custom_label = "Enter custom model ID"
+    choices: List[str] = []
+    keep_label = None
+    if current_model and current_model not in suggestions:
+        keep_label = f"Keep current model ({current_model})"
+        choices.append(keep_label)
+    choices.extend(suggestions)
+    choices.append(custom_label)
+
+    default_choice = current_model if current_model in suggestions else (keep_label or (suggestions[0] if suggestions else custom_label))
+    selected = select_fn(
+        "Choose a model ID",
+        choices=choices,
+        default=default_choice,
+    )
+    selected = str(selected or "").strip()
+    if not selected:
+        return current_model or default_model
+    if keep_label and selected == keep_label:
+        return current_model
+    if selected == custom_label:
+        entered = text_fn(
+            f"Enter {provider} model ID",
+            default=current_model or default_model,
+        )
+        entered = str(entered or "").strip()
+        return entered or current_model or default_model
+    return selected
 
 
 def _ollama_model_choices() -> list[str]:
@@ -2068,17 +2200,34 @@ def _configure_openclaw_instance(app_meta: AppMetadata, install_dir: Path) -> tu
     if provider == "Skip for now" or not provider:
         provider = current.primary_provider
 
-    default_model = _openclaw_default_model(provider)
-    model = _ui_text(
-        "Default model to use",
-        default=current.default_model or default_model,
-    ) or current.default_model or default_model
+    model_help = _provider_model_help(provider)
+    if model_help:
+        console.print(f"[dim]{model_help}[/dim]")
+    model = _select_model_id_for_provider(
+        provider,
+        current.default_model,
+        select_fn=_ui_select,
+        text_fn=_ui_text,
+    )
 
-    _print_setup_section("Channels", "Enable the chat connections you want to configure now.")
-    enabled_channels = _ui_checkbox(
-        "Which chat connections do you want to set up now?",
-        choices=["telegram", "discord", "slack"],
-    ) or current.enabled_channels
+    _print_setup_section("Channels", "Enable the chat connections you want to configure now. Use the space bar to toggle selections.")
+    while True:
+        selected_channels = _ui_checkbox(
+            "Which chat connections do you want to set up now? Use the space bar to select or clear options.",
+            choices=["telegram", "discord", "slack"],
+        )
+        if selected_channels is None:
+            enabled_channels = list(current.enabled_channels)
+            break
+        if selected_channels:
+            enabled_channels = list(selected_channels)
+            break
+        if _ui_confirm(
+            "You did not select any chat connections. Continue without enabling any channels?",
+            default=not current.enabled_channels,
+        ):
+            enabled_channels = []
+            break
 
     _print_setup_section("Web", "OpenClaw can configure web_search separately from the main model provider.")
     web_provider = _ui_select(
@@ -2468,10 +2617,61 @@ def _truncate_menu_text(text: str, max_len: int) -> str:
 
 def _format_action_choice_title(label: str, desc: str, *, tag: str, width: int) -> str:
     max_width = max(56, min(width, 110))
-    label_part = _truncate_menu_text(label, 24)
-    desc_room = max(16, max_width - 38)
+    label_part = _truncate_menu_text(label, 26)
+    desc_room = max(16, max_width - 30)
     desc_part = _truncate_menu_text(desc, desc_room)
-    return f"{label_part:<24} [{tag}]  {desc_part}"
+    return f"{label_part:<26}  {desc_part}"
+
+
+def _menu_section_separator(title: str) -> Any:
+    label = f"━━ {str(title or '').strip()} ━━"
+    return Separator(label)
+
+
+def _run_command_menu_section(app_meta: AppMetadata, cmd_data: Dict[str, Any]) -> str:
+    agent_id = (app_meta.agent_id or _infer_agent_id(app_meta.name)).strip().lower()
+    label = str(cmd_data.get("label", "") or "").strip().lower()
+    action = str(cmd_data.get("armorer_action", "") or "").strip().lower()
+    category = str(cmd_data.get("category", "") or "").strip().lower()
+
+    if agent_id == "openclaw":
+        if "gateway" in label:
+            return "Gateway"
+        if "tui" in label or "interface" in label:
+            return "Interface"
+        if "help" in label or category == "help":
+            return "Help"
+        if action == "app_configure" or "config" in label or category == "setup":
+            return "Configuration"
+    if category == "setup":
+        return "Setup"
+    if category == "help":
+        return "Help"
+    return "Actions"
+
+
+def _ordered_run_commands_for_menu(app_meta: AppMetadata, run_commands: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    agent_id = (app_meta.agent_id or _infer_agent_id(app_meta.name)).strip().lower()
+    commands = list(run_commands or [])
+    if agent_id != "openclaw":
+        return commands
+
+    def _openclaw_priority(cmd_data: Dict[str, Any]) -> tuple[int, str]:
+        label = str(cmd_data.get("label", "") or "").strip().lower()
+        action = str(cmd_data.get("armorer_action", "") or "").strip().lower()
+        if "gateway" in label:
+            return (0, label)
+        if "tui" in label or "interface" in label:
+            return (1, label)
+        if "help" in label:
+            return (2, label)
+        if action == "app_configure":
+            return (4, label)
+        if "config" in label:
+            return (3, label)
+        return (5, label)
+
+    return sorted(commands, key=_openclaw_priority)
 
 
 def _collect_compose_diagnostics(install_dir: Path, seed_error: str = "") -> str:
@@ -2594,6 +2794,76 @@ def _recent_install_skip_update(app_meta: AppMetadata, install_dir: Path, cooldo
         except Exception:
             continue
     return False
+
+
+def _release_tag_sort_key(tag: str) -> Optional[tuple[int, ...]]:
+    raw = str(tag or "").strip()
+    if not raw:
+        return None
+    raw = raw.removeprefix("refs/tags/")
+    version_text = raw[1:] if raw.lower().startswith("v") else raw
+    core = version_text.split("-", 1)[0].strip()
+    if not core or not re.fullmatch(r"\d+(?:\.\d+)*", core):
+        return None
+    return tuple(int(part) for part in core.split("."))
+
+
+def _latest_local_release_tag(install_dir: Path) -> Optional[str]:
+    result = subprocess.run(
+        ["git", "describe", "--tags", "--abbrev=0"],
+        cwd=install_dir,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    if result.returncode != 0:
+        return None
+    tag = str(result.stdout or "").strip()
+    return tag or None
+
+
+def _latest_remote_release_tag(install_dir: Path) -> Optional[str]:
+    result = subprocess.run(
+        ["git", "ls-remote", "--tags", "--refs", "origin"],
+        cwd=install_dir,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    if result.returncode != 0:
+        return None
+
+    latest_tag = None
+    latest_key = None
+    for line in (result.stdout or "").splitlines():
+        parts = line.strip().split()
+        if len(parts) != 2:
+            continue
+        ref = parts[1]
+        if not ref.startswith("refs/tags/"):
+            continue
+        tag = ref.removeprefix("refs/tags/")
+        sort_key = _release_tag_sort_key(tag)
+        if sort_key is None:
+            continue
+        if "-" in tag:
+            continue
+        if latest_key is None or sort_key > latest_key:
+            latest_key = sort_key
+            latest_tag = tag
+    return latest_tag
+
+
+def _has_newer_openclaw_release(install_dir: Path) -> bool:
+    current_tag = _latest_local_release_tag(install_dir)
+    latest_tag = _latest_remote_release_tag(install_dir)
+    if not current_tag or not latest_tag:
+        return False
+    current_key = _release_tag_sort_key(current_tag)
+    latest_key = _release_tag_sort_key(latest_tag)
+    if current_key is None or latest_key is None:
+        return False
+    return latest_key > current_key
 
 
 def _should_check_runtime_updates(run_args: List[str]) -> bool:
@@ -2820,6 +3090,57 @@ def _playbook_run_commands(spec: Any) -> List[Dict[str, Any]]:
     ]
 
 
+def _armorer_managed_run_commands(app_meta: AppMetadata) -> List[Dict[str, Any]]:
+    agent_id = (app_meta.agent_id or _infer_agent_id(app_meta.name)).strip().lower()
+    if agent_id != "openclaw":
+        return []
+    return [
+        {
+            "label": "Armorer Config",
+            "service": "armorer",
+            "command": "armorer-configure",
+            "category": "setup",
+            "description": "Recommended: configure models, channels, skills, and secrets through Armorer.",
+            "armorer_action": "app_configure",
+        }
+    ]
+
+
+def _merge_run_commands(app_meta: AppMetadata, playbook_commands: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    merged: List[Dict[str, Any]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for cmd in _armorer_managed_run_commands(app_meta) + list(playbook_commands or []):
+        if not isinstance(cmd, dict):
+            continue
+        normalized = dict(cmd)
+        agent_id = (app_meta.agent_id or _infer_agent_id(app_meta.name)).strip().lower()
+        if (
+            agent_id == "openclaw"
+            and str(normalized.get("service") or "").strip() == "openclaw-cli"
+            and str(normalized.get("command") or "").strip() == "configure"
+        ):
+            normalized["label"] = "OpenClaw Config"
+            normalized["description"] = "OpenClaw's own in-container configuration flow."
+        key = (
+            str(normalized.get("armorer_action") or "").strip().lower(),
+            str(normalized.get("service") or "").strip().lower(),
+            str(normalized.get("command") or "").strip().lower(),
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        merged.append(normalized)
+    return merged
+
+
+def _dispatch_special_run_command(cmd_data: Dict[str, Any], agent: str) -> bool:
+    action = str(cmd_data.get("armorer_action") or "").strip().lower()
+    if action == "app_configure":
+        app_configure(agent)
+        return True
+    return False
+
+
 def _resolve_openclaw_gateway_action(
     ctx: typer.Context,
     registry: AppRegistry,
@@ -2952,7 +3273,7 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
             raise typer.Exit(1)
     _maybe_onboard_proactive_security(config_manager, f"run {app_meta.name}", target_agent=app_meta.name)
     known_spec = resolve_playbook(agent) or resolve_playbook(str(app_meta.install_path))
-    playbook_commands = _playbook_run_commands(known_spec)
+    playbook_commands = _merge_run_commands(app_meta, _playbook_run_commands(known_spec))
     if playbook_commands and app_meta.run_commands != playbook_commands:
         app_meta.run_commands = playbook_commands
         registry.add_app(app_meta)
@@ -2974,7 +3295,11 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
         try:
             if not _recent_install_skip_update(app_meta, install_dir):
                 with console.status("[bold #7cf1c4]Checking for agent updates..."):
-                    update_available = _is_repo_behind_upstream(install_dir)
+                    agent_id = (app_meta.agent_id or _infer_agent_id(app_meta.name)).strip().lower()
+                    if agent_id == "openclaw":
+                        update_available = _has_newer_openclaw_release(install_dir)
+                    else:
+                        update_available = _is_repo_behind_upstream(install_dir)
         except Exception:
             pass
 
@@ -3003,6 +3328,8 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
     if ctx.args and not mode and not change:
         cmd_data = _match_run_command(app_meta.run_commands or [], ctx.args)
         if cmd_data:
+            if _dispatch_special_run_command(cmd_data, app_meta.name):
+                return
             service_name = cmd_data.get("service")
             run_args = cmd_data.get("command", "").split()
             command_label = cmd_data.get("label", "")
@@ -3049,22 +3376,29 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
         ui_width = max(60, min(console.width - 6, 108))
         
         onboarding_value = None
+        recommended_value = None
         choice_to_command: Dict[str, Dict[str, Any]] = {}
         # 1. If we have verified run commands (e.g. "Setup Wizard", "Onboard"), offer them
         if app_meta.run_commands:
-            choices.append(Separator("Actions"))
-            for cmd in app_meta.run_commands:
+            last_section = None
+            for cmd in _ordered_run_commands_for_menu(app_meta, app_meta.run_commands):
                 label = str(cmd.get("label", ""))
                 desc = _describe_run_command(cmd)
                 choice_value = f"run::{label}"
                 label_l = label.lower()
                 tag = "setup" if any(k in label_l for k in ("setup", "onboard", "configure", "init")) else "run"
+                section = _run_command_menu_section(app_meta, cmd)
+                if section != last_section:
+                    choices.append(_menu_section_separator(section))
+                    last_section = section
                 choice_title = _format_action_choice_title(label, desc, tag=tag, width=ui_width)
                 choices.append({"name": choice_title, "value": choice_value})
                 choice_to_command[choice_value] = cmd
                 if "onboard" in label.lower() and onboarding_value is None:
                     onboarding_value = choice_value
-            choices.append(Separator("Other"))
+                if str(cmd.get("armorer_action") or "").strip().lower() == "app_configure" and recommended_value is None:
+                    recommended_value = choice_value
+            choices.append(_menu_section_separator("Other"))
 
         # Always provide explicit utility actions
         choices.extend(
@@ -3094,12 +3428,14 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
         default_choice = "action::custom"
         if onboarding_value:
             default_choice = onboarding_value
+        elif recommended_value:
+            default_choice = recommended_value
 
         console.print(f"\n[dim]Tip: You can also run custom commands directly: [bold]armorer run {agent} -- <command>[/bold][/dim]")
-        if onboarding_value:
-            onboard_cmd = choice_to_command.get(onboarding_value, {})
-            onboard_desc = _describe_run_command(onboard_cmd) if onboard_cmd else "Run onboarding helpers."
-            console.print(f"[dim]Recommended: [bold]Onboard[/bold] · {onboard_desc}[/dim]")
+        recommended_cmd = choice_to_command.get(default_choice, {}) if str(default_choice).startswith("run::") else {}
+        if recommended_cmd:
+            recommended_desc = _describe_run_command(recommended_cmd) or "Recommended action."
+            console.print(f"[dim]Recommended: [bold]{recommended_cmd.get('label', 'Action')}[/bold] · {recommended_desc}[/dim]")
 
         mode_choice = _ui_select(
             f"Select action for {agent}:",
@@ -3115,6 +3451,8 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
             if not cmd_data:
                 cmd_label = str(mode_choice).replace("run::", "", 1)
                 cmd_data = next(c for c in app_meta.run_commands if c.get("label") == cmd_label)
+            if _dispatch_special_run_command(cmd_data, app_meta.name):
+                return
             
             service_name = cmd_data.get("service")
             run_args = cmd_data.get("command", "").split()
@@ -3261,6 +3599,8 @@ def run(ctx: typer.Context, agent: str, change: bool = False, mode: Optional[str
                 
                 if sc_choice != "Run custom command / Pick service":
                     cmd_data = next(c for c in app_meta.run_commands if c.get("label") == sc_choice)
+                    if _dispatch_special_run_command(cmd_data, app_meta.name):
+                        return
                     service_name = cmd_data.get("service")
                     # Replace command if arguments provided, or use cached
                     run_args = ctx.args if ctx.args else cmd_data.get("command", "").split()
@@ -3464,7 +3804,7 @@ def install(
         installed_app = _resolve_registered_app(registry, app_name)
         if installed_app:
             install_dir = _resolve_install_path(installed_app.install_path)
-            if install_dir.exists() and _ui_confirm("Set up this OpenClaw in Armorer now?", default=True):
+            if install_dir.exists():
                 config_state, secrets_map = _configure_openclaw_instance(installed_app, install_dir)
                 bind_channels = secrets_map.pop("__ARMORER_BIND_CHANNELS__", "true").lower() == "true"
                 result = apply_openclaw_config(
@@ -3859,40 +4199,22 @@ def config():
             if not provider:
                 continue
             config_manager.set_key("MODEL_PROVIDER", provider)
-
-            defaults = {
-                "openai": "gpt-4o",
-                "anthropic": "claude-sonnet-4-20250514",
-                "gemini": "gemini-2.0-flash",
-                "bedrock": "us.anthropic.claude-3-7-sonnet-20250219-v1:0",
-                "openrouter": "qwen/qwen-2.5-coder-32b-instruct",
-                "ollama": "llama3",
-            }
-            default_model = defaults.get(provider, "gpt-4o")
-            if provider == "ollama":
-                model_choice = questionary.select(
-                    "Choose Ollama model:",
-                    choices=_ollama_model_choices(),
-                    default=default_model if default_model in _ollama_model_choices() else "llama3",
-                ).ask()
-                if not model_choice:
-                    continue
-                if model_choice == "Custom":
-                    model = questionary.text(
-                        f"Enter Model ID (default: {default_model}):",
-                    ).ask()
-                    model = model.strip() if model else ""
-                    if not model:
-                        model = default_model
-                else:
-                    model = model_choice
-            else:
-                model = questionary.text(
-                    f"Enter Model ID (default: {default_model}):",
-                ).ask()
-                model = model.strip() if model else ""
-                if not model:
-                    model = default_model
+            current_model = config_manager.get_key("Armorer_MODEL") or _openclaw_default_model(provider)
+            model_help = _provider_model_help(provider)
+            if model_help:
+                console.print(f"[dim]{model_help}[/dim]")
+            model = _select_model_id_for_provider(
+                provider,
+                current_model,
+                select_fn=lambda message, choices, default=None: questionary.select(
+                    message,
+                    choices=choices,
+                    default=default,
+                ).ask(),
+                text_fn=lambda message, default=None: questionary.text(
+                    f"{message}{f' (default: {default})' if default else ''}:"
+                ).ask(),
+            )
             config_manager.set_key("Armorer_MODEL", model)
             
             if provider == "ollama":

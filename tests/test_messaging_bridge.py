@@ -114,6 +114,47 @@ def test_telegram_core_bridge_persists_offset_and_dedup(tmp_path: Path):
     assert bridge2.next_offset == 2002
 
 
+def test_telegram_core_bridge_prevents_second_owner_for_same_token(tmp_path: Path):
+    gateway1 = MagicMock()
+    gateway1.bot_token = "token-1"
+    relay1 = MagicMock()
+    relay1.config_dir = tmp_path
+    bridge1 = TelegramCoreBridge(gateway=gateway1, relay=relay1, response_timeout=30, owner_name="core")
+
+    gateway2 = MagicMock()
+    gateway2.bot_token = "token-1"
+    relay2 = MagicMock()
+    relay2.config_dir = tmp_path
+    bridge2 = TelegramCoreBridge(gateway=gateway2, relay=relay2, response_timeout=30, owner_name="standalone")
+
+    bridge1._ensure_poller_ownership()
+
+    try:
+        bridge2._ensure_poller_ownership()
+        assert False, "expected ownership conflict"
+    except RuntimeError as exc:
+        assert "already owned" in str(exc)
+
+
+def test_telegram_core_bridge_disables_polling_after_409_conflict(tmp_path: Path):
+    gateway = MagicMock()
+    gateway.bot_token = "token-1"
+    gateway.get_updates.side_effect = RuntimeError(
+        'Telegram API HTTP 409: {"ok":false,"error_code":409,"description":"Conflict: terminated by other getUpdates request; make sure that only one bot instance is running"}'
+    )
+    relay = MagicMock()
+    relay.config_dir = tmp_path
+    bridge = TelegramCoreBridge(gateway=gateway, relay=relay, response_timeout=30)
+
+    processed = bridge.run_once(poll_timeout=5)
+    processed_again = bridge.run_once(poll_timeout=5)
+
+    assert processed == 0
+    assert processed_again == 0
+    assert "Another bot poller is already active" in bridge._polling_disabled_reason
+    gateway.get_updates.assert_called_once()
+
+
 def test_telegram_core_bridge_callback_action_routes_to_core(tmp_path: Path):
     gateway = MagicMock()
     relay = MagicMock()

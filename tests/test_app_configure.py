@@ -6,10 +6,61 @@ from typer.testing import CliRunner
 
 from armorer.apps.openclaw import OpenClawInstanceConfig, apply_openclaw_instance_config
 from armorer.tools.app_setup import apply_openclaw_config, get_openclaw_setup_context, validate_openclaw_selection
-from armorer.main import app
+from armorer.main import _configure_openclaw_instance, app
 
 
 runner = CliRunner()
+
+
+@patch("armorer.main._prepare_openclaw_skills")
+@patch("armorer.main._prompt_secret_with_help")
+@patch("armorer.main.discover_openclaw_skills")
+@patch("armorer.main._ui_confirm")
+@patch("armorer.main._ui_checkbox")
+@patch("armorer.main._ui_text")
+@patch("armorer.main._ui_select")
+@patch("armorer.main.ConfigManager")
+@patch("armorer.main.load_openclaw_instance_config")
+def test_configure_openclaw_instance_confirms_empty_channel_selection(
+    mock_load_config,
+    mock_config_cls,
+    mock_ui_select,
+    mock_ui_text,
+    mock_ui_checkbox,
+    mock_ui_confirm,
+    mock_discover_skills,
+    mock_prompt_secret,
+    mock_prepare_skills,
+    tmp_path,
+):
+    install_dir = tmp_path / "openclaw"
+    install_dir.mkdir()
+    app_meta = SimpleNamespace(name="openclaw", app_config_state={})
+    mock_load_config.return_value = OpenClawInstanceConfig(
+        access_mode="local",
+        primary_provider="openai",
+        default_model="gpt-4o",
+        enabled_channels=["telegram"],
+        enabled_skills=[],
+        trusted_proxies=[],
+        skill_settings={},
+        web_search_provider="disabled",
+    )
+    mock_config_cls.return_value = MagicMock()
+    mock_ui_select.side_effect = ["openai", "gpt-5.4", "disabled"]
+    mock_ui_text.return_value = "gpt-5.4"
+    mock_ui_checkbox.side_effect = [[], ["discord"], []]
+    mock_ui_confirm.side_effect = [False, True, True]
+    mock_discover_skills.return_value = []
+    mock_prompt_secret.return_value = None
+    mock_prepare_skills.return_value = ([], {}, {})
+
+    config_state, secrets = _configure_openclaw_instance(app_meta, install_dir)
+
+    assert config_state.enabled_channels == ["discord"]
+    assert secrets["__ARMORER_BIND_CHANNELS__"] == "true"
+    assert mock_ui_checkbox.call_count == 3
+    assert mock_ui_confirm.call_args_list[0].args[0] == "You did not select any chat connections. Continue without enabling any channels?"
 
 
 @patch("armorer.apps.openclaw.config_adapter.ensure_openclaw_instance_ports")

@@ -9,21 +9,26 @@ run:
   startup_services:
     - openclaw-gateway
   commands:
+    - label: Gateway
+      service: openclaw-cli
+      command: gateway
+      category: run
+      description: Start the OpenClaw gateway used to communicate through channels like Telegram, Discord, and Slack.
+    - label: TUI
+      service: openclaw-cli
+      command: tui
+      category: run
+      description: Open the text-based OpenClaw interface.
+    - label: Help
+      service: openclaw-cli
+      command: --help
+      category: help
+      description: Show OpenClaw CLI help and the available commands.
     - label: Config
       service: openclaw-cli
       command: configure
       category: setup
       description: Configure OpenClaw inside its own CLI.
-    - label: Gateway
-      service: openclaw-cli
-      command: gateway
-      category: run
-      description: Use this OpenClaw now or create another one.
-    - label: TUI
-      service: openclaw-cli
-      command: tui
-      category: run
-      description: Open the text-based OpenClaw screen.
 setup:
   env_copies:
     - from: .env.example
