@@ -6,7 +6,7 @@ from typer.testing import CliRunner
 
 from armorer.apps.openclaw import OpenClawInstanceConfig, apply_openclaw_instance_config
 from armorer.tools.app_setup import apply_openclaw_config, get_openclaw_setup_context, validate_openclaw_selection
-from armorer.main import _configure_openclaw_instance, app
+from armorer.main import _configure_openclaw_instance, _prompt_openclaw_pairing_followup, app
 
 
 runner = CliRunner()
@@ -61,6 +61,37 @@ def test_configure_openclaw_instance_confirms_empty_channel_selection(
     assert secrets["__ARMORER_BIND_CHANNELS__"] == "true"
     assert mock_ui_checkbox.call_count == 3
     assert mock_ui_confirm.call_args_list[0].args[0] == "You did not select any chat connections. Continue without enabling any channels?"
+
+
+@patch("armorer.main.approve_openclaw_pairings")
+@patch("armorer.main.discover_openclaw_pairing_requests")
+@patch("armorer.main._ui_text")
+@patch("armorer.main._ui_confirm")
+def test_prompt_openclaw_pairing_followup_uses_detected_code_when_bot_reply_is_missing(
+    mock_confirm,
+    mock_text,
+    mock_discover,
+    mock_approve,
+    tmp_path,
+):
+    mock_discover.return_value = [
+        {
+            "id": "350926187",
+            "code": "B3KHK7HN",
+            "username": "Shot2kill",
+        }
+    ]
+    mock_confirm.return_value = True
+    mock_text.return_value = ""
+    mock_approve.return_value = {
+        "statuses": {"telegram": {"approved": True, "detail": "approved"}},
+        "warnings": [],
+    }
+
+    result = _prompt_openclaw_pairing_followup(tmp_path, ["telegram"])
+
+    mock_approve.assert_called_once_with(tmp_path, {"telegram": "B3KHK7HN"})
+    assert result["statuses"]["telegram"]["approved"] is True
 
 
 @patch("armorer.apps.openclaw.config_adapter.ensure_openclaw_instance_ports")
@@ -620,6 +651,9 @@ def test_apply_openclaw_config_reuses_existing_credentials_in_runtime_apply(
         "GEMINI_API_KEY": "gm-existing",
         "TELEGRAM_BOT_TOKEN": "tg-existing",
     }.get(key)
+    cfg.get_scoped_secret.side_effect = lambda agent, key: {
+        ("openclaw", "TELEGRAM_BOT_TOKEN"): "tg-existing",
+    }.get((agent, key))
     cfg.get_key.return_value = None
     mock_cfg_cls.return_value = cfg
 

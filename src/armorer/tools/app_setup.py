@@ -50,6 +50,10 @@ _WEB_ENV_KEYS = {
 }
 
 
+def _is_channel_secret(key_name: str) -> bool:
+    return any(key_name in values for values in _CHANNEL_ENV_KEYS.values())
+
+
 def _resolve_app(agent: str):
     registry = AppRegistry()
     app = registry.get_app(agent)
@@ -201,6 +205,7 @@ def _prepare_skill_settings(
 
 
 def _collect_effective_secrets(
+    agent: str,
     install_dir: Path,
     cfg: ConfigManager,
     proposed: OpenClawInstanceConfig,
@@ -214,7 +219,10 @@ def _collect_effective_secrets(
         current = str(effective.get(key_name) or "").strip()
         if current:
             return
-        value = staged_secrets.get(key_name) or cfg.find_vault_key(key_name) or cfg.get_key(key_name)
+        if _is_channel_secret(key_name):
+            value = staged_secrets.get(key_name) or cfg.get_scoped_secret(agent, key_name)
+        else:
+            value = staged_secrets.get(key_name) or cfg.find_vault_key(key_name) or cfg.get_key(key_name)
         if value:
             effective[key_name] = value
 
@@ -501,6 +509,8 @@ def apply_openclaw_config(
         description = f"OpenClaw credential for {agent}"
         if key_name == "OLLAMA_BASE_URL":
             cfg.set_key(key_name, value)
+        elif _is_channel_secret(key_name):
+            cfg.save_scoped_secret(agent, key_name, value, description=description)
         else:
             cfg.save_to_vault(key_name, value, description=description)
 
@@ -519,7 +529,7 @@ def apply_openclaw_config(
     prepared_skills = list(validation.get("prepared_skills") or [])
     proposed.enabled_skills = prepared_skills
     proposed.skill_settings = dict(validation.get("skill_settings") or {})
-    effective_secrets = _collect_effective_secrets(install_dir, cfg, proposed, staged_secrets)
+    effective_secrets = _collect_effective_secrets(agent, install_dir, cfg, proposed, staged_secrets)
 
     managed_skill_keys = sorted(
         set(current.enabled_skills)

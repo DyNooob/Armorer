@@ -36,6 +36,7 @@ from armorer.apps.openclaw import (
     approve_openclaw_pairings,
     apply_openclaw_instance_config,
     bind_openclaw_channels,
+    discover_openclaw_pairing_requests,
     ensure_openclaw_skill_runtime_dependencies,
     load_openclaw_instance_config,
     runtime_openclaw_bin_exists,
@@ -211,22 +212,40 @@ def _prompt_openclaw_pairing_followup(install_dir: Path, enabled_channels: List[
     warnings: List[str] = []
     pairable_channels = [channel for channel in enabled_channels if channel in {"telegram"}]
     for channel in pairable_channels:
+        detected_requests = discover_openclaw_pairing_requests(install_dir, channel)
+        detected = detected_requests[-1] if detected_requests else {}
+        detected_code = str(detected.get("code") or "").strip()
+        detected_identity = "unknown chat"
+        if detected:
+            username = str(detected.get("username") or "").strip()
+            request_id = str(detected.get("id") or "").strip()
+            detected_identity = f"@{username}" if username else request_id or detected_identity
         if channel == "telegram":
-            console.print(
-                Panel(
-                    "To finish Telegram DM pairing:\n"
-                    "1. Send any message to the Telegram bot.\n"
-                    "2. Copy the pairing code from the bot reply.\n"
-                    "3. Paste that code here so Armorer can approve it.\n\n"
-                    "OpenClaw expects a command like:\n"
-                    "[bold]openclaw pairing approve telegram <code>[/bold]",
-                    border_style="#2f7d5a",
-                )
+            body = (
+                "To finish Telegram DM pairing:\n"
+                "1. Send any message to the Telegram bot.\n"
+                "2. Copy the pairing code from the bot reply.\n"
+                "3. Paste that code here so Armorer can approve it.\n\n"
+                "OpenClaw expects a command like:\n"
+                "[bold]openclaw pairing approve telegram <code>[/bold]"
             )
+            if detected_code:
+                body += (
+                    "\n\nArmorer also detected a pending Telegram pairing request locally.\n"
+                    f"Detected chat: [bold]{detected_identity}[/bold]\n"
+                    f"Detected code: [bold]{detected_code}[/bold]\n"
+                    "You can approve this code even if the bot reply never appeared."
+                )
+            console.print(Panel(body, border_style="#2f7d5a"))
         if not _ui_confirm(f"Do you want to approve the {channel} pairing code now?", default=True):
             statuses[channel] = {"approved": False, "deferred": True, "detail": "deferred"}
             continue
-        code = (_ui_text(f"Paste the {channel} pairing code", default="") or "").strip()
+        prompt = f"Paste the {channel} pairing code"
+        if detected_code:
+            prompt += f" (press Enter to use detected code {detected_code})"
+        code = (_ui_text(prompt, default=detected_code or "") or "").strip()
+        if not code and detected_code:
+            code = detected_code
         if not code:
             statuses[channel] = {"approved": False, "deferred": True, "detail": "no code entered"}
             warnings.append(f"{channel}: pairing was deferred because no code was entered.")
@@ -908,7 +927,7 @@ def _has_advanced_telegram_admin_settings(
 def _configure_armorer_telegram(config_manager: ConfigManager) -> None:
     guard = _user_guard(config_manager)
     proactive = _guard_proactive_settings(guard)
-    current_token = config_manager.find_vault_key("TELEGRAM_BOT_TOKEN")
+    current_token = config_manager.get_armorer_telegram_bot_token()
     current_alert_chat = str(proactive.get("telegram_alert_chat_id") or "").strip()
     current_admin_chat_ids = list(proactive.get("telegram_admin_chat_ids", []) or [])
     current_admin_user_ids = list(proactive.get("telegram_admin_user_ids", []) or [])
@@ -924,16 +943,21 @@ def _configure_armorer_telegram(config_manager: ConfigManager) -> None:
 
     token_to_use = current_token
     if current_token:
-        if not _ui_confirm("Reuse the existing TELEGRAM_BOT_TOKEN?", default=True):
+        if not _ui_confirm("Reuse the existing ARMORER_TELEGRAM_BOT_TOKEN?", default=True):
             token_to_use = None
     if not token_to_use:
         _print_telegram_bot_setup_steps()
-        token_to_use = _ui_text("Enter TELEGRAM_BOT_TOKEN:")
+        token_to_use = _ui_text("Enter ARMORER_TELEGRAM_BOT_TOKEN:")
         token_to_use = str(token_to_use or "").strip()
         if not token_to_use:
             console.print("[yellow]Telegram setup skipped: no bot token provided.[/yellow]")
             return
-        config_manager.save_to_vault("TELEGRAM_BOT_TOKEN", token_to_use, description="Armorer Telegram Bot Token")
+        config_manager.save_to_vault(
+            ConfigManager.ARMORER_TELEGRAM_BOT_TOKEN_KEY,
+            token_to_use,
+            description="Armorer Telegram Bot Token",
+            aliases=[ConfigManager.LEGACY_TELEGRAM_BOT_TOKEN_KEY],
+        )
 
     gateway = TelegramGateway(bot_token=token_to_use)
     try:
@@ -1094,7 +1118,7 @@ def _configure_armorer_telegram(config_manager: ConfigManager) -> None:
 
 def _telegram_proactive_security_ready(config_manager: ConfigManager) -> bool:
     proactive = _proactive_settings(config_manager)
-    return bool(config_manager.find_vault_key("TELEGRAM_BOT_TOKEN")) and bool(
+    return bool(config_manager.get_armorer_telegram_bot_token()) and bool(
         proactive.get("telegram_alert_chat_id") or proactive.get("telegram_admin_chat_ids")
     )
 
@@ -1261,7 +1285,7 @@ def _ensure_armorer_core():
             "-e", f"OPENROUTER_API_KEY={config_manager.get_key('OPENROUTER_API_KEY') or ''}",
             "-e", f"ANTHROPIC_API_KEY={config_manager.get_key('ANTHROPIC_API_KEY') or ''}",
             "-e", f"GEMINI_API_KEY={config_manager.get_key('GEMINI_API_KEY') or ''}",
-            "-e", f"TELEGRAM_BOT_TOKEN={config_manager.find_vault_key('TELEGRAM_BOT_TOKEN') or ''}",
+            "-e", f"ARMORER_TELEGRAM_BOT_TOKEN={config_manager.get_armorer_telegram_bot_token() or ''}",
             "-e", f"TELEGRAM_ALERT_CHAT_ID={proactive.get('telegram_alert_chat_id') or ''}",
             "-e", f"ARMORER_TELEGRAM_ADMIN_CHAT_IDS={_join_csv_values(proactive.get('telegram_admin_chat_ids', []) or [])}",
             "-e", f"ARMORER_TELEGRAM_ADMIN_USER_IDS={_join_csv_values(proactive.get('telegram_admin_user_ids', []) or [])}",
@@ -2099,8 +2123,11 @@ def _prompt_secret_with_help(
     prompt_label: str | None = None,
     default: str | None = None,
     description: str = "",
+    scope: str | None = None,
 ) -> str:
-    existing_value = cfg.find_vault_key(key_name) or cfg.get_key(key_name) or ""
+    existing_value = (
+        cfg.get_scoped_secret(scope, key_name) if scope else (cfg.find_vault_key(key_name) or cfg.get_key(key_name))
+    ) or ""
     if not existing_value:
         _print_credential_help(key_name)
     return (
@@ -2280,10 +2307,16 @@ def _configure_openclaw_instance(app_meta: AppMetadata, install_dir: Path) -> tu
                 key,
                 prompt_label=key,
                 description=f"{channel} credential for {app_meta.name}",
+                scope=app_meta.name,
             )
             if entered:
                 secrets_to_apply[key] = entered
-                cfg.save_to_vault(key, entered, description=f"{channel} credential for {app_meta.name}")
+                cfg.save_scoped_secret(
+                    app_meta.name,
+                    key,
+                    entered,
+                    description=f"{channel} credential for {app_meta.name}",
+                )
 
     bind_channels_now = True
     if enabled_channels:
@@ -3216,7 +3249,7 @@ def _reconcile_openclaw_channels_on_run(app_meta: AppMetadata, install_dir: Path
     }
     for channel in enabled_channels:
         for key_name in channel_keys.get(channel, []):
-            value = cfg.find_vault_key(key_name) or cfg.get_key(key_name) or ""
+            value = cfg.get_scoped_secret(app_meta.name, key_name) or ""
             if value:
                 secrets_map[key_name] = value
 
@@ -4134,7 +4167,7 @@ def config():
     config_manager = ConfigManager()
     guard = _user_guard(config_manager)
     proactive = _guard_proactive_settings(guard)
-    telegram_ready = bool(config_manager.find_vault_key("TELEGRAM_BOT_TOKEN")) and bool(
+    telegram_ready = bool(config_manager.get_armorer_telegram_bot_token()) and bool(
         proactive.get("telegram_alert_chat_id") or proactive.get("telegram_admin_chat_ids")
     )
     proactive_enabled = bool(proactive.get("proactive_security_enabled", False))
@@ -4162,7 +4195,7 @@ def config():
         if _ui_confirm("Start Telegram setup now?", default=True):
             _configure_armorer_telegram(config_manager)
             proactive = _proactive_settings(config_manager)
-            telegram_ready = bool(config_manager.find_vault_key("TELEGRAM_BOT_TOKEN")) and bool(
+            telegram_ready = bool(config_manager.get_armorer_telegram_bot_token()) and bool(
                 proactive.get("telegram_alert_chat_id") or proactive.get("telegram_admin_chat_ids")
             )
     
@@ -4236,7 +4269,7 @@ def config():
         elif choice.startswith("Configure Telegram"):
             _configure_armorer_telegram(config_manager)
             proactive = _proactive_settings(config_manager)
-            telegram_ready = bool(config_manager.find_vault_key("TELEGRAM_BOT_TOKEN")) and bool(
+            telegram_ready = bool(config_manager.get_armorer_telegram_bot_token()) and bool(
                 proactive.get("telegram_alert_chat_id") or proactive.get("telegram_admin_chat_ids")
             )
 
@@ -4265,12 +4298,12 @@ def config():
             # Telegram proactive security status
             table.add_section()
             proactive = _proactive_settings(config_manager)
-            telegram_token = config_manager.find_vault_key("TELEGRAM_BOT_TOKEN")
+            telegram_token = config_manager.get_armorer_telegram_bot_token()
             telegram_alert_chat = proactive.get("telegram_alert_chat_id") or ""
             telegram_admin_chats = _join_csv_values(proactive.get("telegram_admin_chat_ids", []) or [])
             telegram_admin_users = _join_csv_values(proactive.get("telegram_admin_user_ids", []) or [])
             allow_unconfigured = "true" if proactive.get("telegram_allow_unconfigured_admins") else "false"
-            table.add_row("TELEGRAM_BOT_TOKEN", "********" if telegram_token else "[red]Not set[/red]")
+            table.add_row("ARMORER_TELEGRAM_BOT_TOKEN", "********" if telegram_token else "[red]Not set[/red]")
             table.add_row("TELEGRAM_ALERT_CHAT_ID", telegram_alert_chat or "[yellow]Not set[/yellow]")
             table.add_row("ARMORER_TELEGRAM_ADMIN_CHAT_IDS", telegram_admin_chats or "[yellow]Not set[/yellow]")
             table.add_row("ARMORER_TELEGRAM_ADMIN_USER_IDS", telegram_admin_users or "[yellow]Not set[/yellow]")

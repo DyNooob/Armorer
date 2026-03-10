@@ -19,9 +19,9 @@ def test_start_optional_messaging_bridges_starts_telegram_when_configured(
     monkeypatch,
     tmp_path: Path,
 ):
-    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:abc")
+    monkeypatch.setenv("ARMORER_TELEGRAM_BOT_TOKEN", "123:abc")
     cfg = MagicMock()
-    cfg.find_vault_key.return_value = None
+    cfg.get_armorer_telegram_bot_token.return_value = ""
     cfg.get_key.return_value = ""
     mock_config_cls.return_value = cfg
     mock_thread = MagicMock()
@@ -54,10 +54,10 @@ def test_start_optional_messaging_bridges_skips_when_unconfigured(
     monkeypatch,
     tmp_path: Path,
 ):
-    monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
+    monkeypatch.delenv("ARMORER_TELEGRAM_BOT_TOKEN", raising=False)
     monkeypatch.delenv("ARMORER_SIGNAL_ACCOUNT", raising=False)
     cfg = MagicMock()
-    cfg.find_vault_key.return_value = None
+    cfg.get_armorer_telegram_bot_token.return_value = ""
 
     def get_key(name: str):
         return ""

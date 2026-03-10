@@ -5,6 +5,7 @@ from unittest.mock import MagicMock, patch
 from armorer.apps.openclaw.channels import (
     approve_openclaw_pairings,
     bind_openclaw_channels,
+    discover_openclaw_pairing_requests,
     verify_openclaw_channels,
 )
 
@@ -165,3 +166,88 @@ services:
     ]
     assert exec_calls
     assert exec_calls[0][5:] == ["node", "dist/index.js", "pairing", "approve", "telegram", "PAIRME12"]
+
+
+def test_discover_openclaw_pairing_requests_reads_pending_telegram_codes(tmp_path):
+    pairing_file = tmp_path / ".openclaw" / "credentials" / "telegram-pairing.json"
+    pairing_file.parent.mkdir(parents=True)
+    pairing_file.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "requests": [
+                    {
+                        "id": "350926187",
+                        "code": "B3KHK7HN",
+                        "createdAt": "2026-03-09T22:24:09.584Z",
+                        "lastSeenAt": "2026-03-09T22:34:02.292Z",
+                        "meta": {"username": "Shot2kill", "firstName": "Dani", "accountId": "default"},
+                    }
+                ],
+            }
+        )
+    )
+
+    requests = discover_openclaw_pairing_requests(tmp_path, "telegram")
+
+    assert requests == [
+        {
+            "id": "350926187",
+            "code": "B3KHK7HN",
+            "created_at": "2026-03-09T22:24:09.584Z",
+            "last_seen_at": "2026-03-09T22:34:02.292Z",
+            "username": "Shot2kill",
+            "first_name": "Dani",
+            "account_id": "default",
+        }
+    ]
+
+
+@patch("armorer.apps.openclaw.channels.subprocess.run")
+def test_discover_openclaw_pairing_requests_prefers_live_cli_over_stale_cache(mock_run, tmp_path):
+    (tmp_path / "docker-compose.yml").write_text(
+        """
+services:
+  openclaw-gateway:
+    image: openclaw:local
+  openclaw-cli:
+    image: openclaw:local
+    network_mode: service:openclaw-gateway
+    entrypoint:
+      - node
+      - dist/index.js
+"""
+    )
+    pairing_file = tmp_path / ".openclaw" / "credentials" / "telegram-pairing.json"
+    pairing_file.parent.mkdir(parents=True)
+    pairing_file.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "requests": [
+                    {
+                        "id": "350926187",
+                        "code": "STALE123",
+                        "createdAt": "2026-03-09T22:24:09.584Z",
+                        "lastSeenAt": "2026-03-09T22:34:02.292Z",
+                        "meta": {"username": "Shot2kill", "firstName": "Dani", "accountId": "default"},
+                    }
+                ],
+            }
+        )
+    )
+
+    def fake_run(cmd, **kwargs):
+        if cmd[:6] == ["docker", "compose", "ps", "--status", "running", "-q"]:
+            return MagicMock(returncode=0, stdout="container-id\n", stderr="")
+        if cmd[:5] == ["docker", "compose", "exec", "-T", "openclaw-gateway"]:
+            return MagicMock(returncode=0, stdout=json.dumps({"channel": "telegram", "requests": []}), stderr="")
+        if cmd[:5] == ["docker", "compose", "run", "--rm", "openclaw-cli"]:
+            return MagicMock(returncode=0, stdout=json.dumps({"channel": "telegram", "requests": []}), stderr="")
+        raise AssertionError(f"Unexpected command: {cmd}")
+
+    mock_run.side_effect = fake_run
+
+    requests = discover_openclaw_pairing_requests(tmp_path, "telegram")
+
+    assert requests == []

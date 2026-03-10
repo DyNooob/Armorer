@@ -407,8 +407,8 @@ class ArmorerCoreHandler(FileSystemEventHandler):
 
     def _send_guard_alert(self, channel_id: str, text: str, reply_markup: dict | None = None) -> None:
         token = (
-            os.getenv("TELEGRAM_BOT_TOKEN")
-            or self.config_manager.find_vault_key("TELEGRAM_BOT_TOKEN")
+            os.getenv("ARMORER_TELEGRAM_BOT_TOKEN")
+            or self.config_manager.get_armorer_telegram_bot_token()
             or ""
         ).strip()
         if not token or not str(channel_id or "").strip():
@@ -1042,7 +1042,11 @@ def _start_optional_messaging_bridges(config_path: Path) -> list[Thread]:
     relay = InboxOutboxRelay(config_dir=config_path)
     cfg = ConfigManager()
 
-    telegram_token = (os.getenv("TELEGRAM_BOT_TOKEN") or cfg.find_vault_key("TELEGRAM_BOT_TOKEN") or "").strip()
+    telegram_token = (
+        os.getenv("ARMORER_TELEGRAM_BOT_TOKEN")
+        or cfg.get_armorer_telegram_bot_token()
+        or ""
+    ).strip()
     if telegram_token:
         try:
             telegram_bridge = TelegramCoreBridge(

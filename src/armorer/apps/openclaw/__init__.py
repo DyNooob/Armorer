@@ -3,7 +3,12 @@ from .config_adapter import (
     apply_openclaw_instance_config,
     load_openclaw_instance_config,
 )
-from .channels import approve_openclaw_pairings, bind_openclaw_channels, verify_openclaw_channels
+from .channels import (
+    approve_openclaw_pairings,
+    bind_openclaw_channels,
+    discover_openclaw_pairing_requests,
+    verify_openclaw_channels,
+)
 from .skills import (
     OpenClawSkill,
     OpenClawSkillCheck,
@@ -20,6 +25,7 @@ __all__ = [
     "bind_openclaw_channels",
     "verify_openclaw_channels",
     "approve_openclaw_pairings",
+    "discover_openclaw_pairing_requests",
     "OpenClawSkill",
     "OpenClawSkillCheck",
     "check_openclaw_skill",

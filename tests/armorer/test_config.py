@@ -116,6 +116,91 @@ class TestConfigManager(unittest.TestCase):
         self.assertIn("MODEL_PROVIDER=openai", env_content)
         self.assertEqual(config.get_key("TELEGRAM_BOT_TOKEN"), "test-token")
 
+    @patch("armorer.config.keyring")
+    @patch("armorer.config.platform.system")
+    def test_get_key_prefers_vault_and_heals_stale_keyring(self, mock_system, mock_keyring):
+        mock_system.return_value = "Darwin"
+        self.vault_file.write_text(
+            json.dumps(
+                {
+                    "keys": {"TELEGRAM_BOT_TOKEN": {"description": "tg", "aliases": [], "last_updated": 1}},
+                    "secrets": {"TELEGRAM_BOT_TOKEN": "vault-token"},
+                }
+            )
+        )
+        mock_keyring.get_password.return_value = "stale-token"
+
+        config = ConfigManager(env_path=self.env_path)
+
+        self.assertEqual(config.get_key("TELEGRAM_BOT_TOKEN"), "vault-token")
+        mock_keyring.set_password.assert_called_with("armorer", "TELEGRAM_BOT_TOKEN", "vault-token")
+
+    @patch("armorer.config.keyring")
+    @patch("armorer.config.platform.system")
+    def test_get_key_hydrates_vault_from_keyring_when_vault_missing(self, mock_system, mock_keyring):
+        mock_system.return_value = "Darwin"
+        mock_keyring.get_password.return_value = "keyring-token"
+
+        config = ConfigManager(env_path=self.env_path)
+
+        self.assertEqual(config.get_key("TELEGRAM_BOT_TOKEN"), "keyring-token")
+        vault = json.loads(self.vault_file.read_text())
+        self.assertEqual(vault["secrets"]["TELEGRAM_BOT_TOKEN"], "keyring-token")
+
+    @patch("armorer.config.platform.system")
+    def test_get_armorer_telegram_bot_token_migrates_legacy_armorer_secret(self, mock_system):
+        mock_system.return_value = "Linux"
+        self.vault_file.write_text(
+            json.dumps(
+                {
+                    "keys": {
+                        "TELEGRAM_BOT_TOKEN": {
+                            "description": "Armorer Telegram Bot Token",
+                            "aliases": [],
+                            "last_updated": 1,
+                        }
+                    },
+                    "secrets": {"TELEGRAM_BOT_TOKEN": "legacy-armorer-token"},
+                }
+            )
+        )
+
+        with patch.dict(os.environ):
+            if "DISPLAY" in os.environ:
+                del os.environ["DISPLAY"]
+            config = ConfigManager(env_path=self.env_path)
+
+        self.assertEqual(config.get_armorer_telegram_bot_token(), "legacy-armorer-token")
+        vault = json.loads(self.vault_file.read_text())
+        self.assertEqual(vault["secrets"]["ARMORER_TELEGRAM_BOT_TOKEN"], "legacy-armorer-token")
+
+    @patch("armorer.config.platform.system")
+    def test_get_armorer_telegram_bot_token_ignores_app_owned_shared_secret(self, mock_system):
+        mock_system.return_value = "Linux"
+        self.vault_file.write_text(
+            json.dumps(
+                {
+                    "keys": {
+                        "TELEGRAM_BOT_TOKEN": {
+                            "description": "OpenClaw credential for openclaw",
+                            "aliases": [],
+                            "last_updated": 1,
+                        }
+                    },
+                    "secrets": {"TELEGRAM_BOT_TOKEN": "openclaw-token"},
+                }
+            )
+        )
+
+        with patch.dict(os.environ):
+            if "DISPLAY" in os.environ:
+                del os.environ["DISPLAY"]
+            config = ConfigManager(env_path=self.env_path)
+
+        self.assertIsNone(config.get_armorer_telegram_bot_token())
+        vault = json.loads(self.vault_file.read_text())
+        self.assertNotIn("ARMORER_TELEGRAM_BOT_TOKEN", vault["secrets"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -32,6 +32,56 @@ def _extract_json(text: str) -> Dict[str, Any]:
     return {}
 
 
+def _normalize_pairing_requests(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
+    requests = payload.get("requests", []) if isinstance(payload, dict) else []
+    results: List[Dict[str, Any]] = []
+    for item in requests:
+        if not isinstance(item, dict):
+            continue
+        code = str(item.get("code") or "").strip()
+        request_id = str(item.get("id") or "").strip()
+        if not code or not request_id:
+            continue
+        meta = item.get("meta", {}) if isinstance(item.get("meta"), dict) else {}
+        results.append(
+            {
+                "id": request_id,
+                "code": code,
+                "created_at": str(item.get("createdAt") or "").strip(),
+                "last_seen_at": str(item.get("lastSeenAt") or "").strip(),
+                "username": str(meta.get("username") or "").strip(),
+                "first_name": str(meta.get("firstName") or "").strip(),
+                "account_id": str(meta.get("accountId") or "").strip(),
+            }
+        )
+    return results
+
+
+def discover_openclaw_pairing_requests(install_dir: Path, channel: str) -> List[Dict[str, Any]]:
+    normalized_channel = str(channel or "").strip().lower()
+    if normalized_channel != "telegram":
+        return []
+    compose_file = install_dir / "docker-compose.yml"
+    if compose_file.exists():
+        result = _run_openclaw_cli(
+            install_dir,
+            ["pairing", "list", normalized_channel, "--json"],
+            timeout=_CHANNEL_PAIR_TIMEOUT_SECONDS,
+            allow_exec_delegate=True,
+        )
+        if result.returncode == 0:
+            payload = _extract_json(result.stdout)
+            return _normalize_pairing_requests(payload)
+    pairing_file = install_dir / ".openclaw" / "credentials" / "telegram-pairing.json"
+    if not pairing_file.exists():
+        return []
+    try:
+        payload = json.loads(pairing_file.read_text())
+    except Exception:
+        return []
+    return _normalize_pairing_requests(payload)
+
+
 def _run_openclaw_cli(
     install_dir: Path,
     args: List[str],
