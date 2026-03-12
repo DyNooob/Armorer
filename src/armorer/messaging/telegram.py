@@ -24,9 +24,11 @@ class TelegramGateway(MessagingGateway):
     provider = "telegram"
 
     def __init__(self, bot_token: Optional[str] = None, api_base: str = "https://api.telegram.org", timeout: int = 15):
-        self.bot_token = bot_token or os.getenv("TELEGRAM_BOT_TOKEN")
+        self.bot_token = bot_token or os.getenv("ARMORER_TELEGRAM_BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
         if not self.bot_token:
-            raise ValueError("Telegram bot token is required. Set TELEGRAM_BOT_TOKEN or pass bot_token.")
+            raise ValueError(
+                "Telegram bot token is required. Set ARMORER_TELEGRAM_BOT_TOKEN, TELEGRAM_BOT_TOKEN, or pass bot_token."
+            )
         self.api_base = api_base.rstrip("/")
         self.timeout = timeout
 
@@ -130,6 +132,11 @@ class TelegramGateway(MessagingGateway):
             "message_id": str(result.get("message_id")) if result.get("message_id") is not None else None,
             "raw": data,
         }
+
+    def get_me(self) -> dict[str, Any]:
+        data = self._api_post("getMe", {})
+        result = data.get("result", {}) if isinstance(data, dict) else {}
+        return result if isinstance(result, dict) else {}
 
     def send_document(
         self,

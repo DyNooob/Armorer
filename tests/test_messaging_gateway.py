@@ -115,6 +115,19 @@ def test_telegram_send_message():
     )
 
 
+def test_telegram_get_me():
+    gw = TelegramGateway(bot_token="test-token")
+    with patch.object(
+        gw,
+        "_api_post",
+        return_value={"ok": True, "result": {"id": 101, "is_bot": True, "username": "armorer_bot"}},
+    ) as mock_post:
+        me = gw.get_me()
+
+    assert me["username"] == "armorer_bot"
+    mock_post.assert_called_once_with("getMe", {})
+
+
 def test_telegram_get_updates():
     gw = TelegramGateway(bot_token="test-token")
     with patch.object(

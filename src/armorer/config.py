@@ -2,6 +2,7 @@ import os
 import platform
 import keyring
 import json
+import re
 import time
 from pathlib import Path
 from typing import Optional, Dict, Any
@@ -30,6 +31,8 @@ class ConfigManager:
     SERVICE_NAME = "armorer"
     VAULT_FILE = Path.home() / ".armorer" / "vault.json"
     CONFIG_DIR = Path.home() / ".armorer"
+    ARMORER_TELEGRAM_BOT_TOKEN_KEY = "ARMORER_TELEGRAM_BOT_TOKEN"
+    LEGACY_TELEGRAM_BOT_TOKEN_KEY = "TELEGRAM_BOT_TOKEN"
 
     def __init__(self, env_path: str = ".env"):
         self.env_path = Path(env_path)
@@ -189,21 +192,99 @@ class ConfigManager:
             or "PASSWORD" in key_u
         )
 
+    def _read_keyring_secret(self, key: str) -> Optional[str]:
+        if not self.use_keyring:
+            return None
+        try:
+            val = keyring.get_password(self.SERVICE_NAME, key)
+        except Exception:
+            return None
+        return str(val).strip() if val else None
+
+    def _sync_keyring_secret(self, key: str, value: str) -> None:
+        if not self.use_keyring or not value:
+            return
+        try:
+            keyring.set_password(self.SERVICE_NAME, key, value)
+        except Exception:
+            pass
+
+    def scoped_secret_key(self, scope: str, key: str) -> str:
+        normalized_scope = re.sub(r"[^A-Z0-9]+", "_", str(scope or "").upper()).strip("_")
+        normalized_key = re.sub(r"[^A-Z0-9_]+", "_", str(key or "").upper()).strip("_")
+        if not normalized_scope or not normalized_key:
+            raise ValueError("scope and key are required for scoped secrets")
+        return f"{normalized_scope}__{normalized_key}"
+
+    def get_scoped_secret(self, scope: str, key: str, fallback_to_global: bool = True) -> Optional[str]:
+        scoped_key = self.scoped_secret_key(scope, key)
+        value = self.get_key(scoped_key)
+        if value:
+            return value
+        if fallback_to_global:
+            return self.get_key(key)
+        return None
+
+    def save_scoped_secret(
+        self,
+        scope: str,
+        key: str,
+        value: str,
+        description: str = "",
+        aliases: list | None = None,
+    ) -> str:
+        scoped_key = self.scoped_secret_key(scope, key)
+        scoped_aliases = list(dict.fromkeys([key, *(aliases or [])]))
+        self.save_to_vault(scoped_key, value, description=description, aliases=scoped_aliases)
+        return scoped_key
+
+    def get_armorer_telegram_bot_token(self) -> Optional[str]:
+        """Return Armorer's dedicated Telegram bot token.
+
+        Falls back to the legacy shared TELEGRAM_BOT_TOKEN only when vault metadata
+        indicates that the shared secret was originally saved for Armorer.
+        """
+        token = self.get_key(self.ARMORER_TELEGRAM_BOT_TOKEN_KEY)
+        if token:
+            return token
+
+        legacy = self.get_key(self.LEGACY_TELEGRAM_BOT_TOKEN_KEY)
+        if not legacy:
+            return None
+
+        vault = self._load_vault()
+        legacy_meta = vault.get("keys", {}).get(self.LEGACY_TELEGRAM_BOT_TOKEN_KEY, {})
+        description = str(legacy_meta.get("description") or "").strip().lower()
+        aliases = [str(alias or "").strip().upper() for alias in legacy_meta.get("aliases", [])]
+        if "armorer telegram bot token" not in description and self.ARMORER_TELEGRAM_BOT_TOKEN_KEY not in aliases:
+            return None
+
+        self.save_to_vault(
+            self.ARMORER_TELEGRAM_BOT_TOKEN_KEY,
+            legacy,
+            description="Armorer Telegram Bot Token",
+            aliases=[self.LEGACY_TELEGRAM_BOT_TOKEN_KEY],
+        )
+        return legacy
+
     def get_key(self, key: str) -> Optional[str]:
         """Get secret from keyring/vault; non-secrets from .env/environment."""
         if self.is_secret(key):
-            if self.use_keyring:
-                try:
-                    val = keyring.get_password(self.SERVICE_NAME, key)
-                    if val:
-                        return val
-                except Exception:
-                    pass
-
             vault = self._load_vault()
-            val = vault.get("secrets", {}).get(key)
-            if val:
-                return str(val).strip()
+            vault_val = vault.get("secrets", {}).get(key)
+            vault_text = str(vault_val).strip() if vault_val else None
+            keyring_text = self._read_keyring_secret(key)
+
+            # Prefer the file-backed vault as the canonical cross-platform source.
+            if vault_text:
+                if keyring_text != vault_text:
+                    self._sync_keyring_secret(key, vault_text)
+                return vault_text
+
+            if keyring_text:
+                vault["secrets"][key] = keyring_text
+                self._save_vault(vault)
+                return keyring_text
             return None
 
         config = self.load_env()

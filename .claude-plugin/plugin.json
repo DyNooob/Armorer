@@ -1,0 +1,5 @@
+{
+  "name": "armorer",
+  "version": "1.0.0",
+  "description": "Armorer operational skill plugin for installing, running, configuring, and inspecting Armorer-managed applications."
+}

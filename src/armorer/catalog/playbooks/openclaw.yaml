@@ -2,323 +2,38 @@ id: openclaw
 repo_url: https://github.com/openclaw/openclaw.git
 compose_subdir: .
 monitoring_mode: hybrid
-update_channel: stable
 monitor_targets:
-  # OpenClaw stores runtime sessions under config/agents/... in this installer layout.
-  - config/agents/**/sessions/**/*.json
-  - config/agents/**/sessions/**/*.jsonl
-  - config/agents/**/sessions.json
-  - agents/**/sessions/**/*.json
-  - agents/**/sessions/**/*.jsonl
-  - agents/**/sessions.json
-  - sessions/**/*.json
-  - sessions/**/*.jsonl
+  - .openclaw/agents/**/*.jsonl
+  - .openclaw/logs/**/*.jsonl
 run:
   startup_services:
     - openclaw-gateway
   commands:
-    - label: Setup (configure)
-      service: openclaw-cli
-      command: configure
-      category: setup
-      description: Run interactive setup wizard.
     - label: Gateway
-      service: openclaw-gateway
-      command: ""
-      category: run
-      description: Launch OpenClaw gateway service directly.
-    - label: Gateway status
       service: openclaw-cli
-      command: status
+      command: gateway
       category: run
-      description: Check gateway status quickly.
-    - label: Health check
-      service: openclaw-cli
-      command: doctor
-      category: run
-      description: Run OpenClaw health checks.
-    - label: Open TUI
+      description: Start the OpenClaw gateway used to communicate through channels like Telegram, Discord, and Slack.
+    - label: TUI
       service: openclaw-cli
       command: tui
       category: run
-      description: Launch terminal UI.
+      description: Open the text-based OpenClaw interface.
+    - label: Help
+      service: openclaw-cli
+      command: --help
+      category: help
+      description: Show OpenClaw CLI help and the available commands.
+    - label: Config
+      service: openclaw-cli
+      command: configure
+      category: setup
+      description: Configure OpenClaw inside its own CLI.
 setup:
   env_copies:
     - from: .env.example
       to: .env
   commands:
-    - label: "Security preflight: tighten local secret file permissions"
-      command: >-
-        bash -lc 'set -euo pipefail;
-        for f in .env .env.local; do
-          if [ -f "$f" ]; then
-            chmod 600 "$f" || true;
-            echo "[Armorer] Enforced 600 permissions on $f";
-          fi;
-        done'
-      cwd: .
-    - label: "Security preflight: warn on unpinned container images"
-      command: >-
-        bash -lc 'set -euo pipefail;
-        compose_file="";
-        if [ -f docker-compose.yml ]; then compose_file="docker-compose.yml"; fi;
-        if [ -z "$compose_file" ] && [ -f docker-compose.yaml ]; then compose_file="docker-compose.yaml"; fi;
-        if [ -z "$compose_file" ]; then
-          echo "[Armorer] No compose file found for image pin check.";
-          exit 0;
-        fi;
-        if grep -nE "^[[:space:]]*image:[[:space:]]*[^#]+$" "$compose_file" | grep -v "@sha256:" >/tmp/armorer_unpinned_images.txt; then
-          echo "[Armorer] Warning: compose images without digest pinning detected. Prefer image@sha256:<digest> for supply-chain safety.";
-          cat /tmp/armorer_unpinned_images.txt || true;
-        else
-          echo "[Armorer] Compose image references appear digest-pinned.";
-        fi'
-      cwd: .
-    - label: "Security preflight: warn on risky compose privileges"
-      command: >-
-        bash -lc 'set -euo pipefail;
-        compose_file="";
-        if [ -f docker-compose.yml ]; then compose_file="docker-compose.yml"; fi;
-        if [ -z "$compose_file" ] && [ -f docker-compose.yaml ]; then compose_file="docker-compose.yaml"; fi;
-        if [ -z "$compose_file" ]; then
-          echo "[Armorer] No compose file found for privilege checks.";
-          exit 0;
-        fi;
-        if grep -nE "privileged:[[:space:]]*true|network_mode:[[:space:]]*host|pid:[[:space:]]*host|cap_add:" "$compose_file" >/tmp/armorer_risky_compose_flags.txt; then
-          echo "[Armorer] Warning: high-risk compose flags detected (review before production):";
-          cat /tmp/armorer_risky_compose_flags.txt || true;
-        else
-          echo "[Armorer] No obvious high-risk compose flags detected.";
-        fi'
-      cwd: .
-    - label: "Security preflight: optional external skill scanner hook"
-      command: >-
-        bash -lc 'set -euo pipefail;
-        if [ -z "${ARMORER_SKILL_SCANNER_CMD:-}" ]; then
-          echo "[Armorer] ARMORER_SKILL_SCANNER_CMD not set; skipping external skill scan hook.";
-          echo "[Armorer] Example: ARMORER_SKILL_SCANNER_CMD=\"python /path/scanner.py --path\"";
-          exit 0;
-        fi;
-        scanned=0;
-        for d in ${ARMORER_SKILL_SCAN_PATHS:-skills .openclaw/skills}; do
-          if [ -d "$d" ]; then
-            echo "[Armorer] Running scanner on $d";
-            sh -lc "${ARMORER_SKILL_SCANNER_CMD} \"$d\"";
-            scanned=1;
-          fi;
-        done;
-        if [ "$scanned" -eq 0 ]; then
-          echo "[Armorer] No configured skill directories found to scan.";
-        fi'
-      cwd: .
-    - label: "Tooling preflight: install Homebrew in OpenClaw container state"
-      command: >-
-        bash -lc 'set -euo pipefail;
-        export OPENCLAW_IMAGE="${OPENCLAW_IMAGE:-ghcr.io/openclaw/openclaw:main}";
-        if [ "${OPENCLAW_IMAGE}" = "openclaw:local" ]; then
-          OPENCLAW_IMAGE="ghcr.io/openclaw/openclaw:main";
-          echo "[Armorer] Replacing OPENCLAW_IMAGE=openclaw:local with ${OPENCLAW_IMAGE} for setup preflight.";
-        fi;
-        export OPENCLAW_CONFIG_DIR="${OPENCLAW_CONFIG_DIR:-$PWD/.openclaw}";
-        export OPENCLAW_WORKSPACE_DIR="${OPENCLAW_WORKSPACE_DIR:-$PWD/.openclaw/workspace}";
-        mkdir -p "${OPENCLAW_CONFIG_DIR}" "${OPENCLAW_WORKSPACE_DIR}";
-        chmod u+rwx "${OPENCLAW_CONFIG_DIR}" "${OPENCLAW_WORKSPACE_DIR}" 2>/dev/null || true;
-        OPENCLAW_IMAGE="${OPENCLAW_IMAGE}" docker compose run --rm -T --no-deps --user node --entrypoint bash openclaw-gateway -lc "
-        set -euo pipefail;
-        choose_prefix() {
-          for base in /home/node /home/node/.cache /var/tmp /tmp; do
-            if [ ! -d \"\${base}\" ]; then
-              mkdir -p \"\${base}\" 2>/dev/null || true;
-            fi;
-            if [ ! -w \"\${base}\" ]; then
-              continue;
-            fi;
-            probe=\"\${base}/.armorer_exec_probe.sh\";
-            if (echo \"#!/usr/bin/env bash\" > \"\${probe}\" && echo \"exit 0\" >> \"\${probe}\" && chmod +x \"\${probe}\") 2>/dev/null && \"\${probe}\" >/dev/null 2>&1; then
-              rm -f \"\${probe}\" 2>/dev/null || true;
-              echo \"\${base}/.linuxbrew\";
-              return 0;
-            fi;
-            rm -f \"\${probe}\" 2>/dev/null || true;
-          done;
-          return 1;
-        };
-        PREFIX=\"\$(choose_prefix || true)\";
-        if [ -z \"\${PREFIX}\" ]; then
-          echo \"[Armorer] Homebrew preflight: no writable+executable location available; skipping Homebrew install.\";
-          exit 0;
-        fi;
-        if [ \"\${PREFIX}\" != \"/home/node/.linuxbrew\" ]; then
-          echo \"[Armorer] Homebrew preflight: /home/node unavailable; using \${PREFIX}.\";
-        fi;
-        BREW_BIN=\${PREFIX}/bin/brew;
-        if [ ! -x \"\${BREW_BIN}\" ]; then
-          mkdir -p \"\${PREFIX}\";
-          if [ ! -d \"\${PREFIX}/Homebrew/.git\" ]; then
-            git clone --depth=1 https://github.com/Homebrew/brew \"\${PREFIX}/Homebrew\";
-          fi;
-          mkdir -p \"\${PREFIX}/bin\";
-          ln -sf ../Homebrew/bin/brew \"\${BREW_BIN}\";
-        fi;
-        \"\${BREW_BIN}\" --version >/dev/null;
-        echo \"[Armorer] Homebrew ready at \${BREW_BIN}\";
-        "
-        '
-      cwd: .
-    - label: Set default OPENCLAW_IMAGE (prebuilt)
-      command: >-
-        bash -lc 'set -euo pipefail;
-        IMG="ghcr.io/openclaw/openclaw:main";
-        if [ ! -f .env ]; then
-          if [ -f .env.example ]; then
-            cp .env.example .env;
-            echo "[Armorer] Created .env from .env.example.";
-          else
-            echo "OPENCLAW_IMAGE=${IMG}" > .env;
-            echo "[Armorer] Created new .env with default image.";
-            exit 0;
-          fi;
-        fi;
-        if grep -qE "^[[:space:]]*OPENCLAW_IMAGE=" .env; then
-          if grep -qE "^[[:space:]]*OPENCLAW_IMAGE=[[:space:]]*openclaw:local([[:space:]]*)$" .env; then
-            sed -i "s|^[[:space:]]*OPENCLAW_IMAGE=.*$|OPENCLAW_IMAGE=${IMG}|" .env;
-            echo "[Armorer] Replaced OPENCLAW_IMAGE=openclaw:local with ${IMG}.";
-            exit 0;
-          fi;
-          echo "[Armorer] OPENCLAW_IMAGE already set in .env; leaving as-is.";
-          exit 0;
-        fi;
-        echo "OPENCLAW_IMAGE=${IMG}" >> .env;
-        echo "[Armorer] Set OPENCLAW_IMAGE=${IMG} in .env to use prebuilt image (skips local build)."'
-      cwd: .
-    - label: "Security preflight: enforce gateway secure defaults"
-      command: >-
-        bash -lc 'set -euo pipefail;
-        if [ ! -f .env ]; then
-          touch .env;
-        fi;
-        if ! grep -qE "^[[:space:]]*OPENCLAW_GATEWAY_BIND=" .env; then
-          echo "OPENCLAW_GATEWAY_BIND=loopback" >> .env;
-          echo "[Armorer] Set OPENCLAW_GATEWAY_BIND=loopback (secure default).";
-        fi;
-        token="$(grep -E "^[[:space:]]*OPENCLAW_GATEWAY_TOKEN=" .env | tail -n 1 | cut -d= -f2- | sed -e "s/^[[:space:]]*//" -e "s/[[:space:]]*$//" || true)";
-        valid_token=1;
-        if [ -z "${token}" ]; then valid_token=0; fi;
-        if ! printf "%s" "${token}" | grep -Eq "^[A-Za-z0-9._:-]{16,}$"; then valid_token=0; fi;
-        lower_token="$(printf "%s" "${token}" | tr "[:upper:]" "[:lower:]")";
-        for marker in redacted change-me changeme replace-me placeholder example dummy; do
-          case "${lower_token}" in
-            *"${marker}"*) valid_token=0 ;;
-          esac;
-        done;
-        if [ "${valid_token}" -ne 1 ]; then
-          if command -v openssl >/dev/null 2>&1; then
-            new_token="$(openssl rand -hex 32)";
-          else
-            new_token="$(python3 -c "import secrets; print(secrets.token_hex(32))")";
-          fi;
-          if grep -qE "^[[:space:]]*OPENCLAW_GATEWAY_TOKEN=" .env; then
-            sed -i "s|^[[:space:]]*OPENCLAW_GATEWAY_TOKEN=.*|OPENCLAW_GATEWAY_TOKEN=${new_token}|" .env;
-          else
-            echo "OPENCLAW_GATEWAY_TOKEN=${new_token}" >> .env;
-          fi;
-          echo "[Armorer] Generated OPENCLAW_GATEWAY_TOKEN for gateway auth.";
-        fi;'
-      cwd: .
-    - label: "Security preflight: synchronize gateway auth token into OpenClaw config"
-      command: >-
-        bash -lc 'set -euo pipefail;
-        export OPENCLAW_CONFIG_DIR="${OPENCLAW_CONFIG_DIR:-$PWD/.openclaw}";
-        export OPENCLAW_WORKSPACE_DIR="${OPENCLAW_WORKSPACE_DIR:-$PWD/.openclaw/workspace}";
-        mkdir -p "${OPENCLAW_CONFIG_DIR}" "${OPENCLAW_WORKSPACE_DIR}";
-        if [ ! -f .env ]; then touch .env; fi;
-        token="$(grep -E "^[[:space:]]*OPENCLAW_GATEWAY_TOKEN=" .env | tail -n 1 | cut -d= -f2- | sed -e "s/^[[:space:]]*//" -e "s/[[:space:]]*$//" -e "s/^\\\"//" -e "s/\\\"$//" -e "s/^\\x27//" -e "s/\\x27$//" || true)";
-        valid_token=1;
-        if [ -z "${token}" ]; then valid_token=0; fi;
-        if ! printf "%s" "${token}" | grep -Eq "^[A-Za-z0-9._:-]{16,}$"; then valid_token=0; fi;
-        lower_token="$(printf "%s" "${token}" | tr "[:upper:]" "[:lower:]")";
-        for marker in redacted change-me changeme replace-me placeholder example dummy; do
-          case "${lower_token}" in
-            *"${marker}"*) valid_token=0 ;;
-          esac;
-        done;
-        if [ "${valid_token}" -ne 1 ]; then
-          if command -v openssl >/dev/null 2>&1; then
-            token="$(openssl rand -hex 32)";
-          else
-            token="$(python3 -c "import secrets; print(secrets.token_hex(32))")";
-          fi;
-          if grep -qE "^[[:space:]]*OPENCLAW_GATEWAY_TOKEN=" .env; then
-            sed -i "s|^[[:space:]]*OPENCLAW_GATEWAY_TOKEN=.*|OPENCLAW_GATEWAY_TOKEN=${token}|" .env;
-          else
-            echo "OPENCLAW_GATEWAY_TOKEN=${token}" >> .env;
-          fi;
-          echo "[Armorer] Refreshed OPENCLAW_GATEWAY_TOKEN in .env.";
-        fi;
-        if docker compose run --rm -T openclaw-cli config set gateway.auth.mode token >/dev/null 2>&1 \
-          && docker compose run --rm -T openclaw-cli config set gateway.auth.token "${token}" >/dev/null 2>&1 \
-          && docker compose run --rm -T openclaw-cli config set gateway.remote.token "${token}" >/dev/null 2>&1; then
-          echo "[Armorer] Synchronized gateway auth/remote tokens from OPENCLAW_GATEWAY_TOKEN.";
-        else
-          echo "[Armorer] Warning: could not sync gateway tokens during setup preflight; runtime will reconcile on run.";
-        fi;'
-      cwd: .
-    - label: "Network preflight: harden Telegram connectivity for polling mode"
-      command: >-
-        bash -lc 'set -euo pipefail;
-        export OPENCLAW_CONFIG_DIR="${OPENCLAW_CONFIG_DIR:-$PWD/.openclaw}";
-        export OPENCLAW_WORKSPACE_DIR="${OPENCLAW_WORKSPACE_DIR:-$PWD/.openclaw/workspace}";
-        mkdir -p "${OPENCLAW_CONFIG_DIR}" "${OPENCLAW_WORKSPACE_DIR}";
-        if [ ! -f .env ]; then touch .env; fi;
-        tg_env="$(grep -E "^[[:space:]]*TELEGRAM_BOT_TOKEN=" .env | tail -n 1 | cut -d= -f2- | sed -e "s/^[[:space:]]*//" -e "s/[[:space:]]*$//" -e "s/^\\\"//" -e "s/\\\"$//" -e "s/^\\x27//" -e "s/\\x27$//" || true)";
-        tg_cfg="$(docker compose run --rm -T openclaw-cli config get channels.telegram.botToken 2>/dev/null | tail -n 1 | sed -e "s/^[[:space:]]*//" -e "s/[[:space:]]*$//" || true)";
-        if [ -z "${tg_env}" ] && [ -z "${tg_cfg}" ]; then
-          echo "[Armorer] Telegram token not configured; skipping Telegram network preflight.";
-          exit 0;
-        fi;
-        docker compose run --rm -T openclaw-cli config set channels.telegram.enabled true >/dev/null 2>&1 || true;
-        echo "[Armorer] Ensured channels.telegram.enabled=true (token configured).";
-        probe() {
-          docker compose run --rm -T openclaw-cli node -e "const https=require(\"https\");const req=https.request(\"https://api.telegram.org\",{method:\"HEAD\",timeout:8000},(res)=>{if((res.statusCode||0)>=200&&(res.statusCode||0)<500){process.exit(0);}console.error(\"status\",res.statusCode);process.exit(1);});req.on(\"error\",(e)=>{console.error(e&&e.message?e.message:String(e));process.exit(1);});req.on(\"timeout\",()=>{req.destroy(new Error(\"timeout\"));process.exit(1);});req.end();" >/dev/null 2>&1;
-        };
-        if probe; then
-          echo "[Armorer] Telegram network probe passed.";
-          exit 0;
-        fi;
-        echo "[Armorer] Telegram network probe failed; applying IPv4-safe defaults.";
-        docker compose run --rm -T openclaw-cli config set channels.telegram.network.autoSelectFamily false >/dev/null 2>&1 || true;
-        docker compose run --rm -T openclaw-cli config set channels.telegram.network.dnsResultOrder ipv4first >/dev/null 2>&1 || true;
-        if [ -n "${OPENCLAW_TELEGRAM_PROXY:-}" ]; then
-          docker compose run --rm -T openclaw-cli config set channels.telegram.proxy "${OPENCLAW_TELEGRAM_PROXY}" >/dev/null 2>&1 || true;
-          echo "[Armorer] Applied channels.telegram.proxy from OPENCLAW_TELEGRAM_PROXY.";
-        fi;
-        if probe; then
-          echo "[Armorer] Telegram network probe passed after applying fallback defaults.";
-          exit 0;
-        fi;
-        echo "[Armorer] Warning: Telegram API still unreachable from OpenClaw container.";
-        echo "[Armorer] Telegram remains enabled because a token is configured.";
-        echo "[Armorer] Mitigation: set OPENCLAW_TELEGRAM_PROXY (for example socks5://user:pass@proxy-host:1080) and rerun setup.";
-        echo "[Armorer] Also verify host/container DNS and outbound HTTPS to api.telegram.org."'
-      cwd: .
-    - label: "Preflight: configure control-ui allowed origins when gateway bind is non-loopback"
-      command: >-
-        bash -lc 'set -euo pipefail;
-        bind="$(grep -E "^[[:space:]]*OPENCLAW_GATEWAY_BIND=" .env | tail -n 1 | cut -d= -f2- | sed -e "s/^[[:space:]]*//" -e "s/[[:space:]]*$//" || true)";
-        port="$(grep -E "^[[:space:]]*OPENCLAW_GATEWAY_PORT=" .env | tail -n 1 | cut -d= -f2- | sed -e "s/^[[:space:]]*//" -e "s/[[:space:]]*$//" || true)";
-        if [ -z "${bind}" ]; then bind="loopback"; fi;
-        if [ -z "${port}" ]; then port="18789"; fi;
-        if [ "${bind}" = "loopback" ]; then
-          echo "[Armorer] OPENCLAW_GATEWAY_BIND=loopback; control-ui allowedOrigins preflight not required.";
-          exit 0;
-        fi;
-        mkdir -p .openclaw;
-        cfg=".openclaw/openclaw.json";
-        if [ ! -f "${cfg}" ]; then
-          echo "{}" > "${cfg}";
-        fi;
-        python3 -c "import json,pathlib,sys;cfg=pathlib.Path(sys.argv[1]);port=sys.argv[2];data={};\ntry:data=json.loads(cfg.read_text(encoding=\"utf-8\") or \"{}\")\nexcept Exception:pass\ngw=data.setdefault(\"gateway\",{});ui=gw.setdefault(\"controlUi\",{});orig=ui.get(\"allowedOrigins\");changed=(not isinstance(orig,list) or not orig);ui[\"allowedOrigins\"]=orig if not changed else [f\"http://127.0.0.1:{port}\"];\n(cfg.write_text(json.dumps(data,indent=2)+\"\\n\",encoding=\"utf-8\"),print(\"[Armorer] Seeded gateway.controlUi.allowedOrigins in .openclaw/openclaw.json\")) if changed else print(\"[Armorer] gateway.controlUi.allowedOrigins already present; leaving unchanged.\")" \"${cfg}\" \"${port}\"'
-      cwd: .
     - label: "Preflight: Check gateway ports"
       command: >-
         bash -lc 'for p in 18789 18790; do
@@ -327,17 +42,12 @@ setup:
         fi; done'
       cwd: .
     - label: Build local image
+      command: docker build -t openclaw:local .
+      cwd: .
+  post_commands:
+    - label: Lock down OpenClaw permissions
       command: >-
-        bash -lc 'set -euo pipefail;
-        IMG="${OPENCLAW_IMAGE:-}";
-        if [ -z "${IMG}" ] && [ -f .env ]; then
-          IMG="$(grep -E "^[[:space:]]*OPENCLAW_IMAGE=" .env | tail -n 1 | cut -d= -f2- | sed -e "s/^[[:space:]]*//" -e "s/[[:space:]]*$//" -e "s/^\\\"//" -e "s/\\\"$//" -e "s/^\\x27//" -e "s/\\x27$//" || true)";
-        fi;
-        if [ -n "${IMG}" ] && [ "${IMG##*:}" != "local" ]; then
-          echo "[Armorer] OPENCLAW_IMAGE is set to ${IMG}; skipping local build.";
-          exit 0;
-        fi;
-        export DOCKER_BUILDKIT=1 BUILDKIT_PROGRESS=plain;
-        echo "[Armorer] Building openclaw:local (this can take a while on first run)...";
-        docker buildx build --load --progress=plain -t openclaw:local .'
+        bash -lc 'mkdir -p .openclaw &&
+        chmod 700 .openclaw &&
+        if [ -f .openclaw/openclaw.json ]; then chmod 600 .openclaw/openclaw.json; fi'
       cwd: .
