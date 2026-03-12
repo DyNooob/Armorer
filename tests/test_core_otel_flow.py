@@ -72,6 +72,31 @@ def test_file_monitor_overwrites_redacted_content(tmp_path: Path, monkeypatch):
     assert "sk-abcdefghijklmnopqrstuvwxyz123456" not in redacted
 
 
+def test_file_monitor_overwrites_redacted_sk_proj_content(tmp_path: Path, monkeypatch):
+    handler = _make_handler(tmp_path, monkeypatch)
+
+    app_dir = tmp_path / "installed" / "demo"
+    session_file = app_dir / "sessions" / "today" / "run.jsonl"
+    session_file.parent.mkdir(parents=True, exist_ok=True)
+    leaked_key = "sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
+    session_file.write_text(f"key={leaked_key}")
+
+    app = AppMetadata(
+        name="demo",
+        install_path=str(app_dir),
+        monitor_targets=["sessions/**/*.jsonl"],
+        monitoring_mode="otel",
+    )
+    handler.registry.add_app(app)
+    loaded = handler.registry.get_app("demo")
+    assert loaded is not None
+
+    handler._inspect_and_sanitize(str(session_file), loaded)
+    redacted = session_file.read_text()
+    assert "[REDACTED_OPENAI_KEY]" in redacted
+    assert leaked_key not in redacted
+
+
 def test_otel_event_applies_auto_steer(tmp_path: Path, monkeypatch):
     handler = _make_handler(tmp_path, monkeypatch)
 

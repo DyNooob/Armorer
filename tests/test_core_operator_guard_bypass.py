@@ -4,6 +4,7 @@ from pathlib import Path
 from armorer.config import ConfigManager
 from armorer.core import ArmorerCoreHandler
 from armorer.registry import AppRegistry
+from armorer.security.conversation_guard import ConversationGuard
 
 
 def test_operator_chat_bypasses_llm_guard_scanning(tmp_path: Path, monkeypatch):
@@ -44,7 +45,7 @@ def test_operator_chat_bypasses_llm_guard_scanning(tmp_path: Path, monkeypatch):
 
     handler._process_inbox_task(str(task_path))
 
-    hist = config_dir / "conversation_history" / "telegram:1.jsonl"
+    hist = config_dir / "conversation_history" / "telegram:1:1.jsonl"
     assert hist.exists()
     content = hist.read_text().replace("\\n", "\n")
     rows = [json.loads(line) for line in content.splitlines() if line.strip()]
@@ -52,3 +53,14 @@ def test_operator_chat_bypasses_llm_guard_scanning(tmp_path: Path, monkeypatch):
     # Operator bypass: no suspicious flags, but secrets should be redacted.
     assert all(r.get("suspicious") is False for r in rows)
     assert all("sk-abcdefghijklmnopqrstuvwxyz123456" not in str(r.get("text", "")) for r in rows)
+
+
+def test_signal_conversation_id_scopes_history_by_channel_and_user(tmp_path: Path):
+    guard = ConversationGuard(config_dir=tmp_path / "armorer")
+
+    cid = guard.conversation_id(
+        source="signal",
+        metadata={"channel_id": "group-1", "user_id": "+15550001111"},
+    )
+
+    assert cid == "signal:group-1:+15550001111"

@@ -1,7 +1,105 @@
+import os
+from pathlib import Path
+from typing import Any, List, Optional
+
 import questionary
-from typing import List, Any, Optional
+
 from armorer.agent_sdk import tool
-from armorer.registry import AppRegistry
+from armorer.catalog import resolve_playbook
+from armorer.registry import AppMetadata, AppRegistry
+
+
+def _looks_like_openclaw_runtime_dir(path: Path) -> bool:
+    target = Path(path)
+    return target.exists() and (
+        (target / "docker-compose.yml").exists()
+        or (target / "docker-compose.yaml").exists()
+        or (target / ".openclaw" / "openclaw.json").exists()
+    )
+
+
+def _resolve_openclaw_runtime_dir(install_dir: Path, compose_subdir: str = ".") -> Optional[Path]:
+    root = Path(install_dir)
+    candidates = [root.resolve()]
+    if compose_subdir not in {"", "."}:
+        candidates.insert(0, (root / compose_subdir).resolve())
+    for candidate in candidates:
+        if _looks_like_openclaw_runtime_dir(candidate):
+            return candidate
+    return None
+
+
+def _fallback_openclaw_default_app(registry: AppRegistry, app_name: str) -> Optional[AppMetadata]:
+    requested = str(app_name or "").strip()
+    if requested != "openclaw":
+        return None
+
+    playbook = resolve_playbook("openclaw")
+    compose_subdir = str(getattr(playbook, "compose_subdir", ".") or ".").strip() or "."
+    monitor_targets = [str(x) for x in (getattr(playbook, "monitor_targets", []) or []) if str(x).strip()]
+    monitoring_mode = str(getattr(playbook, "monitoring_mode", "hybrid") or "hybrid").strip().lower() or "hybrid"
+    run_commands = [
+        {
+            "label": str(cmd.label),
+            "service": str(cmd.service),
+            "command": str(cmd.command),
+            "category": str(cmd.category or "run"),
+            "description": str(cmd.description or ""),
+        }
+        for cmd in (getattr(playbook, "run_commands", []) or [])
+        if str(getattr(cmd, "command", "") or "").strip() and str(getattr(cmd, "service", "") or "").strip()
+    ]
+
+    candidates: list[Path] = []
+    seen: set[str] = set()
+
+    def _add(path: Path) -> None:
+        key = str(path)
+        if key in seen:
+            return
+        seen.add(key)
+        candidates.append(path)
+
+    host_root = str(os.getenv("HOST_PROJECT_ROOT") or "").strip()
+    if host_root:
+        _add((Path(host_root) / "installed" / "openclaw").resolve())
+    _add((Path.cwd() / "installed" / "openclaw").resolve())
+    _add(Path("/app/installed") / "openclaw")
+    _add((Path.home() / "workplace" / "SecureNeural" / "Armorer" / "installed" / "openclaw").resolve())
+
+    for install_root in candidates:
+        compose_dir = _resolve_openclaw_runtime_dir(install_root, compose_subdir)
+        if compose_dir is None:
+            continue
+        app_meta = AppMetadata(
+            name="openclaw",
+            install_path=str(compose_dir),
+            agent_id="openclaw",
+            monitor_targets=monitor_targets,
+            monitoring_mode=monitoring_mode,
+            run_commands=run_commands,
+        )
+        try:
+            registry.add_app(app_meta)
+        except OSError:
+            pass
+        return registry.get_app("openclaw") or app_meta
+    return None
+
+
+def _get_app_with_openclaw_fallback(registry: AppRegistry, app_name: str) -> Optional[AppMetadata]:
+    requested = str(app_name or "").strip()
+    app = registry.get_app(requested)
+    if requested != "openclaw":
+        return app
+
+    playbook = resolve_playbook("openclaw")
+    compose_subdir = str(getattr(playbook, "compose_subdir", ".") or ".").strip() or "."
+    if app is not None and _resolve_openclaw_runtime_dir(Path(app.install_path), compose_subdir) is not None:
+        return app
+
+    fallback = _fallback_openclaw_default_app(registry, requested)
+    return fallback or app
 
 @tool
 def ask_selection(message: str, options: List[str]) -> str:
@@ -40,7 +138,7 @@ def update_app_metadata(app_name: str, key: str, value: Any) -> str:
         A success or error message.
     """
     registry = AppRegistry()
-    app = registry.get_app(app_name)
+    app = _get_app_with_openclaw_fallback(registry, app_name)
     if not app:
         return f"Error: Application '{app_name}' not found in registry."
     
@@ -71,13 +169,9 @@ def redact_secret(app_name: str, secret: str, target_files: Optional[List[str]] 
         target_files: Optional list of specific file paths or glob patterns to sanitize.
     """
     import subprocess
-    import glob
-    import os
-    from pathlib import Path
-    from armorer.registry import AppRegistry
     
     registry = AppRegistry()
-    app = registry.get_app(app_name)
+    app = _get_app_with_openclaw_fallback(registry, app_name)
     if not app:
         return f"Error: Application '{app_name}' not found."
     

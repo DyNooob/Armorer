@@ -20,8 +20,9 @@ It bridges the gap between powerful AI capabilities and system security, ensurin
 # Configure AI Provider Keys (Securely)
 armorer configure
 
-# Install an Agent
-armorer install openclaw
+# Preferred OpenClaw First-Run Setup
+armorer chat
+# then ask: install openclaw
 
 # Run with Guided Startup
 armorer run openclaw
@@ -30,3 +31,4 @@ armorer run openclaw
 armorer inject openclaw brave-search
 ```
 
+For OpenClaw specifically, first-run install and setup are now owned by Armorer chat/TUI so provider/model/API key/channel prompts, retry cleanup, Telegram verification, and the final `armorer run openclaw status` check stay inside Armorer. Use `armorer install openclaw` or native `run ... onboard/configure` commands only when you intentionally want the direct CLI path.

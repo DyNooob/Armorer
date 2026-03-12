@@ -116,6 +116,27 @@ class TestConfigManager(unittest.TestCase):
         self.assertIn("MODEL_PROVIDER=openai", env_content)
         self.assertEqual(config.get_key("TELEGRAM_BOT_TOKEN"), "test-token")
 
+    @patch("armorer.config.platform.system")
+    def test_armorer_config_dir_env_takes_precedence_over_legacy_config_dir(self, mock_system):
+        mock_system.return_value = "Linux"
+        armorer_config_dir = self.config_dir / "armorer-env"
+        legacy_config_dir = self.config_dir / "legacy-env"
+
+        with patch.dict(
+            os.environ,
+            {
+                "DISPLAY": ":0",
+                "ARMORER_CONFIG_DIR": str(armorer_config_dir),
+                "CONFIG_DIR": str(legacy_config_dir),
+            },
+        ):
+            config = ConfigManager(env_path=self.env_path)
+
+        self.assertEqual(config.CONFIG_DIR, armorer_config_dir)
+        self.assertEqual(config.VAULT_FILE, armorer_config_dir / "vault.json")
+        self.assertTrue(config.VAULT_FILE.exists())
+        self.assertFalse((legacy_config_dir / "vault.json").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,4 +1,5 @@
 from unittest.mock import MagicMock, patch, ANY
+from pathlib import Path
 import pytest
 from armorer.installers.dynamic import DynamicInstaller
 from armorer.profiles import RiskProfile, NetworkPolicy, FilesystemPolicy
@@ -13,7 +14,7 @@ from armorer.installers.schemas import DeploymentPlan, ExecutionResult, AppStruc
 @patch("armorer.installers.dynamic.ArmorerAgent")
 @patch("armorer.installers.graph.BaseAgent")
 @patch("subprocess.run")
-def test_dynamic_install_flow(mock_subprocess, mock_graph_agent, mock_dynamic_agent, mock_search_class, mock_kb_class, tmp_path):
+def test_dynamic_install_flow(mock_subprocess, mock_graph_agent, mock_dynamic_agent, mock_search_class, mock_kb_class, tmp_path, monkeypatch):
     mock_kb = MagicMock()
     mock_kb.get.return_value = ""
     mock_kb_class.return_value = mock_kb
@@ -72,6 +73,7 @@ def test_dynamic_install_flow(mock_subprocess, mock_graph_agent, mock_dynamic_ag
 
     # Setup Installer
     profile = RiskProfile("TEST", "Test Profile", NetworkPolicy.OPEN, FilesystemPolicy.NONE, False)
+    monkeypatch.setattr(DynamicInstaller, "_start_and_stabilize", lambda self, max_attempts=10: None)
     
     # Use a temporary registry location
     with patch("armorer.registry.AppRegistry.REGISTRY_FILE", tmp_path / "registry.json"):
@@ -99,3 +101,112 @@ def test_dynamic_install_flow(mock_subprocess, mock_graph_agent, mock_dynamic_ag
             data = json.load(f)
             assert "test-redis" in data
 
+
+def _make_installer_for_env(tmp_path):
+    with patch("armorer.knowledge.KnowledgeBase"), \
+         patch("armorer.installers.dynamic.SearchTool"), \
+         patch("armorer.installers.dynamic.ArmorerAgent"), \
+         patch("armorer.registry.AppRegistry.REGISTRY_FILE", tmp_path / "registry.json"):
+        profile = RiskProfile("TEST", "Test Profile", NetworkPolicy.OPEN, FilesystemPolicy.NONE, False)
+        installer = DynamicInstaller("test-app", profile, [], options={"confirm": False})
+        installer.install_dir = tmp_path
+        installer._compose_dir = tmp_path
+        return installer
+
+
+def test_register_tolerates_monitor_sidecar_write_failure(tmp_path, monkeypatch):
+    installer = _make_installer_for_env(tmp_path)
+    install_dir = tmp_path / "installed" / "openclaw"
+    install_dir.mkdir(parents=True, exist_ok=True)
+    installer.app_name = "openclaw"
+    installer.instance_name = "openclaw"
+    installer.install_dir = install_dir
+    installer._compose_dir = install_dir
+    monkeypatch.setattr(
+        installer,
+        "_discover_config_structure",
+        lambda: {"env": ".env", "main": None, "monitor_targets": ["sessions/**/*.json"], "monitoring_mode": "hybrid"},
+    )
+
+    original_write_text = Path.write_text
+
+    def _write_text(self, data, *args, **kwargs):
+        if self.name == ".armorer_monitor.json":
+            raise PermissionError("read-only monitor file")
+        return original_write_text(self, data, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", _write_text, raising=True)
+
+    installer._register(run_commands=[{"label": "Status", "service": "openclaw-cli", "command": "status"}])
+
+    app_meta = installer.registry.get_app("openclaw")
+    assert app_meta is not None
+    assert app_meta.install_path == str(install_dir)
+    assert not (install_dir / ".armorer_monitor.json").exists()
+
+
+def test_register_openclaw_tolerates_registry_save_failure(tmp_path, monkeypatch):
+    installer = _make_installer_for_env(tmp_path)
+    install_dir = tmp_path / "installed" / "openclaw"
+    install_dir.mkdir(parents=True, exist_ok=True)
+    installer.app_name = "openclaw"
+    installer.instance_name = "openclaw"
+    installer.install_dir = install_dir
+    installer._compose_dir = install_dir
+    installer._active_playbook = MagicMock(id="openclaw")
+    monkeypatch.setattr(
+        installer,
+        "_discover_config_structure",
+        lambda: {"env": ".env", "main": None, "monitor_targets": ["sessions/**/*.json"], "monitoring_mode": "hybrid"},
+    )
+    monkeypatch.setattr(
+        installer.registry,
+        "add_app",
+        lambda app: (_ for _ in ()).throw(PermissionError("read-only registry")),
+    )
+
+    installer._register(run_commands=[{"label": "Status", "service": "openclaw-cli", "command": "status"}])
+
+    assert installer.registry.get_app("openclaw") is None
+    assert (install_dir / ".armorer_monitor.json").exists()
+
+
+def test_maybe_configure_env_merges_missing_values_into_existing_env_template(tmp_path, monkeypatch):
+    installer = _make_installer_for_env(tmp_path)
+    (tmp_path / "docker-compose.yml").write_text(
+        "services:\n"
+        "  app:\n"
+        "    environment:\n"
+        "      - OPENAI_API_KEY=${OPENAI_API_KEY}\n"
+        "      - MODEL_PROVIDER=${MODEL_PROVIDER}\n"
+        "      - Armorer_MODEL=${Armorer_MODEL}\n"
+    )
+    (tmp_path / ".env").write_text(
+        "# copied template\n"
+        "OPENAI_API_KEY=\n"
+        "MODEL_PROVIDER=ollama\n"
+        "EXISTING=value\n"
+    )
+
+    from armorer import config as config_mod
+
+    class _FakeConfigManager:
+        def find_vault_key(self, key):
+            return {
+                "OPENAI_API_KEY": "sk-test-openai",
+                "MODEL_PROVIDER": "openai",
+                "Armorer_MODEL": "gpt-4.1-mini",
+            }.get(key)
+
+        def is_secret(self, key):
+            return key.endswith("_KEY")
+
+    monkeypatch.setattr(config_mod, "ConfigManager", _FakeConfigManager, raising=True)
+
+    installer._maybe_configure_env()
+
+    env_text = (tmp_path / ".env").read_text()
+    assert "OPENAI_API_KEY=sk-test-openai" in env_text
+    assert "MODEL_PROVIDER=ollama" in env_text
+    assert "Armorer_MODEL=gpt-4.1-mini" in env_text
+    assert "EXISTING=value" in env_text

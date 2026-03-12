@@ -175,6 +175,16 @@ class TelegramGateway(MessagingGateway):
         data = self._api_post("sendChatAction", {"chat_id": channel_id, "action": action})
         return {"ok": bool(data.get("ok")), "provider": self.provider, "raw": data}
 
+    def get_me(self) -> dict[str, Any]:
+        data = self._api_post("getMe", {})
+        result = data.get("result", {}) if isinstance(data, dict) else {}
+        return result if isinstance(result, dict) else {}
+
+    def get_chat(self, chat_id: str) -> dict[str, Any]:
+        data = self._api_post("getChat", {"chat_id": str(chat_id)})
+        result = data.get("result", {}) if isinstance(data, dict) else {}
+        return result if isinstance(result, dict) else {}
+
     def answer_callback_query(
         self, callback_query_id: str, text: Optional[str] = None, show_alert: bool = False
     ) -> dict[str, Any]:

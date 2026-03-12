@@ -3,6 +3,11 @@ from typing import Dict, List, Optional
 import json
 from pathlib import Path
 import os
+import logging
+
+from armorer.config import resolve_armorer_config_dir
+
+logger = logging.getLogger(__name__)
 
 @dataclass
 class AppMetadata:
@@ -31,24 +36,38 @@ class AppRegistry:
     REGISTRY_FILE = Path.home() / ".armorer" / "registry.json"
 
     def __init__(self):
-        self.REGISTRY_FILE.parent.mkdir(parents=True, exist_ok=True)
+        registry_file = Path(type(self).REGISTRY_FILE)
+        self.REGISTRY_FILE = resolve_armorer_config_dir(registry_file.parent) / registry_file.name
+        try:
+            self.REGISTRY_FILE.parent.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
         self._ensure_registry()
         self._sync_known_monitor_targets()
 
     def _ensure_registry(self):
         if not self.REGISTRY_FILE.exists():
-            self._save_registry({})
+            self._safe_save_registry({})
 
     def _load_registry(self) -> Dict[str, dict]:
         try:
             with open(self.REGISTRY_FILE, "r") as f:
                 return json.load(f)
-        except json.JSONDecodeError:
+        except (FileNotFoundError, json.JSONDecodeError, OSError):
             return {}
 
     def _save_registry(self, data: Dict[str, dict]):
+        self.REGISTRY_FILE.parent.mkdir(parents=True, exist_ok=True)
         with open(self.REGISTRY_FILE, "w") as f:
             json.dump(data, f, indent=4)
+
+    def _safe_save_registry(self, data: Dict[str, dict]) -> bool:
+        try:
+            self._save_registry(data)
+            return True
+        except OSError as exc:
+            logger.debug("Best-effort registry save skipped for %s: %s", self.REGISTRY_FILE, exc)
+            return False
 
     def _normalize_install_path(self, install_path: str) -> str:
         """Translate legacy/container install paths to current host paths when possible."""
@@ -131,7 +150,7 @@ class AppRegistry:
                 changed = True
 
         if changed:
-            self._save_registry(registry)
+            self._safe_save_registry(registry)
 
     def add_app(self, app: AppMetadata):
         """Register a new application."""
@@ -154,7 +173,7 @@ class AppRegistry:
                     filtered_data["install_path"] = normalized
                     data["install_path"] = normalized
                     registry[name] = data
-                    self._save_registry(registry)
+                    self._safe_save_registry(registry)
             return AppMetadata(**filtered_data)
         return None
 
@@ -176,7 +195,7 @@ class AppRegistry:
                     changed = True
             apps.append(AppMetadata(**filtered_data))
         if changed:
-            self._save_registry(registry)
+            self._safe_save_registry(registry)
         return apps
 
     def remove_app(self, name: str):

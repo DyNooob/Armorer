@@ -4,51 +4,244 @@ import json
 import logging
 import hmac
 import hashlib
+import os
 import re
+import sys
 import time
 import uuid
 from collections import deque
 from pathlib import Path
 from threading import Event, Thread
-from typing import Any, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional
 
-from armorer.config import ConfigManager
+from armorer.config import ConfigManager, resolve_armorer_config_dir
 from armorer.messaging.signal import SignalGateway
 from armorer.messaging.telegram import TelegramGateway
 
 logger = logging.getLogger(__name__)
 
 
-def _extract_core_message(raw_response: Any) -> str:
-    fallback = "I couldn't generate a response. Please try again."
+def _is_sensitive_text_ui_action(action: Any) -> bool:
+    if not isinstance(action, dict):
+        return False
+    if str(action.get("type") or "").strip().lower() != "text":
+        return False
+    if bool(action.get("sensitive")):
+        return True
+    haystacks = [
+        str(action.get("message", "") or ""),
+        str(action.get("label", "") or ""),
+        str(action.get("placeholder", "") or ""),
+    ]
+    sensitive_terms = ("token", "secret", "password", "api key", "api_key")
+    if any(term in text.lower() for text in haystacks for term in sensitive_terms):
+        return True
+    default = str(action.get("default", "") or "").strip()
+    if not default:
+        return False
+    low_default = default.lower()
+    if low_default.startswith(("sk-", "xoxb-", "ghp_", "gho_", "ghu_", "ghs_", "pat_", "api_", "tok_")):
+        return True
+    if re.fullmatch(r"(?i)AIza[0-9A-Za-z\-_]{20,}", default):
+        return True
+    if ":" in default:
+        left, right = default.split(":", 1)
+        if left.isdigit() and len(right.strip()) >= 8:
+            return True
+    compact = default.strip()
+    if " " not in compact and len(compact) >= 24 and all(ch.isalnum() or ch in "._:-" for ch in compact):
+        return True
+    return False
 
+
+def _ui_action_hint(ui_action: Any, *, requires_confirmation: bool = False) -> str:
+    if not isinstance(ui_action, dict):
+        return "Reply `yes` or `no`. Reply `cancel` to abort." if requires_confirmation else ""
+
+    action_type = str(ui_action.get("type") or "").strip().lower()
+    if action_type == "select":
+        options = [str(opt).strip() for opt in ui_action.get("options", []) if str(opt).strip()]
+        if options:
+            return "Options: " + ", ".join(options) + ". Reply `cancel` to abort."
+        return "Reply with one of the available options or `cancel` to abort."
+    if action_type == "confirm":
+        return "Reply `yes` or `no`. Reply `cancel` to abort."
+    if action_type == "text":
+        default = str(ui_action.get("default") or "").strip()
+        if default and _is_sensitive_text_ui_action(ui_action):
+            return "Reply with the requested value, or `skip` to keep the current value. Reply `cancel` to abort."
+        if default and not _is_sensitive_text_ui_action(ui_action):
+            return f"Reply with the requested value. Default: {default}. Reply `cancel` to abort."
+        return "Reply with the requested value or `cancel` to abort."
+    if action_type == "interactive_command":
+        command = " ".join(_sanitize_bridge_user_text(str(ui_action.get("command") or "")).split()).strip()
+        if command:
+            return f"Run locally if needed: {command[:240]}. Reply `cancel` to abort."
+    return "Reply `yes` or `no`. Reply `cancel` to abort." if requires_confirmation else ""
+
+
+def _extract_core_ui_action(raw_response: Any) -> dict[str, Any] | None:
     if isinstance(raw_response, dict):
-        msg = str(raw_response.get("message", "")).strip()
-        if msg:
-            return msg
-        err = str(raw_response.get("error", "")).strip()
-        if err:
-            return err
-        return fallback
+        ui_action = raw_response.get("ui_action")
+        if isinstance(ui_action, dict) and str(ui_action.get("type") or "").strip():
+            return dict(ui_action)
+        if raw_response.get("requires_confirmation"):
+            return {"type": "confirm", "message": str(raw_response.get("message") or "").strip()}
+        return None
 
     text = str(raw_response or "").strip()
     if not text:
-        return fallback
+        return None
 
     try:
         parsed = json.loads(text)
     except Exception:
-        return text
+        return None
+
+    if isinstance(parsed, dict):
+        return _extract_core_ui_action(parsed)
+    return None
+
+
+def _extract_core_message(raw_response: Any, *, include_ui_hints: bool = False) -> str:
+    fallback = "I couldn't generate a response. Please try again."
+    sanitize = _sanitize_bridge_user_text
+
+    if isinstance(raw_response, dict):
+        msg = str(raw_response.get("message", "")).strip()
+        hint = ""
+        if include_ui_hints:
+            hint = _ui_action_hint(
+                raw_response.get("ui_action"),
+                requires_confirmation=bool(raw_response.get("requires_confirmation")),
+            )
+            if msg and hint:
+                return sanitize(f"{msg}\n{hint}")
+        if msg:
+            return sanitize(msg)
+        err = str(raw_response.get("error", "")).strip()
+        if err and hint:
+            return sanitize(f"{err}\n{hint}")
+        if err:
+            return sanitize(err)
+        if hint:
+            return sanitize(hint)
+        return sanitize(fallback)
+
+    text = str(raw_response or "").strip()
+    if not text:
+        return sanitize(fallback)
+
+    try:
+        parsed = json.loads(text)
+    except Exception:
+        return sanitize(text)
 
     if isinstance(parsed, dict):
         msg = str(parsed.get("message", "")).strip()
+        hint = ""
+        if include_ui_hints:
+            hint = _ui_action_hint(
+                parsed.get("ui_action"),
+                requires_confirmation=bool(parsed.get("requires_confirmation")),
+            )
+            if msg and hint:
+                return sanitize(f"{msg}\n{hint}")
         if msg:
-            return msg
+            return sanitize(msg)
         err = str(parsed.get("error", "")).strip()
+        if err and hint:
+            return sanitize(f"{err}\n{hint}")
         if err:
-            return err
-        return fallback
-    return text
+            return sanitize(err)
+        if hint:
+            return sanitize(hint)
+        return sanitize(fallback)
+    return sanitize(text)
+
+
+def _telegram_ui_reply_markup(raw_response: Any) -> Optional[dict[str, Any]]:
+    ui_action = _extract_core_ui_action(raw_response)
+    if not isinstance(ui_action, dict):
+        return None
+
+    action_type = str(ui_action.get("type") or "").strip().lower()
+    if action_type == "confirm":
+        return {
+            "inline_keyboard": [
+                [
+                    {"text": "Yes", "callback_data": "ui|confirm|yes"},
+                    {"text": "No", "callback_data": "ui|confirm|no"},
+                ],
+                [
+                    {"text": "Cancel", "callback_data": "ui|cancel|cancel"},
+                ],
+            ]
+        }
+
+    if action_type != "select":
+        return None
+
+    options = [str(opt).strip() for opt in ui_action.get("options", []) if str(opt).strip()]
+    if not options:
+        return None
+
+    keyboard: list[list[dict[str, str]]] = []
+    row: list[dict[str, str]] = []
+    for option in options[:8]:
+        display_text = _sanitize_bridge_user_text(option).strip() or "option"
+        # If sanitization changed the visible text, this option likely contains
+        # sensitive material; avoid echoing the raw value in callback_data.
+        if display_text != option:
+            return None
+        callback_data = f"ui|select|{option}"
+        if len(callback_data.encode("utf-8")) > 64:
+            return None
+        row.append({"text": display_text[:32], "callback_data": callback_data})
+        if len(row) == 2:
+            keyboard.append(row)
+            row = []
+    if row:
+        keyboard.append(row)
+    keyboard.append([{"text": "Cancel", "callback_data": "ui|cancel|cancel"}])
+    return {"inline_keyboard": keyboard} if keyboard else None
+
+
+def format_queue_cleanup_note(cleaned: list[str] | tuple[str, ...] | None) -> str:
+    entries = [str(item).strip() for item in (cleaned or []) if str(item).strip()]
+    if not entries:
+        return ""
+    preview = entries[:8]
+    suffix = " ..." if len(entries) > len(preview) else ""
+    return "Cleaned stale queue files before retrying: " + ", ".join(preview) + suffix + "."
+
+
+def _sanitize_bridge_user_text(text: str) -> str:
+    redacted = str(text or "")
+    redacted = re.sub(r"\b\d{5,}:[A-Za-z0-9_-]{20,}\b", "[REDACTED_TELEGRAM_TOKEN]", redacted)
+    redacted = re.sub(r"(?i)\bsk-[A-Za-z0-9_-]{20,}\b", "[REDACTED_OPENAI_KEY]", redacted)
+    redacted = re.sub(r"(?i)\bAIza[0-9A-Za-z\-_]{20,}\b", "[REDACTED_GEMINI_KEY]", redacted)
+    return redacted
+
+
+def format_progress_note(message: str) -> str:
+    line = " ".join(_sanitize_bridge_user_text(str(message or "")).split()).strip()
+    if not line:
+        return ""
+    return f"Progress: {line[:240]}"
+
+
+def build_local_cli_task_metadata() -> dict[str, str]:
+    channel_id = f"pid:{os.getpid()}"
+    try:
+        if sys.stdin.isatty():
+            tty_name = str(os.ttyname(sys.stdin.fileno()) or "").strip()
+            tty_label = Path(tty_name).name.strip() if tty_name else ""
+            if tty_label:
+                channel_id = f"tty:{tty_label}"
+    except Exception:
+        pass
+    return {"channel_id": channel_id}
 
 
 class InboxOutboxRelay:
@@ -60,6 +253,7 @@ class InboxOutboxRelay:
         self.outbox = config_dir / "outbox"
         self.status_dir = config_dir / "status"
         self.signing_key = str(signing_key or "").strip()
+        self.last_submit_cleanup: list[str] = []
         self.inbox.mkdir(parents=True, exist_ok=True)
         self.outbox.mkdir(parents=True, exist_ok=True)
         self.status_dir.mkdir(parents=True, exist_ok=True)
@@ -77,7 +271,115 @@ class InboxOutboxRelay:
         body = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
         return hmac.new(self.signing_key.encode("utf-8"), body, hashlib.sha256).hexdigest()
 
+    @staticmethod
+    def _task_scope(source: str, metadata: Optional[Mapping[str, Any]] = None) -> str:
+        meta = metadata or {}
+        source_name = str(source or "cli").strip().lower() or "cli"
+        channel_id = str(meta.get("channel_id") or "").strip()
+        user_id = str(meta.get("user_id") or "").strip()
+        if source_name in {"telegram", "signal"} and channel_id and user_id:
+            return f"{source_name}:{channel_id}:{user_id}"
+        channel = channel_id or user_id or "default"
+        return f"{source_name}:{channel}"
+
+    def cleanup_stale_artifacts(self, max_age_seconds: int = 3600) -> list[str]:
+        cleaned: list[str] = []
+        cutoff = time.time() - max(60, int(max_age_seconds))
+        stale_task_paths: dict[str, list[tuple[str, Path]]] = {}
+
+        for label, base in (
+            ("inbox", self.inbox),
+            ("outbox", self.outbox),
+            ("status", self.status_dir),
+        ):
+            for path in base.glob("*.json"):
+                try:
+                    if path.stat().st_mtime > cutoff:
+                        continue
+                    stale_task_paths.setdefault(path.stem, []).append((label, path))
+                except Exception:
+                    continue
+
+        for _task_id, entries in stale_task_paths.items():
+            labels = {label for label, _path in entries}
+            # Only remove fully completed stale bundles that already have an outbox
+            # response. A long-running task may legitimately have only inbox+status
+            # peers for a while, and submit_task() should not purge active work.
+            if "outbox" not in labels:
+                continue
+            for label, path in entries:
+                try:
+                    if path.exists():
+                        path.unlink()
+                        cleaned.append(f"{label}:{path.name}")
+                except Exception:
+                    continue
+
+        for path in self.inbox.glob("*.json.tmp"):
+            try:
+                if path.stat().st_mtime > cutoff:
+                    continue
+                path.unlink()
+                cleaned.append(f"inbox_tmp:{path.name}")
+            except Exception:
+                continue
+        for path in self.inbox.glob("*.json"):
+            try:
+                if path.stat().st_mtime > cutoff:
+                    continue
+                outbox_peer = self.outbox / path.name
+                status_peer = self.status_dir / path.name
+                if outbox_peer.exists() or status_peer.exists():
+                    continue
+                # Leave stale inbox-only tasks in place for explicit supersession
+                # or manual inspection instead of silently dropping queued work.
+            except Exception:
+                continue
+        for base, label in ((self.outbox, "outbox"), (self.status_dir, "status")):
+            for path in base.glob("*.json"):
+                try:
+                    if path.stat().st_mtime > cutoff:
+                        continue
+                    inbox_peer = self.inbox / path.name
+                    if inbox_peer.exists():
+                        continue
+                    path.unlink()
+                    cleaned.append(f"{label}:{path.name}")
+                except Exception:
+                    continue
+        return cleaned
+
+    def cleanup_superseded_tasks(self, source: str, metadata: Optional[Mapping[str, Any]] = None) -> list[str]:
+        cleaned: list[str] = []
+        scope = self._task_scope(source, metadata)
+        for inbox_path in self.inbox.glob("*.json"):
+            try:
+                task = json.loads(inbox_path.read_text())
+            except Exception:
+                continue
+            if not isinstance(task, dict):
+                continue
+            task_scope = self._task_scope(str(task.get("source") or "cli"), task.get("metadata") if isinstance(task.get("metadata"), dict) else None)
+            if task_scope != scope:
+                continue
+            for label, base in (
+                ("inbox", self.inbox),
+                ("outbox", self.outbox),
+                ("status", self.status_dir),
+            ):
+                path = base / inbox_path.name
+                try:
+                    if path.exists():
+                        path.unlink()
+                        cleaned.append(f"{label}:{path.name}")
+                except Exception:
+                    continue
+        return cleaned
+
     def submit_task(self, prompt: str, source: str, metadata: Optional[Mapping[str, Any]] = None) -> str:
+        cleaned = self.cleanup_stale_artifacts()
+        cleaned.extend(self.cleanup_superseded_tasks(source=source, metadata=metadata))
+        self.last_submit_cleanup = cleaned
         task_id = str(uuid.uuid4())
         task: dict[str, Any] = {
             "id": task_id,
@@ -90,38 +392,114 @@ class InboxOutboxRelay:
         sig = self._task_signature(task)
         if sig:
             task["signature"] = sig
-        (self.inbox / f"{task_id}.json").write_text(json.dumps(task))
+        final_path = self.inbox / f"{task_id}.json"
+        temp_path = self.inbox / f".{task_id}.json.tmp"
+        temp_path.write_text(json.dumps(task))
+        temp_path.replace(final_path)
         return task_id
 
-    def wait_for_response(self, task_id: str, timeout: int = 300, poll_interval: float = 0.5) -> dict[str, Any]:
+    def cleanup_task_files(self, task_id: str) -> list[str]:
+        cleaned: list[str] = []
+        for label, base in (
+            ("inbox", self.inbox),
+            ("outbox", self.outbox),
+            ("status", self.status_dir),
+        ):
+            path = base / f"{task_id}.json"
+            try:
+                if path.exists():
+                    path.unlink()
+                    cleaned.append(label)
+            except Exception:
+                continue
+        return cleaned
+
+    def wait_for_response(
+        self,
+        task_id: str,
+        timeout: int = 300,
+        poll_interval: float = 0.5,
+        status_callback: Optional[Callable[[str], None]] = None,
+        include_ui_hints: bool = False,
+    ) -> dict[str, Any]:
         result_path = self.outbox / f"{task_id}.json"
         status_path = self.status_dir / f"{task_id}.json"
 
+        wait_timeout = max(0.0, float(timeout))
+        wait_poll_interval = max(0.05, float(poll_interval))
         waited = 0.0
-        while waited < timeout:
+        last_status = ""
+        last_parse_error = ""
+        last_status_parse_error = ""
+        while True:
+            if status_path.exists():
+                try:
+                    status_raw = json.loads(status_path.read_text())
+                    msg = str(status_raw.get("message", "")).strip()
+                    if msg and msg != last_status:
+                        last_status = msg
+                        last_status_parse_error = ""
+                        if callable(status_callback):
+                            try:
+                                status_callback(msg)
+                            except Exception as exc:
+                                logger.debug("Status callback failed for task %s: %s", task_id, exc)
+                except Exception as exc:
+                    last_status_parse_error = str(exc).strip() or exc.__class__.__name__
+                    logger.debug(
+                        "Status parse failed for task %s; waiting for complete JSON: %s",
+                        task_id,
+                        last_status_parse_error,
+                    )
+
             if result_path.exists():
                 try:
                     raw = json.loads(result_path.read_text())
-                except Exception:
-                    raw = {"id": task_id, "response": ""}
+                except Exception as exc:
+                    # Core may still be writing outbox JSON; keep polling until timeout.
+                    last_parse_error = str(exc).strip() or exc.__class__.__name__
+                    logger.debug("Outbox parse failed for task %s; waiting for complete JSON: %s", task_id, last_parse_error)
+                else:
+                    message = _extract_core_message(raw.get("response", ""), include_ui_hints=include_ui_hints)
+                    cleaned = self.cleanup_task_files(task_id)
+                    return {
+                        "id": task_id,
+                        "message": message,
+                        "raw": raw,
+                        "last_status": last_status,
+                        "cleaned_up": cleaned,
+                    }
 
-                try:
-                    result_path.unlink()
-                except Exception:
-                    pass
-                try:
-                    if status_path.exists():
-                        status_path.unlink()
-                except Exception:
-                    pass
+            if waited >= wait_timeout:
+                break
+            time.sleep(wait_poll_interval)
+            waited += wait_poll_interval
 
-                message = _extract_core_message(raw.get("response", ""))
-                return {"id": task_id, "message": message, "raw": raw}
-
-            time.sleep(poll_interval)
-            waited += poll_interval
-
-        return {"id": task_id, "message": "Timed out waiting for Armorer Core response.", "raw": None}
+        cleaned = self.cleanup_task_files(task_id)
+        safe_last_status = _sanitize_bridge_user_text(last_status)
+        detail = f" Last progress: {safe_last_status}." if safe_last_status else ""
+        status_parse_detail = (
+            f" Last status update was unreadable JSON: {_sanitize_bridge_user_text(last_status_parse_error)[:180]}."
+            if (not last_status and last_status_parse_error)
+            else ""
+        )
+        parse_detail = (
+            f" Last core response was invalid JSON: {_sanitize_bridge_user_text(last_parse_error)[:180]}."
+            if last_parse_error
+            else ""
+        )
+        cleanup_note = f" Cleaned queue files: {', '.join(cleaned)}." if cleaned else ""
+        return {
+            "id": task_id,
+            "message": (
+                f"Timed out waiting for Armorer Core response.{detail}{status_parse_detail}{parse_detail}{cleanup_note} "
+                "Retry the request if needed."
+            ),
+            "raw": None,
+            "timed_out": True,
+            "last_status": last_status,
+            "cleaned_up": cleaned,
+        }
 
 
 class TelegramCoreBridge:
@@ -139,7 +517,7 @@ class TelegramCoreBridge:
         self.relay = relay
         self.response_timeout = response_timeout
         self.config = ConfigManager()
-        base_dir = relay.config_dir if isinstance(getattr(relay, "config_dir", None), Path) else (Path.home() / ".armorer")
+        base_dir = relay.config_dir if isinstance(getattr(relay, "config_dir", None), Path) else resolve_armorer_config_dir()
         self.state_file = state_file or (base_dir / "telegram_gateway_state.json")
         self.typing_interval = max(1.0, float(typing_interval))
         self.next_offset = 0
@@ -184,11 +562,8 @@ class TelegramCoreBridge:
             or self.config.get_key("ARMORER_ADMIN_CHAT_IDS")
             or ""
         )
-        alert_chat = self.config.get_key("TELEGRAM_ALERT_CHAT_ID") or ""
         self._admin_user_ids = self._csv_set(admin_users)
         self._admin_chat_ids = self._csv_set(admin_chats)
-        if alert_chat:
-            self._admin_chat_ids.add(str(alert_chat).strip())
         open_mode = (
             self.config.get_key("ARMORER_TELEGRAM_ALLOW_UNCONFIGURED_ADMINS")
             or self.config.get_key("ARMORER_GATEWAY_ALLOW_UNCONFIGURED_ADMINS")
@@ -235,6 +610,23 @@ class TelegramCoreBridge:
         if expired:
             self._save_confirmations()
 
+    def _latest_confirmation(
+        self,
+        *,
+        channel_id: str,
+        user_id: str,
+    ) -> list[tuple[str, dict[str, Any]]]:
+        self._expire_confirmations()
+        matches: list[tuple[str, dict[str, Any]]] = []
+        for token, row in self._pending_confirmations.items():
+            if str(row.get("channel_id")) != str(channel_id):
+                continue
+            if str(row.get("user_id")) != str(user_id):
+                continue
+            matches.append((token, row))
+        matches.sort(key=lambda item: float(item[1].get("created_at", 0)))
+        return matches
+
     def _is_admin(self, user_id: str, channel_id: str) -> bool:
         # Secure-by-default: require explicit allowlist unless explicitly opened.
         if not self._admin_user_ids and not self._admin_chat_ids:
@@ -273,6 +665,9 @@ class TelegramCoreBridge:
 
     def _issue_confirmation(self, channel_id: str, user_id: str, prompt: str, reply_to: Optional[str]) -> dict[str, Any]:
         self._expire_confirmations()
+        replaced = [token for token, _ in self._latest_confirmation(channel_id=channel_id, user_id=user_id)]
+        for token in replaced:
+            self._pending_confirmations.pop(token, None)
         token = uuid.uuid4().hex[:8]
         self._pending_confirmations[token] = {
             "channel_id": channel_id,
@@ -282,10 +677,18 @@ class TelegramCoreBridge:
             "expires_at": time.time() + self._confirm_ttl_s,
         }
         self._save_confirmations()
+        if replaced:
+            self._audit(
+                "confirmation_replaced",
+                channel_id=channel_id,
+                user_id=user_id,
+                replaced=len(replaced),
+            )
         self._audit("confirmation_issued", channel_id=channel_id, user_id=user_id, token=token)
         msg = (
             "High-risk action detected.\n"
-            f"Reply with `/confirm {token}` within {self._confirm_ttl_s}s to proceed."
+            f"Reply `confirm` or `cancel` within {self._confirm_ttl_s}s to act on this request.\n"
+            f"Explicit approval also works: `/confirm {token}`."
         )
         markup = {
             "inline_keyboard": [
@@ -297,22 +700,74 @@ class TelegramCoreBridge:
         }
         return self.gateway.send_message(channel_id, msg, reply_to=reply_to, reply_markup=markup)
 
-    def _handle_confirm_command(self, channel_id: str, user_id: str, text: str, reply_to: Optional[str]) -> Optional[dict[str, Any]]:
-        t = str(text or "").strip()
-        if not t.lower().startswith("/confirm "):
-            return None
-        parts = t.split(None, 1)
-        token = parts[1].strip() if len(parts) > 1 else ""
+    def _resolve_confirmation_token(
+        self,
+        *,
+        token: str,
+        channel_id: str,
+        user_id: str,
+        reply_to: Optional[str],
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         row = self._pending_confirmations.get(token)
         if not row:
-            return self.gateway.send_message(channel_id, "Invalid or expired confirmation token.", reply_to=reply_to)
+            return None, self.gateway.send_message(channel_id, "Invalid or expired confirmation token.", reply_to=reply_to)
         if str(row.get("channel_id")) != str(channel_id) or str(row.get("user_id")) != str(user_id):
             self._audit("confirmation_denied_mismatch", channel_id=channel_id, user_id=user_id, token=token)
-            return self.gateway.send_message(channel_id, "Token does not match this user/chat.", reply_to=reply_to)
+            return None, self.gateway.send_message(channel_id, "Token does not match this user/chat.", reply_to=reply_to)
         if float(row.get("expires_at", 0)) < time.time():
             self._pending_confirmations.pop(token, None)
             self._save_confirmations()
-            return self.gateway.send_message(channel_id, "Confirmation token expired.", reply_to=reply_to)
+            return None, self.gateway.send_message(channel_id, "Confirmation token expired.", reply_to=reply_to)
+        return row, None
+
+    def _handle_confirm_command(self, channel_id: str, user_id: str, text: str, reply_to: Optional[str]) -> Optional[dict[str, Any]]:
+        t = str(text or "").strip()
+        lower = t.lower()
+        token = ""
+        row: dict[str, Any] | None = None
+        error_response: dict[str, Any] | None = None
+        if lower.startswith("/confirm "):
+            parts = t.split(None, 1)
+            token = parts[1].strip() if len(parts) > 1 else ""
+            row, error_response = self._resolve_confirmation_token(
+                token=token,
+                channel_id=channel_id,
+                user_id=user_id,
+                reply_to=reply_to,
+            )
+            if error_response is not None:
+                return error_response
+        elif lower in {"confirm", "cancel"}:
+            matches = self._latest_confirmation(channel_id=channel_id, user_id=user_id)
+            if not matches:
+                return None
+            if len(matches) > 1:
+                return self.gateway.send_message(
+                    channel_id,
+                    "Multiple pending confirmations found. Use `/confirm <token>` from the latest prompt.",
+                    reply_to=reply_to,
+                )
+            token, _row = matches[-1]
+            row, error_response = self._resolve_confirmation_token(
+                token=token,
+                channel_id=channel_id,
+                user_id=user_id,
+                reply_to=reply_to,
+            )
+            if error_response is not None:
+                return error_response
+            if lower == "cancel":
+                self._pending_confirmations.pop(token, None)
+                self._save_confirmations()
+                self._audit("confirmation_cancelled", channel_id=channel_id, user_id=user_id, token=token)
+                return self.gateway.send_message(channel_id, "Action cancelled.", reply_to=reply_to)
+        else:
+            return None
+
+        if error_response is not None:
+            return error_response
+        if row is None:
+            return None
         prompt = str(row.get("prompt", "")).strip()
         self._pending_confirmations.pop(token, None)
         self._save_confirmations()
@@ -326,18 +781,59 @@ class TelegramCoreBridge:
             "user_id": user_id,
             "message_id": reply_to,
         }
-        task_id = self.relay.submit_task(prompt=prompt, source="telegram", metadata=metadata)
+        try:
+            task_id = self.relay.submit_task(prompt=prompt, source="telegram", metadata=metadata)
+        except Exception as exc:
+            self._audit("task_submit_failed", channel_id=channel_id, user_id=user_id, error=str(exc))
+            safe_detail = _sanitize_bridge_user_text(str(exc).strip() or exc.__class__.__name__)[:300]
+            return self.gateway.send_message(
+                channel_id,
+                f"Failed to contact Armorer Core: {safe_detail}",
+                reply_to=reply_to,
+            )
         self._audit("task_submitted", channel_id=channel_id, user_id=user_id, task_id=task_id)
+        cleanup_note = format_queue_cleanup_note(getattr(self.relay, "last_submit_cleanup", []))
+        if cleanup_note:
+            try:
+                self.gateway.send_message(channel_id, cleanup_note, reply_to=reply_to)
+            except Exception as exc:
+                logger.debug("Failed to send Telegram cleanup note: %s", exc)
         stop_typing = Event()
         typing_thread = Thread(target=self._typing_loop, args=(channel_id, stop_typing), daemon=True)
         typing_thread.start()
+
+        def _status_update(msg: str) -> None:
+            note = format_progress_note(msg)
+            if not note:
+                return
+            try:
+                self.gateway.send_message(channel_id, note, reply_to=reply_to)
+            except Exception as exc:
+                logger.debug("Failed to send Telegram progress update: %s", exc)
+
         try:
-            result = self.relay.wait_for_response(task_id, timeout=self.response_timeout)
+            result = self.relay.wait_for_response(
+                task_id,
+                timeout=self.response_timeout,
+                status_callback=_status_update,
+                include_ui_hints=True,
+            )
+            reply_text = result.get("message") or "No response generated."
+            reply_markup = _telegram_ui_reply_markup(
+                result.get("raw", {}).get("response", "") if isinstance(result.get("raw"), dict) else None
+            )
+        except Exception as exc:
+            self._audit("task_wait_failed", channel_id=channel_id, user_id=user_id, task_id=task_id, error=str(exc))
+            safe_detail = _sanitize_bridge_user_text(str(exc).strip() or exc.__class__.__name__)[:300]
+            reply_text = f"Failed to contact Armorer Core: {safe_detail}"
+            reply_markup = None
         finally:
             stop_typing.set()
             typing_thread.join(timeout=1.0)
-        reply_text = result.get("message") or "No response generated."
-        return self.gateway.send_message(channel_id, reply_text, reply_to=reply_to)
+        send_kwargs: dict[str, Any] = {"reply_to": reply_to}
+        if reply_markup:
+            send_kwargs["reply_markup"] = reply_markup
+        return self.gateway.send_message(channel_id, reply_text, **send_kwargs)
 
     def _load_state(self) -> None:
         try:
@@ -429,6 +925,45 @@ class TelegramCoreBridge:
             except Exception:
                 pass
         if not data.startswith("guard|"):
+            if data.startswith("ui|"):
+                parts = data.split("|", 2)
+                if len(parts) < 3:
+                    return None
+                _, action, value = parts
+                message = callback.get("message") if isinstance(callback.get("message"), Mapping) else {}
+                chat = message.get("chat") if isinstance(message, Mapping) else {}
+                sender = callback.get("from") if isinstance(callback.get("from"), Mapping) else {}
+                channel_id = str(chat.get("id") or "")
+                user_id = str(sender.get("id") or "")
+                reply_to = str(message.get("message_id")) if message.get("message_id") is not None else None
+                if not self._is_admin(user_id, channel_id):
+                    self._audit("authz_denied_callback", channel_id=channel_id, user_id=user_id, action=action)
+                    if channel_id:
+                        return self.gateway.send_message(channel_id, "Access denied.", reply_to=reply_to)
+                    return None
+                if action == "select":
+                    return self._submit_to_core(
+                        channel_id=channel_id,
+                        user_id=user_id,
+                        prompt=f"UI selection: {value}",
+                        reply_to=reply_to,
+                    )
+                if action == "cancel":
+                    return self._submit_to_core(
+                        channel_id=channel_id,
+                        user_id=user_id,
+                        prompt="cancel",
+                        reply_to=reply_to,
+                    )
+                if action == "confirm":
+                    normalized = "yes" if str(value or "").strip().lower() in {"y", "yes", "true", "1", "ok"} else "no"
+                    return self._submit_to_core(
+                        channel_id=channel_id,
+                        user_id=user_id,
+                        prompt=f"UI confirmation: {normalized}",
+                        reply_to=reply_to,
+                    )
+                return None
             # Confirmation callbacks.
             if data.startswith("confirm|"):
                 parts = data.split("|")
@@ -440,14 +975,30 @@ class TelegramCoreBridge:
                 sender = callback.get("from") if isinstance(callback.get("from"), Mapping) else {}
                 channel_id = str(chat.get("id") or "")
                 user_id = str(sender.get("id") or "")
+                reply_to = str(message.get("message_id")) if message.get("message_id") is not None else None
+                if not self._is_admin(user_id, channel_id):
+                    self._audit("authz_denied_callback", channel_id=channel_id, user_id=user_id, action=action)
+                    if channel_id:
+                        return self.gateway.send_message(channel_id, "Access denied.", reply_to=reply_to)
+                    return None
+                row, error_response = self._resolve_confirmation_token(
+                    token=token,
+                    channel_id=channel_id,
+                    user_id=user_id,
+                    reply_to=reply_to,
+                )
+                if error_response is not None:
+                    return error_response
+                if row is None:
+                    return None
                 if action == "cancel":
                     self._pending_confirmations.pop(token, None)
                     self._save_confirmations()
                     self._audit("confirmation_cancelled", channel_id=channel_id, user_id=user_id, token=token)
                     if channel_id:
-                        return self.gateway.send_message(channel_id, "Action cancelled.")
+                        return self.gateway.send_message(channel_id, "Action cancelled.", reply_to=reply_to)
                     return {"ok": True, "provider": "telegram", "raw": {"cancelled": True}}
-                return self._handle_confirm_command(channel_id=channel_id, user_id=user_id, text=f"/confirm {token}", reply_to=None)
+                return self._handle_confirm_command(channel_id=channel_id, user_id=user_id, text=f"/confirm {token}", reply_to=reply_to)
             return None
 
         parts = data.split("|")
@@ -470,16 +1021,17 @@ class TelegramCoreBridge:
         sender = callback.get("from") if isinstance(callback.get("from"), Mapping) else {}
         channel_id = str(chat.get("id") or "")
         user_id = str(sender.get("id") or "")
+        reply_to = str(message.get("message_id")) if message.get("message_id") is not None else None
         if not self._is_admin(user_id, channel_id):
             self._audit("authz_denied_callback", channel_id=channel_id, user_id=user_id, action=action)
             if channel_id:
-                return self.gateway.send_message(channel_id, "Access denied.")
+                return self.gateway.send_message(channel_id, "Access denied.", reply_to=reply_to)
             return None
         if self._requires_confirmation(prompt):
             if channel_id:
-                return self._issue_confirmation(channel_id=channel_id, user_id=user_id, prompt=prompt, reply_to=None)
+                return self._issue_confirmation(channel_id=channel_id, user_id=user_id, prompt=prompt, reply_to=reply_to)
             return None
-        out = self._submit_to_core(channel_id=channel_id, user_id=user_id, prompt=prompt, reply_to=None)
+        out = self._submit_to_core(channel_id=channel_id, user_id=user_id, prompt=prompt, reply_to=reply_to)
         if channel_id:
             return out
         return {"ok": True, "provider": "telegram", "raw": {"message": "callback processed"}}
@@ -491,6 +1043,53 @@ class TelegramCoreBridge:
             except Exception as exc:
                 logger.debug("Failed to send typing action: %s", exc)
             stop_event.wait(self.typing_interval)
+
+    def _best_effort_failure_reply(self, update: Mapping[str, Any], message: str) -> None:
+        safe_message = _sanitize_bridge_user_text(str(message or "")).strip()[:600]
+        if not safe_message:
+            safe_message = "Armorer hit an internal error while processing this request."
+        try:
+            callback = update.get("callback_query") if isinstance(update, Mapping) else None
+            if isinstance(callback, Mapping):
+                cb_message = callback.get("message") if isinstance(callback.get("message"), Mapping) else {}
+                chat = cb_message.get("chat") if isinstance(cb_message, Mapping) else {}
+                channel_id = str(chat.get("id") or "")
+                reply_to = cb_message.get("message_id") if isinstance(cb_message, Mapping) else None
+                if channel_id:
+                    self.gateway.send_message(
+                        channel_id,
+                        safe_message,
+                        reply_to=str(reply_to) if reply_to is not None else None,
+                    )
+                return
+
+            event = None
+            try:
+                event = self.gateway.normalize_event(update)
+            except Exception:
+                event = None
+            if event is not None and str(event.channel_id).strip():
+                self.gateway.send_message(event.channel_id, safe_message, reply_to=event.message_id)
+                return
+
+            raw_message = (
+                update.get("message")
+                or update.get("edited_message")
+                or update.get("channel_post")
+                or update.get("edited_channel_post")
+            ) if isinstance(update, Mapping) else None
+            if isinstance(raw_message, Mapping):
+                chat = raw_message.get("chat") if isinstance(raw_message.get("chat"), Mapping) else {}
+                channel_id = str(chat.get("id") or "").strip()
+                reply_to = raw_message.get("message_id")
+                if channel_id:
+                    self.gateway.send_message(
+                        channel_id,
+                        safe_message,
+                        reply_to=str(reply_to) if reply_to is not None else None,
+                    )
+        except Exception:
+            pass
 
     def run_once(self, poll_timeout: int = 30) -> int:
         try:
@@ -518,6 +1117,11 @@ class TelegramCoreBridge:
                     self._save_state()
             except Exception as exc:
                 logger.error("Telegram update processing failed: %s", exc)
+                self._audit("update_processing_failed", update_id=update_id, error=str(exc))
+                self._best_effort_failure_reply(
+                    upd,
+                    f"Armorer hit an internal error while processing this request: {exc}",
+                )
                 if isinstance(update_id, int):
                     self._recent_update_ids.append(update_id)
                     self.next_offset = max(self.next_offset, update_id + 1)
@@ -654,8 +1258,34 @@ class SignalCoreBridge:
     def _requires_confirmation(prompt: str) -> bool:
         return TelegramCoreBridge._requires_confirmation(prompt)
 
-    def _issue_confirmation(self, channel_id: str, user_id: str, prompt: str) -> dict[str, Any]:
+    def _latest_confirmation(
+        self,
+        *,
+        channel_id: str,
+        user_id: str,
+    ) -> list[tuple[str, dict[str, Any]]]:
         self._expire_confirmations()
+        matches: list[tuple[str, dict[str, Any]]] = []
+        for token, row in self._pending_confirmations.items():
+            if str(row.get("channel_id")) != str(channel_id):
+                continue
+            if str(row.get("user_id")) != str(user_id):
+                continue
+            matches.append((token, row))
+        matches.sort(key=lambda item: float(item[1].get("created_at", 0)))
+        return matches
+
+    def _issue_confirmation(
+        self,
+        channel_id: str,
+        user_id: str,
+        prompt: str,
+        reply_to: Optional[str],
+    ) -> dict[str, Any]:
+        self._expire_confirmations()
+        replaced = [token for token, _ in self._latest_confirmation(channel_id=channel_id, user_id=user_id)]
+        for token in replaced:
+            self._pending_confirmations.pop(token, None)
         token = uuid.uuid4().hex[:8]
         self._pending_confirmations[token] = {
             "channel_id": channel_id,
@@ -665,46 +1295,180 @@ class SignalCoreBridge:
             "expires_at": time.time() + self._confirm_ttl_s,
         }
         self._save_confirmations()
+        if replaced:
+            self._audit(
+                "confirmation_replaced",
+                channel_id=channel_id,
+                user_id=user_id,
+                replaced=len(replaced),
+            )
         self._audit("confirmation_issued", channel_id=channel_id, user_id=user_id, token=token)
         return self.gateway.send_message(
             channel_id,
             (
                 "High-risk action detected.\n"
-                f"Reply with `/confirm {token}` within {self._confirm_ttl_s}s to proceed."
+                f"Reply `confirm` or `cancel` within {self._confirm_ttl_s}s to act on this request.\n"
+                f"Explicit approval also works: `/confirm {token}`."
             ),
+            reply_to=reply_to,
         )
 
-    def _handle_confirm_command(self, channel_id: str, user_id: str, text: str) -> Optional[dict[str, Any]]:
+    def _handle_confirm_command(
+        self,
+        channel_id: str,
+        user_id: str,
+        text: str,
+        reply_to: Optional[str],
+    ) -> Optional[dict[str, Any]]:
         t = str(text or "").strip()
-        if not t.lower().startswith("/confirm "):
+        lower = t.lower()
+        token = ""
+        row: Optional[dict[str, Any]] = None
+        if lower.startswith("/confirm "):
+            parts = t.split(None, 1)
+            token = parts[1].strip() if len(parts) > 1 else ""
+            row = self._pending_confirmations.get(token)
+            if not row:
+                return self.gateway.send_message(
+                    channel_id,
+                    "Invalid or expired confirmation token.",
+                    reply_to=reply_to,
+                )
+            if str(row.get("channel_id")) != str(channel_id) or str(row.get("user_id")) != str(user_id):
+                self._audit("confirmation_denied_mismatch", channel_id=channel_id, user_id=user_id, token=token)
+                return self.gateway.send_message(
+                    channel_id,
+                    "Token does not match this user/chat.",
+                    reply_to=reply_to,
+                )
+        elif lower in {"confirm", "cancel"}:
+            matches = self._latest_confirmation(channel_id=channel_id, user_id=user_id)
+            if not matches:
+                return None
+            if len(matches) > 1:
+                return self.gateway.send_message(
+                    channel_id,
+                    "Multiple pending confirmations found. Use `/confirm <token>` from the latest prompt.",
+                    reply_to=reply_to,
+                )
+            token, row = matches[-1]
+            if lower == "cancel":
+                self._pending_confirmations.pop(token, None)
+                self._save_confirmations()
+                self._audit("confirmation_cancelled", channel_id=channel_id, user_id=user_id, token=token)
+                return self.gateway.send_message(channel_id, "Action cancelled.", reply_to=reply_to)
+        else:
             return None
-        parts = t.split(None, 1)
-        token = parts[1].strip() if len(parts) > 1 else ""
-        row = self._pending_confirmations.get(token)
         if not row:
-            return self.gateway.send_message(channel_id, "Invalid or expired confirmation token.")
-        if str(row.get("channel_id")) != str(channel_id) or str(row.get("user_id")) != str(user_id):
-            self._audit("confirmation_denied_mismatch", channel_id=channel_id, user_id=user_id, token=token)
-            return self.gateway.send_message(channel_id, "Token does not match this user/chat.")
+            return None
         if float(row.get("expires_at", 0)) < time.time():
             self._pending_confirmations.pop(token, None)
             self._save_confirmations()
-            return self.gateway.send_message(channel_id, "Confirmation token expired.")
+            return self.gateway.send_message(channel_id, "Confirmation token expired.", reply_to=reply_to)
         prompt = str(row.get("prompt", "")).strip()
         self._pending_confirmations.pop(token, None)
         self._save_confirmations()
         self._audit("confirmation_approved", channel_id=channel_id, user_id=user_id, token=token)
+        return self._submit_to_core(
+            channel_id=channel_id,
+            user_id=user_id,
+            prompt=prompt,
+            event_id="",
+            message_id=reply_to,
+        )
+
+    def _submit_to_core(
+        self,
+        *,
+        channel_id: str,
+        user_id: str,
+        prompt: str,
+        event_id: str,
+        message_id: Optional[str],
+    ) -> dict[str, Any]:
         metadata = {
             "provider": "signal",
-            "event_id": "",
+            "event_id": event_id,
             "channel_id": channel_id,
             "user_id": user_id,
-            "message_id": None,
+            "message_id": message_id,
         }
-        task_id = self.relay.submit_task(prompt=prompt, source="signal", metadata=metadata)
-        result = self.relay.wait_for_response(task_id, timeout=self.response_timeout)
-        reply_text = result.get("message") or "No response generated."
-        return self.gateway.send_message(channel_id, reply_text)
+        try:
+            task_id = self.relay.submit_task(prompt=prompt, source="signal", metadata=metadata)
+        except Exception as exc:
+            self._audit("task_submit_failed", channel_id=channel_id, user_id=user_id, error=str(exc))
+            safe_detail = _sanitize_bridge_user_text(str(exc).strip() or exc.__class__.__name__)[:300]
+            return self.gateway.send_message(channel_id, f"Failed to contact Armorer Core: {safe_detail}", reply_to=message_id)
+        self._audit("task_submitted", channel_id=channel_id, user_id=user_id, task_id=task_id)
+        cleanup_note = format_queue_cleanup_note(getattr(self.relay, "last_submit_cleanup", []))
+        if cleanup_note:
+            try:
+                self.gateway.send_message(channel_id, cleanup_note, reply_to=message_id)
+            except Exception as exc:
+                logger.debug("Failed to send Signal cleanup note: %s", exc)
+
+        def _status_update(msg: str) -> None:
+            note = format_progress_note(msg)
+            if not note:
+                return
+            try:
+                self.gateway.send_message(channel_id, note, reply_to=message_id)
+            except Exception as exc:
+                logger.debug("Failed to send Signal progress update: %s", exc)
+
+        try:
+            result = self.relay.wait_for_response(
+                task_id,
+                timeout=self.response_timeout,
+                status_callback=_status_update,
+                include_ui_hints=True,
+            )
+            reply_text = result.get("message") or "No response generated."
+        except Exception as exc:
+            self._audit("task_wait_failed", channel_id=channel_id, user_id=user_id, task_id=task_id, error=str(exc))
+            safe_detail = _sanitize_bridge_user_text(str(exc).strip() or exc.__class__.__name__)[:300]
+            reply_text = f"Failed to contact Armorer Core: {safe_detail}"
+        return self.gateway.send_message(channel_id, reply_text, reply_to=message_id)
+
+    def _best_effort_failure_reply(self, raw_event: Mapping[str, Any], message: str) -> Optional[str]:
+        safe_message = _sanitize_bridge_user_text(str(message or "")).strip()[:600]
+        if not safe_message:
+            safe_message = "Armorer hit an internal error while processing this request."
+        channel_id = ""
+        message_id: Optional[str] = None
+        event_id = ""
+        try:
+            event = self.gateway.normalize_event(raw_event)
+        except Exception:
+            event = None
+        if event is not None:
+            channel_id = str(event.channel_id or "").strip()
+            message_id = event.message_id
+            event_id = str(event.event_id or "").strip()
+        else:
+            envelope = raw_event.get("envelope") if isinstance(raw_event, Mapping) else None
+            data_message = envelope.get("dataMessage") if isinstance(envelope, Mapping) else None
+            channel_id = str(
+                (envelope.get("sourceNumber") if isinstance(envelope, Mapping) else None)
+                or (envelope.get("source") if isinstance(envelope, Mapping) else None)
+                or ""
+            ).strip()
+            if isinstance(data_message, Mapping) and data_message.get("timestamp") is not None:
+                message_id = str(data_message.get("timestamp"))
+            elif isinstance(envelope, Mapping) and envelope.get("timestamp") is not None:
+                message_id = str(envelope.get("timestamp"))
+            event_id = str(
+                ((envelope.get("timestamp") if isinstance(envelope, Mapping) else None))
+                or ((data_message.get("timestamp") if isinstance(data_message, Mapping) else None))
+                or ""
+            ).strip()
+        if not channel_id:
+            return event_id or None
+        try:
+            self.gateway.send_message(channel_id, safe_message, reply_to=message_id)
+        except Exception:
+            return event_id or None
+        return event_id or None
 
     def _load_state(self) -> None:
         try:
@@ -730,6 +1494,13 @@ class SignalCoreBridge:
         except Exception as exc:
             logger.warning("Failed saving Signal gateway state: %s", exc)
 
+    def _mark_event_processed(self, event_id: str) -> None:
+        eid = str(event_id or "").strip()
+        if not eid or eid in self._recent_event_ids:
+            return
+        self._recent_event_ids.append(eid)
+        self._save_state()
+
     def process_event(self, raw_event: Mapping[str, Any]) -> Optional[dict[str, Any]]:
         event = self.gateway.normalize_event(raw_event)
         if event is None or not event.text.strip():
@@ -738,49 +1509,53 @@ class SignalCoreBridge:
             return None
         if not self._is_admin(event.user_id, event.channel_id):
             self._audit("authz_denied", channel_id=event.channel_id, user_id=event.user_id)
-            return self.gateway.send_message(
+            out = self.gateway.send_message(
                 event.channel_id,
                 (
                     "Access denied. Configure ARMORER_SIGNAL_ADMIN_USER_IDS/CHAT_IDS "
                     "or explicitly enable ARMORER_SIGNAL_ALLOW_UNCONFIGURED_ADMINS=true."
                 ),
+                reply_to=event.message_id,
             )
+            self._mark_event_processed(event.event_id)
+            return out
         if not self._check_rate_limit(event.user_id):
             self._audit("rate_limited", channel_id=event.channel_id, user_id=event.user_id)
-            return self.gateway.send_message(
+            out = self.gateway.send_message(
                 event.channel_id,
                 f"Rate limit exceeded. Max {self._rate_limit_count} requests/{self._rate_limit_window_s}s.",
+                reply_to=event.message_id,
             )
+            self._mark_event_processed(event.event_id)
+            return out
 
         confirmed = self._handle_confirm_command(
             channel_id=event.channel_id,
             user_id=event.user_id,
             text=event.text,
+            reply_to=event.message_id,
         )
         if confirmed is not None:
+            self._mark_event_processed(event.event_id)
             return confirmed
         if self._requires_confirmation(event.text):
-            return self._issue_confirmation(
+            out = self._issue_confirmation(
                 channel_id=event.channel_id,
                 user_id=event.user_id,
                 prompt=event.text,
+                reply_to=event.message_id,
             )
+            self._mark_event_processed(event.event_id)
+            return out
 
-        metadata = {
-            "provider": "signal",
-            "event_id": event.event_id,
-            "channel_id": event.channel_id,
-            "user_id": event.user_id,
-            "message_id": event.message_id,
-        }
-        task_id = self.relay.submit_task(prompt=event.text, source="signal", metadata=metadata)
-        result = self.relay.wait_for_response(task_id, timeout=self.response_timeout)
-        reply_text = result.get("message") or "No response generated."
-        out = self.gateway.send_message(event.channel_id, reply_text, reply_to=event.message_id)
-
-        if event.event_id:
-            self._recent_event_ids.append(event.event_id)
-            self._save_state()
+        out = self._submit_to_core(
+            channel_id=event.channel_id,
+            user_id=event.user_id,
+            prompt=event.text,
+            event_id=event.event_id,
+            message_id=event.message_id,
+        )
+        self._mark_event_processed(event.event_id)
         return out
 
     def run_once(self, receive_timeout: int = 1, max_messages: int = 10) -> int:
@@ -797,6 +1572,14 @@ class SignalCoreBridge:
                     processed += 1
             except Exception as exc:
                 logger.error("Signal event processing failed: %s", exc)
+                self._audit("event_processing_failed", error=str(exc))
+                event_id = self._best_effort_failure_reply(
+                    raw_event,
+                    f"Armorer hit an internal error while processing this request: {exc}",
+                )
+                if event_id:
+                    self._recent_event_ids.append(event_id)
+                    self._save_state()
         return processed
 
     def run_forever(self, receive_timeout: int = 1, max_messages: int = 10, sleep_when_idle: float = 0.5) -> None:

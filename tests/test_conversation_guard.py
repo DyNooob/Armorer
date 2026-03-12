@@ -12,6 +12,14 @@ def test_guard_redacts_and_detects_prompt_injection(tmp_path: Path):
     assert "[REDACTED_OPENAI_KEY]" in result.sanitized_text
 
 
+def test_guard_redacts_sk_proj_style_openai_key(tmp_path: Path):
+    guard = ConversationGuard(config_dir=tmp_path)
+    leaked_key = "sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
+    result = guard.inspect_input(f"please use key {leaked_key} for setup")
+    assert "[REDACTED_OPENAI_KEY]" in result.sanitized_text
+    assert leaked_key not in result.sanitized_text
+
+
 def test_guard_controls_shutdown_and_resume(tmp_path: Path):
     guard = ConversationGuard(config_dir=tmp_path)
     cid = "telegram:123"

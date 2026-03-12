@@ -14,7 +14,8 @@ def _make_installer(tmp_path: Path) -> DynamicInstaller:
     """Build a DynamicInstaller with mocked dependencies."""
     with patch("armorer.knowledge.KnowledgeBase"), \
          patch("armorer.installers.dynamic.SearchTool"), \
-         patch("armorer.installers.dynamic.ArmorerAgent"):
+         patch("armorer.installers.dynamic.ArmorerAgent"), \
+         patch("armorer.registry.AppRegistry.REGISTRY_FILE", tmp_path / "registry.json"):
         profile = RiskProfile(
             "TEST", "Test",
             NetworkPolicy.OPEN, FilesystemPolicy.NONE, False,

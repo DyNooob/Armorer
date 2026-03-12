@@ -17,6 +17,7 @@ from pydantic import BaseModel
 from agents import Agent, OpenAIChatCompletionsModel, Runner, function_tool, set_tracing_disabled
 
 from armorer.agent_sdk import tool
+from armorer.config import resolve_armorer_config_dir
 from armorer.profiles import NetworkPolicy
 from armorer.security.policy import PolicyGuard, get_policy_guard, policy_scope
 from armorer.tools.interaction import ask_selection
@@ -88,7 +89,7 @@ def file_write(path: str, content: str) -> str:
         p = Path(path).resolve()
         cwd = Path.cwd().resolve()
         installed_dir = cwd / "installed"
-        armorer_config = Path.home() / ".armorer"
+        armorer_config = resolve_armorer_config_dir()
 
         is_safe = False
         if str(p).startswith(str(installed_dir)):
@@ -119,7 +120,7 @@ def file_read(path: str) -> str:
         p = Path(path).resolve()
         cwd = Path.cwd().resolve()
         if not str(p).startswith(str(cwd)):
-            armorer_config = Path.home() / ".armorer"
+            armorer_config = resolve_armorer_config_dir()
             if not str(p).startswith(str(armorer_config)):
                 return f"Error: Security Policy Violation. Read access restricted to project root. Attempted: {p}"
         path_decision = guard.check_path(p, op="read")

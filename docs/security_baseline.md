@@ -42,7 +42,8 @@ Armorer now enforces a default security baseline for Telegram/Signal gateway flo
 - `ARMORER_CONFIRM_TTL_S`
   - Confirmation token lifetime in seconds. Default: `60`.
 
-High-risk prompts require `/confirm <token>` or inline button confirm.
+High-risk prompts require an explicit inline-button or in-thread `confirm` approval.
+`cancel` is supported for aborting a pending confirmation, and `/confirm <token>` remains available for explicit token-based approval.
 
 ### Task signing
 

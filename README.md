@@ -25,6 +25,7 @@ pip install -e .
 -   **Credential Vault**: Store API keys once in your system keyring and auto-fill them for any agent installation.
 -   **Skill Armory**: A centralized library of MCP (Model Context Protocol) servers that can be injected into any agent.
 -   **Intelligent Launcher**: Automatic detection of CLI capabilities with guided startup menus.
+-   **Chat-Owned OpenClaw Setup**: Install and configure OpenClaw from Armorer chat/TUI with continuous progress, Telegram API verification, optional Armory skill injection, and final `armorer run openclaw status` validation.
 -   **Clean Uninstallation**: One-command cleanup of containers, volumes, and files.
 
 ## 🚀 Quick Start
@@ -40,7 +41,8 @@ uv tool install .
 Now you can simply run:
 ```bash
 armorer configure
-armorer install openclaw
+armorer chat
+# then ask: install openclaw
 armorer run openclaw
 ```
 
@@ -53,10 +55,20 @@ armorer run openclaw
 5.  **Inject**: Add a skill from the **Armory** (e.g., `armorer inject openclaw brave-search`).
 6.  **Run**: Launch the app with guided startup assistance.
 
+### OpenClaw From Chat
+
+You can also ask Armorer chat/TUI to complete OpenClaw setup end-to-end:
+
+```bash
+armorer chat
+```
+
+Then ask for `install openclaw` or `setup telegram for openclaw`. Armorer will keep setup inside chat, collect provider/model/API key/channel inputs, optionally inject Armory skills, show continuous progress, surface any retry cleanup it performs, verify Telegram bot/chat settings against the Telegram API when configured, reject mismatched provider/model prefixes before reporting success, confirm OpenClaw-native skill directories still exist on disk, and verify the final instance with `armorer run openclaw status` plus `armorer run openclaw doctor` when that health check is available. On Telegram, select/confirm setup steps can also be completed with inline buttons directly in the chat thread, and high-risk lifecycle confirmations can now also be approved or cancelled in-thread with plain `confirm` / `cancel` replies while `/confirm <token>` still works for explicit approval. Signal supports the same plain-text confirmation flow. In the Textual TUI, pending setup prompts accept `/cancel`, and the classic `armorer chat` fallback now exposes visible cancel choices for managed select prompts instead of depending on hidden terminal escape behavior. On retries, `skip` can reuse existing OpenClaw runtime settings and `clear` can remove stale Telegram allowlists, alert chat targets, injected Armory skills, or extra skill directories without leaving chat. If the default OpenClaw instance is already installed, the managed flow now reuses and reconfigures that existing instance instead of failing on the same alias. If the Textual UI is unavailable, the classic `armorer chat` fallback now supports the same managed setup flow instead of dropping back to manual OpenClaw-native onboarding.
+
 
 ## 🛠️ Development
 
-- **Run Verification**: `python3 verify_armorer.py`
+- **Run Verification**: `PYTHONPATH=src pytest -q`
 - **Source Code**: `src/armorer/`
 
 ## 🧠 Knowledge Base

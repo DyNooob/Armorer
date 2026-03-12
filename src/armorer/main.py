@@ -1,6 +1,7 @@
 import typer
 import os
 import subprocess
+import shlex
 import yaml
 import json
 import hashlib
@@ -12,8 +13,10 @@ import datetime
 import uuid
 import time
 import secrets
+import tempfile
 from pathlib import Path
 from typing import List, Optional, Dict, Any, Tuple
+from contextlib import contextmanager
 from rich.console import Console
 from rich.rule import Rule
 from rich.panel import Panel
@@ -25,11 +28,16 @@ from dotenv import load_dotenv
 
 from armorer.profiles import RiskProfile, FilesystemPolicy, NetworkPolicy
 from armorer.registry import AppRegistry, AppMetadata
-from armorer.config import ConfigManager
+from armorer.config import ConfigManager, resolve_armorer_config_dir
 from armorer.agent import BaseAgent
 from armorer.knowledge.hints import load_agent_hints
 from armorer.catalog import resolve_playbook
 from armorer.messaging import InboxOutboxRelay, SignalCoreBridge, TelegramCoreBridge, create_messaging_gateway
+from armorer.messaging.bridge import (
+    _sanitize_bridge_user_text,
+    build_local_cli_task_metadata,
+    format_queue_cleanup_note,
+)
 
 app = typer.Typer(help="🛡️ Armorer: Secure AI Agent Orchestrator", no_args_is_help=True)
 console = Console()
@@ -75,6 +83,61 @@ def _ui_checkbox(message: str, choices: List[Any]):
         return inquirer.checkbox(message=message, choices=choices).execute()
     return questionary.checkbox(message, choices=choices).ask()
 
+
+def _armorer_config_dir() -> Path:
+    return resolve_armorer_config_dir()
+
+
+def _is_sensitive_text_ui_action(action: Dict[str, Any]) -> bool:
+    if str(action.get("type", "")).strip().lower() != "text":
+        return False
+    if bool(action.get("sensitive")):
+        return True
+    haystacks = [
+        str(action.get("message", "") or ""),
+        str(action.get("label", "") or ""),
+        str(action.get("placeholder", "") or ""),
+    ]
+    sensitive_terms = ("token", "secret", "password", "api key", "api_key")
+    if any(term in text.lower() for text in haystacks for term in sensitive_terms):
+        return True
+    default = str(action.get("default", "") or "").strip()
+    if not default:
+        return False
+    low_default = default.lower()
+    if low_default.startswith(("sk-", "xoxb-", "ghp_", "gho_", "ghu_", "ghs_", "pat_", "api_", "tok_")):
+        return True
+    if re.fullmatch(r"(?i)AIza[0-9A-Za-z\-_]{20,}", default):
+        return True
+    if ":" in default:
+        left, right = default.split(":", 1)
+        if left.isdigit() and len(right.strip()) >= 8:
+            return True
+    compact = default.strip()
+    if " " not in compact and len(compact) >= 24 and all(ch.isalnum() or ch in "._:-" for ch in compact):
+        return True
+    return False
+
+
+def _redact_ui_followup_for_display(action: Dict[str, Any], followup: str) -> str:
+    text = str(followup or "")
+    if not text or not _is_sensitive_text_ui_action(action):
+        return text
+    if text.strip().lower() == "ui input: skip":
+        return "UI input: skip"
+    if text.lower().startswith("ui input:"):
+        return "UI input: [redacted]"
+    return "[redacted]"
+
+
+def _ui_action_prompt_message(action: Dict[str, Any]) -> str:
+    raw_message = action.get("message")
+    if raw_message is None:
+        return "Input required"
+    message = str(raw_message).strip()
+    return message or "Input required"
+
+
 def _check_self_dockerize():
     """Secure-by-default: run Armorer inside Docker unless explicitly disabled."""
     if os.path.exists('/.dockerenv'):
@@ -88,8 +151,8 @@ def _check_self_dockerize():
     # Arguments to pass through
     args = sys.argv[1:]
     project_root = Path.cwd()
-    armorer_config = Path.home() / ".armorer"
-    armorer_config.mkdir(exist_ok=True)
+    armorer_config = _armorer_config_dir()
+    armorer_config.mkdir(parents=True, exist_ok=True)
 
     try:
         with console.status("[bold cyan]🛡️  Armorer is entering the sandbox (secure default)..."):
@@ -155,7 +218,8 @@ def _check_self_dockerize():
             exec_cmd.extend(args)
             os.execvp("docker", exec_cmd)
     except Exception as e:
-        console.print(f"[bold red]Failed to start Dockerized Armorer: {e}[/bold red]")
+        safe_detail = _sanitize_bridge_user_text(str(e).strip() or e.__class__.__name__)[:300]
+        console.print(f"[bold red]Failed to start Dockerized Armorer: {safe_detail}[/bold red]")
         console.print("[bold red]Refusing insecure host fallback. Set ARMORER_SANDBOX=0 only if you intentionally want host mode.[/bold red]")
         raise SystemExit(1)
 
@@ -221,23 +285,191 @@ def _resolve_install_path(path: str, to_host: bool = False) -> Path:
     return p
 
 
-def _check_notifications():
-    """Check for and display unread security notifications."""
-    events_file = Path.home() / ".armorer" / "events.json"
-    if not events_file.exists(): return
+def _try_persist_registry_app_metadata(
+    registry: AppRegistry,
+    app_meta: AppMetadata,
+    *,
+    context: str,
+    warn: bool = True,
+) -> bool:
     try:
-        with open(events_file, "r") as f: events = json.load(f)
-        unread = [e for e in events if e.get("unread")]
-        if not unread: return
-        console.print()
-        for event in unread:
-            color = "red" if event["type"] == "ALERT" else "yellow"
-            dt = datetime.datetime.fromtimestamp(event["timestamp"]).strftime('%H:%M:%S')
-            console.print(Panel(f"[bold {color}]{event['type']}[/bold {color}] - {event['agent']}\n{event['description']}", title=f"Security Event @ {dt}", border_style=color, expand=False))
-            event["unread"] = False
-        with open(events_file, "w") as f: json.dump(events, f, indent=4)
-        console.print()
-    except: pass
+        registry.add_app(app_meta)
+        return True
+    except OSError as exc:
+        if warn:
+            console.print(f"[dim]Skipping registry metadata update during {context}: {exc}[/dim]")
+        return False
+
+
+def _check_notifications(max_display: int = 8):
+    """Check for and display unread security notifications."""
+    events_file = _armorer_config_dir() / "events.json"
+    if not events_file.exists():
+        return
+    try:
+        cache_key = hashlib.sha256(str(events_file).encode("utf-8")).hexdigest()[:16]
+        cache_path = Path(tempfile.gettempdir()) / f"armorer-notify-state-{cache_key}.json"
+        last_shown_ts = 0.0
+        shown_event_hashes: set[str] = set()
+        if cache_path.exists():
+            try:
+                cache_row = json.loads(cache_path.read_text())
+                if isinstance(cache_row, dict):
+                    last_shown_ts = float(cache_row.get("last_shown_ts") or 0.0)
+                    hashes = cache_row.get("shown_event_hashes")
+                    if isinstance(hashes, list):
+                        shown_event_hashes = {str(x).strip() for x in hashes if str(x).strip()}
+                else:
+                    last_shown_ts = 0.0
+            except Exception:
+                last_shown_ts = 0.0
+                shown_event_hashes = set()
+
+        def _event_cache_fingerprint(event: dict, row_index: int) -> str:
+            if not isinstance(event, dict):
+                return ""
+            try:
+                ts_raw = event.get("timestamp")
+                ts_value = float(ts_raw or 0.0)
+                has_numeric_ts = bool(ts_raw)
+            except Exception:
+                ts_value = 0.0
+                has_numeric_ts = False
+            ts_token = f"{ts_value:.6f}" if (has_numeric_ts and ts_value) else f"idx:{max(0, int(row_index))}"
+            payload = "|".join(
+                [
+                    str(event.get("type") or "").strip().upper(),
+                    str(event.get("agent") or "").strip(),
+                    str(event.get("description") or "").strip(),
+                    ts_token,
+                ]
+            )
+            if not payload.strip("|"):
+                return ""
+            return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
+
+        with open(events_file, "r") as f:
+            events = json.load(f)
+        if not isinstance(events, list):
+            return
+
+        all_unread_indexes = [
+            idx
+            for idx, event in enumerate(events)
+            if isinstance(event, dict) and bool(event.get("unread"))
+        ]
+        if not all_unread_indexes:
+            return
+
+        unread_indexes: list[int] = []
+        unread_hashes_this_run: set[str] = set()
+        for idx in all_unread_indexes:
+            event = events[idx] if isinstance(events[idx], dict) else {}
+            event_hash = _event_cache_fingerprint(event, idx)
+            if event_hash and event_hash in shown_event_hashes:
+                continue
+            try:
+                event_ts = float(event.get("timestamp") or 0.0)
+            except Exception:
+                event_ts = 0.0
+            if last_shown_ts and event_ts and event_ts <= last_shown_ts:
+                continue
+            unread_indexes.append(idx)
+            if event_hash:
+                unread_hashes_this_run.add(event_hash)
+
+        limit = max(1, int(max_display or 0))
+        display_indexes: list[int] = []
+        seen: set[tuple[str, str, str]] = set()
+        for idx in reversed(unread_indexes):
+            event = events[idx] if isinstance(events[idx], dict) else {}
+            key = (
+                str(event.get("type") or "").strip().upper(),
+                str(event.get("agent") or "").strip(),
+                str(event.get("description") or "").strip(),
+            )
+            if key in seen:
+                continue
+            seen.add(key)
+            display_indexes.append(idx)
+            if len(display_indexes) >= limit:
+                break
+        display_indexes.reverse()
+        suppressed = len(all_unread_indexes) - len(display_indexes)
+
+        if display_indexes:
+            console.print()
+            if suppressed > 0:
+                console.print(
+                    f"[yellow]{suppressed} older or duplicate unread security events suppressed; "
+                    f"showing latest {len(display_indexes)}.[/yellow]"
+                )
+
+            for idx in display_indexes:
+                event = events[idx] if isinstance(events[idx], dict) else {}
+                event_type = str(event.get("type") or "ALERT").upper()
+                color = "red" if event_type == "ALERT" else "yellow"
+                agent = str(event.get("agent") or "unknown")
+                description = str(event.get("description") or "No description provided.")
+                try:
+                    dt = datetime.datetime.fromtimestamp(float(event.get("timestamp"))).strftime("%H:%M:%S")
+                except Exception:
+                    dt = "unknown"
+                console.print(
+                    Panel(
+                        f"[bold {color}]{event_type}[/bold {color}] - {agent}\n{description}",
+                        title=f"Security Event @ {dt}",
+                        border_style=color,
+                        expand=False,
+                    )
+                )
+
+        latest_displayed_ts = 0.0
+        for idx in display_indexes:
+            event = events[idx] if isinstance(events[idx], dict) else {}
+            try:
+                event_ts = float(event.get("timestamp") or 0.0)
+            except Exception:
+                event_ts = 0.0
+            if event_ts > latest_displayed_ts:
+                latest_displayed_ts = event_ts
+
+        for idx in all_unread_indexes:
+            row = events[idx]
+            if isinstance(row, dict):
+                row["unread"] = False
+
+        persisted = False
+        try:
+            with open(events_file, "w") as f:
+                json.dump(events, f, indent=4)
+            persisted = True
+        except Exception:
+            persisted = False
+
+        if latest_displayed_ts > 0 or unread_hashes_this_run:
+            merged_hashes = shown_event_hashes | unread_hashes_this_run
+            ordered_hashes = sorted(merged_hashes)
+            if len(ordered_hashes) > 256:
+                ordered_hashes = ordered_hashes[-256:]
+            try:
+                cache_path.write_text(
+                    json.dumps(
+                        {
+                            "last_shown_ts": latest_displayed_ts,
+                            "shown_event_hashes": ordered_hashes,
+                            "updated_at": time.time(),
+                            "persisted": persisted,
+                        },
+                        sort_keys=True,
+                    )
+                )
+            except Exception:
+                pass
+        if display_indexes:
+            console.print()
+    except Exception:
+        pass
 
 def _is_pid_alive(pid: int) -> bool:
     if pid <= 0:
@@ -248,38 +480,137 @@ def _is_pid_alive(pid: int) -> bool:
     except Exception:
         return False
 
-def _ensure_host_core_process() -> bool:
-    """Ensure a host Python Armorer core process is running."""
-    config_dir = Path.home() / ".armorer"
-    config_dir.mkdir(parents=True, exist_ok=True)
-    pid_file = config_dir / "core-host.pid"
-    log_file = config_dir / "core-host.log"
 
-    if pid_file.exists():
+def _list_running_telegram_gateway_pids(exclude_pid: Optional[int] = None) -> list[int]:
+    current_pid = int(exclude_pid or 0)
+    try:
+        result = subprocess.run(
+            ["ps", "-axo", "pid=,args="],
+            capture_output=True,
+            text=True,
+        )
+    except Exception:
+        return []
+    if result.returncode != 0:
+        return []
+
+    pids: list[int] = []
+    for raw_line in (result.stdout or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        pid_text, _, args = line.partition(" ")
         try:
-            pid = int(pid_file.read_text().strip() or "0")
+            pid = int(pid_text.strip())
         except Exception:
-            pid = 0
-        if _is_pid_alive(pid):
-            return True
+            continue
+        normalized_args = " ".join(args.split())
+        if "-m armorer.main gateway telegram" not in normalized_args:
+            continue
+        if current_pid and pid == current_pid:
+            continue
+        pids.append(pid)
+    return pids
+
+
+def _list_running_host_core_pids(exclude_pid: Optional[int] = None) -> list[int]:
+    current_pid = int(exclude_pid or 0)
+    try:
+        result = subprocess.run(
+            ["ps", "-axo", "pid=,args="],
+            capture_output=True,
+            text=True,
+        )
+    except Exception:
+        return []
+    if result.returncode != 0:
+        return []
+
+    pids: list[int] = []
+    for raw_line in (result.stdout or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        pid_text, _, args = line.partition(" ")
         try:
-            pid_file.unlink()
+            pid = int(pid_text.strip())
+        except Exception:
+            continue
+        normalized_args = " ".join(args.split())
+        if "src/armorer/core.py" not in normalized_args:
+            continue
+        if current_pid and pid == current_pid:
+            continue
+        pids.append(pid)
+    return pids
+
+
+@contextmanager
+def _advisory_lock(lock_path: Path):
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    handle = lock_path.open("a+")
+    try:
+        try:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        except Exception:
+            pass
+        yield
+    finally:
+        try:
+            try:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            except Exception:
+                pass
+            handle.close()
         except Exception:
             pass
 
-    env = os.environ.copy()
-    env.setdefault("PYTHONPATH", str(Path.cwd() / "src"))
-    with open(log_file, "a") as logh:
-        proc = subprocess.Popen(
-            [sys.executable, "src/armorer/core.py"],
-            stdout=logh,
-            stderr=logh,
-            stdin=subprocess.DEVNULL,
-            env=env,
-            start_new_session=True,
-            cwd=str(Path.cwd()),
-        )
-    pid_file.write_text(str(proc.pid))
+def _ensure_host_core_process() -> bool:
+    """Ensure a host Python Armorer core process is running."""
+    config_dir = _armorer_config_dir()
+    config_dir.mkdir(parents=True, exist_ok=True)
+    pid_file = config_dir / "core-host.pid"
+    log_file = config_dir / "core-host.log"
+    lock_file = config_dir / "core-host.lock"
+
+    with _advisory_lock(lock_file):
+        if pid_file.exists():
+            try:
+                pid = int(pid_file.read_text().strip() or "0")
+            except Exception:
+                pid = 0
+            if _is_pid_alive(pid):
+                return True
+            try:
+                pid_file.unlink()
+            except Exception:
+                pass
+
+        running_pids = _list_running_host_core_pids()
+        if running_pids:
+            try:
+                pid_file.write_text(str(running_pids[0]))
+            except Exception:
+                pass
+            return True
+
+        env = os.environ.copy()
+        env.setdefault("PYTHONPATH", str(Path.cwd() / "src"))
+        with open(log_file, "a") as logh:
+            proc = subprocess.Popen(
+                [sys.executable, "src/armorer/core.py"],
+                stdout=logh,
+                stderr=logh,
+                stdin=subprocess.DEVNULL,
+                env=env,
+                start_new_session=True,
+                cwd=str(Path.cwd()),
+            )
+        pid_file.write_text(str(proc.pid))
     return True
 
 def _ensure_telegram_gateway_autostart():
@@ -298,39 +629,57 @@ def _ensure_telegram_gateway_autostart():
     if not token:
         return
 
-    config_dir = Path.home() / ".armorer"
-    config_dir.mkdir(parents=True, exist_ok=True)
+    config_dir = _armorer_config_dir()
+    try:
+        config_dir.mkdir(parents=True, exist_ok=True)
+    except PermissionError:
+        console.print("[dim]Skipping Telegram gateway autostart: Armorer config dir is not writable.[/dim]")
+        return
     pid_file = config_dir / "gateway-telegram.pid"
     log_file = config_dir / "gateway-telegram.log"
+    lock_file = config_dir / "gateway-telegram.lock"
 
-    if pid_file.exists():
-        try:
-            pid = int(pid_file.read_text().strip() or "0")
-        except Exception:
-            pid = 0
-        if _is_pid_alive(pid):
+    with _advisory_lock(lock_file):
+        if pid_file.exists():
+            try:
+                pid = int(pid_file.read_text().strip() or "0")
+            except Exception:
+                pid = 0
+            if _is_pid_alive(pid):
+                return
+            try:
+                pid_file.unlink()
+            except Exception:
+                pass
+
+        running_pids = _list_running_telegram_gateway_pids()
+        if running_pids:
+            try:
+                pid_file.write_text(str(running_pids[0]))
+            except Exception:
+                pass
             return
+
+        env = os.environ.copy()
+        env["ARMORER_DISABLE_GATEWAY_AUTOSTART"] = "1"
+        env["TELEGRAM_BOT_TOKEN"] = token
+        env.setdefault("PYTHONPATH", str(Path.cwd() / "src"))
+
         try:
-            pid_file.unlink()
-        except Exception:
-            pass
-
-    env = os.environ.copy()
-    env["ARMORER_DISABLE_GATEWAY_AUTOSTART"] = "1"
-    env["TELEGRAM_BOT_TOKEN"] = token
-    env.setdefault("PYTHONPATH", str(Path.cwd() / "src"))
-
-    with open(log_file, "a") as logh:
-        proc = subprocess.Popen(
-            [sys.executable, "-m", "armorer.main", "gateway", "telegram"],
-            stdout=logh,
-            stderr=logh,
-            stdin=subprocess.DEVNULL,
-            env=env,
-            start_new_session=True,
-            cwd=str(Path.cwd()),
-        )
-    pid_file.write_text(str(proc.pid))
+            with open(log_file, "a") as logh:
+                proc = subprocess.Popen(
+                    [sys.executable, "-m", "armorer.main", "gateway", "telegram"],
+                    stdout=logh,
+                    stderr=logh,
+                    stdin=subprocess.DEVNULL,
+                    env=env,
+                    start_new_session=True,
+                    cwd=str(Path.cwd()),
+                )
+            pid_file.write_text(str(proc.pid))
+        except PermissionError:
+            console.print("[dim]Skipping Telegram gateway autostart: Armorer config dir is not writable.[/dim]")
+            return
     console.print("[dim]📡 Telegram gateway auto-started.[/dim]")
 
 
@@ -386,8 +735,12 @@ def _ensure_otel_bridge_autostart():
     if enabled in {"0", "false", "off", "no"}:
         return
 
-    config_dir = Path.home() / ".armorer"
-    cfg_path = _write_otel_collector_config(config_dir)
+    config_dir = _armorer_config_dir()
+    try:
+        cfg_path = _write_otel_collector_config(config_dir)
+    except PermissionError:
+        console.print("[dim]Skipping OTEL bridge autostart: Armorer config dir is not writable.[/dim]")
+        return
     events_dir = config_dir / "otel_events"
     port = int((cm.get_key("ARMORER_OTEL_COLLECTOR_PORT") or "4318").strip() or "4318")
     image = (cm.get_key("ARMORER_OTEL_COLLECTOR_IMAGE") or "otel/opentelemetry-collector-contrib:0.120.0").strip()
@@ -433,7 +786,7 @@ def _ensure_armorer_core():
     is_dev = os.getenv("ARMORER_DEV") == "1"
     
     # 1. Check if host fallback process is already alive
-    host_pid = Path.home() / ".armorer" / "core-host.pid"
+    host_pid = _armorer_config_dir() / "core-host.pid"
     if host_pid.exists():
         try:
             host_core_pid = int(host_pid.read_text().strip() or "0")
@@ -461,7 +814,7 @@ def _ensure_armorer_core():
     
     # Resolve config path on HOST (for volume mounting)
     # If passed from self-dockerize, use that. Otherwise use local home.
-    host_config = os.getenv("HOST_ARMORER_CONFIG", str(Path.home() / ".armorer"))
+    host_config = os.getenv("HOST_ARMORER_CONFIG", str(_armorer_config_dir()))
     host_installed = str(Path(host_root) / "installed")
         
     # Check if image already exists (first build can be slow)
@@ -592,7 +945,8 @@ def chat():
             ArmorerChatApp().run()
             return
         except Exception as e:
-            console.print(f"[dim]Textual chat unavailable, falling back to classic chat: {e}[/dim]")
+            safe_detail = _sanitize_bridge_user_text(str(e).strip() or e.__class__.__name__)[:300]
+            console.print(f"[dim]Textual chat unavailable, falling back to classic chat: {safe_detail}[/dim]")
 
     _print_logo()
     
@@ -618,16 +972,13 @@ def chat():
     ))
     console.print()
     
-    config_dir = Path.home() / ".armorer"
-    inbox = config_dir / "inbox"
-    outbox = config_dir / "outbox"
-    inbox.mkdir(exist_ok=True)
-    outbox.mkdir(exist_ok=True)
+    config_dir = _armorer_config_dir()
     cm = ConfigManager()
     relay = InboxOutboxRelay(
         config_dir=config_dir,
         signing_key=cm.get_key("ARMORER_TASK_SIGNING_KEY"),
     )
+    cli_metadata = build_local_cli_task_metadata()
 
     while True:
         try:
@@ -635,107 +986,217 @@ def chat():
             user_input = questionary.text("👤 You:").ask()
             if user_input is None or user_input.lower() in ["exit", "quit", "bye"]: break
             if not user_input.strip(): continue
-                
-            task_id = relay.submit_task(prompt=user_input, source="cli")
-            
-            with console.status("[bold cyan]🛡️  Armorer is thinking...") as status:
-                # Poll for result and status updates
-                result_path = outbox / f"{task_id}.json"
-                status_path = config_dir / "status" / f"{task_id}.json"
-                
-                max_wait = 300 # 5 minutes for long operations
-                waited = 0
-                last_status_msg = None
-                
-                while not result_path.exists() and waited < max_wait:
-                    # Check for intermediate status updates from the Core
-                    if status_path.exists():
-                        try:
-                            with open(status_path, "r") as sf:
-                                status_data = json.load(sf)
-                                current_msg = status_data.get("message")
-                                if current_msg != last_status_msg:
-                                    status.update(current_msg)
-                                    last_status_msg = current_msg
-                        except: pass
-                        
-                    time.sleep(0.5)
-                    waited += 0.5
-                
-                if result_path.exists():
-                    with open(result_path, "r") as f:
-                        result = json.load(f)
-                    
-                    # Parse the structured response from the agent
-                    raw_response = result.get("response", "{}")
-                    try:
-                        resp_data = json.loads(raw_response)
-                        message = resp_data.get("message", "")
-                        requires_confirmation = resp_data.get("requires_confirmation", False)
-                    except:
-                        message = raw_response
-                        requires_confirmation = False
+            task_id = relay.submit_task(prompt=user_input, source="cli", metadata=cli_metadata)
+            _print_classic_chat_cleanup_note(relay, ui_width=ui_width)
+            _run_classic_chat_task(relay, task_id, ui_width=ui_width, metadata=cli_metadata)
 
-                    os.remove(result_path)
-                    
-                    console.print()
-                    console.print(Panel(
-                        Markdown(message),
-                        title="[bold cyan]🛡️  Armorer Core[/bold cyan]",
-                        border_style="cyan",
-                        padding=(1, 2)
-                    ))
-                    console.print()
+        except KeyboardInterrupt:
+            break
+        except Exception as e:
+            safe_detail = _sanitize_bridge_user_text(str(e).strip() or e.__class__.__name__)[:300]
+            console.print(f"[red]Failed to contact Armorer Core: {safe_detail}[/red]")
 
-                    
-                    # Smart Client: Deterministic trigger
-                    if requires_confirmation:
-                        confirm = questionary.select(
-                            "Select action:",
-                            choices=["Yes, proceed with redaction", "No, cancel"]
-                        ).ask()
-                        
-                        if confirm and "Yes" in confirm:
-                            console.print(Rule(style="dim black"), width=ui_width)
-                            console.print("👤 You: Yes")
-                            
-                            # Auto-submit confirmation task
-                            task_id = relay.submit_task(prompt="Yes", source="cli")
-                            
-                            # RE-ENTER WAIT LOOP (Simple recursion)
-                            with console.status("[bold cyan]🛡️  Armorer is working...") as status:
-                                result_path = outbox / f"{task_id}.json"
-                                status_path = config_dir / "status" / f"{task_id}.json"
-                                waited = 0
-                                last_status_msg = None
-                                while not result_path.exists() and waited < 120:
-                                    if status_path.exists():
-                                        try:
-                                            with open(status_path, "r") as sf:
-                                                status_data = json.load(sf)
-                                                current_msg = status_data.get("message")
-                                                if current_msg != last_status_msg:
-                                                    status.update(current_msg)
-                                                    last_status_msg = current_msg
-                                        except: pass
-                                    time.sleep(0.5); waited += 0.5
-                                
-                                if result_path.exists():
-                                    with open(result_path, "r") as f: res = json.load(f)
-                                    # Recursively parse again? Or just print. Just print for now.
-                                    final_resp = res.get("response", "")
-                                    # If it's JSON string, extract message
-                                    try: final_resp = json.loads(final_resp).get("message", final_resp)
-                                    except: pass
-                                    
-                                    os.remove(result_path)
-                                    console.print(f"\n[bold cyan]🛡️  Armorer Core:[/bold cyan]")
-                                    console.print(f"{final_resp}\n")
 
+def _parse_chat_response_result(result: Dict[str, Any]) -> Tuple[str, bool, Optional[Dict[str, Any]]]:
+    raw_result = result.get("raw")
+    if isinstance(raw_result, dict):
+        raw_response = raw_result.get("response", "{}")
+        resp_data: Any = None
+        if isinstance(raw_response, dict):
+            resp_data = raw_response
+        else:
+            try:
+                resp_data = json.loads(raw_response)
+            except Exception:
+                resp_data = None
+        if isinstance(resp_data, dict):
+            raw_message = resp_data.get("message")
+            if raw_message is None or (isinstance(raw_message, str) and not raw_message.strip()):
+                raw_message = resp_data.get("error")
+            if raw_message is None or (isinstance(raw_message, str) and not raw_message.strip()):
+                raw_message = result.get("message") or "Input required."
+            message = str(raw_message)
+            requires_confirmation = bool(resp_data.get("requires_confirmation", False))
+            ui_action = resp_data.get("ui_action") if isinstance(resp_data.get("ui_action"), dict) else None
+            return message, requires_confirmation, ui_action
+        if isinstance(resp_data, str):
+            message = resp_data.strip()
+            if message:
+                return message, False, None
+            return str(result.get("message") or "Input required."), False, None
+        if isinstance(resp_data, (int, float, bool)):
+            return str(resp_data), False, None
+        if isinstance(resp_data, list):
+            return json.dumps(resp_data), False, None
+        raw_text = str(raw_response or "").strip()
+        if raw_text in {"", "{}", "null"}:
+            return str(result.get("message") or "Input required."), False, None
+        return raw_text, False, None
+    return str(result.get("message") or "Timed out waiting for Armorer Core response."), False, None
+
+
+def _wait_for_chat_result(relay: InboxOutboxRelay, task_id: str, busy_message: str = "[bold cyan]🛡️  Armorer is thinking...") -> Dict[str, Any]:
+    with console.status(busy_message) as status:
+        return relay.wait_for_response(
+            task_id,
+            timeout=300,
+            poll_interval=0.5,
+            status_callback=lambda msg: status.update(_sanitize_bridge_user_text(str(msg or ""))[:240]),
+        )
+
+
+def _print_classic_chat_cleanup_note(relay: InboxOutboxRelay, *, ui_width: int) -> None:
+    note = format_queue_cleanup_note(getattr(relay, "last_submit_cleanup", []))
+    if not note:
+        return
+    console.print(Rule(style="dim black"), width=ui_width)
+    console.print(f"[dim]{note}[/dim]")
+
+
+def _run_classic_chat_interactive_command(command: str) -> str:
+    try:
+        args = shlex.split(command)
+    except ValueError as exc:
+        safe_detail = _sanitize_bridge_user_text(str(exc).strip() or exc.__class__.__name__)[:300]
+        return f"Interactive command failed to parse: {safe_detail}"
+    try:
+        result = subprocess.run(args)
+        rc = int(getattr(result, "returncode", 0))
+        return f"Interactive command finished with exit code {rc}."
+    except Exception as e:
+        safe_detail = _sanitize_bridge_user_text(str(e).strip() or e.__class__.__name__)[:300]
+        return f"Interactive command failed: {safe_detail}"
+
+
+def _prompt_for_classic_chat_ui_action(action: Dict[str, Any]) -> Optional[str]:
+    atype = str(action.get("type", "")).strip().lower()
+    message = _sanitize_bridge_user_text(_ui_action_prompt_message(action))
+
+    if atype == "select":
+        opts = [str(opt) for opt in action.get("options", []) if str(opt).strip()]
+        if not opts:
+            return None
+        choices = [questionary.Choice(title=_sanitize_bridge_user_text(opt)[:120], value=opt) for opt in opts]
+        choices.append(questionary.Choice("Cancel setup", value="__cancel__"))
+        selected = questionary.select(message, choices=choices).ask()
+        if selected is None or selected == "__cancel__":
+            return None
+        return f"UI selection: {selected}"
+
+    if atype == "confirm":
+        confirmed = questionary.confirm(message, default=bool(action.get("default", True))).ask()
+        if confirmed is None:
+            return "UI confirmation: no"
+        return "UI confirmation: yes" if confirmed else "UI confirmation: no"
+
+    if atype == "text":
+        default = str(action.get("default", "") or "").strip()
+        sensitive = _is_sensitive_text_ui_action(action)
+        prompt_factory = questionary.password if sensitive else questionary.text
+        prompt_lines = [message]
+        if sensitive and default:
+            prompt_lines.append("Stored value available; press Enter to keep it.")
+        prompt_lines.append("Type /cancel to abort.")
+        prompt_message = "\n".join(prompt_lines)
+        prompt_default = "" if sensitive else default
+        while True:
+            value = prompt_factory(prompt_message, default=prompt_default).ask()
+            if value is None:
+                return None
+            value = str(value).strip()
+            if value.lower() == "/cancel":
+                return None
+            if not value:
+                if default:
+                    value = "skip" if sensitive else default
                 else:
-                    console.print("[red]Error: Core Service timed out. Check 'armorer core logs'.[/red]")
-            
-        except KeyboardInterrupt: break
+                    console.print("[yellow]Input required.[/yellow]")
+                    continue
+            return f"UI input: {value}"
+
+    if atype == "interactive_command":
+        cmd = str(action.get("command", "")).strip()
+        reason = _sanitize_bridge_user_text(str(action.get("reason", "")).strip())
+        display_cmd = _sanitize_bridge_user_text(cmd)
+        if not cmd:
+            return "Interactive command was empty and could not be run."
+        prompt_lines = [line for line in [message, reason] if line]
+        prompt_lines.append(f"Command: {display_cmd}")
+        run_now = questionary.confirm("\n\n".join(prompt_lines), default=True).ask()
+        if not run_now:
+            return "User canceled interactive command."
+        return _run_classic_chat_interactive_command(cmd)
+
+    return None
+
+
+def _run_classic_chat_task(
+    relay: InboxOutboxRelay,
+    task_id: str,
+    *,
+    ui_width: int,
+    metadata: Optional[Dict[str, Any]] = None,
+) -> None:
+    current_task_id = task_id
+    try:
+        while current_task_id:
+            result = _wait_for_chat_result(relay, current_task_id)
+            message, requires_confirmation, ui_action = _parse_chat_response_result(result)
+            safe_message = _sanitize_bridge_user_text(str(message or ""))
+
+            console.print()
+            console.print(Panel(
+                Markdown(safe_message),
+                title="[bold cyan]🛡️  Armorer Core[/bold cyan]",
+                border_style="cyan",
+                padding=(1, 2)
+            ))
+            console.print()
+
+            if ui_action:
+                followup = _prompt_for_classic_chat_ui_action(ui_action)
+                if followup is None:
+                    followup = "cancel"
+                if followup == "User canceled interactive command.":
+                    console.print(Rule(style="dim black"), width=ui_width)
+                    console.print("[yellow]Interactive command canceled.[/yellow]")
+                    return
+                if followup == "Interactive command was empty and could not be run.":
+                    console.print(Rule(style="dim black"), width=ui_width)
+                    console.print("[yellow]Interactive command could not be run because no command was provided.[/yellow]")
+                    return
+                if str(ui_action.get("type", "")).strip().lower() == "interactive_command":
+                    safe_followup = _sanitize_bridge_user_text(str(followup or ""))[:300]
+                    console.print(Rule(style="dim black"), width=ui_width)
+                    console.print(f"[cyan]{safe_followup}[/cyan]")
+                    return
+                display_followup = _redact_ui_followup_for_display(ui_action, followup)
+                safe_display_followup = _sanitize_bridge_user_text(str(display_followup or ""))
+                console.print(Rule(style="dim black"), width=ui_width)
+                console.print(f"👤 You: {safe_display_followup}")
+                current_task_id = relay.submit_task(prompt=followup, source="cli", metadata=metadata)
+                _print_classic_chat_cleanup_note(relay, ui_width=ui_width)
+                continue
+
+            if requires_confirmation:
+                confirm = questionary.select(
+                    "Select action:",
+                    choices=["Yes, proceed", "No, cancel"]
+                ).ask()
+                console.print(Rule(style="dim black"), width=ui_width)
+                if confirm and "Yes" in confirm:
+                    console.print("👤 You: Yes")
+                    current_task_id = relay.submit_task(prompt="Yes", source="cli", metadata=metadata)
+                    _print_classic_chat_cleanup_note(relay, ui_width=ui_width)
+                    continue
+                console.print("👤 You: No")
+                current_task_id = relay.submit_task(prompt="No", source="cli", metadata=metadata)
+                _print_classic_chat_cleanup_note(relay, ui_width=ui_width)
+                continue
+            return
+    except Exception as e:
+        safe_detail = _sanitize_bridge_user_text(str(e).strip() or e.__class__.__name__)[:300]
+        console.print(f"[red]Failed to contact Armorer Core: {safe_detail}[/red]")
 
 def _resolve_setup_cmd(service_name: str, install_dir: Path, setup_parts: list):
     """
@@ -811,7 +1272,7 @@ def _handle_run_failure(service_name: str, install_dir: Path, extra_args: list) 
 
 
 def _repair_memory_path() -> Path:
-    p = Path.home() / ".armorer" / "repair_memory.json"
+    p = _armorer_config_dir() / "repair_memory.json"
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
     except Exception:
@@ -1127,7 +1588,7 @@ def _apply_learned_repairs_before_run(agent: str, install_dir: Path) -> None:
             console.print(f"[dim]Applied learned pre-run repair: {label}[/dim]")
 
 
-def _parse_compose_ps_entries(install_dir: Path) -> List[Dict[str, Any]]:
+def _parse_compose_ps_entries(install_dir: Path) -> tuple[List[Dict[str, Any]], str]:
     try:
         res = subprocess.run(
             ["docker", "compose", "ps", "-a", "--format", "json"],
@@ -1136,15 +1597,18 @@ def _parse_compose_ps_entries(install_dir: Path) -> List[Dict[str, Any]]:
             text=True,
             timeout=10,
         )
-        if res.returncode != 0 or not res.stdout.strip():
-            return []
+        if res.returncode != 0:
+            detail = ((res.stderr or "") + "\n" + (res.stdout or "")).strip()
+            return [], detail
+        if not res.stdout.strip():
+            return [], ""
         raw = res.stdout.strip()
         try:
             parsed = json.loads(raw)
             if isinstance(parsed, list):
-                return [p for p in parsed if isinstance(p, dict)]
+                return [p for p in parsed if isinstance(p, dict)], ""
             if isinstance(parsed, dict):
-                return [parsed]
+                return [parsed], ""
         except json.JSONDecodeError:
             rows = []
             for line in raw.splitlines():
@@ -1154,10 +1618,10 @@ def _parse_compose_ps_entries(install_dir: Path) -> List[Dict[str, Any]]:
                         rows.append(item)
                 except json.JSONDecodeError:
                     continue
-            return rows
-    except Exception:
-        return []
-    return []
+            return rows, ""
+    except Exception as exc:
+        return [], str(exc)
+    return [], ""
 
 
 def _is_expected_zero_exit(service_name: str, exit_code: int) -> bool:
@@ -1171,7 +1635,7 @@ def _is_expected_zero_exit(service_name: str, exit_code: int) -> bool:
 
 
 def _detect_stack_instability(install_dir: Path) -> Optional[str]:
-    rows = _parse_compose_ps_entries(install_dir)
+    rows, _ps_error = _parse_compose_ps_entries(install_dir)
     if not rows:
         return "No compose services detected after startup."
     bad: List[str] = []
@@ -1247,6 +1711,38 @@ def _recent_compose_diagnostics(install_dir: Path, services: Optional[List[str]]
     return "\n\n".join(details).strip()
 
 
+def _docker_daemon_unavailable(detail: str) -> bool:
+    low_detail = str(detail or "").lower()
+    markers = (
+        "/var/run/docker.sock",
+        "permission denied while trying to connect",
+        "cannot connect to the docker daemon",
+        "is the docker daemon running?",
+        "error during connect: this error may indicate that the docker daemon is not running",
+        "//./pipe/docker_engine",
+    )
+    return any(marker in low_detail for marker in markers)
+
+
+def _docker_cli_missing(detail: str) -> bool:
+    low_detail = str(detail or "").lower()
+    windows_cli_missing = (
+        "system cannot find the file specified" in low_detail
+        and "docker" in low_detail
+        and "//./pipe/docker_engine" not in low_detail
+        and "docker_engine" not in low_detail
+    )
+    markers = (
+        "docker: command not found",
+        "no such file or directory: 'docker'",
+        'no such file or directory: "docker"',
+        "exec: \"docker\": executable file not found",
+        "exec: \"docker\": file not found",
+        "is not recognized as an internal or external command",
+    )
+    return windows_cli_missing or ("docker" in low_detail and any(marker in low_detail for marker in markers))
+
+
 def _ensure_startup_services_ready(
     install_dir: Path,
     startup_services: List[str],
@@ -1256,22 +1752,67 @@ def _ensure_startup_services_ready(
     services = [s for s in (startup_services or []) if s]
     if not services:
         return True
-    up = subprocess.run(
-        ["docker", "compose", "up", "-d"] + services,
-        cwd=install_dir,
-        env=runtime_env,
-        capture_output=True,
-        text=True,
-    )
+    startup_timeout = max(10, int(timeout_seconds))
+    try:
+        up = subprocess.run(
+            ["docker", "compose", "up", "-d"] + services,
+            cwd=install_dir,
+            env=runtime_env,
+            capture_output=True,
+            text=True,
+            timeout=startup_timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        timeout_value = int(exc.timeout) if exc.timeout is not None else startup_timeout
+        console.print(
+            f"[yellow]Failed to start prerequisite services:[/yellow] timed out after {timeout_value}s"
+        )
+        return False
+    except Exception as exc:
+        detail = str(exc).strip()
+        console.print(f"[yellow]Failed to start prerequisite services:[/yellow] {detail[:600]}")
+        if _docker_cli_missing(detail):
+            console.print(
+                "[dim]Docker CLI is required for this command. Install Docker and ensure `docker` is on PATH, then retry.[/dim]"
+            )
+        elif _docker_daemon_unavailable(detail):
+            console.print(
+                "[dim]Docker daemon access is required for this command. Start Docker Desktop or grant access to /var/run/docker.sock, then retry.[/dim]"
+            )
+        return False
     if up.returncode != 0:
         detail = ((up.stderr or "") + "\n" + (up.stdout or "")).strip()
         console.print(f"[yellow]Failed to start prerequisite services:[/yellow] {detail[:600]}")
+        if _docker_cli_missing(detail):
+            console.print(
+                "[dim]Docker CLI is required for this command. Install Docker and ensure `docker` is on PATH, then retry.[/dim]"
+            )
+        elif _docker_daemon_unavailable(detail):
+            console.print(
+                "[dim]Docker daemon access is required for this command. Start Docker Desktop or grant access to /var/run/docker.sock, then retry.[/dim]"
+            )
         return False
 
-    deadline = time.time() + max(10, int(timeout_seconds))
+    # Keep gateway probe wait bounded for status/doctor flows so CLI runs
+    # remain responsive even when startup profile requests a larger timeout.
+    wait_budget = max(10, min(int(timeout_seconds), 75))
+    deadline = time.time() + wait_budget
     while time.time() < deadline:
-        rows = _parse_compose_ps_entries(install_dir)
+        rows, ps_error = _parse_compose_ps_entries(install_dir)
         if not rows:
+            if ps_error:
+                if _docker_cli_missing(ps_error):
+                    console.print(f"[yellow]Failed to inspect prerequisite services:[/yellow] {ps_error[:600]}")
+                    console.print(
+                        "[dim]Docker CLI is required for this command. Install Docker and ensure `docker` is on PATH, then retry.[/dim]"
+                    )
+                    return False
+                if _docker_daemon_unavailable(ps_error):
+                    console.print(f"[yellow]Failed to inspect prerequisite services:[/yellow] {ps_error[:600]}")
+                    console.print(
+                        "[dim]Docker daemon access is required for this command. Start Docker Desktop or grant access to /var/run/docker.sock, then retry.[/dim]"
+                    )
+                    return False
             time.sleep(1.5)
             continue
         state_by_service: Dict[str, Dict[str, Any]] = {}
@@ -1343,7 +1884,21 @@ def _openclaw_gateway_exec_override(
     head = str(run_args[0]).strip().lower()
     if head not in {"status", "doctor", "health", "gateway"}:
         return None
+    if not _openclaw_is_read_only_check(run_args):
+        return None
     return ["docker", "compose", "exec", "-T", "openclaw-gateway", "node", "dist/index.js"] + run_args
+
+
+def _openclaw_is_read_only_check(run_args: List[str]) -> bool:
+    if not run_args:
+        return False
+    head = str(run_args[0]).strip().lower()
+    if head in {"status", "doctor", "health"}:
+        return True
+    if head == "gateway" and len(run_args) > 1:
+        sub = str(run_args[1]).strip().lower()
+        return sub in {"probe", "status", "health"}
+    return False
 
 
 def _wait_openclaw_gateway_reachable(
@@ -1351,7 +1906,27 @@ def _wait_openclaw_gateway_reachable(
     run_env: Dict[str, str],
     timeout_seconds: int = 60,
 ) -> bool:
-    deadline = time.time() + max(10, int(timeout_seconds))
+    setattr(_wait_openclaw_gateway_reachable, "last_failure_is_fatal", False)
+
+    def _report_probe_failure(detail: str) -> None:
+        clean_detail = str(detail or "").strip()
+        if clean_detail:
+            console.print(f"[yellow]OpenClaw gateway probe failed:[/yellow] {clean_detail[:600]}")
+        else:
+            console.print("[yellow]OpenClaw gateway probe failed.[/yellow]")
+        if _docker_cli_missing(clean_detail):
+            console.print(
+                "[dim]Docker CLI is required for this command. Install Docker and ensure `docker` is on PATH, then retry.[/dim]"
+            )
+        elif _docker_daemon_unavailable(clean_detail):
+            console.print(
+                "[dim]Docker daemon access is required for this command. Start Docker Desktop or grant access to /var/run/docker.sock, then retry.[/dim]"
+            )
+
+    # Keep probe waits bounded so read-only status checks do not feel stuck
+    # when startup timeout is configured aggressively high.
+    wait_budget = max(10, min(int(timeout_seconds), 75))
+    deadline = time.time() + wait_budget
     probe_cmd = [
         "docker",
         "compose",
@@ -1364,16 +1939,40 @@ def _wait_openclaw_gateway_reachable(
         "probe",
     ]
     while time.time() < deadline:
-        res = subprocess.run(
-            probe_cmd,
-            cwd=compose_dir,
-            env=run_env,
-            capture_output=True,
-            text=True,
-        )
-        out = ((res.stdout or "") + "\n" + (res.stderr or "")).lower()
-        if "reachable: yes" in out:
+        remaining = max(1, int(deadline - time.time()))
+        probe_timeout = min(8, remaining)
+        try:
+            res = subprocess.run(
+                probe_cmd,
+                cwd=compose_dir,
+                env=run_env,
+                capture_output=True,
+                text=True,
+                timeout=probe_timeout,
+            )
+        except subprocess.TimeoutExpired:
+            # Treat transient probe hangs as not-yet-ready and keep retrying
+            # within the overall gateway wait budget.
+            time.sleep(1)
+            continue
+        except Exception as exc:
+            detail = str(exc).strip()
+            if _docker_daemon_unavailable(detail) or _docker_cli_missing(detail):
+                setattr(_wait_openclaw_gateway_reachable, "last_failure_is_fatal", True)
+                _report_probe_failure(detail)
+                return False
+            time.sleep(1)
+            continue
+        out = ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
+        low_out = out.lower()
+        if "reachable: yes" in low_out:
             return True
+        # Fatal Docker daemon/socket errors are not transient probe misses.
+        # Fail fast to avoid waiting the full timeout when exec cannot run.
+        if _docker_daemon_unavailable(low_out) or _docker_cli_missing(low_out):
+            setattr(_wait_openclaw_gateway_reachable, "last_failure_is_fatal", True)
+            _report_probe_failure(out)
+            return False
         time.sleep(2)
     return False
 
@@ -1443,12 +2042,174 @@ def _infer_agent_id(raw: str) -> str:
 
 def _instances_for_agent(registry: AppRegistry, agent_key: str) -> List[AppMetadata]:
     needle = _infer_agent_id(agent_key)
+    apps = _list_apps_with_openclaw_fallback(registry) if needle == "openclaw" else registry.list_apps()
     out: List[AppMetadata] = []
-    for app in registry.list_apps():
+    for app in apps:
         app_id = (app.agent_id or app.name or "").lower()
         if app_id == needle:
             out.append(app)
     return out
+
+
+def _looks_like_openclaw_runtime_dir(path: Path) -> bool:
+    target = Path(path)
+    return target.exists() and (
+        (target / "docker-compose.yml").exists()
+        or (target / "docker-compose.yaml").exists()
+        or (target / ".openclaw" / "openclaw.json").exists()
+    )
+
+
+def _resolve_openclaw_runtime_dir(install_dir: Path, compose_subdir: str = ".") -> Optional[Path]:
+    root = Path(install_dir)
+    candidates = [root.resolve()]
+    if compose_subdir not in {"", "."}:
+        candidates.insert(0, (root / compose_subdir).resolve())
+    for candidate in candidates:
+        if _looks_like_openclaw_runtime_dir(candidate):
+            return candidate
+    return None
+
+
+def _fallback_openclaw_default_app(registry: AppRegistry, agent: str) -> Optional[AppMetadata]:
+    requested = str(agent or "").strip()
+    if requested != "openclaw" or _infer_agent_id(requested) != "openclaw":
+        return None
+
+    playbook = resolve_playbook("openclaw")
+    compose_subdir = str(getattr(playbook, "compose_subdir", ".") or ".").strip() or "."
+    monitor_targets = [str(x) for x in (getattr(playbook, "monitor_targets", []) or []) if str(x).strip()]
+    monitoring_mode = str(getattr(playbook, "monitoring_mode", "hybrid") or "hybrid").strip().lower() or "hybrid"
+    run_commands = [
+        {
+            "label": str(cmd.label),
+            "service": str(cmd.service),
+            "command": str(cmd.command),
+            "category": str(cmd.category or "run"),
+            "description": str(cmd.description or ""),
+        }
+        for cmd in (getattr(playbook, "run_commands", []) or [])
+        if str(getattr(cmd, "command", "") or "").strip() and str(getattr(cmd, "service", "") or "").strip()
+    ]
+
+    candidates: List[Path] = []
+    seen: set[str] = set()
+
+    def _add(path: Path) -> None:
+        key = str(path)
+        if key in seen:
+            return
+        seen.add(key)
+        candidates.append(path)
+
+    host_root = str(os.getenv("HOST_PROJECT_ROOT") or "").strip()
+    if host_root:
+        _add((Path(host_root) / "installed" / "openclaw").resolve())
+    _add((Path.cwd() / "installed" / "openclaw").resolve())
+    _add(Path("/app/installed") / "openclaw")
+    _add((Path.home() / "workplace" / "SecureNeural" / "Armorer" / "installed" / "openclaw").resolve())
+
+    for install_root in candidates:
+        compose_dir = _resolve_openclaw_runtime_dir(install_root, compose_subdir)
+        if compose_dir is not None:
+            app_meta = AppMetadata(
+                name="openclaw",
+                install_path=str(compose_dir),
+                agent_id="openclaw",
+                monitor_targets=monitor_targets,
+                monitoring_mode=monitoring_mode,
+                run_commands=run_commands,
+            )
+            _try_persist_registry_app_metadata(
+                registry,
+                app_meta,
+                context="openclaw install-root fallback",
+                warn=False,
+            )
+            return registry.get_app("openclaw") or app_meta
+    return None
+
+
+def _get_app_with_openclaw_fallback(registry: AppRegistry, name: str) -> Optional[AppMetadata]:
+    requested = str(name or "").strip()
+    app_meta = registry.get_app(requested)
+    if requested != "openclaw" or _infer_agent_id(requested) != "openclaw":
+        return app_meta
+
+    playbook = resolve_playbook("openclaw")
+    compose_subdir = str(getattr(playbook, "compose_subdir", ".") or ".").strip() or "."
+    if app_meta is not None:
+        install_dir = _resolve_install_path(app_meta.install_path)
+        if _resolve_openclaw_runtime_dir(install_dir, compose_subdir) is not None:
+            return app_meta
+
+    fallback = _fallback_openclaw_default_app(registry, requested)
+    return fallback or app_meta
+
+
+def _list_apps_with_openclaw_fallback(registry: AppRegistry) -> List[AppMetadata]:
+    apps = registry.list_apps()
+    fallback = _fallback_openclaw_default_app(registry, "openclaw")
+    if fallback is None:
+        return apps
+
+    playbook = resolve_playbook("openclaw")
+    compose_subdir = str(getattr(playbook, "compose_subdir", ".") or ".").strip() or "."
+
+    def _is_live_default_openclaw(app_meta: AppMetadata) -> bool:
+        if str(app_meta.name or "").strip() != "openclaw":
+            return False
+        if _infer_agent_id(str(app_meta.agent_id or app_meta.name or "")) != "openclaw":
+            return False
+        install_dir = _resolve_install_path(app_meta.install_path)
+        return _resolve_openclaw_runtime_dir(install_dir, compose_subdir) is not None
+
+    refreshed_apps = registry.list_apps()
+    if any(_is_live_default_openclaw(app_meta) for app_meta in refreshed_apps):
+        return refreshed_apps
+
+    merged: List[AppMetadata] = []
+    replaced_default = False
+    for app_meta in refreshed_apps:
+        if str(app_meta.name or "").strip() == "openclaw" and _infer_agent_id(str(app_meta.agent_id or app_meta.name or "")) == "openclaw":
+            if not replaced_default:
+                merged.append(fallback)
+                replaced_default = True
+            continue
+        merged.append(app_meta)
+    if not replaced_default:
+        merged.append(fallback)
+    return merged
+
+
+def _print_agent_not_found(agent: str) -> None:
+    console.print(
+        f"[red]Error: Agent '{agent}' not found.[/red]  Run [bold]armorer list[/bold] to see installed agents."
+    )
+    if _infer_agent_id(agent) == "openclaw":
+        console.print(
+            "[dim]OpenClaw is not installed for this environment. Ask Armorer chat/TUI to "
+            "`install openclaw`, or run `armorer install openclaw --yes`.[/dim]"
+        )
+
+
+def _can_reinstall_stale_default_openclaw_alias(
+    registry: AppRegistry,
+    agent: str,
+    instance_name: str,
+) -> bool:
+    alias = str(instance_name or "").strip()
+    if alias != "openclaw" or _infer_agent_id(agent) != "openclaw":
+        return False
+    app_meta = registry.get_app(alias)
+    if app_meta is None:
+        return False
+    install_dir = _resolve_install_path(app_meta.install_path)
+    playbook = resolve_playbook("openclaw")
+    compose_subdir = str(getattr(playbook, "compose_subdir", ".") or ".").strip() or "."
+    if _resolve_openclaw_runtime_dir(install_dir, compose_subdir) is not None:
+        return False
+    return _fallback_openclaw_default_app(registry, alias) is None
 
 
 def _next_instance_alias(registry: AppRegistry, agent_id: str) -> str:
@@ -1469,23 +2230,33 @@ def _next_instance_alias(registry: AppRegistry, agent_id: str) -> str:
 
 
 def _ensure_runtime_path_env_defaults(install_dir: Path) -> None:
+    needed = _runtime_path_env_defaults(install_dir)
+    if not needed:
+        return
+    _persist_runtime_path_env_defaults(install_dir, needed)
+
+
+def _runtime_path_env_defaults(install_dir: Path) -> Dict[str, str]:
     compose_path = install_dir / "docker-compose.yml"
     if not compose_path.exists():
         compose_path = install_dir / "docker-compose.yaml"
     if not compose_path.exists():
-        return
+        return {}
     try:
         compose_text = compose_path.read_text()
     except Exception:
-        return
+        return {}
     agent_name = install_dir.name
     hints = load_agent_hints(agent_name)
     defaults = hints.get("env_defaults", {}) if isinstance(hints, dict) else {}
     if not isinstance(defaults, dict):
         defaults = {}
-    needed = {k: v for k, v in defaults.items() if f"${{{k}" in compose_text}
-    if not needed:
-        return
+    return {k: v for k, v in defaults.items() if f"${{{k}" in compose_text}
+
+
+def _persist_runtime_path_env_defaults(install_dir: Path, needed: Dict[str, str]) -> None:
+    agent_name = install_dir.name
+    hints = load_agent_hints(agent_name)
     env_path = install_dir / ".env"
     if not env_path.exists():
         env_path.write_text("")
@@ -1542,7 +2313,7 @@ def _ensure_runtime_path_env_defaults(install_dir: Path) -> None:
                 continue
 
 
-def _ensure_runtime_local_images(install_dir: Path) -> None:
+def _ensure_runtime_local_images(install_dir: Path, runtime_env: Optional[Dict[str, str]] = None) -> None:
     compose_path = install_dir / "docker-compose.yml"
     if not compose_path.exists():
         compose_path = install_dir / "docker-compose.yaml"
@@ -1569,6 +2340,14 @@ def _ensure_runtime_local_images(install_dir: Path) -> None:
             }
     except Exception:
         env_values = {}
+    if isinstance(runtime_env, dict):
+        env_values.update(
+            {
+                str(k): str(v)
+                for k, v in runtime_env.items()
+                if k and v is not None
+            }
+        )
 
     for svc_name, cfg in services.items():
         if not isinstance(cfg, dict):
@@ -1933,13 +2712,20 @@ def _is_openclaw_gateway_action(agent: str, cmd_meta: Dict[str, Any], run_args: 
     return label == "gateway" or first_arg == "gateway" or command_head == "gateway"
 
 
+def _openclaw_stop_hint(alias: Optional[str] = None) -> str:
+    target = str(alias or "").strip() or "openclaw"
+    return f"`armorer stop {target}`"
+
+
 def _handle_openclaw_gateway_interrupt(
     compose_dir: Path,
     startup_timeout: int,
+    instance_alias: Optional[str] = None,
 ) -> None:
+    stop_hint = _openclaw_stop_hint(instance_alias)
     console.print("\n[yellow]Gateway run interrupted.[/yellow]")
     if not sys.stdin.isatty():
-        console.print("[dim]Run `armorer stop openclaw` to stop services explicitly.[/dim]")
+        console.print(f"[dim]Run {stop_hint} to stop services explicitly.[/dim]")
         return
     keep_running = _ui_confirm(
         "Keep OpenClaw gateway running in background?",
@@ -1957,7 +2743,7 @@ def _handle_openclaw_gateway_interrupt(
             console.print("[green]✓ OpenClaw gateway is running in background.[/green]")
         else:
             console.print("[yellow]Gateway was not confirmed ready in background.[/yellow]")
-    console.print("[dim]To stop it intentionally: `armorer stop openclaw`[/dim]")
+    console.print(f"[dim]To stop it intentionally: {stop_hint}[/dim]")
 
 
 def _maybe_offer_openclaw_gateway_background(
@@ -1967,6 +2753,7 @@ def _maybe_offer_openclaw_gateway_background(
     rc: int,
     compose_dir: Path,
     startup_timeout: int,
+    instance_alias: Optional[str] = None,
 ) -> bool:
     if not _is_openclaw_gateway_action(agent, cmd_meta, run_args):
         return False
@@ -1974,8 +2761,9 @@ def _maybe_offer_openclaw_gateway_background(
         return False
     if not sys.stdin.isatty():
         return False
+    stop_hint = _openclaw_stop_hint(instance_alias)
     keep_running = _ui_confirm(
-        "Keep OpenClaw gateway running in background? Use `armorer stop openclaw` to stop it.",
+        f"Keep OpenClaw gateway running in background? Use {stop_hint} to stop it.",
         default=True,
     )
     if keep_running:
@@ -1990,7 +2778,7 @@ def _maybe_offer_openclaw_gateway_background(
             console.print("[green]✓ OpenClaw gateway is running in background.[/green]")
         else:
             console.print("[yellow]Gateway was not confirmed ready in background.[/yellow]")
-    console.print("[dim]To stop it intentionally: `armorer stop openclaw`[/dim]")
+    console.print(f"[dim]To stop it intentionally: {stop_hint}[/dim]")
     return True
 
 
@@ -2000,6 +2788,7 @@ def _maybe_apply_openclaw_setup_defaults(
     compose_dir: Path,
     run_env: Dict[str, str],
 ) -> None:
+    post_setup_timeout = 60
     if _infer_agent_id(agent) != "openclaw":
         return
     label = str(setup_label or "").lower()
@@ -2013,9 +2802,33 @@ def _maybe_apply_openclaw_setup_defaults(
             env=run_env,
             capture_output=True,
             text=True,
+            timeout=post_setup_timeout,
         )
+        stdout_text = (res.stdout or "").strip()
+        stderr_text = (res.stderr or "").strip()
         out = ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
-        return out
+        if res.returncode != 0:
+            low_out = out.lower()
+            if "config path not found" in low_out:
+                return out
+            detail = out or f"docker compose config get exited with status {res.returncode}"
+            raise RuntimeError(f"OpenClaw config get failed ({path}): {detail[:700]}")
+        if stdout_text:
+            return stdout_text
+        if not stderr_text:
+            return ""
+
+        filtered_lines = []
+        for line in stderr_text.splitlines():
+            low_line = line.strip().lower()
+            if not low_line:
+                continue
+            if low_line.startswith("warn"):
+                continue
+            if low_line.startswith("time=") and "level=warning" in low_line:
+                continue
+            filtered_lines.append(line.strip())
+        return "\n".join(filtered_lines).strip()
 
     def _is_empty_allow(raw: str) -> bool:
         text = (raw or "").strip().lower()
@@ -2036,8 +2849,16 @@ def _maybe_apply_openclaw_setup_defaults(
             env=run_env,
             capture_output=True,
             text=True,
+            timeout=post_setup_timeout,
         )
-        return res.returncode == 0
+        if res.returncode == 0:
+            return True
+        detail = ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
+        if "config path not found" in detail.lower():
+            return False
+        if not detail:
+            detail = f"docker compose config set exited with status {res.returncode}"
+        raise RuntimeError(f"OpenClaw config set failed ({path}): {detail[:700]}")
 
     def _looks_set(value: str) -> bool:
         text = str(value or "").strip()
@@ -2127,6 +2948,7 @@ def _maybe_apply_openclaw_setup_defaults(
                 env=run_env,
                 capture_output=True,
                 text=True,
+                timeout=post_setup_timeout,
             )
             if pair_res.returncode == 0:
                 console.print(f"[green]✓ Approved Telegram pairing code {code}.[/green]")
@@ -2142,10 +2964,44 @@ def _maybe_apply_openclaw_setup_defaults(
                     ):
                         console.print("[green]✓ OpenClaw gateway is up. You can chat from Telegram now.[/green]")
                     else:
-                        console.print("[yellow]Gateway did not become ready. Run `armorer run openclaw --mode background` and check logs.[/yellow]")
+                        console.print(
+                            "[yellow]Gateway did not become ready. Run this instance in background mode "
+                            "(for example, `armorer run <alias> --mode background`) and check logs.[/yellow]"
+                        )
             else:
                 detail = ((pair_res.stderr or "") + "\n" + (pair_res.stdout or "")).strip()
+                if not detail:
+                    detail = f"exit code {pair_res.returncode}"
                 console.print(f"[yellow]Telegram pairing approval failed:[/yellow] {detail[:600]}")
+                if _docker_cli_missing(detail):
+                    console.print(
+                        "[dim]Docker CLI is required for this command. Install Docker and ensure `docker` is on PATH, then retry.[/dim]"
+                    )
+                elif _docker_daemon_unavailable(detail):
+                    console.print(
+                        "[dim]Docker daemon access is required for this command. Start Docker Desktop or grant access to /var/run/docker.sock, then retry.[/dim]"
+                    )
+
+
+def _safe_apply_openclaw_setup_defaults(
+    agent: str,
+    setup_label: str,
+    compose_dir: Path,
+    run_env: Dict[str, str],
+) -> None:
+    try:
+        _maybe_apply_openclaw_setup_defaults(agent, setup_label, compose_dir, run_env)
+    except Exception as exc:
+        detail = str(exc).strip() or exc.__class__.__name__
+        console.print(f"[yellow]Skipping post-setup defaults:[/yellow] {detail[:600]}")
+        if _docker_cli_missing(detail):
+            console.print(
+                "[dim]Docker CLI is required for this command. Install Docker and ensure `docker` is on PATH, then retry.[/dim]"
+            )
+        elif _docker_daemon_unavailable(detail):
+            console.print(
+                "[dim]Docker daemon access is required for this command. Start Docker Desktop or grant access to /var/run/docker.sock, then retry.[/dim]"
+            )
 
 
 def _reconcile_openclaw_gateway_token(
@@ -2289,6 +3145,7 @@ def _reconcile_openclaw_gateway_token(
 def _ensure_openclaw_runtime_defaults(
     compose_dir: Path,
     run_env: Dict[str, str],
+    persist: bool = True,
 ) -> None:
     env_path = compose_dir / ".env"
     image_default = "ghcr.io/openclaw/openclaw:main"
@@ -2302,7 +3159,7 @@ def _ensure_openclaw_runtime_defaults(
             image = ""
     if not image or image == "openclaw:local":
         image = image_default
-        if env_path.exists():
+        if persist and env_path.exists():
             try:
                 lines = env_path.read_text(encoding="utf-8", errors="ignore").splitlines()
                 out: List[str] = []
@@ -2338,7 +3195,7 @@ def _ensure_openclaw_runtime_defaults(
     except Exception:
         cfg_token = ""
 
-    if cfg_token and env_path.exists():
+    if cfg_token and env_path.exists() and persist:
         try:
             lines = env_path.read_text(encoding="utf-8", errors="ignore").splitlines()
             out: List[str] = []
@@ -2354,10 +3211,11 @@ def _ensure_openclaw_runtime_defaults(
             env_path.write_text("\n".join(out).rstrip() + "\n", encoding="utf-8")
         except Exception:
             pass
+    if cfg_token:
         run_env["OPENCLAW_GATEWAY_TOKEN"] = cfg_token
 
 
-def _ensure_openclaw_gateway_allowed_origins(compose_dir: Path) -> None:
+def _ensure_openclaw_gateway_allowed_origins(compose_dir: Path, persist: bool = True) -> None:
     """Prevent OpenClaw gateway restart loops on non-loopback bind by seeding allowedOrigins."""
     env_values: Dict[str, str] = {}
     try:
@@ -2368,6 +3226,8 @@ def _ensure_openclaw_gateway_allowed_origins(compose_dir: Path) -> None:
 
     bind = str(env_values.get("OPENCLAW_GATEWAY_BIND", "loopback") or "loopback").strip().lower()
     if bind == "loopback":
+        return
+    if not persist:
         return
     port = str(env_values.get("OPENCLAW_GATEWAY_PORT", "18789") or "18789").strip() or "18789"
 
@@ -2719,7 +3579,7 @@ def run(
     ctx.args = passthrough_args
     config_manager = ConfigManager()
     registry = AppRegistry()
-    app_meta = registry.get_app(agent)
+    app_meta = _get_app_with_openclaw_fallback(registry, agent)
     if not app_meta:
         matches = _instances_for_agent(registry, agent)
         if len(matches) == 1:
@@ -2732,14 +3592,18 @@ def run(
                 )
                 if not selected:
                     raise typer.Exit()
-                app_meta = registry.get_app(selected)
+                app_meta = _get_app_with_openclaw_fallback(registry, selected)
             else:
                 names = ", ".join(m.name for m in matches)
                 console.print(f"[red]Error: Multiple instances found for '{agent}': {names}. Use an alias.[/red]")
                 raise typer.Exit(1)
         if not app_meta:
-            console.print(f"[red]Error: Agent '{agent}' not found.[/red]  Run [bold]armorer list[/bold] to see installed agents.")
+            _print_agent_not_found(agent)
             raise typer.Exit(1)
+    resolved_agent_ref = str(getattr(app_meta, "agent_id", "") or agent).strip() or str(agent).strip()
+    resolved_instance_alias = str(getattr(app_meta, "name", "") or agent).strip() or str(agent).strip()
+    is_openclaw_agent = _infer_agent_id(resolved_agent_ref) == "openclaw"
+    openclaw_read_only_check = is_openclaw_agent and _openclaw_is_read_only_check(list(ctx.args))
     known_spec = (
         resolve_playbook(getattr(app_meta, "agent_id", ""))
         or resolve_playbook(agent)
@@ -2759,18 +3623,47 @@ def run(
         ]
         if refreshed != (app_meta.run_commands or []):
             app_meta.run_commands = refreshed
-            registry.add_app(app_meta)
+            _try_persist_registry_app_metadata(
+                registry,
+                app_meta,
+                context="run command refresh",
+                warn=False,
+            )
 
     install_dir = _resolve_install_path(app_meta.install_path)
-    _ensure_runtime_path_env_defaults(install_dir)
-    _ensure_runtime_local_images(install_dir)
-    if not install_dir.exists():
-        console.print(f"[red]Error: Install path no longer exists:[/red] {install_dir}")
-        console.print("[dim]The agent may have been moved or deleted. You can uninstall and reinstall it.[/dim]")
-        raise typer.Exit(1)
+    resolved_openclaw_runtime_dir = None
+    if is_openclaw_agent:
+        compose_subdir = str(getattr(known_spec, "compose_subdir", ".") or ".").strip() or "."
+        resolved_openclaw_runtime_dir = _resolve_openclaw_runtime_dir(install_dir, compose_subdir)
+        if resolved_openclaw_runtime_dir is not None:
+            install_dir = resolved_openclaw_runtime_dir
+    if not install_dir.exists() or (is_openclaw_agent and resolved_openclaw_runtime_dir is None):
+        fallback_app = _fallback_openclaw_default_app(registry, agent)
+        if fallback_app is not None:
+            app_meta = fallback_app
+            resolved_instance_alias = str(getattr(app_meta, "name", "") or agent).strip() or str(agent).strip()
+            install_dir = _resolve_install_path(app_meta.install_path)
+            resolved_agent_ref = str(getattr(app_meta, "agent_id", "") or agent).strip() or str(agent).strip()
+            is_openclaw_agent = _infer_agent_id(resolved_agent_ref) == "openclaw"
+            openclaw_read_only_check = is_openclaw_agent and _openclaw_is_read_only_check(list(ctx.args))
+            if is_openclaw_agent:
+                compose_subdir = str(getattr(known_spec, "compose_subdir", ".") or ".").strip() or "."
+                resolved_openclaw_runtime_dir = _resolve_openclaw_runtime_dir(install_dir, compose_subdir)
+                if resolved_openclaw_runtime_dir is not None:
+                    install_dir = resolved_openclaw_runtime_dir
+        if not install_dir.exists() or (is_openclaw_agent and resolved_openclaw_runtime_dir is None):
+            console.print(f"[red]Error: Install path no longer exists:[/red] {install_dir}")
+            console.print("[dim]The agent may have been moved or deleted. You can uninstall and reinstall it.[/dim]")
+            raise typer.Exit(1)
 
     # Use provided mode if any, else use saved preference, else ask
     run_mode = mode or (None if change else app_meta.run_preference)
+
+    compose_dir = install_dir
+    if known_spec and getattr(known_spec, "compose_subdir", ""):
+        candidate = (install_dir / known_spec.compose_subdir).resolve()
+        if candidate.exists():
+            compose_dir = candidate
 
     known_spec = (
         resolve_playbook(getattr(app_meta, "agent_id", ""))
@@ -2778,80 +3671,134 @@ def run(
         or resolve_playbook(str(app_meta.install_path))
     )
     startup_timeout = max(30, int(getattr(known_spec, "startup_timeout_seconds", 120) or 120))
-    compose_dir = install_dir
-    if known_spec and getattr(known_spec, "compose_subdir", ""):
-        candidate = (install_dir / known_spec.compose_subdir).resolve()
-        if candidate.exists():
-            compose_dir = candidate
-    if _infer_agent_id(agent) == "openclaw":
-        _ensure_openclaw_gateway_allowed_origins(compose_dir)
-
     update_channel = str(getattr(known_spec, "update_channel", "stable") or "stable").strip().lower()
-    # Check for updates (channel-aware: stable tags or edge origin/main)
-    if (install_dir / ".git").exists() and run_mode not in {"background", "headless"}:
-        update_available = False
-        try:
-            if not _recent_install_skip_update(app_meta, install_dir):
-                with console.status("[bold cyan]Checking for agent updates..."):
-                    update_available = _is_repo_update_available(install_dir, update_channel)
-        except Exception:
-            pass
-
-        if update_available:
-            channel_label = "stable release" if update_channel == "stable" else "main branch update"
-            console.print(f"\n[bold yellow]✨ New {channel_label} available![/bold yellow]")
-            if not sys.stdin.isatty():
-                console.print("[dim]Skipping update prompt in non-interactive mode.[/dim]")
-            elif _ui_confirm(f"Would you like to update {app_meta.name} now?", default=True):
-                console.print(f"[cyan]Updating {app_meta.name}...[/cyan]")
-                if update_channel == "edge":
-                    subprocess.run(["git", "pull", "--ff-only", "origin", "main"], cwd=install_dir)
-                else:
-                    # stable channel tracks tagged releases; default to fast-forward pull.
-                    subprocess.run(["git", "pull", "--ff-only"], cwd=install_dir)
-                console.print("[green]✓ Updated successfully.[/green]\n")
 
     compose_file = compose_dir / "docker-compose.yml"
     if not compose_file.exists() and not (compose_dir / "docker-compose.yaml").exists():
         console.print(f"[red]Error: No docker-compose file found in:[/red] {compose_dir}")
         raise typer.Exit(1)
-    if _infer_agent_id(agent) == "openclaw":
-        openclaw_run_env = _build_runtime_env(install_dir)
-        _ensure_openclaw_runtime_defaults(compose_dir, openclaw_run_env)
-        try:
-            _reconcile_openclaw_gateway_token(compose_dir, openclaw_run_env)
-        except Exception:
-            console.print("[yellow]Warning: could not reconcile OpenClaw gateway token automatically.[/yellow]")
-    _ensure_runtime_security_approvals(agent, install_dir, compose_dir, approve_security_change)
+
+    openclaw_run_env: Optional[Dict[str, str]] = None
+    runtime_prepared = False
+
+    def _ensure_run_runtime_prepared(read_only_check: bool = False) -> None:
+        nonlocal openclaw_run_env, runtime_prepared
+        if runtime_prepared:
+            return
+        if not read_only_check:
+            _ensure_runtime_path_env_defaults(install_dir)
+        if is_openclaw_agent:
+            openclaw_run_env = _build_runtime_env(install_dir)
+            if read_only_check:
+                for key, value in _runtime_path_env_defaults(install_dir).items():
+                    openclaw_run_env.setdefault(str(key), str(value))
+            _ensure_openclaw_runtime_defaults(compose_dir, openclaw_run_env, persist=not read_only_check)
+        if not read_only_check:
+            _ensure_runtime_local_images(install_dir, runtime_env=openclaw_run_env)
+        if is_openclaw_agent:
+            _ensure_openclaw_gateway_allowed_origins(compose_dir, persist=not read_only_check)
+
+        if (
+            (install_dir / ".git").exists()
+            and run_mode not in {"background", "headless"}
+            and not read_only_check
+        ):
+            update_available = False
+            try:
+                if not _recent_install_skip_update(app_meta, install_dir):
+                    with console.status("[bold cyan]Checking for agent updates..."):
+                        update_available = _is_repo_update_available(install_dir, update_channel)
+            except Exception:
+                pass
+
+            if update_available:
+                channel_label = "stable release" if update_channel == "stable" else "main branch update"
+                console.print(f"\n[bold yellow]✨ New {channel_label} available![/bold yellow]")
+                if not sys.stdin.isatty():
+                    console.print("[dim]Skipping update prompt in non-interactive mode.[/dim]")
+                elif _ui_confirm(f"Would you like to update {app_meta.name} now?", default=True):
+                    console.print(f"[cyan]Updating {app_meta.name}...[/cyan]")
+                    if update_channel == "edge":
+                        subprocess.run(["git", "pull", "--ff-only", "origin", "main"], cwd=install_dir)
+                    else:
+                        # stable channel tracks tagged releases; default to fast-forward pull.
+                        subprocess.run(["git", "pull", "--ff-only"], cwd=install_dir)
+                    console.print("[green]✓ Updated successfully.[/green]\n")
+
+        if is_openclaw_agent:
+            openclaw_run_env = openclaw_run_env or _build_runtime_env(install_dir)
+            _ensure_openclaw_runtime_defaults(compose_dir, openclaw_run_env, persist=not read_only_check)
+            if not read_only_check:
+                try:
+                    _reconcile_openclaw_gateway_token(compose_dir, openclaw_run_env)
+                except Exception:
+                    console.print("[yellow]Warning: could not reconcile OpenClaw gateway token automatically.[/yellow]")
+        if not read_only_check:
+            _ensure_runtime_security_approvals(agent, install_dir, compose_dir, approve_security_change)
+        runtime_prepared = True
+
+    def _runtime_env_for_execution(read_only_check: bool = False) -> Dict[str, str]:
+        _ensure_run_runtime_prepared(read_only_check)
+        if is_openclaw_agent and isinstance(openclaw_run_env, dict):
+            return dict(openclaw_run_env)
+        return _build_runtime_env(install_dir)
 
     # Direct subcommand mode: allow `armorer run <agent> <command...>` without forcing menu flow.
     if ctx.args and run_mode not in {"background", "headless"} and app_meta.run_commands:
         first_arg = str(ctx.args[0]).strip().lower()
         shortcut_match = None
-        matched_by = ""
+        matched_len = 0
+        matched_priority = -1
+        run_args: List[str] = []
+        raw_args_lower = [str(arg).strip().lower() for arg in ctx.args]
         for cmd in app_meta.run_commands:
-            label = str(cmd.get("label", "")).strip().lower()
-            label_token = re.sub(r"[^a-z0-9]+", "", label)
-            command_head = str(cmd.get("command", "")).strip().split()
-            command_head = command_head[0].lower() if command_head else ""
-            if first_arg == command_head:
+            label = str(cmd.get("label", "")).strip()
+            label_lower = label.lower()
+            label_words = [token for token in re.split(r"[^a-z0-9]+", label_lower) if token]
+            label_token = "".join(label_words)
+            configured = [part for part in str(cmd.get("command", "")).strip().split() if part]
+            configured_lower = [part.lower() for part in configured]
+
+            candidate_args: Optional[List[str]] = None
+            candidate_len = 0
+            candidate_priority = -1
+
+            if configured_lower and raw_args_lower[: len(configured_lower)] == configured_lower:
+                candidate_args = list(ctx.args)
+                candidate_len = len(configured_lower)
+                candidate_priority = 3
+            elif label_words and raw_args_lower[: len(label_words)] == label_words:
+                candidate_args = configured + list(ctx.args[len(label_words):])
+                candidate_len = len(label_words)
+                candidate_priority = 2
+            elif configured_lower and first_arg == configured_lower[0]:
+                candidate_args = list(ctx.args)
+                candidate_len = 1
+                candidate_priority = 1
+            elif first_arg == label_lower or first_arg == label_token:
+                candidate_args = configured + list(ctx.args[1:])
+                candidate_len = 1
+                candidate_priority = 0
+
+            if candidate_args is None:
+                continue
+            if candidate_len > matched_len or (candidate_len == matched_len and candidate_priority > matched_priority):
                 shortcut_match = cmd
-                matched_by = "command"
-                break
-            if first_arg == label or first_arg == label_token:
-                shortcut_match = cmd
-                matched_by = "label"
-                break
+                run_args = candidate_args
+                matched_len = candidate_len
+                matched_priority = candidate_priority
         if shortcut_match:
             service_name = shortcut_match.get("service")
-            if matched_by == "command":
-                run_args = list(ctx.args)
-            else:
-                configured = str(shortcut_match.get("command", "")).strip().split()
-                run_args = configured + list(ctx.args[1:])
-            run_env = _build_runtime_env(install_dir)
+            read_only_check = is_openclaw_agent and _openclaw_is_read_only_check(run_args)
+            run_env = _runtime_env_for_execution(read_only_check)
             prereq_services = list(getattr(known_spec, "startup_services", []) or [])
             ensured_prereqs = False
+            gateway_ready_for_exec = False
+            gateway_exec_candidate = (
+                is_openclaw_agent
+                and str(service_name or "").strip() in {"openclaw-cli", "openclaw-gateway"}
+                and _openclaw_is_read_only_check(run_args)
+            )
             if _should_ensure_prereq_services(prereq_services, service_name):
                 console.print(f"[dim]Ensuring prerequisite services are ready: {', '.join(prereq_services)}[/dim]")
                 if not _ensure_startup_services_ready(
@@ -2862,27 +3809,52 @@ def run(
                 ):
                     raise typer.Exit(1)
                 ensured_prereqs = True
-            if (
-                ensured_prereqs
-                and _infer_agent_id(agent) == "openclaw"
-                and str(service_name or "").strip() in {"openclaw-cli", "openclaw-gateway"}
-            ):
-                if not _wait_openclaw_gateway_reachable(compose_dir, run_env, timeout_seconds=min(startup_timeout, 120)):
+            if ensured_prereqs and gateway_exec_candidate:
+                gateway_ready_for_exec = _wait_openclaw_gateway_reachable(
+                    compose_dir, run_env, timeout_seconds=min(startup_timeout, 120)
+                )
+                if not gateway_ready_for_exec:
+                    if bool(getattr(_wait_openclaw_gateway_reachable, "last_failure_is_fatal", False)):
+                        console.print(
+                            "[yellow]OpenClaw gateway probe hit a fatal Docker error; aborting run instead of fallback execution.[/yellow]",
+                            soft_wrap=True,
+                        )
+                        raise typer.Exit(1)
                     console.print("[yellow]OpenClaw gateway did not report reachable in time; continuing anyway.[/yellow]")
             _prefill_from_vault_checklist(agent, install_dir, shortcut_match.get("label", ""), run_args)
             console.print(
                 f"\n[cyan]▶ Armorer Running Shortcut: docker compose run --rm {service_name} {' '.join(run_args)}[/cyan]"
             )
             run_cmd = ["docker", "compose", "run", "--rm", "--service-ports"]
-            if ensured_prereqs:
+            use_no_deps = ensured_prereqs
+            fallback_with_deps = False
+            if (
+                ensured_prereqs
+                and gateway_exec_candidate
+                and not gateway_ready_for_exec
+            ):
+                use_no_deps = False
+                fallback_with_deps = True
+            if use_no_deps:
                 run_cmd.append("--no-deps")
             run_cmd.extend([service_name] + run_args)
-            exec_override = _openclaw_gateway_exec_override(agent, service_name, run_args) if ensured_prereqs else None
+            exec_override = (
+                _openclaw_gateway_exec_override(resolved_agent_ref, service_name, run_args)
+                if ensured_prereqs and gateway_exec_candidate and gateway_ready_for_exec
+                else None
+            )
             if exec_override:
                 run_cmd = exec_override
                 console.print(
                     f"[dim]Using gateway exec path for OpenClaw: {' '.join(run_cmd)}[/dim]"
                 )
+            elif fallback_with_deps:
+                console.print(
+                    "[dim]Falling back to compose run with dependencies because OpenClaw gateway probe was not reachable.[/dim]"
+                )
+            command_timeout = None
+            if is_openclaw_agent and _openclaw_is_read_only_check(run_args):
+                command_timeout = max(30, min(startup_timeout, 180))
             try:
                 result = subprocess.run(
                     run_cmd,
@@ -2891,16 +3863,41 @@ def run(
                     stdin=sys.stdin,
                     stdout=sys.stdout,
                     stderr=sys.stderr,
+                    timeout=command_timeout,
                 )
                 rc = int(result.returncode)
             except KeyboardInterrupt:
                 rc = 130
+            except subprocess.TimeoutExpired as exc:
+                timeout_value = int(exc.timeout) if exc.timeout is not None else int(command_timeout or 0)
+                console.print(f"[yellow]Command timed out after {timeout_value}s:[/yellow] {' '.join(run_cmd)}")
+                rc = 1
+            except Exception as exc:
+                detail = str(exc).strip()
+                console.print(f"[yellow]Failed to run command:[/yellow] {detail[:600]}")
+                if _docker_cli_missing(detail):
+                    console.print(
+                        "[dim]Docker CLI is required for this command. Install Docker and ensure `docker` is on PATH, then retry.[/dim]"
+                    )
+                elif _docker_daemon_unavailable(detail):
+                    console.print(
+                        "[dim]Docker daemon access is required for this command. Start Docker Desktop or grant access to /var/run/docker.sock, then retry.[/dim]"
+                    )
+                rc = 1
             if _maybe_offer_openclaw_gateway_background(
-                agent, shortcut_match, run_args, rc, compose_dir, startup_timeout
+                resolved_agent_ref,
+                shortcut_match,
+                run_args,
+                rc,
+                compose_dir,
+                startup_timeout,
+                instance_alias=resolved_instance_alias,
             ):
                 raise typer.Exit(0)
             if rc == 0:
-                _maybe_apply_openclaw_setup_defaults(agent, shortcut_match.get("label", ""), compose_dir, run_env)
+                _safe_apply_openclaw_setup_defaults(
+                    resolved_agent_ref, shortcut_match.get("label", ""), compose_dir, run_env
+                )
             raise typer.Exit(rc)
     
     if not run_mode:
@@ -2986,9 +3983,16 @@ def run(
             
             service_name = cmd_data.get("service")
             run_args = cmd_data.get("command", "").split()
-            run_env = _build_runtime_env(install_dir)
+            read_only_check = is_openclaw_agent and _openclaw_is_read_only_check(run_args)
+            run_env = _runtime_env_for_execution(read_only_check)
             prereq_services = list(getattr(known_spec, "startup_services", []) or [])
             ensured_prereqs = False
+            gateway_ready_for_exec = False
+            gateway_exec_candidate = (
+                is_openclaw_agent
+                and str(service_name or "").strip() in {"openclaw-cli", "openclaw-gateway"}
+                and _openclaw_is_read_only_check(run_args)
+            )
             if _should_ensure_prereq_services(prereq_services, service_name):
                 console.print(f"[dim]Ensuring prerequisite services are ready: {', '.join(prereq_services)}[/dim]")
                 if not _ensure_startup_services_ready(
@@ -2999,55 +4003,136 @@ def run(
                 ):
                     raise typer.Exit(1)
                 ensured_prereqs = True
-            if (
-                ensured_prereqs
-                and _infer_agent_id(agent) == "openclaw"
-                and str(service_name or "").strip() in {"openclaw-cli", "openclaw-gateway"}
-            ):
-                if not _wait_openclaw_gateway_reachable(compose_dir, run_env, timeout_seconds=min(startup_timeout, 120)):
+            if ensured_prereqs and gateway_exec_candidate:
+                gateway_ready_for_exec = _wait_openclaw_gateway_reachable(
+                    compose_dir, run_env, timeout_seconds=min(startup_timeout, 120)
+                )
+                if not gateway_ready_for_exec:
+                    if bool(getattr(_wait_openclaw_gateway_reachable, "last_failure_is_fatal", False)):
+                        console.print(
+                            "[yellow]OpenClaw gateway probe hit a fatal Docker error; aborting run instead of fallback execution.[/yellow]",
+                            soft_wrap=True,
+                        )
+                        raise typer.Exit(1)
                     console.print("[yellow]OpenClaw gateway did not report reachable in time; continuing anyway.[/yellow]")
             
             _prefill_from_vault_checklist(agent, install_dir, cmd_data.get("label", ""), run_args)
 
             console.print(f"\n[cyan]▶ Armorer Running Shortcut: docker compose run --rm {service_name} {' '.join(run_args)}[/cyan]")
             run_cmd = ["docker", "compose", "run", "--rm", "--service-ports"]
-            if ensured_prereqs:
+            use_no_deps = ensured_prereqs
+            fallback_with_deps = False
+            if (
+                ensured_prereqs
+                and gateway_exec_candidate
+                and not gateway_ready_for_exec
+            ):
+                use_no_deps = False
+                fallback_with_deps = True
+            if use_no_deps:
                 run_cmd.append("--no-deps")
             run_cmd.extend([service_name] + run_args)
-            exec_override = _openclaw_gateway_exec_override(agent, service_name, run_args) if ensured_prereqs else None
+            exec_override = (
+                _openclaw_gateway_exec_override(resolved_agent_ref, service_name, run_args)
+                if ensured_prereqs and gateway_exec_candidate and gateway_ready_for_exec
+                else None
+            )
             if exec_override:
                 run_cmd = exec_override
                 console.print(
                     f"[dim]Using gateway exec path for OpenClaw: {' '.join(run_cmd)}[/dim]"
                 )
+            elif fallback_with_deps:
+                console.print(
+                    "[dim]Falling back to compose run with dependencies because OpenClaw gateway probe was not reachable.[/dim]"
+                )
+            command_timeout = None
+            if is_openclaw_agent and _openclaw_is_read_only_check(run_args):
+                command_timeout = max(30, min(startup_timeout, 180))
             try:
                 result = subprocess.run(
                     run_cmd,
                     cwd=compose_dir, env=run_env,
-                    stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr
+                    stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr,
+                    timeout=command_timeout,
                 )
                 rc = int(result.returncode)
             except KeyboardInterrupt:
                 rc = 130
+            except subprocess.TimeoutExpired as exc:
+                timeout_value = int(exc.timeout) if exc.timeout is not None else int(command_timeout or 0)
+                console.print(f"[yellow]Command timed out after {timeout_value}s:[/yellow] {' '.join(run_cmd)}")
+                rc = 1
+            except Exception as exc:
+                detail = str(exc).strip()
+                console.print(f"[yellow]Failed to run command:[/yellow] {detail[:600]}")
+                if _docker_cli_missing(detail):
+                    console.print(
+                        "[dim]Docker CLI is required for this command. Install Docker and ensure `docker` is on PATH, then retry.[/dim]"
+                    )
+                elif _docker_daemon_unavailable(detail):
+                    console.print(
+                        "[dim]Docker daemon access is required for this command. Start Docker Desktop or grant access to /var/run/docker.sock, then retry.[/dim]"
+                    )
+                rc = 1
             if _maybe_offer_openclaw_gateway_background(
-                agent, cmd_data, run_args, rc, compose_dir, startup_timeout
+                resolved_agent_ref,
+                cmd_data,
+                run_args,
+                rc,
+                compose_dir,
+                startup_timeout,
+                instance_alias=resolved_instance_alias,
             ):
                 return
             if rc == 0:
-                _maybe_apply_openclaw_setup_defaults(agent, cmd_data.get("label", ""), compose_dir, run_env)
-            return # Exit after running shortcut
+                _safe_apply_openclaw_setup_defaults(resolved_agent_ref, cmd_data.get("label", ""), compose_dir, run_env)
+                return  # Exit after running shortcut
+            raise typer.Exit(rc)
 
         if mode_choice == "action::custom":
             run_mode = "interactive"
         elif mode_choice == "action::stop":
-            subprocess.run(["docker", "compose", "down"], cwd=compose_dir)
+            try:
+                stop_result = subprocess.run(
+                    ["docker", "compose", "down"],
+                    cwd=compose_dir,
+                    capture_output=True,
+                    text=True,
+                )
+            except Exception as exc:
+                detail = str(exc).strip()
+                console.print(f"[yellow]Failed to stop services:[/yellow] {detail[:600]}")
+                if _docker_cli_missing(detail):
+                    console.print(
+                        "[dim]Docker CLI is required for this command. Install Docker and ensure `docker` is on PATH, then retry.[/dim]"
+                    )
+                elif _docker_daemon_unavailable(detail):
+                    console.print(
+                        "[dim]Docker daemon access is required for this command. Start Docker Desktop or grant access to /var/run/docker.sock, then retry.[/dim]"
+                    )
+                raise typer.Exit(1)
+            if stop_result.returncode != 0:
+                detail = ((stop_result.stderr or "") + "\n" + (stop_result.stdout or "")).strip()
+                if not detail:
+                    detail = f"docker compose down exited with status {stop_result.returncode}"
+                console.print(f"[yellow]Failed to stop services:[/yellow] {detail[:600]}")
+                if _docker_cli_missing(detail):
+                    console.print(
+                        "[dim]Docker CLI is required for this command. Install Docker and ensure `docker` is on PATH, then retry.[/dim]"
+                    )
+                elif _docker_daemon_unavailable(detail):
+                    console.print(
+                        "[dim]Docker daemon access is required for this command. Start Docker Desktop or grant access to /var/run/docker.sock, then retry.[/dim]"
+                    )
+                raise typer.Exit(stop_result.returncode or 1)
             return
         else:
             run_mode = "interactive"
         
         if _ui_confirm("Remember preference?", default=False):
             app_meta.run_preference = run_mode
-            registry.add_app(app_meta)
+            _try_persist_registry_app_metadata(registry, app_meta, context="run preference save")
     
     repair_budget = 3
     core_available = True
@@ -3067,6 +4152,7 @@ def run(
         _apply_learned_repairs_before_run(agent, install_dir)
     while True:
         if run_mode == "background" or run_mode == "headless":
+            _ensure_run_runtime_prepared(False)
             # If in Docker, we need to translate relative volume paths back to host paths
             run_env = os.environ.copy()
             if os.path.exists('/.dockerenv'):
@@ -3117,6 +4203,18 @@ def run(
                     "",
                     f"compose up timed out after {startup_timeout}s",
                 )
+            except Exception as exc:
+                detail = str(exc).strip()
+                console.print(f"[yellow]docker compose up failed:[/yellow] {detail[:600]}")
+                if _docker_cli_missing(detail):
+                    console.print(
+                        "[dim]Docker CLI is required for this command. Install Docker and ensure `docker` is on PATH, then retry.[/dim]"
+                    )
+                elif _docker_daemon_unavailable(detail):
+                    console.print(
+                        "[dim]Docker daemon access is required for this command. Start Docker Desktop or grant access to /var/run/docker.sock, then retry.[/dim]"
+                    )
+                raise typer.Exit(1)
             if result.returncode != 0 and "no service selected" in ((result.stderr or "") + "\n" + (result.stdout or "")).lower():
                 profiles = _collect_compose_profiles(compose_dir)
                 if profiles:
@@ -3143,6 +4241,18 @@ def run(
                             "",
                             f"compose up with profiles timed out after {startup_timeout}s",
                         )
+                    except Exception as exc:
+                        detail = str(exc).strip()
+                        console.print(f"[yellow]docker compose up failed:[/yellow] {detail[:600]}")
+                        if _docker_cli_missing(detail):
+                            console.print(
+                                "[dim]Docker CLI is required for this command. Install Docker and ensure `docker` is on PATH, then retry.[/dim]"
+                            )
+                        elif _docker_daemon_unavailable(detail):
+                            console.print(
+                                "[dim]Docker daemon access is required for this command. Start Docker Desktop or grant access to /var/run/docker.sock, then retry.[/dim]"
+                            )
+                        raise typer.Exit(1)
                     if result.returncode == 0:
                         console.print(f"[dim]Started with compose profiles: {', '.join(profiles)}[/dim]")
             if result.returncode == 0:
@@ -3215,6 +4325,14 @@ def run(
                     if not detail:
                         detail = "compose exited without diagnostic output"
                     console.print(f"[yellow]docker compose up failed:[/yellow] {detail[:600]}")
+                    if _docker_cli_missing(detail):
+                        console.print(
+                            "[dim]Docker CLI is required for this command. Install Docker and ensure `docker` is on PATH, then retry.[/dim]"
+                        )
+                    elif _docker_daemon_unavailable(detail):
+                        console.print(
+                            "[dim]Docker daemon access is required for this command. Start Docker Desktop or grant access to /var/run/docker.sock, then retry.[/dim]"
+                        )
 
             if repair_budget > 0 and _attempt_agentic_run_repair(
                 agent=agent,
@@ -3248,9 +4366,16 @@ def run(
                     service_name = cmd_data.get("service")
                     # Replace command if arguments provided, or use cached
                     run_args = ctx.args if ctx.args else cmd_data.get("command", "").split()
-                    run_env = _build_runtime_env(install_dir)
+                    read_only_check = is_openclaw_agent and _openclaw_is_read_only_check(run_args)
+                    run_env = _runtime_env_for_execution(read_only_check)
                     prereq_services = list(getattr(known_spec, "startup_services", []) or [])
                     ensured_prereqs = False
+                    gateway_ready_for_exec = False
+                    gateway_exec_candidate = (
+                        is_openclaw_agent
+                        and str(service_name or "").strip() in {"openclaw-cli", "openclaw-gateway"}
+                        and _openclaw_is_read_only_check(run_args)
+                    )
                     if _should_ensure_prereq_services(prereq_services, service_name):
                         console.print(f"[dim]Ensuring prerequisite services are ready: {', '.join(prereq_services)}[/dim]")
                         if not _ensure_startup_services_ready(
@@ -3261,43 +4386,92 @@ def run(
                         ):
                             raise typer.Exit(1)
                         ensured_prereqs = True
-                    if (
-                        ensured_prereqs
-                        and _infer_agent_id(agent) == "openclaw"
-                        and str(service_name or "").strip() in {"openclaw-cli", "openclaw-gateway"}
-                    ):
-                        if not _wait_openclaw_gateway_reachable(compose_dir, run_env, timeout_seconds=min(startup_timeout, 120)):
+                    if ensured_prereqs and gateway_exec_candidate:
+                        gateway_ready_for_exec = _wait_openclaw_gateway_reachable(
+                            compose_dir, run_env, timeout_seconds=min(startup_timeout, 120)
+                        )
+                        if not gateway_ready_for_exec:
+                            if bool(getattr(_wait_openclaw_gateway_reachable, "last_failure_is_fatal", False)):
+                                console.print(
+                                    "[yellow]OpenClaw gateway probe hit a fatal Docker error; aborting run instead of fallback execution.[/yellow]",
+                                    soft_wrap=True,
+                                )
+                                raise typer.Exit(1)
                             console.print("[yellow]OpenClaw gateway did not report reachable in time; continuing anyway.[/yellow]")
                     _prefill_from_vault_checklist(agent, install_dir, cmd_data.get("label", ""), run_args)
                     
                     # Execute the shortcut
                     console.print(f"\n[cyan]▶ Armorer Running Shortcut: docker compose run --rm {service_name} {' '.join(run_args)}[/cyan]")
                     run_cmd = ["docker", "compose", "run", "--rm", "--service-ports"]
-                    if ensured_prereqs:
+                    use_no_deps = ensured_prereqs
+                    fallback_with_deps = False
+                    if (
+                        ensured_prereqs
+                        and gateway_exec_candidate
+                        and not gateway_ready_for_exec
+                    ):
+                        use_no_deps = False
+                        fallback_with_deps = True
+                    if use_no_deps:
                         run_cmd.append("--no-deps")
                     run_cmd.extend([service_name] + run_args)
-                    exec_override = _openclaw_gateway_exec_override(agent, service_name, run_args) if ensured_prereqs else None
+                    exec_override = (
+                        _openclaw_gateway_exec_override(resolved_agent_ref, service_name, run_args)
+                        if ensured_prereqs and gateway_exec_candidate and gateway_ready_for_exec
+                        else None
+                    )
                     if exec_override:
                         run_cmd = exec_override
                         console.print(
                             f"[dim]Using gateway exec path for OpenClaw: {' '.join(run_cmd)}[/dim]"
                         )
+                    elif fallback_with_deps:
+                        console.print(
+                            "[dim]Falling back to compose run with dependencies because OpenClaw gateway probe was not reachable.[/dim]"
+                        )
+                    command_timeout = None
+                    if is_openclaw_agent and _openclaw_is_read_only_check(run_args):
+                        command_timeout = max(30, min(startup_timeout, 180))
                     try:
                         result = subprocess.run(
                             run_cmd,
                             cwd=compose_dir, env=run_env,
-                            stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr
+                            stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr,
+                            timeout=command_timeout,
                         )
                         rc = int(result.returncode)
                     except KeyboardInterrupt:
                         rc = 130
+                    except subprocess.TimeoutExpired as exc:
+                        timeout_value = int(exc.timeout) if exc.timeout is not None else int(command_timeout or 0)
+                        console.print(f"[yellow]Command timed out after {timeout_value}s:[/yellow] {' '.join(run_cmd)}")
+                        rc = 1
+                    except Exception as exc:
+                        detail = str(exc).strip()
+                        console.print(f"[yellow]Failed to run command:[/yellow] {detail[:600]}")
+                        if _docker_cli_missing(detail):
+                            console.print(
+                                "[dim]Docker CLI is required for this command. Install Docker and ensure `docker` is on PATH, then retry.[/dim]"
+                            )
+                        elif _docker_daemon_unavailable(detail):
+                            console.print(
+                                "[dim]Docker daemon access is required for this command. Start Docker Desktop or grant access to /var/run/docker.sock, then retry.[/dim]"
+                            )
+                        rc = 1
                     if _maybe_offer_openclaw_gateway_background(
-                        agent, cmd_data, run_args, rc, compose_dir, startup_timeout
+                        resolved_agent_ref,
+                        cmd_data,
+                        run_args,
+                        rc,
+                        compose_dir,
+                        startup_timeout,
+                        instance_alias=resolved_instance_alias,
                     ):
                         return
                     if rc == 0:
-                        _maybe_apply_openclaw_setup_defaults(agent, cmd_data.get("label", ""), compose_dir, run_env)
-                    return
+                        _safe_apply_openclaw_setup_defaults(resolved_agent_ref, cmd_data.get("label", ""), compose_dir, run_env)
+                        return
+                    raise typer.Exit(rc)
 
             # 2. Standard interactive flow (if no shortcut selected)
             import yaml
@@ -3315,22 +4489,84 @@ def run(
             service_name = _pick_interactive_service(services_data, services, ctx.args)
 
             # Stop any background containers first to avoid port conflicts
-            running = subprocess.run(
-                ["docker", "compose", "ps", "-q"],
-                cwd=compose_dir, capture_output=True, text=True,
-            )
+            def _warn_preflight_failure(prefix: str, detail: str) -> None:
+                clean_detail = str(detail or "").strip()
+                if clean_detail:
+                    console.print(f"[yellow]{prefix}:[/yellow] {clean_detail[:600]}")
+                else:
+                    console.print(f"[yellow]{prefix}.[/yellow]")
+                if _docker_cli_missing(clean_detail):
+                    console.print(
+                        "[dim]Docker CLI is required for this command. Install Docker and ensure `docker` is on PATH, then retry.[/dim]"
+                    )
+                elif _docker_daemon_unavailable(clean_detail):
+                    console.print(
+                        "[dim]Docker daemon access is required for this command. Start Docker Desktop or grant access to /var/run/docker.sock, then retry.[/dim]"
+                    )
+
+            inspect_failure_detail = ""
+            try:
+                running = subprocess.run(
+                    ["docker", "compose", "ps", "-q"],
+                    cwd=compose_dir, capture_output=True, text=True,
+                )
+            except Exception as exc:
+                inspect_failure_detail = str(exc).strip()
+                _warn_preflight_failure("Failed to inspect running services", inspect_failure_detail)
+                running = subprocess.CompletedProcess(
+                    ["docker", "compose", "ps", "-q"], 1, "", inspect_failure_detail
+                )
+            if running.returncode != 0:
+                inspect_detail = ((running.stderr or "") + "\n" + (running.stdout or "")).strip()
+                if inspect_detail and inspect_detail != inspect_failure_detail:
+                    _warn_preflight_failure("Failed to inspect running services", inspect_detail)
             if running.stdout.strip():
                 console.print("[dim]Stopping background services to free ports...[/dim]")
-                subprocess.run(["docker", "compose", "down"], cwd=compose_dir,
-                               capture_output=True)
+                try:
+                    down_result = subprocess.run(
+                        ["docker", "compose", "down"], cwd=compose_dir, capture_output=True, text=True
+                    )
+                except Exception as exc:
+                    _warn_preflight_failure("Failed to stop background services", str(exc).strip())
+                else:
+                    if down_result.returncode != 0:
+                        down_detail = ((down_result.stderr or "") + "\n" + (down_result.stdout or "")).strip()
+                        if not down_detail:
+                            down_detail = f"docker compose down exited with status {down_result.returncode}"
+                        _warn_preflight_failure("Failed to stop background services", down_detail)
 
             _prefill_from_vault_checklist(agent, install_dir, "custom", ctx.args)
-            run_env = _build_runtime_env(install_dir)
-            result = subprocess.run(
-                ["docker", "compose", "run", "--rm", "--service-ports", service_name] + ctx.args,
-                cwd=compose_dir, env=run_env,
-                stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr
-            )
+            run_env = _runtime_env_for_execution(openclaw_read_only_check)
+            run_cmd = ["docker", "compose", "run", "--rm", "--service-ports", service_name] + ctx.args
+            command_timeout = None
+            if is_openclaw_agent and _openclaw_is_read_only_check(list(ctx.args)):
+                command_timeout = max(30, min(startup_timeout, 180))
+            try:
+                result = subprocess.run(
+                    run_cmd,
+                    cwd=compose_dir, env=run_env,
+                    stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr,
+                    timeout=command_timeout,
+                )
+            except KeyboardInterrupt:
+                console.print("\n[yellow]○ Run interrupted by user.[/yellow]")
+                raise typer.Exit(0)
+            except subprocess.TimeoutExpired as exc:
+                timeout_value = int(exc.timeout) if exc.timeout is not None else int(command_timeout or 0)
+                console.print(f"[yellow]Command timed out after {timeout_value}s:[/yellow] {' '.join(run_cmd)}")
+                result = subprocess.CompletedProcess(run_cmd, 1, "", f"timed out after {timeout_value}s")
+            except Exception as exc:
+                detail = str(exc).strip()
+                console.print(f"[yellow]Failed to run command:[/yellow] {detail[:600]}")
+                if _docker_cli_missing(detail):
+                    console.print(
+                        "[dim]Docker CLI is required for this command. Install Docker and ensure `docker` is on PATH, then retry.[/dim]"
+                    )
+                elif _docker_daemon_unavailable(detail):
+                    console.print(
+                        "[dim]Docker daemon access is required for this command. Start Docker Desktop or grant access to /var/run/docker.sock, then retry.[/dim]"
+                    )
+                result = subprocess.CompletedProcess(run_cmd, 1, "", detail)
             if result.returncode == 0:
                 break
             
@@ -3357,10 +4593,26 @@ def run(
 def scan(agent: str):
     """Perform a deep security audit on an installed agent."""
     registry = AppRegistry()
-    app_meta = registry.get_app(agent)
+    app_meta = _get_app_with_openclaw_fallback(registry, agent)
     if not app_meta:
-        console.print(f"[red]Error: Agent '{agent}' not found.[/red]")
-        raise typer.Exit(1)
+        matches = _instances_for_agent(registry, agent)
+        if len(matches) == 1:
+            app_meta = matches[0]
+        elif len(matches) > 1:
+            if sys.stdin.isatty():
+                selected = questionary.select(
+                    f"Multiple '{_infer_agent_id(agent)}' instances found. Select one to scan:",
+                    choices=[m.name for m in matches],
+                ).ask()
+                if selected:
+                    app_meta = _get_app_with_openclaw_fallback(registry, selected)
+            else:
+                names = ", ".join(m.name for m in matches)
+                console.print(f"[red]Error: Multiple instances found for '{agent}': {names}. Use an alias.[/red]")
+                raise typer.Exit(1)
+        if not app_meta:
+            _print_agent_not_found(agent)
+            raise typer.Exit(1)
         
     from armorer.scanner import VulnerabilityScanner
     install_dir = _resolve_install_path(app_meta.install_path)
@@ -3393,9 +4645,20 @@ def install(
     registry = AppRegistry()
     agent_id = _infer_agent_id(agent)
     if use:
-        existing = registry.get_app(use)
+        existing = _get_app_with_openclaw_fallback(registry, use)
         if not existing:
             console.print(f"[red]Error: Alias '{use}' not found.[/red]")
+            if agent_id == "openclaw":
+                openclaw_aliases = sorted({str(app.name).strip() for app in _instances_for_agent(registry, "openclaw") if str(app.name).strip()})
+                if openclaw_aliases:
+                    console.print(
+                        "[dim]Installed OpenClaw aliases: " + ", ".join(openclaw_aliases) + ".[/dim]"
+                    )
+                else:
+                    console.print(
+                        "[dim]OpenClaw is not installed for this environment. Ask Armorer chat/TUI to "
+                        "`install openclaw`, or run `armorer install openclaw --yes`.[/dim]"
+                    )
             raise typer.Exit(1)
         if yes or not sys.stdin.isatty():
             run(ctx, use, mode="background")
@@ -3405,9 +4668,16 @@ def install(
 
     existing_instances = _instances_for_agent(registry, agent)
     instance_name = (alias or "").strip() if alias else ""
-    if instance_name and registry.get_app(instance_name):
-        console.print(f"[red]Error: Alias '{instance_name}' already exists.[/red]")
-        raise typer.Exit(1)
+    if instance_name:
+        existing_alias = _get_app_with_openclaw_fallback(registry, instance_name)
+        if existing_alias:
+            if _can_reinstall_stale_default_openclaw_alias(registry, agent, instance_name):
+                console.print(
+                    "[dim]Existing `openclaw` registry metadata points to a missing runtime. Reinstalling it in place.[/dim]"
+                )
+            else:
+                console.print(f"[red]Error: Alias '{instance_name}' already exists.[/red]")
+                raise typer.Exit(1)
 
     if existing_instances and not instance_name:
         default_alias = _next_instance_alias(registry, agent_id)
@@ -3431,7 +4701,7 @@ def install(
 
             proposed = _ui_text("Alias for new instance:", default=default_alias)
             instance_name = (proposed or default_alias).strip()
-            if registry.get_app(instance_name):
+            if _get_app_with_openclaw_fallback(registry, instance_name):
                 console.print(f"[red]Error: Alias '{instance_name}' already exists.[/red]")
                 raise typer.Exit(1)
         else:
@@ -3498,7 +4768,7 @@ def install(
             console.print(Panel(f"Agent [bold]{app_name}[/bold] is running in the background.", border_style="green"))
     else:
         registry_view = AppRegistry()
-        app_meta = registry_view.get_app(app_name)
+        app_meta = _get_app_with_openclaw_fallback(registry_view, app_name)
         setup_available = bool(
             app_meta and any(_is_setup_run_command(cmd) for cmd in (app_meta.run_commands or []))
         )
@@ -3526,7 +4796,7 @@ def list_apps():
     """Show all installed agents and their current status."""
     with console.status("[bold cyan]Loading installed agents...[/bold cyan]"):
         registry = AppRegistry()
-        apps = registry.list_apps()
+        apps = _list_apps_with_openclaw_fallback(registry)
 
     if not apps:
         console.print("[yellow]No agents installed yet.[/yellow]  Run [bold]armorer install <agent>[/bold] to get started.")
@@ -3654,26 +4924,64 @@ def list_apps():
 @app.command()
 def stop(agent: str):
     registry = AppRegistry()
-    app = registry.get_app(agent)
+    app = _get_app_with_openclaw_fallback(registry, agent)
     if not app:
         matches = _instances_for_agent(registry, agent)
         if len(matches) == 1:
             app = matches[0]
-        elif len(matches) > 1 and sys.stdin.isatty():
-            selected = questionary.select(
-                f"Multiple '{_infer_agent_id(agent)}' instances found. Select one to stop:",
-                choices=[m.name for m in matches],
-            ).ask()
-            if selected:
-                app = registry.get_app(selected)
+        elif len(matches) > 1:
+            if sys.stdin.isatty():
+                selected = questionary.select(
+                    f"Multiple '{_infer_agent_id(agent)}' instances found. Select one to stop:",
+                    choices=[m.name for m in matches],
+                ).ask()
+                if selected:
+                    app = _get_app_with_openclaw_fallback(registry, selected)
+            else:
+                names = ", ".join(m.name for m in matches)
+                console.print(f"[red]Error: Multiple instances found for '{agent}': {names}. Use an alias.[/red]")
+                raise typer.Exit(1)
         if not app:
-            console.print(f"[red]Error: Agent '{agent}' not found.[/red]  Run [bold]armorer list[/bold] to see installed agents.")
+            _print_agent_not_found(agent)
             raise typer.Exit(1)
     install_dir = _resolve_install_path(app.install_path)
     if not install_dir.exists():
         console.print(f"[red]Error: Install path no longer exists:[/red] {install_dir}")
         raise typer.Exit(1)
-    subprocess.run(["docker", "compose", "stop"], cwd=install_dir)
+    try:
+        res = subprocess.run(
+            ["docker", "compose", "stop"],
+            cwd=install_dir,
+            capture_output=True,
+            text=True,
+        )
+    except Exception as exc:
+        detail = str(exc).strip()
+        console.print(f"[yellow]Failed to stop services:[/yellow] {detail[:600]}")
+        if _docker_cli_missing(detail):
+            console.print(
+                "[dim]Docker CLI is required for this command. Install Docker and ensure `docker` is on PATH, then retry.[/dim]"
+            )
+        elif _docker_daemon_unavailable(detail):
+            console.print(
+                "[dim]Docker daemon access is required for this command. Start Docker Desktop or grant access to /var/run/docker.sock, then retry.[/dim]"
+            )
+        raise typer.Exit(1)
+
+    if res.returncode != 0:
+        detail = ((res.stderr or "") + "\n" + (res.stdout or "")).strip()
+        if not detail:
+            detail = f"docker compose stop exited with status {res.returncode}"
+        console.print(f"[yellow]Failed to stop services:[/yellow] {detail[:600]}")
+        if _docker_cli_missing(detail):
+            console.print(
+                "[dim]Docker CLI is required for this command. Install Docker and ensure `docker` is on PATH, then retry.[/dim]"
+            )
+        elif _docker_daemon_unavailable(detail):
+            console.print(
+                "[dim]Docker daemon access is required for this command. Start Docker Desktop or grant access to /var/run/docker.sock, then retry.[/dim]"
+            )
+        raise typer.Exit(res.returncode or 1)
 
 @app.command()
 def uninstall(
@@ -3681,20 +4989,25 @@ def uninstall(
     force: bool = typer.Option(False, "--force", "-f", help="Force removal even if docker compose down fails or files are missing"),
 ):
     registry = AppRegistry()
-    app = registry.get_app(agent)
+    app = _get_app_with_openclaw_fallback(registry, agent)
     if not app:
         matches = _instances_for_agent(registry, agent)
         if len(matches) == 1:
             app = matches[0]
-        elif len(matches) > 1 and sys.stdin.isatty():
-            selected = questionary.select(
-                f"Multiple '{_infer_agent_id(agent)}' instances found. Select one to uninstall:",
-                choices=[m.name for m in matches],
-            ).ask()
-            if selected:
-                app = registry.get_app(selected)
+        elif len(matches) > 1:
+            if sys.stdin.isatty():
+                selected = questionary.select(
+                    f"Multiple '{_infer_agent_id(agent)}' instances found. Select one to uninstall:",
+                    choices=[m.name for m in matches],
+                ).ask()
+                if selected:
+                    app = _get_app_with_openclaw_fallback(registry, selected)
+            else:
+                names = ", ".join(m.name for m in matches)
+                console.print(f"[red]Error: Multiple instances found for '{agent}': {names}. Use an alias.[/red]")
+                raise typer.Exit(1)
         if not app:
-            console.print(f"[red]Error: Agent '{agent}' not found.[/red]  Run [bold]armorer list[/bold] to see installed agents.")
+            _print_agent_not_found(agent)
             raise typer.Exit(1)
 
     if not force and not questionary.confirm(f"Delete {app.name} and all its data?").ask():
@@ -3705,10 +5018,38 @@ def uninstall(
     # 1. Attempt Graceful Shutdown
     if install_dir.exists():
         console.print(f"[dim]Stopping containers in {install_dir}...[/dim]")
-        # Run visible 'down' so errors are seen
-        res = subprocess.run(["docker", "compose", "down", "-v"], cwd=install_dir)
+        try:
+            res = subprocess.run(
+                ["docker", "compose", "down", "-v"],
+                cwd=install_dir,
+                capture_output=True,
+                text=True,
+            )
+        except Exception as exc:
+            detail = str(exc).strip()
+            console.print(f"[yellow]docker compose down failed:[/yellow] {detail[:600]}")
+            if _docker_cli_missing(detail):
+                console.print(
+                    "[dim]Docker CLI is required for this command. Install Docker and ensure `docker` is on PATH, then retry.[/dim]"
+                )
+            elif _docker_daemon_unavailable(detail):
+                console.print(
+                    "[dim]Docker daemon access is required for this command. Start Docker Desktop or grant access to /var/run/docker.sock, then retry.[/dim]"
+                )
+            res = subprocess.CompletedProcess(["docker", "compose", "down", "-v"], 1, "", detail)
         
         if res.returncode != 0:
+            detail = ((res.stderr or "") + "\n" + (res.stdout or "")).strip()
+            if detail:
+                console.print(f"[yellow]docker compose down failed:[/yellow] {detail[:600]}")
+            if _docker_cli_missing(detail):
+                console.print(
+                    "[dim]Docker CLI is required for this command. Install Docker and ensure `docker` is on PATH, then retry.[/dim]"
+                )
+            elif _docker_daemon_unavailable(detail):
+                console.print(
+                    "[dim]Docker daemon access is required for this command. Start Docker Desktop or grant access to /var/run/docker.sock, then retry.[/dim]"
+                )
             console.print("[bold red]❌ 'docker compose down' failed.[/bold red]")
             if not force:
                 console.print("[yellow]Aborting uninstall to prevent orphaned containers.[/yellow]")
@@ -3979,7 +5320,7 @@ def config():
         elif choice == "Configure Guard (LLM Guard)":
             from armorer.security.conversation_guard import ConversationGuard
 
-            guard = ConversationGuard(config_dir=Path.home() / ".armorer")
+            guard = ConversationGuard(config_dir=_armorer_config_dir())
 
             while True:
                 settings = guard.get_guard_settings()
@@ -4323,7 +5664,9 @@ def gateway_telegram(
     # Prevent duplicate long-pollers: this command itself is the gateway process.
     os.environ["ARMORER_DISABLE_GATEWAY_AUTOSTART"] = "1"
     _ensure_armorer_core()
-    config_dir = Path.home() / ".armorer"
+    config_dir = _armorer_config_dir()
+    config_dir.mkdir(parents=True, exist_ok=True)
+    pid_file = config_dir / "gateway-telegram.pid"
     cm = ConfigManager()
     signing_key = cm.get_key("ARMORER_TASK_SIGNING_KEY")
     bot_token = cm.get_key("TELEGRAM_BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
@@ -4334,15 +5677,31 @@ def gateway_telegram(
         )
         raise typer.Exit(1)
 
+    running_pids = _list_running_telegram_gateway_pids(exclude_pid=os.getpid())
+    if running_pids:
+        try:
+            pid_file.write_text(str(running_pids[0]))
+        except Exception:
+            pass
+        console.print(f"[yellow]Telegram gateway is already active (PID {running_pids[0]}).[/yellow]")
+        raise typer.Exit(0)
+
     gateway = create_messaging_gateway("telegram", bot_token=bot_token)
     relay = InboxOutboxRelay(config_dir=config_dir, signing_key=signing_key)
     bridge = TelegramCoreBridge(gateway=gateway, relay=relay, response_timeout=response_timeout)
+    pid_file.write_text(str(os.getpid()))
 
     console.print("[dim]Telegram gateway active. Press Ctrl+C to stop.[/dim]")
     try:
         bridge.run_forever(poll_timeout=poll_timeout)
     except KeyboardInterrupt:
         console.print("[dim]Telegram gateway stopped.[/dim]")
+    finally:
+        try:
+            if pid_file.exists() and pid_file.read_text().strip() == str(os.getpid()):
+                pid_file.unlink()
+        except Exception:
+            pass
 
 @signal_app.command("setup")
 def gateway_signal_setup(
@@ -4350,7 +5709,7 @@ def gateway_signal_setup(
     image: str = typer.Option("bbernhard/signal-cli-rest-api:latest", help="Signal REST API image."),
 ):
     """Start local signal-cli-rest-api service in Docker with persistent state."""
-    state_dir = Path.home() / ".armorer" / "signal"
+    state_dir = _armorer_config_dir() / "signal"
     state_dir.mkdir(parents=True, exist_ok=True)
     container_name = "armorer-signal-api"
 
@@ -4428,7 +5787,7 @@ def gateway_signal_run(
     """Run Signal gateway poller and route messages through Armorer Core."""
     load_dotenv(override=True)
     _ensure_armorer_core()
-    config_dir = Path.home() / ".armorer"
+    config_dir = _armorer_config_dir()
     cm = ConfigManager()
     signing_key = cm.get_key("ARMORER_TASK_SIGNING_KEY")
     endpoint = cm.get_key("SIGNAL_ENDPOINT") or "http://127.0.0.1:8085"
@@ -4463,7 +5822,7 @@ def gateway_otel_setup(
     cm.set_key("ARMORER_OTEL_COLLECTOR_PORT", str(port))
     cm.set_key("ARMORER_OTEL_COLLECTOR_IMAGE", image)
 
-    config_dir = Path.home() / ".armorer"
+    config_dir = _armorer_config_dir()
     cfg_path = _write_otel_collector_config(config_dir)
     events_dir = config_dir / "otel_events"
     name = "armorer-otel-collector"
@@ -4506,7 +5865,7 @@ def gateway_otel_status():
         return
     for ln in lines:
         console.print(ln)
-    events_dir = Path.home() / ".armorer" / "otel_events"
+    events_dir = _armorer_config_dir() / "otel_events"
     if events_dir.exists():
         files = sorted(events_dir.glob("*.jsonl"))
         console.print(f"[dim]Event files: {len(files)} in {events_dir}[/dim]")

@@ -82,8 +82,23 @@ The `OPENCLAW_GATEWAY_TOKEN` is critical for securing the connection between the
 ## How Armorer Helps
 Armorer provides several specialized features to make OpenClaw deployments more secure and manageable:
 
-### 1. Automated Onboarding Detection
-Armorer identifies when an OpenClaw installation requires an `onboard` command and provides an interactive menu to trigger it immediately after installation.
+### 1. Chat-Owned Setup Flow
+Armorer can now drive OpenClaw installation and first-run setup directly from chat/TUI without sending the operator into OpenClaw-native configure/onboard flows. The managed flow collects provider, model, API keys, Telegram/channel settings, optional Armory skills, and skill scan paths, then verifies both the Telegram bot/chat configuration and the final instance with `armorer run openclaw status`. This applies to both the Textual TUI and the classic `armorer chat` fallback path.
+
+Concrete runtime sync points:
+- Provider/model are written into OpenClaw-native config (`.openclaw/openclaw.json`) so the final instance has an explicit `agents.defaults.model.primary`.
+- Provider auth is synchronized into install-local env files (`.env` and `.openclaw/.env`) instead of relying only on Armorer's own vault/config state.
+- Gemini provider choices must be translated to OpenClaw's `google/...` model namespace when building the final model reference.
+- OpenClaw-native skill directories are written into `skills.load.extraDirs`, while optional Armory skills are injected into `mcpServers`.
+- Provider/model prefixes must stay consistent with the selected provider; mismatches should be rejected during setup and final verification instead of being normalized away silently.
+- Safe retries can reuse existing OpenClaw runtime state from the install root `.env`, `.openclaw/.env`, and `.openclaw/openclaw.json` when Armorer-side mirrors are absent.
+- If the target OpenClaw alias is already registered, the managed setup flow should reuse that existing install for reconfiguration/retry instead of attempting a second install on the same alias.
+- Retry prompts also support explicit `clear` operations for optional Telegram allowlists, alert chat targets, injected Armory skills, and extra skill directories, so stale runtime settings can be removed without dropping into manual cleanup.
+- When Telegram is configured, Armorer verifies the bot token with the Telegram API and verifies configured channel-style chat IDs with `getChat` instead of only re-reading stored config values.
+- OpenClaw-native skill directories should be treated as part of final runtime verification: persisted `skills.load.extraDirs` values are not enough if the directories no longer exist on disk.
+- If the registered runtime advertises a health-check shortcut, final verification should run `armorer run openclaw doctor` after `status` to catch provider auth or model endpoint failures that a shallow status check can miss.
+- Pending setup prompts can also be cancelled in-flow: Textual accepts `/cancel`, classic fallback select prompts expose a visible cancel choice, Telegram select/confirm prompts expose inline controls, Telegram and Signal high-risk confirmations accept plain `confirm` / `cancel`, and `/confirm <token>` remains available for explicit approval.
+- Fresh installs should fail fast when provider/model/auth prerequisites are still missing; the managed flow must not report success with an unusable OpenClaw runtime.
 
 ### 2. Path & Volume Translation
 OpenClaw often requires complex volume mounts for configuration and workspaces. Armorer automatically handles the translation between your host paths and the Docker container's internal paths, preventing mounting errors.
@@ -93,3 +108,6 @@ Armorer's Core service watches OpenClaw's configuration and session files. If a 
 
 ### 4. Agentic Troubleshooting
 If OpenClaw fails to start (e.g., due to an incompatible Docker image or a missing environment variable), Armorer uses its internal Expert Debugger to analyze the logs and apply fixes to the `docker-compose.yml` automatically.
+
+### 5. Queue Safety
+If a chat-driven OpenClaw install stalls or is retried, Armorer reports the last visible setup step, cleans or supersedes stale queue/status files, and makes that cleanup visible in chat/TUI rather than leaving the operator blocked indefinitely.

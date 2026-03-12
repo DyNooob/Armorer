@@ -27,6 +27,8 @@ To add a skill to an installed agent, use the `inject` command:
 armorer inject openclaw brave-search
 ```
 
+During OpenClaw chat/TUI setup, Armorer can also ask for Armory skill names and inject them directly into the final `.openclaw/openclaw.json` `mcpServers` config as part of first-run setup.
+
 **How it works:**
 1.  Armorer locates the main configuration file for the agent (detected during installation).
 2.  It uses an AI Agent to analyze the file structure.

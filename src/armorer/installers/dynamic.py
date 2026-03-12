@@ -6,6 +6,7 @@ import yaml
 import atexit
 import threading
 import subprocess
+import logging
 import typer
 import json
 from collections import deque
@@ -49,6 +50,7 @@ from armorer.knowledge.hints import load_agent_hints
 from armorer.catalog import resolve_playbook
 
 editor = None
+logger = logging.getLogger(__name__)
 
 
 class SearchTool:
@@ -3330,20 +3332,6 @@ class DynamicInstaller(BaseInstaller):
                     os.environ.pop("BYPASS_TOOL_CONSENT", None)
                 else:
                     os.environ["BYPASS_TOOL_CONSENT"] = prev_consent
-            
-            # Quiet status
-            console.print(f"  [dim]  ℹ  Armorer fix received. Processing...[/dim]")
-            
-            if fix_obj and fix_obj.fix_type:
-                # Log the fix for debugging
-                log_path = Path.home() / ".armorer" / "diagnostics.log"
-                log_path.parent.mkdir(parents=True, exist_ok=True)
-                with open(log_path, "a") as f:
-                    f.write(f"\n--- {time.ctime()} ---\n{fix_obj.model_dump_json(indent=2)}\n")
-                
-                return fix_obj.model_dump()
-            else:
-                console.print("[red]❌ Failed to obtain valid fix from Armorer response.[/red]")
         except Exception as e:
             # E6: Log full stack trace instead of just the message
             import traceback
@@ -3437,6 +3425,32 @@ class DynamicInstaller(BaseInstaller):
 
     # ── Environment Configuration ────────────────────────────────────────────
 
+    @staticmethod
+    def _merge_env_lines(existing_lines: List[str], updates: Dict[str, str]) -> List[str]:
+        merged: List[str] = []
+        seen: set[str] = set()
+
+        for raw in existing_lines:
+            line = raw.rstrip("\n")
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#") or "=" not in line:
+                merged.append(line)
+                continue
+
+            key, _sep, _value = line.partition("=")
+            env_key = key.strip()
+            if env_key in updates:
+                merged.append(f"{env_key}={updates[env_key]}")
+                seen.add(env_key)
+            else:
+                merged.append(line)
+
+        for env_key in sorted(updates):
+            if env_key not in seen:
+                merged.append(f"{env_key}={updates[env_key]}")
+
+        return merged
+
     def _maybe_configure_env(self):
         compose_dir = self._compose_dir or self.install_dir
         self._ensure_path_env_defaults(compose_dir)
@@ -3447,40 +3461,55 @@ class DynamicInstaller(BaseInstaller):
             return
 
         vars_needed = set(
-            re.findall(r'\$\{([A-Z_][A-Z0-9_]*)\}', compose_path.read_text())
+            re.findall(r'\$\{([A-Za-z_][A-Za-z0-9_]*)\}', compose_path.read_text())
         )
         if not vars_needed:
             _step_done("Configuring environment", "no env vars required")
             return
 
         env_path = compose_dir / ".env"
-        if env_path.exists():
-            _step_done("Configuring environment", ".env already exists")
-            return
+        had_env = env_path.exists()
+        existing_env = _load_dotenv_kv(env_path) if had_env else {}
 
         from armorer.config import ConfigManager
         config_manager = ConfigManager()
-        
-        env_content = [f"# {self.app_name} — Environment Configuration", ""]
-        missing_vars = []
 
-        # 1. Try to auto-resolve from Vault
+        env_values: Dict[str, str] = {}
+        missing_vars = []
+        auto_filled = []
+
+        # 1. Resolve from existing .env first, then from Armorer config/vault.
         for var in sorted(vars_needed):
+            existing_val = str(existing_env.get(var) or "").strip()
+            if existing_val:
+                env_values[var] = existing_val
+                continue
+
             vault_val = config_manager.find_vault_key(var)
             if vault_val:
-                env_content.append(f"{var}={vault_val}")
+                env_values[var] = str(vault_val)
+                if had_env:
+                    auto_filled.append(var)
             else:
+                env_values[var] = ""
                 missing_vars.append(var)
+
+        if had_env and not missing_vars and not auto_filled:
+            _step_done("Configuring environment", ".env already exists")
+            return
+
+        base_lines = env_path.read_text().splitlines() if had_env else [f"# {self.app_name} — Environment Configuration", ""]
 
         # 2. If non-interactive, just dump empty placeholders for missing
         if not self.options.get("confirm", True):
-            for var in missing_vars:
-                env_content.append(f"{var}=")
-            env_path.write_text("\n".join(env_content) + "\n")
-            _step_done("Configuring environment", f"generated template at {env_path}")
+            updates = {var: env_values.get(var, "") for var in sorted(vars_needed)}
+            env_path.write_text("\n".join(self._merge_env_lines(base_lines, updates)) + "\n")
+            detail = "updated existing .env" if had_env else f"generated template at {env_path}"
+            _step_done("Configuring environment", detail)
             return
 
         # 3. Interactive: Dashboard for missing variables
+        final_detail = "updated existing .env" if had_env else "configuration finalized"
         if missing_vars:
             import questionary
             
@@ -3524,16 +3553,10 @@ class DynamicInstaller(BaseInstaller):
                 ).ask()
 
                 if not action or "Skip All" in action:
-                    # Write placeholders anyway to prevent Docker WARN spam
-                    for var in missing_vars:
-                        env_content.append(f"{var}=")
-                    _step_done("Configuring environment", "skipped (placeholders created to mute warnings)")
+                    final_detail = "skipped (placeholders created to mute warnings)"
                     break
                 
                 if action == "Save & Proceed":
-                    # Update env_content with whatever was set
-                    for var, val in config_state.items():
-                        env_content.append(f"{var}={val or ''}")
                     break
                 
                 # Extract variable name from "Set VAR_NAME"
@@ -3547,9 +3570,13 @@ class DynamicInstaller(BaseInstaller):
                             config_manager.save_to_vault(var_to_set, val, description=f"Saved during {self.app_name} installation")
                 else:
                     config_state[var_to_set] = "" # Allow clearing if they change their mind
-                
-        env_path.write_text("\n".join(env_content) + "\n")
-        _step_done("Configuring environment", "configuration finalized")
+
+            for var in missing_vars:
+                env_values[var] = config_state.get(var, "")
+
+        updates = {var: env_values.get(var, "") for var in sorted(vars_needed)}
+        env_path.write_text("\n".join(self._merge_env_lines(base_lines, updates)) + "\n")
+        _step_done("Configuring environment", final_detail)
 
     def _ensure_path_env_defaults(self, compose_dir: Path):
         """Auto-fill common path variables used in volume mappings when missing."""
@@ -3682,6 +3709,12 @@ class DynamicInstaller(BaseInstaller):
     def _register(self, is_git: bool = False, run_commands: List[Dict[str, str]] = None):
         discovery = self._discover_config_structure()
         register_path = self._docker_compose_cwd
+        playbook = self._active_playbook or resolve_playbook(self.app_name) or resolve_playbook(self.instance_name)
+        tolerate_registry_failure = (
+            bool(playbook)
+            and str(getattr(playbook, "id", "") or "").strip().lower() == "openclaw"
+            and str(self.instance_name or "").strip() == "openclaw"
+        )
         metadata = AppMetadata(
             name=self.instance_name,
             install_path=str(register_path),
@@ -3695,8 +3728,19 @@ class DynamicInstaller(BaseInstaller):
             monitoring_mode=str(discovery.get("monitoring_mode", "file") or "file"),
             run_commands=run_commands or [],
         )
-        self.registry.add_app(metadata)
-        register_path.mkdir(parents=True, exist_ok=True)
-        (register_path / ".armorer_monitor.json").write_text(
-            json.dumps({"targets": metadata.monitor_targets})
-        )
+        try:
+            self.registry.add_app(metadata)
+        except OSError as exc:
+            if not tolerate_registry_failure:
+                raise
+            logger.debug("Continuing without persisted registry metadata for OpenClaw install: %s", exc)
+            console.print(
+                "[dim]Registry metadata could not be saved for `openclaw`; continuing with install-root fallback.[/dim]"
+            )
+        try:
+            register_path.mkdir(parents=True, exist_ok=True)
+            (register_path / ".armorer_monitor.json").write_text(
+                json.dumps({"targets": metadata.monitor_targets})
+            )
+        except OSError as exc:
+            logger.debug("Skipping monitor sidecar update for %s: %s", register_path, exc)

@@ -274,8 +274,13 @@ class ConversationGuard:
 
     def conversation_id(self, source: str, metadata: Optional[Dict[str, Any]]) -> str:
         meta = metadata or {}
-        channel = str(meta.get("channel_id") or meta.get("user_id") or "default")
-        return f"{source}:{channel}"
+        source_name = str(source or "cli")
+        channel_id = str(meta.get("channel_id") or "").strip()
+        user_id = str(meta.get("user_id") or "").strip()
+        if source_name in {"telegram", "signal"} and channel_id and user_id:
+            return f"{source_name}:{channel_id}:{user_id}"
+        channel = channel_id or user_id or "default"
+        return f"{source_name}:{channel}"
 
     def inspect_input(self, text: str) -> GuardInspection:
         return self._inspect_text(text=text, is_output=False)
@@ -419,7 +424,7 @@ class ConversationGuard:
     def _regex_redact(self, text: str) -> str:
         redacted = str(text or "")
         patterns = [
-            (r"(?i)\b(sk-[a-z0-9]{20,})\b", "[REDACTED_OPENAI_KEY]"),
+            (r"(?i)\b(sk-[a-z0-9_-]{20,})\b", "[REDACTED_OPENAI_KEY]"),
             (r"(?i)\b(AIza[0-9A-Za-z\-_]{20,})\b", "[REDACTED_GEMINI_KEY]"),
             (r"(?i)\b(bearer\s+[a-z0-9\-\._~\+\/]+=*)\b", "[REDACTED_BEARER]"),
             (r"(?i)\b([a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,})\b", "[REDACTED_EMAIL]"),

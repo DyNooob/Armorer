@@ -6,6 +6,24 @@ import time
 from pathlib import Path
 from typing import Optional, Dict, Any
 
+
+def armorer_config_dir_override() -> Optional[Path]:
+    for env_name in ("ARMORER_CONFIG_DIR", "CONFIG_DIR"):
+        raw = str(os.getenv(env_name) or "").strip()
+        if raw:
+            return Path(raw).expanduser()
+    return None
+
+
+def resolve_armorer_config_dir(default: Optional[Path] = None) -> Path:
+    override = armorer_config_dir_override()
+    if override is not None:
+        return override
+    if default is not None:
+        return Path(default).expanduser()
+    return Path.home() / ".armorer"
+
+
 class ConfigManager:
     """Manages configuration via vault/keyring (for secrets) and .env (for non-secrets)."""
     
@@ -15,6 +33,15 @@ class ConfigManager:
 
     def __init__(self, env_path: str = ".env"):
         self.env_path = Path(env_path)
+        class_config_dir = Path(type(self).CONFIG_DIR)
+        class_vault_file = Path(type(self).VAULT_FILE)
+        config_dir_override = armorer_config_dir_override()
+        self.CONFIG_DIR = resolve_armorer_config_dir(class_config_dir)
+        self.VAULT_FILE = (
+            self.CONFIG_DIR / class_vault_file.name
+            if config_dir_override
+            else class_vault_file.expanduser()
+        )
         # Create .env if it doesn't exist
         if not self.env_path.exists():
             with open(self.env_path, "w") as f:
