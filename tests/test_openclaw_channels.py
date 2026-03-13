@@ -28,6 +28,21 @@ def test_bind_openclaw_channels_telegram(mock_run, tmp_path):
 
 
 @patch("armorer.apps.openclaw.channels.subprocess.run")
+def test_bind_openclaw_channels_telegram_falls_back_to_config_managed_runtime(mock_run, tmp_path):
+    mock_run.return_value = MagicMock(returncode=1, stdout="", stderr="Unknown channel: telegram")
+
+    result = bind_openclaw_channels(
+        tmp_path,
+        ["telegram"],
+        {"TELEGRAM_BOT_TOKEN": "123:abc"},
+    )
+
+    assert result["bound_channels"] == []
+    assert result["config_managed_channels"] == ["telegram"]
+    assert result["warnings"] == []
+
+
+@patch("armorer.apps.openclaw.channels.subprocess.run")
 def test_verify_openclaw_channels_reports_probe_state(mock_run, tmp_path):
     mock_run.return_value = MagicMock(
         returncode=0,

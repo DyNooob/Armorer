@@ -7,6 +7,7 @@ from .channels import (
     approve_openclaw_pairings,
     bind_openclaw_channels,
     discover_openclaw_pairing_requests,
+    seed_openclaw_telegram_allowlist,
     verify_openclaw_channels,
 )
 from .skills import (
@@ -26,6 +27,7 @@ __all__ = [
     "verify_openclaw_channels",
     "approve_openclaw_pairings",
     "discover_openclaw_pairing_requests",
+    "seed_openclaw_telegram_allowlist",
     "OpenClawSkill",
     "OpenClawSkillCheck",
     "check_openclaw_skill",

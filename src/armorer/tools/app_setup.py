@@ -17,7 +17,11 @@ from armorer.apps.openclaw import (
     runtime_openclaw_bin_exists,
     verify_openclaw_channels,
 )
-from armorer.compose_runtime import load_compose_services, recreate_compose_service
+from armorer.compose_runtime import (
+    load_compose_services,
+    recreate_compose_service,
+    wait_for_compose_service_ready,
+)
 from armorer.apps.openclaw.credential_help import CREDENTIAL_HELP
 from armorer.config import ConfigManager
 from armorer.registry import AppRegistry
@@ -543,24 +547,73 @@ def apply_openclaw_config(
         secrets_map=effective_secrets,
         managed_skill_keys=managed_skill_keys,
     )
+    runtime_access_issues = list(result.get("runtime_access_issues") or [])
+    if runtime_access_issues:
+        return {
+            "ok": False,
+            "message": "OpenClaw runtime files were written, but the gateway runtime still cannot read them.",
+            "errors": runtime_access_issues,
+            "warnings": list(validation.get("warnings") or []),
+            "missing_credentials": [],
+            "prepared_skills": prepared_skills,
+        }
+
     runtime_restart = {"restarted": False, "warnings": []}
-    if result.get("runtime_env_changed"):
+    if result.get("runtime_env_changed") or result.get("bootstrap_config_changed"):
         services = load_compose_services(install_dir)
         if "openclaw-gateway" in services:
             restart_result = recreate_compose_service(install_dir, "openclaw-gateway")
             if restart_result.returncode == 0:
                 runtime_restart["restarted"] = True
+                ready_result = wait_for_compose_service_ready(install_dir, "openclaw-gateway", timeout_seconds=120)
+                if not ready_result.get("ok"):
+                    detail_parts: List[str] = []
+                    status = str(ready_result.get("status") or "").strip()
+                    health = str(ready_result.get("health") or "").strip()
+                    if status:
+                        detail_parts.append(f"status={status}")
+                    if health and health != "none":
+                        detail_parts.append(f"health={health}")
+                    if ready_result.get("restart_count") is not None:
+                        detail_parts.append(f"restarts={ready_result.get('restart_count')}")
+                    errors = [
+                        "OpenClaw gateway did not become ready after configuration was applied."
+                    ]
+                    if detail_parts:
+                        errors.append("Gateway state: " + ", ".join(detail_parts))
+                    compose_ps = str(ready_result.get("compose_ps") or "").strip()
+                    recent_logs = str(ready_result.get("recent_logs") or "").strip()
+                    if compose_ps:
+                        errors.append("compose ps:\n" + compose_ps)
+                    if recent_logs:
+                        errors.append("recent logs:\n" + recent_logs[:2000])
+                    return {
+                        "ok": False,
+                        "message": "OpenClaw gateway failed to become ready after setup.",
+                        "errors": errors,
+                        "warnings": list(validation.get("warnings") or []),
+                        "missing_credentials": [],
+                        "prepared_skills": prepared_skills,
+                    }
             else:
                 err = (restart_result.stderr or restart_result.stdout or "").strip()
-                runtime_restart["warnings"].append(
-                    f"Runtime env changed, but Armorer could not restart openclaw-gateway automatically: {err.splitlines()[-1] if err else 'unknown error'}"
-                )
+                return {
+                    "ok": False,
+                    "message": "OpenClaw runtime changed, but Armorer could not restart the gateway automatically.",
+                    "errors": [err.splitlines()[-1] if err else "unknown error"],
+                    "warnings": list(validation.get("warnings") or []),
+                    "missing_credentials": [],
+                    "prepared_skills": prepared_skills,
+                }
     if bind_channels:
         channel_bind = bind_openclaw_channels(install_dir, list(proposed.enabled_channels), effective_secrets)
-        channels_to_verify = list(channel_bind.get("bound_channels", []) or [])
+        channels_to_verify = sorted(
+            set(channel_bind.get("bound_channels", []) or [])
+            | set(channel_bind.get("config_managed_channels", []) or [])
+        )
         channel_verify = verify_openclaw_channels(install_dir, channels_to_verify) if channels_to_verify else {"statuses": {}, "warnings": []}
     else:
-        channel_bind = {"bound_channels": [], "warnings": []}
+        channel_bind = {"bound_channels": [], "config_managed_channels": [], "warnings": []}
         channel_verify = {"statuses": {}, "warnings": []}
     pairing_result = approve_openclaw_pairings(install_dir, pairing_codes or {}) if pairing_codes else {"statuses": {}, "warnings": []}
     app_meta.app_config_state = result.get("app_config_state", {})

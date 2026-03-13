@@ -12,13 +12,13 @@ RUN set -eux; \
     apt-get clean; \
     rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*
 
-# Install Docker CLI + Compose plugin directly so the container can talk to the
-# host daemon over the mounted socket without depending on distro packaging.
+# Install Docker CLI + Compose/Buildx plugins directly so the container can talk
+# to the host daemon over the mounted socket without depending on distro packaging.
 RUN set -eux; \
     arch="$(dpkg --print-architecture)"; \
     case "$arch" in \
-        amd64) docker_arch="x86_64" ;; \
-        arm64) docker_arch="aarch64" ;; \
+        amd64) docker_arch="x86_64"; buildx_arch="amd64" ;; \
+        arm64) docker_arch="aarch64"; buildx_arch="arm64" ;; \
         *) echo "Unsupported architecture: $arch" >&2; exit 1 ;; \
     esac; \
     curl -fsSL "https://download.docker.com/linux/static/stable/${docker_arch}/docker-29.3.0.tgz" \
@@ -26,8 +26,11 @@ RUN set -eux; \
     tar -xzf /tmp/docker.tgz -C /tmp; \
     install -m 0755 /tmp/docker/docker /usr/local/bin/docker; \
     mkdir -p /usr/local/libexec/docker/cli-plugins; \
+    curl -fsSL "https://github.com/docker/buildx/releases/download/v0.23.0/buildx-v0.23.0.linux-${buildx_arch}" \
+        -o /usr/local/libexec/docker/cli-plugins/docker-buildx; \
     curl -fsSL "https://github.com/docker/compose/releases/download/v2.35.1/docker-compose-linux-${docker_arch}" \
         -o /usr/local/libexec/docker/cli-plugins/docker-compose; \
+    chmod +x /usr/local/libexec/docker/cli-plugins/docker-buildx; \
     chmod +x /usr/local/libexec/docker/cli-plugins/docker-compose; \
     rm -rf /tmp/docker /tmp/docker.tgz
 
@@ -37,6 +40,7 @@ RUN pip install --no-cache-dir \
     python-dotenv \
     rich \
     questionary \
+    InquirerPy \
     pyyaml \
     google-genai \
     typer \

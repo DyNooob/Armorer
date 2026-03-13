@@ -48,6 +48,8 @@ setup:
     - label: Lock down OpenClaw permissions
       command: >-
         bash -lc 'mkdir -p .openclaw &&
-        chmod 700 .openclaw &&
-        if [ -f .openclaw/openclaw.json ]; then chmod 600 .openclaw/openclaw.json; fi'
+        chmod 755 .openclaw &&
+        if [ -f .openclaw/openclaw.json ]; then chmod 644 .openclaw/openclaw.json; fi &&
+        mkdir -p workspace &&
+        chmod 755 workspace'
       cwd: .

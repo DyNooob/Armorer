@@ -84,6 +84,21 @@ def _ui_checkbox(message: str, choices: List[Any]):
     return questionary.checkbox(message, choices=choices).ask()
 
 
+def _ui_choice(title: str, value: Any, *, checked: bool = False) -> Any:
+    if _HAS_INQUIRERPY:
+        item = {"name": title, "value": value}
+        if checked:
+            item["enabled"] = True
+        return item
+    return questionary.Choice(title=title, value=value, checked=checked)
+
+
+def _ui_choice_value(choice: Any) -> Any:
+    if isinstance(choice, dict):
+        return choice.get("value")
+    return getattr(choice, "value", choice)
+
+
 def _armorer_config_dir() -> Path:
     return resolve_armorer_config_dir()
 
@@ -155,6 +170,7 @@ def _check_self_dockerize():
     armorer_config.mkdir(parents=True, exist_ok=True)
 
     try:
+        exec_cmd: Optional[List[str]] = None
         with console.status("[bold cyan]🛡️  Armorer is entering the sandbox (secure default)..."):
             force_rebuild = str(os.getenv("ARMORER_SANDBOX_REBUILD", "")).strip().lower() in {"1", "true", "yes", "on"}
             sandbox_name = os.getenv("ARMORER_SANDBOX_NAME", "armorer-sandbox")
@@ -216,6 +232,8 @@ def _check_self_dockerize():
                 exec_cmd.append("-i")
             exec_cmd.extend([sandbox_name, "python", "src/armorer/main.py"])
             exec_cmd.extend(args)
+        console.print()
+        if exec_cmd:
             os.execvp("docker", exec_cmd)
     except Exception as e:
         safe_detail = _sanitize_bridge_user_text(str(e).strip() or e.__class__.__name__)[:300]
@@ -1711,6 +1729,43 @@ def _recent_compose_diagnostics(install_dir: Path, services: Optional[List[str]]
     return "\n\n".join(details).strip()
 
 
+def _compose_service_state(install_dir: Path, service_name: str) -> tuple[str, bool]:
+    try:
+        res = subprocess.run(
+            ["docker", "compose", "ps", "--format", "json"],
+            cwd=install_dir,
+            capture_output=True,
+            text=True,
+            timeout=8,
+        )
+        if res.returncode == 0 and (res.stdout or "").strip():
+            entries: List[Dict[str, Any]] = []
+            raw = (res.stdout or "").strip()
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, list):
+                    entries = [item for item in parsed if isinstance(item, dict)]
+                elif isinstance(parsed, dict):
+                    entries = [parsed]
+            except json.JSONDecodeError:
+                for line in raw.splitlines():
+                    try:
+                        item = json.loads(line)
+                        if isinstance(item, dict):
+                            entries.append(item)
+                    except json.JSONDecodeError:
+                        continue
+            for item in entries:
+                if str(item.get("Service") or item.get("service") or "").strip() != service_name:
+                    continue
+                state = str(item.get("State") or item.get("state") or item.get("Status") or item.get("status") or "").strip()
+                low = state.lower()
+                return state or "unknown", low in {"running", "healthy"} or "running" in low or "healthy" in low
+    except Exception:
+        pass
+    return "stopped", False
+
+
 def _docker_daemon_unavailable(detail: str) -> bool:
     low_detail = str(detail or "").lower()
     markers = (
@@ -2687,10 +2742,14 @@ def _truncate_menu_text(text: str, max_len: int) -> str:
 
 def _format_action_choice_title(label: str, desc: str, *, tag: str, width: int) -> str:
     max_width = max(56, min(width, 110))
-    label_part = _truncate_menu_text(label, 24)
-    desc_room = max(16, max_width - 38)
+    label_part = _truncate_menu_text(label, 30)
+    desc_room = max(16, max_width - 34)
     desc_part = _truncate_menu_text(desc, desc_room)
-    return f"{label_part:<24} [{tag}]  {desc_part}"
+    return f"{label_part:<30}  {desc_part}"
+
+
+def _menu_section(title: str) -> Any:
+    return Separator(f"━━ {title} ━━")
 
 
 def _is_setup_run_command(cmd: Dict[str, Any]) -> bool:
@@ -2700,6 +2759,687 @@ def _is_setup_run_command(cmd: Dict[str, Any]) -> bool:
     if category == "setup":
         return True
     return any(k in f"{label} {command}" for k in ("setup", "onboard", "configure", "init", "wizard", "migrate"))
+
+
+def _first_setup_run_command(run_commands: Optional[List[Dict[str, Any]]]) -> Optional[Dict[str, Any]]:
+    for cmd in run_commands or []:
+        if _is_setup_run_command(cmd):
+            return cmd
+    return None
+
+
+def _resolve_openclaw_install_dir(agent: str) -> Optional[Path]:
+    registry = AppRegistry()
+    app = registry.get_app(agent)
+    if not app:
+        return None
+    install_dir = Path(str(app.install_path or "")).expanduser()
+    if not install_dir.exists():
+        return None
+    return install_dir
+
+
+def _extract_json_object(text: str) -> Optional[Any]:
+    raw = str(text or "").strip()
+    if not raw:
+        return None
+    decoder = json.JSONDecoder()
+    for idx, ch in enumerate(raw):
+        if ch not in "[{":
+            continue
+        try:
+            parsed, _ = decoder.raw_decode(raw[idx:])
+            return parsed
+        except Exception:
+            continue
+    return None
+
+
+def _openclaw_runtime_mount_path(install_dir: Path, run_env: Dict[str, str], env_key: str, default_relative: str) -> Path:
+    from dotenv import dotenv_values
+
+    raw = str(run_env.get(env_key) or "").strip()
+    if not raw:
+        env_values = dotenv_values(install_dir / ".env")
+        raw = str(env_values.get(env_key) or "").strip()
+    if not raw:
+        raw = default_relative
+    path = Path(raw).expanduser()
+    if not path.is_absolute():
+        path = (install_dir / path).resolve()
+    return path
+
+
+def _openclaw_runtime_image(install_dir: Path, run_env: Dict[str, str]) -> str:
+    from dotenv import dotenv_values
+
+    image = str(run_env.get("OPENCLAW_IMAGE") or "").strip()
+    if image:
+        return image
+    env_values = dotenv_values(install_dir / ".env")
+    image = str(env_values.get("OPENCLAW_IMAGE") or "").strip()
+    return image or "openclaw:local"
+
+
+def _openclaw_provider_models(agent: str, provider: str) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+    install_dir = _resolve_openclaw_install_dir(agent)
+    if install_dir is None:
+        return [], "OpenClaw install directory is unavailable."
+
+    run_env = _build_runtime_env(install_dir)
+    compose_cmd = [
+        "docker",
+        "compose",
+        "run",
+        "--rm",
+        "-T",
+        "--no-deps",
+        "openclaw-cli",
+        "models",
+        "list",
+        "--all",
+        "--provider",
+        provider,
+        "--json",
+    ]
+
+    def _run_models(cmd: List[str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            cmd,
+            cwd=install_dir,
+            env=run_env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+
+    try:
+        res = _run_models(compose_cmd)
+    except Exception as exc:
+        return [], f"OpenClaw model discovery failed: {exc}"
+
+    output = "\n".join(part for part in ((res.stdout or "").strip(), (res.stderr or "").strip()) if part).strip()
+    compose_failed = res.returncode != 0
+    if compose_failed:
+        config_dir = _openclaw_runtime_mount_path(install_dir, run_env, "OPENCLAW_CONFIG_DIR", ".openclaw")
+        workspace_dir = _openclaw_runtime_mount_path(install_dir, run_env, "OPENCLAW_WORKSPACE_DIR", "workspace")
+        image = _openclaw_runtime_image(install_dir, run_env)
+        docker_run_cmd = [
+            "docker",
+            "run",
+            "--rm",
+            "--network",
+            "none",
+            "-e",
+            "HOME=/home/node",
+            "-e",
+            "TERM=xterm-256color",
+            "-v",
+            f"{config_dir}:/home/node/.openclaw",
+            "-v",
+            f"{workspace_dir}:/home/node/.openclaw/workspace",
+            image,
+            "node",
+            "dist/index.js",
+            "models",
+            "list",
+            "--all",
+            "--provider",
+            provider,
+            "--json",
+        ]
+        try:
+            fallback_res = _run_models(docker_run_cmd)
+            fallback_output = "\n".join(
+                part for part in ((fallback_res.stdout or "").strip(), (fallback_res.stderr or "").strip()) if part
+            ).strip()
+            if fallback_res.returncode == 0:
+                res = fallback_res
+                output = fallback_output
+        except Exception:
+            pass
+
+    if res.returncode != 0:
+        detail = output or f"exit code {res.returncode}"
+        return [], f"OpenClaw model discovery failed: {detail[:700]}"
+    if "No models found." in output:
+        return [], None
+
+    payload = _extract_json_object(res.stdout or output)
+    if not isinstance(payload, dict):
+        return [], "OpenClaw did not return parseable model data."
+    models = payload.get("models")
+    if not isinstance(models, list):
+        return [], "OpenClaw model response did not include a models list."
+    normalized = [item for item in models if isinstance(item, dict)]
+    return normalized, None
+
+
+def _openclaw_discovered_catalog(agent: str) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+    install_dir = _resolve_openclaw_install_dir(agent)
+    if install_dir is None:
+        return [], "OpenClaw install directory is unavailable."
+
+    run_env = _build_runtime_env(install_dir)
+    compose_cmd = [
+        "docker",
+        "compose",
+        "run",
+        "--rm",
+        "-T",
+        "--no-deps",
+        "openclaw-cli",
+        "models",
+        "list",
+        "--all",
+        "--json",
+    ]
+
+    def _run_models(cmd: List[str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            cmd,
+            cwd=install_dir,
+            env=run_env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+
+    try:
+        res = _run_models(compose_cmd)
+    except Exception as exc:
+        return [], f"OpenClaw model catalog discovery failed: {exc}"
+
+    output = "\n".join(part for part in ((res.stdout or "").strip(), (res.stderr or "").strip()) if part).strip()
+    if res.returncode != 0:
+        config_dir = _openclaw_runtime_mount_path(install_dir, run_env, "OPENCLAW_CONFIG_DIR", ".openclaw")
+        workspace_dir = _openclaw_runtime_mount_path(install_dir, run_env, "OPENCLAW_WORKSPACE_DIR", "workspace")
+        image = _openclaw_runtime_image(install_dir, run_env)
+        docker_run_cmd = [
+            "docker",
+            "run",
+            "--rm",
+            "--network",
+            "none",
+            "-e",
+            "HOME=/home/node",
+            "-e",
+            "TERM=xterm-256color",
+            "-v",
+            f"{config_dir}:/home/node/.openclaw",
+            "-v",
+            f"{workspace_dir}:/home/node/.openclaw/workspace",
+            image,
+            "node",
+            "dist/index.js",
+            "models",
+            "list",
+            "--all",
+            "--json",
+        ]
+        try:
+            fallback_res = _run_models(docker_run_cmd)
+            fallback_output = "\n".join(
+                part for part in ((fallback_res.stdout or "").strip(), (fallback_res.stderr or "").strip()) if part
+            ).strip()
+            if fallback_res.returncode == 0:
+                res = fallback_res
+                output = fallback_output
+        except Exception:
+            pass
+
+    if res.returncode != 0:
+        detail = output or f"exit code {res.returncode}"
+        return [], f"OpenClaw model catalog discovery failed: {detail[:700]}"
+    if "No models found." in output:
+        return [], None
+
+    payload = _extract_json_object(res.stdout or output)
+    if not isinstance(payload, dict):
+        return [], "OpenClaw did not return parseable model catalog data."
+    models = payload.get("models")
+    if not isinstance(models, list):
+        return [], "OpenClaw model catalog response did not include a models list."
+    normalized = [item for item in models if isinstance(item, dict)]
+    return normalized, None
+
+
+def _openclaw_discovered_providers(models: List[Dict[str, Any]]) -> List[str]:
+    providers: List[str] = []
+    seen = set()
+    for entry in models:
+        key = str(entry.get("key") or "").strip()
+        if "/" not in key:
+            continue
+        provider = key.split("/", 1)[0].strip()
+        if not provider or provider in seen:
+            continue
+        seen.add(provider)
+        providers.append(provider)
+    return providers
+
+
+def _normalize_openclaw_provider_id(provider: str) -> str:
+    value = str(provider or "").strip().lower()
+    return {
+        "google": "gemini",
+    }.get(value, value)
+
+
+def _openclaw_model_choice(provider: str, entry: Dict[str, Any]) -> Optional[Any]:
+    key = str(entry.get("key") or "").strip()
+    if not key:
+        return None
+    prefix = f"{provider}/"
+    model_id = key[len(prefix) :] if key.startswith(prefix) else key
+    name = str(entry.get("name") or "").strip()
+    hints: List[str] = []
+    if name and name != model_id:
+        hints.append(name)
+    context_window = entry.get("contextWindow")
+    if isinstance(context_window, int) and context_window > 0:
+        hints.append(f"ctx {context_window}")
+    input_mode = str(entry.get("input") or "").strip()
+    if input_mode:
+        hints.append(input_mode)
+    if entry.get("local") is True:
+        hints.append("local")
+    title = model_id
+    if hints:
+        title += "  " + " · ".join(hints)
+    return _ui_choice(_truncate_menu_text(title, 110), model_id)
+
+
+def _parse_telegram_allow_ids(raw: str) -> List[str]:
+    ids: List[str] = []
+    for token in re.split(r"[\s,]+", str(raw or "").strip()):
+        if not token:
+            continue
+        token = token.strip()
+        if token not in ids:
+            ids.append(token)
+    return ids
+
+
+def _run_openclaw_telegram_pairing(agent: str) -> None:
+    from armorer.apps.openclaw import (
+        discover_openclaw_pairing_requests,
+        seed_openclaw_telegram_allowlist,
+        verify_openclaw_channels,
+    )
+    from armorer.tools.app_setup import apply_openclaw_config
+
+    install_dir = _resolve_openclaw_install_dir(agent)
+    if install_dir is None or not sys.stdin.isatty():
+        return
+    gateway_state, gateway_running = _compose_service_state(install_dir, "openclaw-gateway")
+    if not gateway_running:
+        console.print(
+            f"[yellow]Telegram pairing cannot continue yet because the OpenClaw gateway is not running (current state: {gateway_state}). Start or repair the gateway first, then retry pairing.[/yellow]"
+        )
+        return
+
+    pending_requests = discover_openclaw_pairing_requests(install_dir, "telegram")
+    if pending_requests:
+        console.print(
+            Panel(
+                "[bold cyan]Telegram Pairing[/bold cyan]\n"
+                "A Telegram pairing request is already pending. Paste the code from Telegram to approve it now.",
+                border_style="cyan",
+                expand=False,
+            )
+        )
+    else:
+        console.print(
+            Panel(
+                "[bold cyan]Telegram Pairing[/bold cyan]\n"
+                "Send a message to your Telegram bot now. When it gives you a pairing code, paste it here so Armorer can approve it immediately.",
+                border_style="cyan",
+                expand=False,
+            )
+        )
+
+    pairing_code = _ui_text("Telegram pairing code:", default="")
+    code = re.sub(r"\s+", "", str(pairing_code or "")).upper()
+    if not code:
+        console.print("[yellow]Telegram pairing is still pending. Run Armorer-Managed Setup again when you have the pairing code.[/yellow]")
+        return
+    matched_request = None
+    for request in pending_requests:
+        if str(request.get("code") or "").strip().upper() == code:
+            matched_request = request
+            break
+
+    with console.status("[bold cyan]Approving Telegram pairing...[/bold cyan]"):
+        pairing_result = apply_openclaw_config(
+            agent,
+            pairing_codes={"telegram": code},
+            bind_channels=False,
+        )
+    pairing_status = ((pairing_result.get("pairing_approval") or {}).get("statuses") or {}).get("telegram") or {}
+    if not pairing_status.get("approved"):
+        detail = str(pairing_status.get("detail") or "").strip()
+        if not detail:
+            warnings = pairing_result.get("warnings") or []
+            detail = str(warnings[0]).strip() if warnings else "unknown error"
+        console.print(f"[yellow]Telegram pairing approval failed:[/yellow] {detail}")
+        return
+
+    detected_account_id = str((matched_request or {}).get("account_id") or "").strip()
+    auto_seed_result = None
+    if detected_account_id:
+        extra_ids: List[str] = []
+        if _ui_confirm("Add more Telegram allowlist IDs now?", default=False):
+            raw_extra = _ui_text("Additional Telegram ID(s) (comma-separated, blank to skip):", default="") or ""
+            extra_ids = _parse_telegram_allow_ids(raw_extra)
+        with console.status("[bold cyan]Updating Telegram allowlist...[/bold cyan]"):
+            auto_seed_result = seed_openclaw_telegram_allowlist(
+                install_dir,
+                account_id=detected_account_id,
+                extra_ids=extra_ids,
+            )
+        for warning in auto_seed_result.get("warnings") or []:
+            console.print(f"[yellow]{warning}[/yellow]")
+        if auto_seed_result.get("ok"):
+            seeded_ids = [str(v).strip() for v in auto_seed_result.get("seeded_ids") or [] if str(v).strip()]
+            allow_from = [str(v).strip() for v in auto_seed_result.get("allow_from") or [] if str(v).strip()]
+            if seeded_ids:
+                console.print(
+                    f"[green]✓ Added Telegram allowlist ID(s):[/green] {', '.join(seeded_ids)}"
+                )
+            if allow_from:
+                console.print(
+                    f"[dim]Telegram allowFrom now includes:[/dim] {', '.join(allow_from)}"
+                )
+    else:
+        console.print(
+            "[yellow]Telegram pairing was approved, but OpenClaw did not provide a sender account ID for automatic allowlist seeding.[/yellow]"
+        )
+        if _ui_confirm("Add Telegram allowlist IDs manually now?", default=True):
+            raw_ids = _ui_text("Telegram ID(s) to allow (comma-separated, blank to skip):", default="") or ""
+            manual_ids = _parse_telegram_allow_ids(raw_ids)
+            if manual_ids:
+                with console.status("[bold cyan]Updating Telegram allowlist...[/bold cyan]"):
+                    auto_seed_result = seed_openclaw_telegram_allowlist(
+                        install_dir,
+                        account_id=manual_ids[0],
+                        extra_ids=manual_ids[1:],
+                    )
+                for warning in auto_seed_result.get("warnings") or []:
+                    console.print(f"[yellow]{warning}[/yellow]")
+                if auto_seed_result.get("ok"):
+                    allow_from = [str(v).strip() for v in auto_seed_result.get("allow_from") or [] if str(v).strip()]
+                    if allow_from:
+                        console.print(
+                            f"[dim]Telegram allowFrom now includes:[/dim] {', '.join(allow_from)}"
+                        )
+
+    with console.status("[bold cyan]Verifying Telegram...[/bold cyan]"):
+        channel_verify = verify_openclaw_channels(install_dir, ["telegram"])
+    telegram_status = (channel_verify.get("statuses") or {}).get("telegram") or {}
+    if telegram_status.get("verified"):
+        console.print("[green]✓ Telegram is paired and verified.[/green]")
+        return
+
+    detail = str(telegram_status.get("detail") or "").strip() or "verification is still pending"
+    console.print(f"[yellow]Telegram pairing was approved, but verification is not complete yet:[/yellow] {detail}")
+
+
+def _run_armorer_managed_openclaw_setup(agent: str) -> int:
+    from armorer.tools.app_setup import (
+        apply_openclaw_config,
+        get_openclaw_setup_context,
+        validate_openclaw_selection,
+    )
+
+    with console.status("[bold cyan]Loading OpenClaw setup...[/bold cyan]"):
+        context = get_openclaw_setup_context(agent)
+    if not context.get("ok"):
+        console.print(f"[red]{context.get('message', 'OpenClaw setup is unavailable.')}[/red]")
+        return 1
+
+    current = dict(context.get("current_config") or {})
+    options = dict(context.get("options") or {})
+    provider_defaults = dict(options.get("provider_default_models") or {})
+    credentials = dict(context.get("credentials") or {})
+    channel_state = dict((context.get("state_summary") or {}).get("channel_state") or {})
+    current_enabled_skills = set(str(v) for v in (current.get("enabled_skills") or []) if str(v).strip())
+
+    current_provider = _normalize_openclaw_provider_id(str(current.get("primary_provider") or "").strip())
+    with console.status("[bold cyan]Loading OpenClaw providers...[/bold cyan]"):
+        discovered_catalog, catalog_error = _openclaw_discovered_catalog(agent)
+    if catalog_error:
+        console.print(f"[yellow]{catalog_error}[/yellow]")
+    provider_choices = [
+        _normalize_openclaw_provider_id(provider)
+        for provider in _openclaw_discovered_providers(discovered_catalog)
+    ]
+    provider_choices = list(dict.fromkeys([provider for provider in provider_choices if provider]))
+    if not provider_choices:
+        provider_choices = [str(v) for v in options.get("providers") or [] if str(v).strip()]
+    if current_provider and current_provider not in provider_choices:
+        provider_choices = [current_provider, *provider_choices]
+    current_provider = str(current_provider or provider_choices[0] if provider_choices else "openai")
+    provider = _ui_select("Model provider:", provider_choices, default=current_provider) if provider_choices else current_provider
+    if not provider:
+        return 1
+
+    model_default = str(provider_defaults.get(provider) or current.get("default_model") or "").strip()
+    current_model = str(current.get("default_model") or "").strip()
+    discovered_models = []
+    if discovered_catalog and not catalog_error:
+        for entry in discovered_catalog:
+            key = str(entry.get("key") or "").strip()
+            if "/" not in key:
+                continue
+            raw_provider, _ = key.split("/", 1)
+            if _normalize_openclaw_provider_id(raw_provider) != provider:
+                continue
+            discovered_models.append(entry)
+    if not discovered_models:
+        with console.status(f"[bold cyan]Loading models for {provider}...[/bold cyan]"):
+            discovered_models, discovery_error = _openclaw_provider_models(agent, provider)
+        if discovery_error:
+            console.print(f"[yellow]{discovery_error}[/yellow]")
+    else:
+        discovery_error = None
+    if not discovered_models:
+        console.print(
+            f"[yellow]OpenClaw did not return any discovered models for provider '{provider}'. Enter the exact model id manually if you want to continue.[/yellow]"
+        )
+
+    model_choices: List[Any] = []
+    seen_model_ids = set()
+    if not discovered_models and current_provider == provider and current_model:
+        current_choice = _ui_choice(
+            _truncate_menu_text(f"{current_model}  current selection", 110),
+            current_model,
+        )
+        model_choices.append(current_choice)
+        seen_model_ids.add(current_model)
+    for entry in discovered_models:
+        choice = _openclaw_model_choice(provider, entry)
+        if not choice:
+            continue
+        model_id = str(_ui_choice_value(choice) or "").strip()
+        if not model_id or model_id in seen_model_ids:
+            continue
+        model_choices.append(choice)
+        seen_model_ids.add(model_id)
+    if not discovered_models and model_default and model_default not in seen_model_ids:
+        model_choices.append(
+            _ui_choice(
+                _truncate_menu_text(f"{model_default}  recommended default", 110),
+                model_default,
+            )
+        )
+        seen_model_ids.add(model_default)
+    model_choices.append(_ui_choice("Enter model id manually", "__manual__"))
+
+    selected_model = (
+        _ui_select("Model id:", model_choices, default=_ui_choice_value(model_choices[0]) if model_choices else None)
+        if model_choices
+        else None
+    )
+    if selected_model == "__manual__":
+        manual_default = current_model or model_default
+        model = (_ui_text("Exact model id:", default=manual_default) or "").strip()
+    else:
+        model = str(selected_model or "").strip()
+    if not model:
+        console.print("[red]A model id is required.[/red]")
+        return 1
+
+    provider_key_map = {
+        "openai": "OPENAI_API_KEY",
+        "anthropic": "ANTHROPIC_API_KEY",
+        "gemini": "GEMINI_API_KEY",
+        "openrouter": "OPENROUTER_API_KEY",
+        "ollama": "OLLAMA_BASE_URL",
+    }
+    provider_key = provider_key_map.get(provider, "")
+    provider_key_present = bool(provider_key and credentials.get(provider_key, {}).get("present"))
+    secrets: Dict[str, str] = {}
+    if provider_key:
+        if provider_key_present:
+            keep_existing = _ui_confirm(f"{provider_key} is already configured. Keep it?", default=True)
+            if not keep_existing:
+                replacement = questionary.password(f"Enter {provider_key}:").ask()
+                if not replacement:
+                    console.print(f"[red]{provider_key} is required.[/red]")
+                    return 1
+                secrets[provider_key] = str(replacement).strip()
+        else:
+            provided = questionary.password(f"Enter {provider_key}:").ask()
+            if not provided:
+                console.print(f"[red]{provider_key} is required.[/red]")
+                return 1
+            secrets[provider_key] = str(provided).strip()
+
+    channel_prompt_labels = {
+        "TELEGRAM_BOT_TOKEN": "Telegram bot token",
+        "DISCORD_BOT_TOKEN": "Discord bot token",
+        "SLACK_BOT_TOKEN": "Slack bot token",
+        "SLACK_APP_TOKEN": "Slack app token",
+    }
+    enabled_channels: List[str] = []
+    for channel in [str(v) for v in options.get("channels") or [] if str(v).strip()]:
+        currently_enabled = bool(channel_state.get(channel, {}).get("enabled"))
+        if _ui_confirm(f"Enable {channel}?", default=currently_enabled):
+            enabled_channels.append(channel)
+            required_keys = [str(v).strip() for v in channel_state.get(channel, {}).get("required_keys", []) if str(v).strip()]
+            present_keys = set(str(v).strip() for v in channel_state.get(channel, {}).get("present_keys", []) if str(v).strip())
+            for key_name in required_keys:
+                prompt_label = channel_prompt_labels.get(key_name, key_name)
+                if key_name in present_keys:
+                    keep_existing = _ui_confirm(f"{prompt_label} is already configured. Keep it?", default=True)
+                    if keep_existing:
+                        continue
+                token = questionary.password(f"Enter {prompt_label}:").ask()
+                if not token:
+                    console.print(f"[red]{key_name} is required to enable {channel}.[/red]")
+                    return 1
+                secrets[str(key_name)] = str(token).strip()
+
+    enabled_skills: List[str] = []
+    skill_choices = []
+    for skill in options.get("skills") or []:
+        if not isinstance(skill, dict):
+            continue
+        key = str(skill.get("key") or "").strip()
+        if not key:
+            continue
+        name = str(skill.get("name") or key).strip()
+        description = str(skill.get("description") or "").strip()
+        ready = bool(skill.get("ready"))
+        suffix = "ready" if ready else "needs setup"
+        title = f"{name}  ({suffix})"
+        if description:
+            title += f"  {description}"
+        skill_choices.append(
+            _ui_choice(
+                _truncate_menu_text(title, 110),
+                key,
+                checked=key in current_enabled_skills,
+            )
+        )
+    if skill_choices:
+        selected_skills = _ui_checkbox(
+            "Enable skills:",
+            choices=skill_choices,
+        )
+        if selected_skills is None:
+            return 1
+        enabled_skills = [str(v).strip() for v in selected_skills if str(v).strip()]
+        skill_meta = {
+            str(skill.get("key") or "").strip(): skill
+            for skill in (options.get("skills") or [])
+            if isinstance(skill, dict)
+        }
+        for skill_name in enabled_skills:
+            skill = skill_meta.get(skill_name, {})
+            missing_env = [str(v).strip() for v in skill.get("missing_env") or [] if str(v).strip()]
+            for key_name in missing_env:
+                if key_name in secrets:
+                    continue
+                if _ui_confirm(f"{skill_name} needs {key_name}. Enter it now?", default=True):
+                    token = questionary.password(f"Enter {key_name}:").ask()
+                    if not token:
+                        console.print(f"[red]{key_name} is required to enable {skill_name}.[/red]")
+                        return 1
+                    secrets[key_name] = str(token).strip()
+
+    with console.status("[bold cyan]Validating OpenClaw setup...[/bold cyan]"):
+        validation = validate_openclaw_selection(
+            agent,
+            config_patch={
+                "primary_provider": provider,
+                "default_model": model,
+                "enabled_channels": enabled_channels,
+                "enabled_skills": enabled_skills,
+            },
+            secrets=secrets,
+        )
+    if not validation.get("ok"):
+        console.print(f"[red]{validation.get('message', 'OpenClaw setup validation failed.')}[/red]")
+        for msg in validation.get("errors") or []:
+            console.print(f"[red]- {msg}[/red]")
+        for msg in validation.get("warnings") or []:
+            console.print(f"[yellow]- {msg}[/yellow]")
+        for item in validation.get("missing_credentials") or []:
+            key_name = str((item or {}).get("key") or "").strip()
+            if key_name:
+                console.print(f"[yellow]- Missing credential: {key_name}[/yellow]")
+        return 1
+
+    with console.status("[bold cyan]Applying OpenClaw setup...[/bold cyan]"):
+        result = apply_openclaw_config(
+            agent,
+            config_patch={
+                "primary_provider": provider,
+                "default_model": model,
+                "enabled_channels": enabled_channels,
+                "enabled_skills": enabled_skills,
+            },
+            secrets=secrets,
+            bind_channels=True,
+        )
+    if not result.get("ok"):
+        console.print(f"[red]{result.get('message', 'OpenClaw setup failed.')}[/red]")
+        for msg in result.get("errors") or []:
+            console.print(f"[red]- {msg}[/red]")
+        for msg in result.get("warnings") or []:
+            console.print(f"[yellow]- {msg}[/yellow]")
+        return 1
+
+    console.print(f"[green]{result.get('message', 'Applied OpenClaw configuration.')}[/green]")
+    for msg in result.get("warnings") or []:
+        console.print(f"[yellow]- {msg}[/yellow]")
+    if "telegram" in enabled_channels:
+        telegram_status = ((result.get("channel_verification") or {}).get("statuses") or {}).get("telegram") or {}
+        if not telegram_status.get("verified"):
+            _run_openclaw_telegram_pairing(agent)
+    return 0
 
 
 def _is_openclaw_gateway_action(agent: str, cmd_meta: Dict[str, Any], run_args: List[str]) -> bool:
@@ -3799,7 +4539,7 @@ def run(
                 and str(service_name or "").strip() in {"openclaw-cli", "openclaw-gateway"}
                 and _openclaw_is_read_only_check(run_args)
             )
-            if _should_ensure_prereq_services(prereq_services, service_name):
+            if _should_ensure_prereq_services(prereq_services, service_name) and not _is_setup_run_command(shortcut_match):
                 console.print(f"[dim]Ensuring prerequisite services are ready: {', '.join(prereq_services)}[/dim]")
                 if not _ensure_startup_services_ready(
                     compose_dir,
@@ -3909,23 +4649,91 @@ def run(
         onboarding_value = None
         setup_recommended_value = None
         choice_to_command: Dict[str, Dict[str, Any]] = {}
+        if is_openclaw_agent:
+            gateway_state, gateway_running = _compose_service_state(compose_dir, "openclaw-gateway")
+            run_commands_by_label = {
+                str(cmd.get("label", "")).strip().lower(): cmd
+                for cmd in (app_meta.run_commands or [])
+                if str(cmd.get("label", "")).strip()
+            }
+            console.print(f"[dim]OpenClaw gateway status:[/dim] [bold]{gateway_state}[/bold]")
+            choices.append(_menu_section("Setup & Configuration"))
+            choices.append(
+                {
+                    "name": _format_action_choice_title(
+                        "Armorer-Managed Setup",
+                        "Guided setup with Armorer validation, credentials, and channel checks.",
+                        tag="managed",
+                        width=ui_width,
+                    ),
+                    "value": "action::openclaw_managed_setup",
+                }
+            )
+            native_config_cmd = run_commands_by_label.get("config")
+            if native_config_cmd:
+                choice_to_command["action::openclaw_native_setup"] = native_config_cmd
+                choices.append(
+                    {
+                        "name": _format_action_choice_title(
+                            "OpenClaw Native Wizard",
+                            "Run OpenClaw's built-in interactive configure flow.",
+                            tag="native",
+                            width=ui_width,
+                        ),
+                        "value": "action::openclaw_native_setup",
+                    }
+                )
+            choices.append(_menu_section("Run & Access"))
+            choices.append(
+                {
+                    "name": _format_action_choice_title(
+                        "Stop Gateway" if gateway_running else "Start Gateway",
+                        f"Gateway is currently {gateway_state}. Toggle the OpenClaw background service.",
+                        tag="gateway",
+                        width=ui_width,
+                    ),
+                    "value": "action::openclaw_gateway_toggle",
+                }
+            )
+            for action_label in ("tui", "help"):
+                cmd = run_commands_by_label.get(action_label)
+                if not cmd:
+                    continue
+                label_map = {
+                    "tui": "Open TUI",
+                    "help": "CLI Help",
+                }
+                choice_value = f"run::{str(cmd.get('label', '')).strip()}"
+                choice_to_command[choice_value] = cmd
+                choices.append(
+                    {
+                        "name": _format_action_choice_title(
+                            label_map.get(action_label, str(cmd.get("label", "")).strip() or action_label.title()),
+                            _describe_run_command(cmd),
+                            tag="run",
+                            width=ui_width,
+                        ),
+                        "value": choice_value,
+                    }
+                )
+            choices.append(_menu_section("Other Actions"))
         # 1. If we have verified run commands (e.g. "Setup Wizard", "Onboard"), offer them
-        if app_meta.run_commands:
-            choices.append(Separator("Actions"))
+        elif app_meta.run_commands:
+            choices.append(_menu_section("Actions"))
             for cmd in app_meta.run_commands:
                 label = str(cmd.get("label", ""))
                 desc = _describe_run_command(cmd)
                 choice_value = f"run::{label}"
-                label_l = label.lower()
-                tag = "setup" if any(k in label_l for k in ("setup", "onboard", "configure", "init")) else "run"
+                is_setup_cmd = _is_setup_run_command(cmd)
+                tag = "setup" if is_setup_cmd else "run"
                 choice_title = _format_action_choice_title(label, desc, tag=tag, width=ui_width)
                 choices.append({"name": choice_title, "value": choice_value})
                 choice_to_command[choice_value] = cmd
                 if "onboard" in label.lower() and onboarding_value is None:
                     onboarding_value = choice_value
-                if tag == "setup" and setup_recommended_value is None:
+                if is_setup_cmd and setup_recommended_value is None:
                     setup_recommended_value = choice_value
-            choices.append(Separator("Other"))
+            choices.append(_menu_section("Other"))
 
         # Always provide explicit utility actions
         choices.extend(
@@ -3939,6 +4747,10 @@ def run(
                     ),
                     "value": "action::custom",
                 },
+            ]
+        )
+        if not is_openclaw_agent:
+            choices.append(
                 {
                     "name": _format_action_choice_title(
                         "Stop services",
@@ -3947,23 +4759,28 @@ def run(
                         width=ui_width,
                     ),
                     "value": "action::stop",
-                },
-            ]
-        )
+                }
+            )
         
         # Determine default
         default_choice = "action::custom"
-        if onboarding_value:
+        if is_openclaw_agent:
+            default_choice = "action::openclaw_managed_setup"
+        elif onboarding_value:
             default_choice = onboarding_value
         elif setup_recommended_value:
             default_choice = setup_recommended_value
 
         console.print(f"\n[dim]Tip: You can also run custom commands directly: [bold]armorer run {agent} -- <command>[/bold][/dim]")
-        recommended_value = onboarding_value or setup_recommended_value
+        recommended_value = "action::openclaw_managed_setup" if is_openclaw_agent else (onboarding_value or setup_recommended_value)
         if recommended_value:
             rec_cmd = choice_to_command.get(recommended_value, {})
-            rec_label = str(rec_cmd.get("label", "Setup")).strip() or "Setup"
-            rec_desc = _describe_run_command(rec_cmd) if rec_cmd else "Run setup helpers."
+            if recommended_value == "action::openclaw_managed_setup":
+                rec_label = "Armorer-Managed Setup"
+                rec_desc = "Recommended for first-time setup and ongoing managed configuration."
+            else:
+                rec_label = str(rec_cmd.get("label", "Setup")).strip() or "Setup"
+                rec_desc = _describe_run_command(rec_cmd) if rec_cmd else "Run setup helpers."
             console.print(f"[dim]Recommended: [bold]{rec_label}[/bold] · {rec_desc}[/dim]")
 
         mode_choice = _ui_select(
@@ -3974,6 +4791,42 @@ def run(
         
         if not mode_choice: raise typer.Exit()
         
+        if mode_choice == "action::openclaw_managed_setup":
+            rc = _run_armorer_managed_openclaw_setup(resolved_instance_alias)
+            if rc == 0:
+                return
+            raise typer.Exit(rc)
+        if mode_choice == "action::openclaw_gateway_toggle":
+            gateway_state, gateway_running = _compose_service_state(compose_dir, "openclaw-gateway")
+            if gateway_running:
+                stop_result = subprocess.run(
+                    ["docker", "compose", "stop", "openclaw-gateway"],
+                    cwd=compose_dir,
+                    capture_output=True,
+                    text=True,
+                )
+                if stop_result.returncode != 0:
+                    detail = ((stop_result.stderr or "") + "\n" + (stop_result.stdout or "")).strip()
+                    console.print(f"[yellow]Failed to stop gateway:[/yellow] {detail[:600]}")
+                    raise typer.Exit(stop_result.returncode or 1)
+                console.print("[green]OpenClaw gateway stopped.[/green]")
+                return
+            run_env = _runtime_env_for_execution(False)
+            if not _ensure_startup_services_ready(
+                compose_dir,
+                ["openclaw-gateway"],
+                timeout_seconds=min(startup_timeout, 180),
+                runtime_env=run_env,
+            ):
+                raise typer.Exit(1)
+            console.print("[green]OpenClaw gateway started.[/green]")
+            return
+        if mode_choice == "action::openclaw_native_setup":
+            native_cmd = choice_to_command.get("action::openclaw_native_setup")
+            if not native_cmd:
+                raise typer.Exit(1)
+            mode_choice = f"run::{str(native_cmd.get('label', '')).strip()}"
+
         if str(mode_choice).startswith("run::"):
             # Execute cached command directly
             cmd_data = choice_to_command.get(str(mode_choice))
@@ -3993,7 +4846,7 @@ def run(
                 and str(service_name or "").strip() in {"openclaw-cli", "openclaw-gateway"}
                 and _openclaw_is_read_only_check(run_args)
             )
-            if _should_ensure_prereq_services(prereq_services, service_name):
+            if _should_ensure_prereq_services(prereq_services, service_name) and not _is_setup_run_command(cmd_data):
                 console.print(f"[dim]Ensuring prerequisite services are ready: {', '.join(prereq_services)}[/dim]")
                 if not _ensure_startup_services_ready(
                     compose_dir,
@@ -4769,15 +5622,28 @@ def install(
     else:
         registry_view = AppRegistry()
         app_meta = _get_app_with_openclaw_fallback(registry_view, app_name)
-        setup_available = bool(
-            app_meta and any(_is_setup_run_command(cmd) for cmd in (app_meta.run_commands or []))
-        )
+        setup_cmd = _first_setup_run_command(app_meta.run_commands if app_meta else None)
+        setup_available = bool(setup_cmd)
         if setup_available:
             do_setup = _ui_confirm(
                 f"Would you like to run initial setup for {app_name} now?", default=True
             )
             if do_setup:
-                run(ctx, app_name)
+                if _infer_agent_id(app_name) == "openclaw":
+                    rc = _run_armorer_managed_openclaw_setup(app_name)
+                    if rc != 0:
+                        raise typer.Exit(rc)
+                    return
+                setup_args = str(setup_cmd.get("command", "") or "").split()
+                if setup_args:
+                    original_args = list(ctx.args)
+                    try:
+                        ctx.args = setup_args
+                        run(ctx, app_name)
+                    finally:
+                        ctx.args = original_args
+                else:
+                    run(ctx, app_name)
             else:
                 launch = _ui_confirm(
                     f"Would you like to launch {app_name} now?", default=True

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import shlex
 import subprocess
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -181,3 +182,94 @@ def recreate_compose_service(install_dir: Path, service_name: str) -> subprocess
         text=True,
         check=False,
     )
+
+
+def wait_for_compose_service_ready(
+    install_dir: Path,
+    service_name: str,
+    *,
+    timeout_seconds: int = 120,
+    poll_interval_seconds: float = 2.0,
+) -> Dict[str, Any]:
+    deadline = time.time() + max(timeout_seconds, 1)
+    last_status = "unknown"
+    last_health = ""
+    last_restart_count = 0
+
+    while time.time() < deadline:
+        ps_res = subprocess.run(
+            ["docker", "compose", "ps", "-q", service_name],
+            cwd=install_dir,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        container_id = str(ps_res.stdout or "").strip()
+        if not container_id:
+            time.sleep(poll_interval_seconds)
+            continue
+
+        inspect_res = subprocess.run(
+            [
+                "docker",
+                "inspect",
+                "-f",
+                "{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}|{{.RestartCount}}",
+                container_id,
+            ],
+            cwd=install_dir,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        raw = str(inspect_res.stdout or "").strip()
+        if raw:
+            parts = raw.split("|")
+            last_status = parts[0] if len(parts) > 0 else "unknown"
+            last_health = parts[1] if len(parts) > 1 else ""
+            try:
+                last_restart_count = int(parts[2]) if len(parts) > 2 else 0
+            except Exception:
+                last_restart_count = 0
+            if last_status == "running" and last_health in {"", "none", "healthy"}:
+                return {
+                    "ok": True,
+                    "status": last_status,
+                    "health": last_health,
+                    "restart_count": last_restart_count,
+                }
+        time.sleep(poll_interval_seconds)
+
+    ps_text = ""
+    logs_text = ""
+    try:
+        ps_dump = subprocess.run(
+            ["docker", "compose", "ps", "--format", "json"],
+            cwd=install_dir,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        ps_text = str(ps_dump.stdout or "").strip()
+    except Exception:
+        ps_text = ""
+    try:
+        logs_dump = subprocess.run(
+            ["docker", "compose", "logs", "--tail", "40", service_name],
+            cwd=install_dir,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        logs_text = ((logs_dump.stdout or "") + "\n" + (logs_dump.stderr or "")).strip()
+    except Exception:
+        logs_text = ""
+
+    return {
+        "ok": False,
+        "status": last_status,
+        "health": last_health,
+        "restart_count": last_restart_count,
+        "compose_ps": ps_text,
+        "recent_logs": logs_text,
+    }

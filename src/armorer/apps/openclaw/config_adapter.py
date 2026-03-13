@@ -1,5 +1,7 @@
 import json
+import os
 import secrets
+import stat
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List
@@ -39,6 +41,9 @@ _WEB_ENV_KEYS = {
     "grok": "XAI_API_KEY",
     "kimi": "MOONSHOT_API_KEY",
 }
+
+_OPENCLAW_RUNTIME_UID = 1000
+_OPENCLAW_RUNTIME_GID = 1000
 
 
 def _qualified_model(provider: str, model: str) -> str:
@@ -86,9 +91,17 @@ class OpenClawInstanceConfig:
 
 def _load_env_map(env_path: Path) -> Dict[str, str]:
     env: Dict[str, str] = {}
-    if not env_path.exists():
+    try:
+        exists = env_path.exists()
+    except Exception:
         return env
-    for line in env_path.read_text().splitlines():
+    if not exists:
+        return env
+    try:
+        lines = env_path.read_text().splitlines()
+    except Exception:
+        return env
+    for line in lines:
         stripped = line.strip()
         if not stripped or stripped.startswith("#") or "=" not in line:
             continue
@@ -152,7 +165,11 @@ def _sync_env_map(env_path: Path, updates: Dict[str, str], managed_keys: List[st
 
 
 def _load_json_dict(path: Path) -> Dict[str, Any]:
-    if not path.exists():
+    try:
+        exists = path.exists()
+    except Exception:
+        return {}
+    if not exists:
         return {}
     try:
         data = json.loads(path.read_text())
@@ -164,6 +181,83 @@ def _load_json_dict(path: Path) -> Dict[str, Any]:
 def _save_json_dict(path: Path, data: Dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, indent=2) + "\n")
+
+
+def _runtime_user_can_read(path: Path) -> bool:
+    try:
+        st = path.stat()
+    except Exception:
+        return False
+    mode = stat.S_IMODE(st.st_mode)
+    if st.st_uid == _OPENCLAW_RUNTIME_UID and mode & stat.S_IRUSR:
+        return True
+    if st.st_gid == _OPENCLAW_RUNTIME_GID and mode & stat.S_IRGRP:
+        return True
+    if mode & stat.S_IROTH:
+        return True
+    return False
+
+
+def _runtime_user_can_enter_dir(path: Path) -> bool:
+    try:
+        st = path.stat()
+    except Exception:
+        return False
+    mode = stat.S_IMODE(st.st_mode)
+    if st.st_uid == _OPENCLAW_RUNTIME_UID and mode & stat.S_IXUSR and mode & stat.S_IRUSR:
+        return True
+    if st.st_gid == _OPENCLAW_RUNTIME_GID and mode & stat.S_IXGRP and mode & stat.S_IRGRP:
+        return True
+    if mode & stat.S_IXOTH and mode & stat.S_IROTH:
+        return True
+    return False
+
+
+def _repair_openclaw_runtime_access(install_dir: Path, config_path: Path, runtime_env_path: Path) -> List[str]:
+    issues: List[str] = []
+    config_dir = install_dir / ".openclaw"
+    workspace_dir = install_dir / "workspace"
+    config_dir.mkdir(parents=True, exist_ok=True)
+    workspace_dir.mkdir(parents=True, exist_ok=True)
+
+    def _touch_permissions(path: Path, mode: int) -> None:
+        try:
+            os.chown(path, _OPENCLAW_RUNTIME_UID, _OPENCLAW_RUNTIME_GID)
+        except Exception:
+            pass
+        try:
+            path.chmod(mode)
+        except Exception as exc:
+            issues.append(f"Could not set permissions on {path.name}: {exc}")
+
+    for root_dir in (config_dir, workspace_dir):
+        if root_dir.exists():
+            _touch_permissions(root_dir, 0o755)
+        for dirpath, dirnames, filenames in os.walk(root_dir):
+            current_dir = Path(dirpath)
+            _touch_permissions(current_dir, 0o755)
+            for dirname in dirnames:
+                _touch_permissions(current_dir / dirname, 0o755)
+            for filename in filenames:
+                file_path = current_dir / filename
+                mode = 0o644
+                if file_path == runtime_env_path:
+                    mode = 0o644
+                _touch_permissions(file_path, mode)
+
+    for required_path in (config_path, runtime_env_path):
+        if required_path.exists():
+            _touch_permissions(required_path, 0o644)
+
+    if not _runtime_user_can_enter_dir(config_dir):
+        issues.append(f"OpenClaw runtime cannot enter config directory {config_dir}.")
+    if config_path.exists() and not _runtime_user_can_read(config_path):
+        issues.append(f"OpenClaw runtime cannot read {config_path.name}.")
+    if runtime_env_path.exists() and not _runtime_user_can_read(runtime_env_path):
+        issues.append(f"OpenClaw runtime cannot read {runtime_env_path.name}.")
+    if not _runtime_user_can_enter_dir(workspace_dir):
+        issues.append(f"OpenClaw runtime cannot access workspace directory {workspace_dir}.")
+    return list(dict.fromkeys(issues))
 
 
 def load_openclaw_instance_config(install_dir: Path, app_state: Dict[str, Any] | None = None) -> OpenClawInstanceConfig:
@@ -329,6 +423,7 @@ def apply_openclaw_instance_config(
     current_runtime_env = runtime_env_path.read_text() if runtime_env_path.exists() else ""
 
     config_path = install_dir / ".openclaw" / "openclaw.json"
+    previous_config_text = config_path.read_text() if config_path.exists() else ""
     data = _load_json_dict(config_path)
     gateway = data.setdefault("gateway", {})
     gateway["mode"] = "local"
@@ -423,12 +518,9 @@ def apply_openclaw_instance_config(
 
     _save_json_dict(config_path, data)
     ensure_openclaw_bootstrap_config(config_path, install_dir)
+    current_config_text = config_path.read_text() if config_path.exists() else ""
 
-    config_dir = install_dir / ".openclaw"
-    config_dir.mkdir(parents=True, exist_ok=True)
-    config_dir.chmod(0o700)
-    config_path.chmod(0o600)
-    runtime_env_path.chmod(0o600)
+    access_issues = _repair_openclaw_runtime_access(install_dir, config_path, runtime_env_path)
 
     return {
         "app_config_state": asdict(config),
@@ -436,4 +528,6 @@ def apply_openclaw_instance_config(
         "channels_enabled": list(config.enabled_channels),
         "skills_enabled": list(config.enabled_skills),
         "runtime_env_changed": previous_runtime_env != current_runtime_env,
+        "bootstrap_config_changed": previous_config_text != current_config_text,
+        "runtime_access_issues": access_issues,
     }

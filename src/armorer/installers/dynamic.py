@@ -539,13 +539,16 @@ class DynamicInstaller(BaseInstaller):
         check: bool = False,
     ) -> subprocess.CompletedProcess:
         """Run subprocess and stream output in a live panel when available."""
+        effective_env = env
+        if self._looks_like_docker_build_invocation(cmd, shell=shell):
+            effective_env = self._docker_build_env(env)
         panel = _LiveLogPanel("Armorer Live", enabled=bool(self.options.get("live_ui", True)))
         if not panel.enabled:
             return subprocess.run(
                 cmd,
                 cwd=cwd,
                 shell=shell,
-                env=env,
+                env=effective_env,
                 check=check,
                 capture_output=True,
                 text=True,
@@ -559,7 +562,7 @@ class DynamicInstaller(BaseInstaller):
                 cmd,
                 cwd=cwd,
                 shell=shell,
-                env=env,
+                env=effective_env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
@@ -589,13 +592,37 @@ class DynamicInstaller(BaseInstaller):
         finally:
             panel.stop()
 
+    @staticmethod
+    def _docker_build_env(base_env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+        env = {**os.environ, **(base_env or {})}
+        # BuildKit is required by many modern Dockerfiles and works across host OSes because
+        # it is interpreted by the Docker CLI/daemon, not by a shell-specific wrapper.
+        env.setdefault("DOCKER_BUILDKIT", "1")
+        env.setdefault("COMPOSE_DOCKER_CLI_BUILD", "1")
+        env.setdefault("BUILDKIT_PROGRESS", "plain")
+        return env
+
+    @staticmethod
+    def _looks_like_docker_build_invocation(cmd: Any, *, shell: bool = False) -> bool:
+        if shell:
+            text = " ".join(str(cmd or "").split()).lower()
+        elif isinstance(cmd, (list, tuple)):
+            text = " ".join(str(part) for part in cmd).strip().lower()
+        else:
+            text = str(cmd or "").strip().lower()
+        return bool(
+            re.search(r"\bdocker\s+build(?:x\s+build)?\b", text)
+            or re.search(r"\bdocker\s+compose\s+build\b", text)
+            or re.search(r"\bdocker-compose\s+build\b", text)
+        )
+
     def _docker_build_local_image(self, image: str, cwd: Path, *, label: str) -> subprocess.CompletedProcess:
         """Build a local image tag reliably.
 
         Some Docker installs route `docker build` through buildx without loading the result into the local
         image store. Using `docker buildx build --load` ensures the `image:tag` is available for compose.
         """
-        env = {**os.environ, "DOCKER_BUILDKIT": "1", "BUILDKIT_PROGRESS": "plain"}
+        env = self._docker_build_env()
         cmd = ["docker", "buildx", "build", "--load", "--progress=plain", "-t", image, "."]
         res = self._run_with_live_logs(cmd, cwd=cwd, label=label, check=False, env=env)
         if res.returncode != 0 and _looks_like_host_disk_full(res.stdout or ""):
@@ -1335,6 +1362,7 @@ class DynamicInstaller(BaseInstaller):
                 "label": cmd.label,
                 "command": cmd.command,
                 "cwd": str(cmd_cwd),
+                "required": True,
             })
 
         if steps:
@@ -1424,6 +1452,7 @@ class DynamicInstaller(BaseInstaller):
             elif step_type == "command":
                 cmd = step.get("command", "")
                 cwd = Path(step.get("cwd", str(self.install_dir)))
+                required = bool(step.get("required", True))
                 if cmd:
                     res = self._run_with_live_logs(
                         cmd,
@@ -1440,6 +1469,12 @@ class DynamicInstaller(BaseInstaller):
                         if _looks_like_docker_storage_io_error(res.stdout or ""):
                             _render_docker_storage_fault_panel(step_label, res.stdout or "")
                         _step_fail(step_label, "failed")
+                        if required:
+                            detail = (res.stdout or "").strip()
+                            raise typer.Exit(
+                                f"Required setup step failed: {step_label}"
+                                + (f"\n{detail[-1200:]}" if detail else "")
+                            )
 
         console.print()
 
