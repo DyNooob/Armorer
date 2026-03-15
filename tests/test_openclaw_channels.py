@@ -28,6 +28,56 @@ def test_bind_openclaw_channels_telegram(mock_run, tmp_path):
 
 
 @patch("armorer.apps.openclaw.channels.subprocess.run")
+def test_bind_openclaw_channels_prefers_exec_delegate_when_available(mock_run, tmp_path):
+    (tmp_path / "docker-compose.yml").write_text(
+        """
+services:
+  openclaw-gateway:
+    image: openclaw:local
+  openclaw-cli:
+    image: openclaw:local
+    network_mode: service:openclaw-gateway
+    entrypoint:
+      - node
+      - dist/index.js
+"""
+    )
+
+    def fake_run(cmd, **kwargs):
+        if cmd[:6] == ["docker", "compose", "ps", "--status", "running", "-q"]:
+            return MagicMock(returncode=0, stdout="container-id\n", stderr="")
+        if cmd[:5] == ["docker", "compose", "exec", "-T", "openclaw-gateway"]:
+            return MagicMock(returncode=0, stdout='Added Telegram account "default".\n', stderr="")
+        raise AssertionError(f"Unexpected command: {cmd}")
+
+    mock_run.side_effect = fake_run
+
+    result = bind_openclaw_channels(
+        tmp_path,
+        ["telegram"],
+        {"TELEGRAM_BOT_TOKEN": "123:abc"},
+    )
+
+    assert result["bound_channels"] == ["telegram"]
+    exec_calls = [
+        call.args[0]
+        for call in mock_run.call_args_list
+        if call.args and call.args[0][:5] == ["docker", "compose", "exec", "-T", "openclaw-gateway"]
+    ]
+    assert exec_calls
+    assert exec_calls[0][5:] == [
+        "node",
+        "dist/index.js",
+        "channels",
+        "add",
+        "--channel",
+        "telegram",
+        "--token",
+        "123:abc",
+    ]
+
+
+@patch("armorer.apps.openclaw.channels.subprocess.run")
 def test_bind_openclaw_channels_telegram_falls_back_to_config_managed_runtime(mock_run, tmp_path):
     mock_run.return_value = MagicMock(returncode=1, stdout="", stderr="Unknown channel: telegram")
 

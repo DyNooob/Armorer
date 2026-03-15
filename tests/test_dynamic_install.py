@@ -171,6 +171,42 @@ def test_register_openclaw_tolerates_registry_save_failure(tmp_path, monkeypatch
     assert (install_dir / ".armorer_monitor.json").exists()
 
 
+def test_compose_runtime_env_defaults_openclaw_image_to_remote(tmp_path):
+    installer = _make_installer_for_env(tmp_path)
+    installer.app_name = "openclaw"
+    installer._compose_dir = tmp_path
+
+    with patch("armorer.openclaw_config._openclaw_local_image_exists", return_value=False):
+        env = installer._compose_runtime_env()
+
+    assert env["OPENCLAW_IMAGE"] == "ghcr.io/openclaw/openclaw:main"
+
+
+def test_ensure_local_compose_images_uses_runtime_env_image_override(tmp_path, monkeypatch):
+    installer = _make_installer_for_env(tmp_path)
+    installer.app_name = "openclaw"
+    installer.instance_name = "openclaw"
+    (tmp_path / "docker-compose.yml").write_text(
+        "services:\n"
+        "  openclaw-gateway:\n"
+        "    image: ${OPENCLAW_IMAGE:-openclaw:local}\n"
+        "    build: .\n"
+    )
+
+    inspected_images: list[str] = []
+
+    def _fake_run(cmd, **kwargs):
+        if isinstance(cmd, list) and cmd[:3] == ["docker", "image", "inspect"]:
+            inspected_images.append(str(cmd[2]))
+        return MagicMock(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("armorer.installers.dynamic.subprocess.run", _fake_run)
+
+    installer._ensure_local_compose_images({"OPENCLAW_IMAGE": "ghcr.io/openclaw/openclaw:main"})
+
+    assert inspected_images == []
+
+
 def test_maybe_configure_env_merges_missing_values_into_existing_env_template(tmp_path, monkeypatch):
     installer = _make_installer_for_env(tmp_path)
     (tmp_path / "docker-compose.yml").write_text(

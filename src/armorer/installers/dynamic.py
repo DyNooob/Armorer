@@ -9,6 +9,7 @@ import subprocess
 import logging
 import typer
 import json
+import shutil
 from collections import deque
 from typing import List, Dict, Any, Optional
 from pydantic import BaseModel, Field, field_validator
@@ -48,6 +49,12 @@ from armorer.tools.search import google_search
 from armorer.agent import BaseAgent as ArmorerAgent
 from armorer.knowledge.hints import load_agent_hints
 from armorer.catalog import resolve_playbook
+from armorer.openclaw_config import (
+    OPENCLAW_RUNTIME_IMAGE_DEFAULT,
+    ensure_openclaw_runtime_bootstrap,
+    resolve_openclaw_runtime_image,
+    validate_openclaw_runtime_bootstrap,
+)
 
 editor = None
 logger = logging.getLogger(__name__)
@@ -74,7 +81,8 @@ _DOCKER_STORAGE_IO_PATTERNS = (
     "unable to sync directory '/var/lib/dpkg/updates': input/output error",
 )
 
-
+_OPENCLAW_MIN_DOCKER_MEMORY_GIB = 12.0
+_OPENCLAW_MIN_FREE_DISK_GIB = 10.0
 def _looks_like_host_disk_full(err_text: str) -> bool:
     t = " ".join(str(err_text or "").lower().split())
     return any(p in t for p in _DISK_FULL_PATTERNS)
@@ -631,6 +639,32 @@ class DynamicInstaller(BaseInstaller):
             _render_docker_storage_fault_panel(label, res.stdout or "")
         return res
 
+    @staticmethod
+    def _docker_build_target_image(cmd: Any, *, shell: bool = False) -> Optional[str]:
+        try:
+            argv = shlex.split(cmd) if shell and isinstance(cmd, str) else list(cmd)
+        except Exception:
+            return None
+        if len(argv) < 4 or argv[0] != "docker" or argv[1] not in {"build", "buildx"}:
+            return None
+        for idx, token in enumerate(argv[:-1]):
+            if token in {"-t", "--tag"}:
+                image = str(argv[idx + 1] or "").strip()
+                return image or None
+        return None
+
+    @staticmethod
+    def _docker_image_exists(image: str) -> bool:
+        try:
+            result = subprocess.run(
+                ["docker", "image", "inspect", image],
+                capture_output=True,
+                text=True,
+            )
+        except Exception:
+            return False
+        return result.returncode == 0
+
     def _normalize_compose_yaml(self, content: str) -> str:
         """
         Normalize docker-compose.yml to ensure compatibility with older versions.
@@ -849,8 +883,12 @@ class DynamicInstaller(BaseInstaller):
     def _compose_runtime_env(self) -> Dict[str, str]:
         """Build env for docker compose so bind mounts always use host-visible paths."""
         env = os.environ.copy()
-        env.setdefault("UID", str(os.getuid()))
-        env.setdefault("GID", str(os.getgid()))
+        getuid = getattr(os, "getuid", None)
+        getgid = getattr(os, "getgid", None)
+        if callable(getuid):
+            env.setdefault("UID", str(getuid()))
+        if callable(getgid):
+            env.setdefault("GID", str(getgid()))
 
         compose_dir = self._docker_compose_cwd
         env_path = compose_dir / ".env"
@@ -870,6 +908,12 @@ class DynamicInstaller(BaseInstaller):
             cur = str(env.get(key) or "").strip()
             if cur.startswith("/app/"):
                 env[key] = str(self._host_visible_path(Path(cur)))
+
+        if self._is_openclaw_target():
+            env["OPENCLAW_IMAGE"] = resolve_openclaw_runtime_image(
+                env,
+                fallback=OPENCLAW_RUNTIME_IMAGE_DEFAULT,
+            )
 
         return env
 
@@ -949,20 +993,227 @@ class DynamicInstaller(BaseInstaller):
 
     def _ensure_docker_running(self):
         label = "Checking Docker"
-        try:
-            subprocess.run(
-                ["docker", "info"],
-                check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            _step_done(label)
-        except Exception:
-            _step_fail(label, "Docker is not reachable")
+        if not self._docker_info_reachable():
+            docker_binary = shutil.which("docker")
+            detail = "Docker is not reachable" if docker_binary else "Docker CLI is not installed"
+            _step_fail(label, detail)
             console.print(
                 "[bold red]    Docker Desktop / daemon must be running.[/bold red]"
+                if docker_binary
+                else "[bold red]    Install Docker and retry.[/bold red]"
             )
             raise typer.Exit(code=1)
+
+        if not self._docker_compose_available():
+            _step_fail(label, "Docker Compose is not available")
+            console.print(
+                "[bold red]    Install/enable Docker Compose and retry.[/bold red]"
+            )
+            raise typer.Exit(code=1)
+
+        _step_done(label)
+        if self._is_openclaw_target():
+            self._ensure_openclaw_build_prerequisites()
+
+    def _docker_info_reachable(self) -> bool:
+        try:
+            result = subprocess.run(
+                ["docker", "info"],
+                capture_output=True,
+                text=True,
+            )
+        except Exception:
+            return False
+        return result.returncode == 0
+
+    def _docker_compose_available(self) -> bool:
+        try:
+            compose_v2 = subprocess.run(
+                ["docker", "compose", "version"],
+                capture_output=True,
+                text=True,
+            )
+        except Exception:
+            compose_v2 = subprocess.CompletedProcess(
+                args=["docker", "compose", "version"],
+                returncode=1,
+                stdout="",
+                stderr="",
+            )
+        if compose_v2.returncode == 0:
+            return True
+        docker_compose = shutil.which("docker-compose")
+        if not docker_compose:
+            return False
+        try:
+            compose_v1 = subprocess.run(
+                [docker_compose, "version"],
+                capture_output=True,
+                text=True,
+            )
+        except Exception:
+            return False
+        return compose_v1.returncode == 0
+
+    def _is_openclaw_target(self) -> bool:
+        playbook = self._active_playbook or resolve_playbook(self.app_name)
+        playbook_id = str(getattr(playbook, "id", "") or "").strip().lower()
+        if playbook_id == "openclaw":
+            return True
+        return str(self.app_name or "").strip().lower() == "openclaw"
+
+    @staticmethod
+    def _format_bytes(value: Optional[int]) -> str:
+        if value is None:
+            return "unknown"
+        size = float(value)
+        units = ("B", "KiB", "MiB", "GiB", "TiB")
+        unit = units[0]
+        for unit in units:
+            if size < 1024.0 or unit == units[-1]:
+                break
+            size /= 1024.0
+        if unit == "B":
+            return f"{int(size)} {unit}"
+        return f"{size:.1f} {unit}"
+
+    @staticmethod
+    def _env_gib_threshold(name: str, default: float) -> Optional[int]:
+        raw = str(os.getenv(name, "") or "").strip()
+        if not raw:
+            return int(default * (1024 ** 3))
+        try:
+            gib = float(raw)
+        except ValueError:
+            return int(default * (1024 ** 3))
+        if gib <= 0:
+            return None
+        return int(gib * (1024 ** 3))
+
+    def _docker_info_json(self) -> Optional[dict[str, Any]]:
+        try:
+            result = subprocess.run(
+                ["docker", "info", "--format", "{{json .}}"],
+                capture_output=True,
+                text=True,
+            )
+        except Exception:
+            return None
+        if result.returncode != 0:
+            return None
+        try:
+            return json.loads((result.stdout or "").strip() or "{}")
+        except Exception:
+            return None
+
+    def _docker_runtime_memory_bytes(self, info: Optional[dict[str, Any]]) -> Optional[int]:
+        if not isinstance(info, dict):
+            return None
+        for key in ("MemTotal", "MemoryLimit"):
+            value = info.get(key)
+            if isinstance(value, (int, float)) and value > 0:
+                return int(value)
+        return None
+
+    def _docker_runtime_free_disk_bytes(self, info: Optional[dict[str, Any]]) -> tuple[Optional[int], Optional[Path]]:
+        candidates: list[Path] = []
+        if isinstance(info, dict):
+            root_dir = str(info.get("DockerRootDir") or "").strip()
+            if root_dir:
+                candidates.append(Path(root_dir))
+
+        candidates.extend(
+            [
+                Path.home(),
+                self._host_visible_path(Path.cwd()),
+                self._host_visible_path(self.install_dir),
+            ]
+        )
+
+        seen: set[str] = set()
+        for candidate in candidates:
+            key = str(candidate)
+            if key in seen:
+                continue
+            seen.add(key)
+            target = candidate if candidate.exists() else candidate.parent
+            try:
+                usage = shutil.disk_usage(target)
+            except Exception:
+                continue
+            return usage.free, target
+
+        return None, None
+
+    def _ensure_openclaw_build_prerequisites(self):
+        label = "Checking OpenClaw build prerequisites"
+        info = self._docker_info_json()
+        min_memory = self._env_gib_threshold(
+            "ARMORER_OPENCLAW_MIN_DOCKER_MEMORY_GIB",
+            _OPENCLAW_MIN_DOCKER_MEMORY_GIB,
+        )
+        min_disk = self._env_gib_threshold(
+            "ARMORER_OPENCLAW_MIN_FREE_DISK_GIB",
+            _OPENCLAW_MIN_FREE_DISK_GIB,
+        )
+
+        memory_bytes = self._docker_runtime_memory_bytes(info)
+        free_disk_bytes, free_disk_path = self._docker_runtime_free_disk_bytes(info)
+
+        issues: list[str] = []
+        if min_memory is not None and memory_bytes is not None and memory_bytes < min_memory:
+            issues.append(
+                f"Docker memory is too low ({self._format_bytes(memory_bytes)} available, "
+                f"{self._format_bytes(min_memory)} required)."
+            )
+        if min_disk is not None and free_disk_bytes is not None and free_disk_bytes < min_disk:
+            location = f" at {free_disk_path}" if free_disk_path is not None else ""
+            issues.append(
+                f"Free disk space{location} is too low ({self._format_bytes(free_disk_bytes)} available, "
+                f"{self._format_bytes(min_disk)} required)."
+            )
+
+        if issues:
+            _step_fail(label, "resource check failed")
+            runtime_name = str((info or {}).get("OperatingSystem") or "Docker").strip() or "Docker"
+            details = [f"- {issue}" for issue in issues]
+            guidance = [
+                "- Increase Docker memory to at least "
+                + self._format_bytes(min_memory)
+                if min_memory is not None
+                else None,
+                "- Free disk with `docker builder prune -af` and `docker system prune -af`"
+                if min_disk is not None
+                else None,
+                "- Retry the install after Docker reports healthy resources",
+            ]
+            guidance = [line for line in guidance if line]
+            console.print(
+                Panel(
+                    "[bold red]OpenClaw's local image build is resource intensive.[/bold red]\n\n"
+                    f"[bold]Docker runtime:[/bold] {runtime_name}\n"
+                    f"[bold]Detected memory:[/bold] {self._format_bytes(memory_bytes)}\n"
+                    f"[bold]Detected free disk:[/bold] {self._format_bytes(free_disk_bytes)}"
+                    + (f" ({free_disk_path})" if free_disk_path is not None else "")
+                    + "\n\n"
+                    + "\n".join(details)
+                    + "\n\n[bold]Fix:[/bold]\n"
+                    + "\n".join(guidance)
+                    + "\n\n"
+                    + "[dim]Override thresholds with ARMORER_OPENCLAW_MIN_DOCKER_MEMORY_GIB "
+                    + "and ARMORER_OPENCLAW_MIN_FREE_DISK_GIB if you intentionally want to lower them.[/dim]",
+                    title="OpenClaw Preflight",
+                    border_style="red",
+                )
+            )
+            raise typer.Exit(code=1)
+
+        detail_parts: list[str] = []
+        if memory_bytes is not None:
+            detail_parts.append(f"memory {self._format_bytes(memory_bytes)}")
+        if free_disk_bytes is not None:
+            detail_parts.append(f"free disk {self._format_bytes(free_disk_bytes)}")
+        _step_done(label, ", ".join(detail_parts) if detail_parts else "resource inspection unavailable")
 
     # ── URL detection ────────────────────────────────────────────────────────
 
@@ -1037,7 +1288,8 @@ class DynamicInstaller(BaseInstaller):
         to build an ordered list of recommended pre-deployment actions.
         """
         steps: list[Dict[str, Any]] = []
-        compose_dir = self._compose_dir or self.install_dir
+        compose_dir = self._host_visible_path(self._compose_dir or self.install_dir)
+        install_root = self._host_visible_path(self.install_dir)
 
         # Deterministic playbook steps for known agents.
         playbook = resolve_playbook(self.app_name)
@@ -1073,9 +1325,13 @@ class DynamicInstaller(BaseInstaller):
             for env_default in compose_dir.rglob(pattern):
                 env_target = env_default.parent / ".env"
                 if not env_target.exists():
+                    try:
+                        source_label = str(env_default.relative_to(install_root))
+                    except Exception:
+                        source_label = str(env_default.name)
                     steps.append({
                         "type": "env_copy",
-                        "label": f"Copy {env_default.relative_to(self.install_dir)} → .env",
+                        "label": f"Copy {source_label} → .env",
                         "source": str(env_default),
                         "target": str(env_target),
                     })
@@ -1333,7 +1589,7 @@ class DynamicInstaller(BaseInstaller):
 
     def _prime_known_repo_playbook(self, playbook):
         """Run deterministic setup early when a known repo needs prep before compose discovery."""
-        compose_dir = (self.install_dir / playbook.compose_subdir).resolve()
+        compose_dir = self._host_visible_path((self.install_dir / playbook.compose_subdir).resolve())
         if compose_dir.exists():
             self._compose_dir = compose_dir
 
@@ -1354,7 +1610,8 @@ class DynamicInstaller(BaseInstaller):
                 })
 
         for cmd in getattr(playbook, "commands", []) or []:
-            cmd_cwd = compose_dir if cmd.cwd == "." else (self.install_dir / cmd.cwd).resolve()
+            raw_cmd_cwd = compose_dir if cmd.cwd == "." else (self.install_dir / cmd.cwd).resolve()
+            cmd_cwd = self._host_visible_path(raw_cmd_cwd)
             if not Path(cmd_cwd).exists():
                 continue
             steps.append({
@@ -1441,7 +1698,11 @@ class DynamicInstaller(BaseInstaller):
                 label = f"Copying {Path(src).name} → .env"
                 with _step_start(label):
                     shutil.copy2(src, dst)
-                _step_done(label, str(Path(dst).parent.relative_to(self.install_dir)))
+                try:
+                    detail = str(Path(dst).parent.relative_to(self._host_visible_path(self.install_dir)))
+                except Exception:
+                    detail = str(Path(dst).parent)
+                _step_done(label, detail)
 
             elif step_type == "makefile":
                 # Show but ask before running (could be heavyweight)
@@ -1464,6 +1725,10 @@ class DynamicInstaller(BaseInstaller):
                     if res.returncode == 0:
                         _step_done(step_label)
                     else:
+                        fallback_image = self._docker_build_target_image(cmd, shell=True)
+                        if fallback_image and self._docker_image_exists(fallback_image):
+                            _step_done(step_label, f"reusing existing image {fallback_image}")
+                            continue
                         if _looks_like_host_disk_full(res.stdout or ""):
                             _render_host_disk_full_panel(step_label, res.stdout or "")
                         if _looks_like_docker_storage_io_error(res.stdout or ""):
@@ -1855,7 +2120,7 @@ class DynamicInstaller(BaseInstaller):
                 self._image_policy_failures = []
                 self._harden_all_compose_files()
                 self._assert_image_policy()
-                self._ensure_local_compose_images()
+                self._ensure_local_compose_images(runtime_env)
                 live_panel.set_header("Validating compose")
                 # 0. Pre-Flight Config Check (Catch syntax/variable errors early)
                 config_check = subprocess.run(
@@ -2027,7 +2292,7 @@ class DynamicInstaller(BaseInstaller):
         finally:
             live_panel.stop()
 
-    def _ensure_local_compose_images(self):
+    def _ensure_local_compose_images(self, runtime_env: Optional[Dict[str, str]] | None = None):
         """Build missing local-tag images (e.g. openclaw:local) when needed."""
         hints = load_agent_hints(self.app_name)
         hinted_local_images = set(hints.get("local_images", [])) if isinstance(hints, dict) else set()
@@ -2046,6 +2311,8 @@ class DynamicInstaller(BaseInstaller):
 
         # Compose reads .env from the working directory by default.
         compose_env = _load_dotenv_kv(self._docker_compose_cwd / ".env")
+        if runtime_env:
+            compose_env.update(runtime_env)
 
         for svc_name, svc in services.items():
             if not isinstance(svc, dict):
@@ -2060,8 +2327,8 @@ class DynamicInstaller(BaseInstaller):
                     image = resolved
                 else:
                     continue
-            if not image.endswith(":local") and image not in hinted_local_images:
-                continue
+                if not image.endswith(":local") and image not in hinted_local_images:
+                    continue
 
             img_check = subprocess.run(
                 ["docker", "image", "inspect", image],
@@ -2079,12 +2346,16 @@ class DynamicInstaller(BaseInstaller):
                     label=f"Building image for {svc_name}",
                     check=False,
                 )
+                if not self._docker_image_exists(image):
+                    raise typer.Exit(f"Required local image is still missing after build: {image}")
                 continue
 
             dockerfile = self._docker_compose_cwd / "Dockerfile"
             if dockerfile.exists():
                 console.print(f"  [dim]Building missing local image: {image}[/dim]")
                 self._docker_build_local_image(image, self._docker_compose_cwd, label=f"Building image {image}")
+                if not self._docker_image_exists(image):
+                    raise typer.Exit(f"Required local image is still missing after build: {image}")
 
     def _collect_compose_profiles(self) -> list[str]:
         """Extract unique compose profile names from the current compose manifest."""
@@ -3487,8 +3758,18 @@ class DynamicInstaller(BaseInstaller):
         return merged
 
     def _maybe_configure_env(self):
-        compose_dir = self._compose_dir or self.install_dir
+        compose_dir = self._host_visible_path(self._compose_dir or self.install_dir)
         self._ensure_path_env_defaults(compose_dir)
+        playbook = self._active_playbook or resolve_playbook(self.app_name)
+        is_openclaw = (
+            bool(playbook)
+            and str(getattr(playbook, "id", "") or "").strip().lower() == "openclaw"
+        ) or str(self.app_name or "").strip().lower() == "openclaw"
+        if is_openclaw:
+            ensure_openclaw_runtime_bootstrap(compose_dir)
+            bootstrap_issues = validate_openclaw_runtime_bootstrap(compose_dir)
+            if bootstrap_issues:
+                raise typer.Exit("OpenClaw runtime bootstrap failed: " + "; ".join(bootstrap_issues))
         compose_path = compose_dir / "docker-compose.yml"
         if not compose_path.exists():
             compose_path = compose_dir / "docker-compose.yaml"
@@ -3615,6 +3896,7 @@ class DynamicInstaller(BaseInstaller):
 
     def _ensure_path_env_defaults(self, compose_dir: Path):
         """Auto-fill common path variables used in volume mappings when missing."""
+        compose_dir = self._host_visible_path(compose_dir)
         hints = load_agent_hints(self.app_name)
         defaults = hints.get("env_defaults", {}) if isinstance(hints, dict) else {}
         if not isinstance(defaults, dict):

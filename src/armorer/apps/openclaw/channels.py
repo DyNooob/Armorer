@@ -238,6 +238,7 @@ def bind_openclaw_channels(install_dir: Path, enabled_channels: List[str], secre
                 install_dir,
                 ["channels", "add", "--channel", "telegram", "--token", token],
                 timeout=_CHANNEL_BIND_TIMEOUT_SECONDS,
+                allow_exec_delegate=True,
             )
         elif channel == "discord":
             token = (secrets_map.get("DISCORD_BOT_TOKEN") or "").strip()
@@ -248,6 +249,7 @@ def bind_openclaw_channels(install_dir: Path, enabled_channels: List[str], secre
                 install_dir,
                 ["channels", "add", "--channel", "discord", "--token", token],
                 timeout=_CHANNEL_BIND_TIMEOUT_SECONDS,
+                allow_exec_delegate=True,
             )
         elif channel == "slack":
             bot_token = (secrets_map.get("SLACK_BOT_TOKEN") or "").strip()
@@ -259,6 +261,7 @@ def bind_openclaw_channels(install_dir: Path, enabled_channels: List[str], secre
                 install_dir,
                 ["channels", "add", "--channel", "slack", "--bot-token", bot_token, "--app-token", app_token],
                 timeout=_CHANNEL_BIND_TIMEOUT_SECONDS,
+                allow_exec_delegate=True,
             )
         else:
             warnings.append(f"Armorer does not know how to bind channel '{channel}'.")
@@ -322,6 +325,7 @@ def verify_openclaw_channels(install_dir: Path, enabled_channels: List[str]) -> 
         probe = sample.get("probe", {}) if isinstance(sample.get("probe"), dict) else {}
         configured = bool(sample.get("configured", False))
         verified = bool(probe.get("ok", False))
+        linked = bool(sample.get("linked", False))
         detail_bits: List[str] = []
         if isinstance(sample.get("connected"), bool):
             detail_bits.append("connected" if sample.get("connected") else "disconnected")
@@ -337,6 +341,7 @@ def verify_openclaw_channels(install_dir: Path, enabled_channels: List[str]) -> 
         statuses[channel] = {
             "configured": configured,
             "verified": verified,
+            "linked": linked,
             "detail": ", ".join(detail_bits) or ("probe ok" if verified else "probe unavailable"),
         }
         if not verified:

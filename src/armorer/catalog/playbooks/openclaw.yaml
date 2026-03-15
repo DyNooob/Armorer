@@ -9,6 +9,21 @@ run:
   startup_services:
     - openclaw-gateway
   commands:
+    - label: Status
+      service: openclaw-cli
+      command: status
+      category: run
+      description: Check OpenClaw runtime status quickly.
+    - label: Doctor
+      service: openclaw-cli
+      command: doctor
+      category: run
+      description: Run OpenClaw health diagnostics.
+    - label: Health
+      service: openclaw-cli
+      command: health
+      category: run
+      description: Check OpenClaw health endpoints.
     - label: Gateway
       service: openclaw-cli
       command: gateway

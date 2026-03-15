@@ -24,6 +24,7 @@ from armorer.compose_runtime import (
 )
 from armorer.apps.openclaw.credential_help import CREDENTIAL_HELP
 from armorer.config import ConfigManager
+from armorer.openclaw_config import resolve_openclaw_registered_install_path
 from armorer.registry import AppRegistry
 
 
@@ -71,7 +72,7 @@ def _resolve_app(agent: str):
             "ok": False,
             "message": f"'{agent}' is not an OpenClaw instance.",
         }
-    install_dir = Path(app.install_path)
+    install_dir = resolve_openclaw_registered_install_path(app.install_path)
     if not install_dir.exists():
         return None, None, {
             "ok": False,

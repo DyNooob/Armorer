@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 from armorer.openclaw_config import (
+    canonicalize_openclaw_mount_env_paths,
     derive_openclaw_control_ui_origins,
     ensure_openclaw_bootstrap_config,
     ensure_openclaw_instance_ports,
@@ -75,6 +76,11 @@ def _normalize_ollama_runtime_url(value: str) -> str:
     url = url.replace("://localhost", "://host.docker.internal")
     url = url.replace("://127.0.0.1", "://host.docker.internal")
     return url
+
+
+def _valid_gateway_token(value: str) -> bool:
+    token = str(value or "").strip()
+    return len(token) >= 16
 
 
 @dataclass
@@ -360,9 +366,12 @@ def apply_openclaw_instance_config(
 
     env_path = install_dir / ".env"
     env = _load_env_map(env_path)
-    env.setdefault("OPENCLAW_CONFIG_DIR", "./.openclaw")
-    env.setdefault("OPENCLAW_WORKSPACE_DIR", "./workspace")
+    env, _ = canonicalize_openclaw_mount_env_paths(install_dir, env)
     env.setdefault("OPENCLAW_GATEWAY_TOKEN", secrets.token_hex(32))
+    gateway_token = str(env.get("OPENCLAW_GATEWAY_TOKEN") or "").strip()
+    if not _valid_gateway_token(gateway_token):
+        gateway_token = secrets.token_hex(32)
+        env["OPENCLAW_GATEWAY_TOKEN"] = gateway_token
 
     bind_by_mode = {
         "local": "loopback",
@@ -427,6 +436,17 @@ def apply_openclaw_instance_config(
     data = _load_json_dict(config_path)
     gateway = data.setdefault("gateway", {})
     gateway["mode"] = "local"
+    auth_cfg = gateway.get("auth")
+    if not isinstance(auth_cfg, dict):
+        auth_cfg = {}
+    auth_cfg["mode"] = "token"
+    auth_cfg["token"] = gateway_token
+    gateway["auth"] = auth_cfg
+    remote_cfg = gateway.get("remote")
+    if not isinstance(remote_cfg, dict):
+        remote_cfg = {}
+    remote_cfg["token"] = gateway_token
+    gateway["remote"] = remote_cfg
     control_ui = gateway.setdefault("controlUi", {})
     control_ui["allowedOrigins"] = derive_openclaw_control_ui_origins(install_dir)
     if config.access_mode == "reverse_proxy" and config.trusted_proxies:

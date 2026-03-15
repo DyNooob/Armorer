@@ -1,9 +1,10 @@
 import json
+import os
 import re
 import socket
 import subprocess
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import yaml
 
@@ -14,6 +15,43 @@ _OPENCLAW_GATEWAY_DEFAULT_PORT = "18789"
 _OPENCLAW_BRIDGE_DEFAULT_PORT = "18790"
 _OPENCLAW_LOCAL_BINDS = {"local", "loopback", "127.0.0.1", "::1", "localhost"}
 _OPENCLAW_NON_HOST_BINDS = {"lan", "tailnet", "all", "0.0.0.0", "::"}
+_OPENCLAW_CONFIG_DIR_DEFAULT = "./.openclaw"
+_OPENCLAW_WORKSPACE_DIR_DEFAULT = "./workspace"
+_OPENCLAW_LEGACY_LOCAL_IMAGE = "openclaw:local"
+OPENCLAW_RUNTIME_IMAGE_DEFAULT = "ghcr.io/openclaw/openclaw:main"
+
+
+def _openclaw_local_image_exists() -> bool:
+    try:
+        result = subprocess.run(
+            ["docker", "image", "inspect", _OPENCLAW_LEGACY_LOCAL_IMAGE],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except Exception:
+        return False
+    return result.returncode == 0
+
+
+def resolve_openclaw_runtime_image(env: Dict[str, str], fallback: Optional[str] = None) -> str:
+    image = str(env.get("OPENCLAW_IMAGE") or "").strip()
+    if image:
+        return image
+    if _openclaw_local_image_exists():
+        return _OPENCLAW_LEGACY_LOCAL_IMAGE
+    if not fallback:
+        fallback = OPENCLAW_RUNTIME_IMAGE_DEFAULT
+    return fallback
+
+
+def resolve_openclaw_runtime_image_from_compose_dir(compose_dir: Path, run_env: Dict[str, str]) -> str:
+    """Resolve runtime image using env precedence, normalizing legacy local fallback."""
+    merged = run_env.copy()
+    env_path = Path(compose_dir) / ".env"
+    if env_path.exists():
+        merged.update(_load_env_map(env_path))
+    return resolve_openclaw_runtime_image(merged)
 
 
 def _load_env_map(env_path: Path) -> Dict[str, str]:
@@ -61,6 +99,53 @@ def _save_env_map(env_path: Path, env: Dict[str, str]) -> None:
             output.append(f"{key}={value}")
             seen.add(key)
     env_path.write_text("\n".join(output).rstrip() + "\n")
+
+
+def resolve_openclaw_registered_install_path(path: Path | str) -> Path:
+    raw = Path(str(path or "")).expanduser()
+    candidates: List[Path] = []
+    seen: set[str] = set()
+
+    def _add(candidate: Path) -> None:
+        key = str(candidate)
+        if key in seen:
+            return
+        seen.add(key)
+        candidates.append(candidate)
+
+    _add(raw)
+    host_root = str(os.getenv("HOST_PROJECT_ROOT") or "").strip()
+    raw_text = str(raw)
+
+    if os.path.exists("/.dockerenv"):
+        if host_root and raw_text.startswith("/app/"):
+            try:
+                _add((Path(host_root) / raw.relative_to("/app")).expanduser())
+            except Exception:
+                pass
+        if host_root and raw_text.startswith(host_root):
+            try:
+                _add((Path("/app") / raw.relative_to(host_root)).expanduser())
+            except Exception:
+                pass
+    else:
+        if raw_text.startswith("/app/"):
+            try:
+                rel = raw.relative_to("/app")
+                _add((Path.cwd() / rel).expanduser())
+                if host_root:
+                    _add((Path(host_root) / rel).expanduser())
+            except Exception:
+                pass
+        if raw_text.startswith("/app/installed/"):
+            tail = raw_text.split("/app/installed/", 1)[1]
+            _add((Path.cwd() / "installed" / tail).expanduser())
+            _add((Path.home() / "workplace" / "SecureNeural" / "Armorer" / "installed" / tail).expanduser())
+
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate.resolve()
+    return candidates[0]
 
 
 def _port_is_bindable(port: int) -> bool:
@@ -157,20 +242,52 @@ def ensure_openclaw_instance_ports(compose_dir: Path) -> Dict[str, str]:
     base = int(gateway) if gateway.isdigit() else int(_OPENCLAW_GATEWAY_DEFAULT_PORT)
     max_port = 65534
 
+    fallback_candidate: Optional[tuple[str, str]] = None
+
     for candidate in range(base, max_port, 2):
         bridge_candidate = candidate + 1
         if bridge_candidate > 65535:
             break
         if candidate in reserved or bridge_candidate in reserved:
             continue
-        if not _port_is_bindable(candidate) or not _port_is_bindable(bridge_candidate):
-            continue
-        env["OPENCLAW_GATEWAY_PORT"] = str(candidate)
-        env["OPENCLAW_BRIDGE_PORT"] = str(bridge_candidate)
+        if _port_is_bindable(candidate) and _port_is_bindable(bridge_candidate):
+            env["OPENCLAW_GATEWAY_PORT"] = str(candidate)
+            env["OPENCLAW_BRIDGE_PORT"] = str(bridge_candidate)
+            _save_env_map(env_path, env)
+            return env
+        if fallback_candidate is None:
+            fallback_candidate = (str(candidate), str(bridge_candidate))
+
+    if fallback_candidate is not None:
+        env["OPENCLAW_GATEWAY_PORT"], env["OPENCLAW_BRIDGE_PORT"] = fallback_candidate
         _save_env_map(env_path, env)
         return env
 
     raise RuntimeError("Unable to allocate OpenClaw gateway/bridge ports")
+
+
+def _resolve_openclaw_runtime_mount_path(compose_dir: Path, env: Dict[str, str], env_key: str, default_relative: str) -> Path:
+    raw = str(env.get(env_key) or "").strip() or default_relative
+    path = Path(raw).expanduser()
+    if not path.is_absolute():
+        path = (compose_dir / path).resolve()
+    return path
+
+
+def canonicalize_openclaw_mount_env_paths(compose_dir: Path, env: Dict[str, str]) -> tuple[Dict[str, str], bool]:
+    runtime_dir = resolve_openclaw_registered_install_path(compose_dir)
+    normalized = dict(env)
+    changed = False
+    for key, default in (
+        ("OPENCLAW_CONFIG_DIR", _OPENCLAW_CONFIG_DIR_DEFAULT),
+        ("OPENCLAW_WORKSPACE_DIR", _OPENCLAW_WORKSPACE_DIR_DEFAULT),
+    ):
+        resolved = _resolve_openclaw_runtime_mount_path(runtime_dir, normalized, key, default)
+        rendered = str(resolved)
+        if str(normalized.get(key) or "").strip() != rendered:
+            normalized[key] = rendered
+            changed = True
+    return normalized, changed
 
 
 def _resolve_compose_value(raw: Any, env: Dict[str, str]) -> str:
@@ -301,3 +418,97 @@ def ensure_openclaw_bootstrap_config(config_path: Path, compose_dir: Path) -> bo
     config_path.parent.mkdir(parents=True, exist_ok=True)
     config_path.write_text(serialized)
     return True
+
+
+def ensure_openclaw_runtime_bootstrap(compose_dir: Path) -> Dict[str, Path]:
+    runtime_dir = resolve_openclaw_registered_install_path(compose_dir)
+    env_path = runtime_dir / ".env"
+    env = _load_env_map(env_path)
+    env, changed = canonicalize_openclaw_mount_env_paths(runtime_dir, env)
+
+    if changed or not env_path.exists():
+        env_path.parent.mkdir(parents=True, exist_ok=True)
+        _save_env_map(env_path, env)
+
+    env = ensure_openclaw_instance_ports(runtime_dir)
+    config_dir = _resolve_openclaw_runtime_mount_path(
+        runtime_dir,
+        env,
+        "OPENCLAW_CONFIG_DIR",
+        _OPENCLAW_CONFIG_DIR_DEFAULT,
+    )
+    workspace_dir = _resolve_openclaw_runtime_mount_path(
+        runtime_dir,
+        env,
+        "OPENCLAW_WORKSPACE_DIR",
+        _OPENCLAW_WORKSPACE_DIR_DEFAULT,
+    )
+    config_dir.mkdir(parents=True, exist_ok=True)
+    workspace_dir.mkdir(parents=True, exist_ok=True)
+
+    runtime_env_path = config_dir / ".env"
+    runtime_env_path.parent.mkdir(parents=True, exist_ok=True)
+    if not runtime_env_path.exists():
+        runtime_env_path.write_text("")
+
+    config_path = config_dir / "openclaw.json"
+    ensure_openclaw_bootstrap_config(config_path, runtime_dir)
+
+    return {
+        "compose_dir": runtime_dir,
+        "env_path": env_path,
+        "config_dir": config_dir,
+        "workspace_dir": workspace_dir,
+        "runtime_env_path": runtime_env_path,
+        "config_path": config_path,
+    }
+
+
+def validate_openclaw_runtime_bootstrap(compose_dir: Path) -> List[str]:
+    runtime_dir = resolve_openclaw_registered_install_path(compose_dir)
+    issues: List[str] = []
+    env_path = runtime_dir / ".env"
+    env = _load_env_map(env_path)
+    config_dir = _resolve_openclaw_runtime_mount_path(
+        runtime_dir,
+        env,
+        "OPENCLAW_CONFIG_DIR",
+        _OPENCLAW_CONFIG_DIR_DEFAULT,
+    )
+    workspace_dir = _resolve_openclaw_runtime_mount_path(
+        runtime_dir,
+        env,
+        "OPENCLAW_WORKSPACE_DIR",
+        _OPENCLAW_WORKSPACE_DIR_DEFAULT,
+    )
+    config_path = config_dir / "openclaw.json"
+
+    if not runtime_dir.exists():
+        issues.append(f"runtime root is missing: {runtime_dir}")
+    if not config_dir.exists():
+        issues.append(f"config dir is missing: {config_dir}")
+    if not workspace_dir.exists():
+        issues.append(f"workspace dir is missing: {workspace_dir}")
+    if not config_path.exists():
+        issues.append(f"bootstrap config is missing: {config_path}")
+        return issues
+
+    try:
+        data = json.loads(config_path.read_text())
+    except Exception as exc:
+        issues.append(f"bootstrap config is unreadable: {exc}")
+        return issues
+
+    gateway = data.get("gateway")
+    if not isinstance(gateway, dict):
+        issues.append("bootstrap config is missing gateway settings")
+        return issues
+    if str(gateway.get("mode") or "").strip().lower() != "local":
+        issues.append("bootstrap config must set gateway.mode=local")
+
+    control_ui = gateway.get("controlUi")
+    origins = control_ui.get("allowedOrigins") if isinstance(control_ui, dict) else None
+    if not isinstance(origins, list) or not any(str(item).strip() for item in origins):
+        issues.append("bootstrap config must set gateway.controlUi.allowedOrigins")
+
+    return issues

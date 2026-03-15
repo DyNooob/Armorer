@@ -69,6 +69,51 @@ def test_ensure_docker_running_fails_when_compose_missing(monkeypatch, mock_prof
         installer._ensure_docker_running()
 
 
+def test_ensure_docker_running_runs_openclaw_preflight(monkeypatch, mock_profile):
+    installer = DynamicInstaller("openclaw", mock_profile, [], options={"confirm": False})
+    seen = {"called": False}
+
+    monkeypatch.setattr(installer, "_docker_info_reachable", lambda: True)
+    monkeypatch.setattr(installer, "_docker_compose_available", lambda: True)
+    monkeypatch.setattr(installer, "_ensure_openclaw_build_prerequisites", lambda: seen.__setitem__("called", True))
+
+    installer._ensure_docker_running()
+
+    assert seen["called"] is True
+
+
+def test_openclaw_preflight_fails_when_docker_memory_too_low(monkeypatch, mock_profile):
+    installer = DynamicInstaller("openclaw", mock_profile, [], options={"confirm": False})
+
+    monkeypatch.setattr(installer, "_docker_info_json", lambda: {"OperatingSystem": "Docker Desktop"})
+    monkeypatch.setattr(installer, "_docker_runtime_memory_bytes", lambda info: 8 * 1024**3)
+    monkeypatch.setattr(installer, "_docker_runtime_free_disk_bytes", lambda info: (50 * 1024**3, Path("/tmp")))
+
+    with pytest.raises(typer.Exit):
+        installer._ensure_openclaw_build_prerequisites()
+
+
+def test_openclaw_preflight_fails_when_free_disk_too_low(monkeypatch, mock_profile):
+    installer = DynamicInstaller("openclaw", mock_profile, [], options={"confirm": False})
+
+    monkeypatch.setattr(installer, "_docker_info_json", lambda: {"OperatingSystem": "Docker Desktop"})
+    monkeypatch.setattr(installer, "_docker_runtime_memory_bytes", lambda info: 16 * 1024**3)
+    monkeypatch.setattr(installer, "_docker_runtime_free_disk_bytes", lambda info: (4 * 1024**3, Path("/tmp")))
+
+    with pytest.raises(typer.Exit):
+        installer._ensure_openclaw_build_prerequisites()
+
+
+def test_openclaw_preflight_passes_with_sufficient_resources(monkeypatch, mock_profile):
+    installer = DynamicInstaller("openclaw", mock_profile, [], options={"confirm": False})
+
+    monkeypatch.setattr(installer, "_docker_info_json", lambda: {"OperatingSystem": "Docker Desktop"})
+    monkeypatch.setattr(installer, "_docker_runtime_memory_bytes", lambda info: 16 * 1024**3)
+    monkeypatch.setattr(installer, "_docker_runtime_free_disk_bytes", lambda info: (20 * 1024**3, Path("/tmp")))
+
+    installer._ensure_openclaw_build_prerequisites()
+
+
 def test_is_git_url(mock_profile):
     installer = DynamicInstaller("test", mock_profile, [])
     assert installer._is_git_url("https://github.com/user/repo.git") is True
@@ -146,6 +191,88 @@ def test_compose_run_uses_translated_env(mock_run, mock_profile, tmp_path, monke
 
     called_env = mock_run.call_args.kwargs["env"]
     assert called_env["OPENCLAW_WORKSPACE_DIR"] == str(host_root / "installed" / "openclaw" / "workspace")
+
+
+def test_maybe_configure_env_bootstraps_openclaw_in_host_visible_dir(mock_profile, tmp_path, monkeypatch):
+    installer = DynamicInstaller("openclaw", mock_profile, [], options={"confirm": False})
+    installer.install_dir = Path("/app/installed/openclaw_2")
+    installer._compose_dir = installer.install_dir
+
+    host_root = tmp_path / "project"
+    host_compose_dir = host_root / "installed" / "openclaw_2"
+    host_compose_dir.mkdir(parents=True)
+    (host_compose_dir / "docker-compose.yml").write_text(
+        """
+services:
+  openclaw-gateway:
+    command: ["node", "dist/index.js", "gateway"]
+    ports:
+      - ${OPENCLAW_GATEWAY_PORT:-18789}:18789
+"""
+    )
+
+    monkeypatch.setenv("HOST_PROJECT_ROOT", str(host_root))
+    monkeypatch.setattr("armorer.installers.dynamic.os.path.exists", lambda p: p == "/.dockerenv")
+    monkeypatch.setattr("armorer.installers.dynamic.resolve_playbook", lambda name: MagicMock(id="openclaw"))
+    bootstrap_calls = []
+    validate_calls = []
+
+    def _bootstrap(path):
+        bootstrap_calls.append(path)
+        return {}
+
+    def _validate(path):
+        validate_calls.append(path)
+        return []
+
+    monkeypatch.setattr("armorer.installers.dynamic.ensure_openclaw_runtime_bootstrap", _bootstrap)
+    monkeypatch.setattr("armorer.installers.dynamic.validate_openclaw_runtime_bootstrap", _validate)
+
+    installer._maybe_configure_env()
+
+    assert bootstrap_calls == [host_compose_dir]
+    assert validate_calls == [host_compose_dir]
+
+
+def test_execute_setup_sequence_reuses_existing_built_image_on_failure(mock_profile, monkeypatch):
+    installer = DynamicInstaller("openclaw", mock_profile, [], options={"confirm": False})
+    monkeypatch.setattr(installer, "_run_with_live_logs", lambda *args, **kwargs: MagicMock(returncode=1, stdout="", stderr=""))
+    monkeypatch.setattr(installer, "_docker_build_target_image", lambda cmd, shell=False: "openclaw:local")
+    monkeypatch.setattr(installer, "_docker_image_exists", lambda image: image == "openclaw:local")
+
+    installer._execute_setup_sequence(
+        [
+            {
+                "type": "command",
+                "label": "Build local image",
+                "command": "docker build -t openclaw:local .",
+                "cwd": ".",
+                "required": True,
+            }
+        ]
+    )
+
+
+def test_ensure_local_compose_images_raises_when_build_still_missing(mock_profile, tmp_path, monkeypatch):
+    installer = DynamicInstaller("openclaw", mock_profile, [], options={"confirm": False})
+    installer._compose_dir = tmp_path
+    (tmp_path / "docker-compose.yml").write_text(
+        """
+services:
+  openclaw-gateway:
+    image: openclaw:local
+    build: .
+"""
+    )
+    monkeypatch.setattr(installer, "_run_with_live_logs", lambda *args, **kwargs: MagicMock(returncode=1, stdout="", stderr=""))
+    monkeypatch.setattr(installer, "_docker_image_exists", lambda image: False)
+    monkeypatch.setattr(
+        "armorer.installers.dynamic.subprocess.run",
+        lambda *args, **kwargs: MagicMock(returncode=1, stdout="", stderr=""),
+    )
+
+    with pytest.raises(typer.Exit):
+        installer._ensure_local_compose_images()
 
 
 def test_verify_run_commands_skips_execution_probe_for_interactive_shortcuts(mock_profile):

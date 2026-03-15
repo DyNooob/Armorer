@@ -15,6 +15,8 @@ from armorer.main import (
     _maybe_offer_openclaw_gateway_background,
     _openclaw_gateway_exec_override,
     _maybe_apply_openclaw_setup_defaults,
+    _claim_telegram_gateway_singleton,
+    _core_provider_env,
     _ensure_host_core_process,
     _ensure_openclaw_gateway_allowed_origins,
     _ensure_openclaw_runtime_defaults,
@@ -139,6 +141,48 @@ def test_gateway_telegram_exits_when_another_gateway_is_running(tmp_path: Path, 
     assert result.exit_code == 0
     assert "already active (PID 98765)" in result.stdout
     assert (config_dir / "gateway-telegram.pid").read_text().strip() == "98765"
+
+
+def test_claim_telegram_gateway_singleton_reuses_existing_running_pid(tmp_path: Path, monkeypatch):
+    config_dir = tmp_path / "armorer-config"
+    config_dir.mkdir(parents=True)
+    pid_file = config_dir / "gateway-telegram.pid"
+    pid_file.write_text("45678")
+
+    monkeypatch.setattr("armorer.main._is_pid_alive", lambda pid: pid == 45678)
+    monkeypatch.setattr("armorer.main._list_running_telegram_gateway_pids", lambda exclude_pid=None: [])
+
+    claimed, active_pid = _claim_telegram_gateway_singleton(config_dir, pid=12345)
+
+    assert claimed is False
+    assert active_pid == 45678
+    assert pid_file.read_text().strip() == "45678"
+
+
+def test_core_provider_env_only_reads_selected_provider_key():
+    calls: list[str] = []
+    values = {
+        "MODEL_PROVIDER": "ollama",
+        "Armorer_MODEL": "armorer-qwen3.5-9b",
+        "OLLAMA_BASE_URL": "http://localhost:11434/v1/",
+    }
+
+    class _FakeConfigManager:
+        def get_key(self, key: str):
+            calls.append(key)
+            return values.get(key)
+
+    env = _core_provider_env(_FakeConfigManager())
+
+    assert env == {
+        "MODEL_PROVIDER": "ollama",
+        "Armorer_MODEL": "armorer-qwen3.5-9b",
+        "OLLAMA_BASE_URL": "http://localhost:11434/v1/",
+    }
+    assert "OPENAI_API_KEY" not in calls
+    assert "OPENROUTER_API_KEY" not in calls
+    assert "ANTHROPIC_API_KEY" not in calls
+    assert "GEMINI_API_KEY" not in calls
 
 
 def test_check_notifications_limits_display_to_latest_unread_and_marks_all_read(tmp_path: Path, monkeypatch):
@@ -758,6 +802,71 @@ def test_run_openclaw_status_uses_single_registered_openclaw_alias_when_default_
     assert result.exit_code == 0
     assert "Agent 'openclaw' not found" not in result.stdout
     assert calls == [["docker", "compose", "run", "--rm", "--service-ports", "openclaw-cli", "status"]]
+
+
+def test_run_openclaw_status_bypasses_menu_when_shortcut_catalog_lacks_status(tmp_path: Path, monkeypatch):
+    install_dir = tmp_path / "installed" / "openclaw"
+    install_dir.mkdir(parents=True)
+    (install_dir / "docker-compose.yml").write_text(
+        "services:\n"
+        "  openclaw-gateway:\n"
+        "    image: ghcr.io/openclaw/openclaw:main\n"
+        "    ports:\n"
+        "      - '18789:18789'\n"
+        "  openclaw-cli:\n"
+        "    image: ghcr.io/openclaw/openclaw:main\n"
+        "    entrypoint:\n"
+        "      - node\n"
+        "      - dist/index.js\n"
+        "    tty: true\n"
+    )
+
+    app_meta = AppMetadata(
+        name="openclaw",
+        install_path=str(install_dir),
+        agent_id="openclaw",
+        run_commands=[
+            {"label": "Gateway", "service": "openclaw-cli", "command": "gateway"},
+            {"label": "TUI", "service": "openclaw-cli", "command": "tui"},
+        ],
+    )
+    registry = MagicMock()
+    registry.get_app.return_value = app_meta
+    registry.list_apps.return_value = [app_meta]
+
+    calls: list[list[str]] = []
+
+    def _fake_subprocess_run(cmd, **kwargs):
+        cmd_list = list(cmd)
+        calls.append(cmd_list)
+        if cmd_list[:4] == ["docker", "compose", "ps", "-q"]:
+            return subprocess.CompletedProcess(cmd_list, 0, "", "")
+        return subprocess.CompletedProcess(cmd_list, 0, "", "")
+
+    def _unexpected_ui_select(*args, **kwargs):
+        raise AssertionError("interactive menu should be bypassed for direct command args")
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("armorer.main.AppRegistry", lambda: registry)
+    monkeypatch.setattr("armorer.main.ConfigManager", lambda: MagicMock())
+    monkeypatch.setattr("armorer.main.resolve_playbook", lambda *args, **kwargs: None)
+    monkeypatch.setattr("armorer.main._resolve_install_path", lambda path, to_host=False: Path(path))
+    monkeypatch.setattr("armorer.main._ensure_runtime_path_env_defaults", lambda install_dir: None)
+    monkeypatch.setattr("armorer.main._ensure_runtime_local_images", lambda install_dir, runtime_env=None: None)
+    monkeypatch.setattr("armorer.main._ensure_openclaw_runtime_defaults", lambda compose_dir, run_env, persist=True: None)
+    monkeypatch.setattr("armorer.main._ensure_openclaw_gateway_allowed_origins", lambda compose_dir, persist=True: None)
+    monkeypatch.setattr("armorer.main._build_runtime_env", lambda install_dir: {})
+    monkeypatch.setattr("armorer.main._reconcile_openclaw_gateway_token", lambda compose_dir, run_env: None)
+    monkeypatch.setattr("armorer.main._ensure_runtime_security_approvals", lambda *args, **kwargs: None)
+    monkeypatch.setattr("armorer.main._prefill_from_vault_checklist", lambda *args, **kwargs: None)
+    monkeypatch.setattr("armorer.main._ui_select", _unexpected_ui_select)
+    monkeypatch.setattr("armorer.main.subprocess.run", _fake_subprocess_run)
+
+    result = runner.invoke(app, ["run", "openclaw", "--", "status"])
+
+    assert result.exit_code == 0
+    assert ["docker", "compose", "run", "--rm", "--service-ports", "openclaw-cli", "status"] in calls
+    assert "Bypassing interactive menu for direct command args." in result.stdout
 
 
 def test_openclaw_gateway_exec_override_applies_to_read_only_gateway_probe():
@@ -6540,7 +6649,7 @@ def test_openclaw_runtime_defaults_persist_false_does_not_modify_env(tmp_path: P
     _ensure_openclaw_runtime_defaults(compose_dir, run_env, persist=False)
 
     assert env_path.read_text() == original_env
-    assert run_env["OPENCLAW_IMAGE"] == "ghcr.io/openclaw/openclaw:main"
+    assert run_env["OPENCLAW_IMAGE"] == "openclaw:local"
     assert run_env["OPENCLAW_GATEWAY_TOKEN"] == "1234567890abcdef1234567890abcdef"
 
 

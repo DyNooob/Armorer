@@ -609,6 +609,7 @@ def test_openclaw_chat_tools_context_validate_apply(
 @patch("armorer.tools.app_setup.approve_openclaw_pairings")
 @patch("armorer.tools.app_setup.verify_openclaw_channels")
 @patch("armorer.tools.app_setup.bind_openclaw_channels")
+@patch("armorer.tools.app_setup.wait_for_compose_service_ready")
 @patch("armorer.tools.app_setup.recreate_compose_service")
 @patch("armorer.tools.app_setup.load_compose_services")
 @patch("armorer.tools.app_setup.apply_openclaw_instance_config")
@@ -624,6 +625,7 @@ def test_apply_openclaw_config_reuses_existing_credentials_in_runtime_apply(
     mock_apply_instance,
     mock_load_compose_services,
     mock_recreate_compose_service,
+    mock_wait_ready,
     mock_bind_channels,
     mock_verify_channels,
     mock_approve_pairings,
@@ -684,6 +686,7 @@ def test_apply_openclaw_config_reuses_existing_credentials_in_runtime_apply(
     }
     mock_load_compose_services.return_value = {"openclaw-gateway": {}}
     mock_recreate_compose_service.return_value = SimpleNamespace(returncode=0, stdout="", stderr="")
+    mock_wait_ready.return_value = {"ok": True, "status": "running", "health": "healthy"}
     mock_bind_channels.return_value = {"bound_channels": ["telegram"], "warnings": []}
     mock_verify_channels.return_value = {"statuses": {"telegram": {"verified": True}}, "warnings": []}
     mock_approve_pairings.return_value = {"statuses": {"telegram": {"approved": True}}, "warnings": []}
@@ -708,6 +711,7 @@ def test_apply_openclaw_config_reuses_existing_credentials_in_runtime_apply(
     assert mock_bind_channels.call_args.args[2]["GEMINI_API_KEY"] == "gm-existing"
     assert mock_bind_channels.call_args.args[2]["TELEGRAM_BOT_TOKEN"] == "tg-existing"
     mock_recreate_compose_service.assert_called_once_with(install_dir, "openclaw-gateway")
+    mock_wait_ready.assert_called_once_with(install_dir, "openclaw-gateway", timeout_seconds=120)
     mock_approve_pairings.assert_called_once_with(install_dir, {"telegram": "PAIRME12"})
     assert result["pairing_approval"]["statuses"]["telegram"]["approved"] is True
     assert result["runtime_restart"]["restarted"] is True
