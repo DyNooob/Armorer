@@ -1954,10 +1954,15 @@ def run(
     _ensure_runtime_security_approvals(agent, install_dir, compose_dir, approve_security_change)
     
     if not run_mode:
-        # In headless contexts, honor passthrough commands directly and avoid
-        # prompting with interactive action menus.
-        if ctx.args and not sys.stdin.isatty():
-            run_mode = "interactive"
+        # In non-interactive contexts, never open the action picker. If the
+        # caller supplied a command, route to the direct run path; otherwise
+        # start the stack in background mode.
+        if not sys.stdin.isatty():
+            run_mode = "interactive" if ctx.args else "background"
+            if run_mode == "background":
+                console.print(
+                    f"[dim]Non-interactive run detected; starting {agent} in background mode.[/dim]"
+                )
 
     if not run_mode:
         # Smart detection based on cached knowledge
