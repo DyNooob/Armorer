@@ -2136,7 +2136,7 @@ def _is_expected_zero_exit(service_name: str, exit_code: int) -> bool:
         return True
     if exit_code != 0:
         return False
-    expected = ("migrate", "init", "setup", "seed", "job", "cli")
+    expected = ("migrate", "init", "setup", "seed", "job", "cli", "deps", "bootstrap", "prepare")
     return any(tok in name for tok in expected)
 
 
@@ -3932,6 +3932,17 @@ def run(
         run_mode = "interactive"
     
     if not run_mode:
+        # In non-interactive contexts, never open the action picker. If the
+        # caller supplied a command, route to the direct run path; otherwise
+        # start the stack in background mode.
+        if not sys.stdin.isatty():
+            run_mode = "interactive" if ctx.args else "background"
+            if run_mode == "background":
+                console.print(
+                    f"[dim]Non-interactive run detected; starting {agent} in background mode.[/dim]"
+                )
+
+    if not run_mode:
         # Smart detection based on cached knowledge
         choices = []
         default_choice = None
@@ -4291,7 +4302,7 @@ def run(
             raise typer.Exit(result.returncode if result.returncode != 0 else 1)
         else:
             # 1. Offer cached shortcuts if available
-            if app_meta.run_commands and not ctx.args:
+            if app_meta.run_commands and not ctx.args and sys.stdin.isatty():
                 console.print(Panel(
                     "[bold cyan]🚀 Command Shortcuts[/bold cyan]\n"
                     "Armorer found these pre-defined commands for this agent.",

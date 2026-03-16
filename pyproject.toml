@@ -29,6 +29,7 @@ requires-python = ">=3.10"
 
 [project.scripts]
 armorer = "armorer.main:app"
+armorer-redteam = "armorer_redteam.main:app"
 
 [build-system]
 requires = ["hatchling"]
