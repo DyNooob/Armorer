@@ -3,6 +3,7 @@ from typer.testing import CliRunner
 from armorer.apps.openclaw import OpenClawInstanceConfig
 from armorer.main import app, install
 from unittest.mock import patch, MagicMock
+from armorer.registry import AppMetadata
 
 runner = CliRunner()
 
@@ -133,3 +134,36 @@ def test_install_openclaw_runs_setup_immediately_after_install(
 
     mock_configure_openclaw.assert_called_once_with(app_meta, install_dir)
     mock_apply_openclaw_config.assert_called_once()
+
+@patch("armorer.main._ensure_runtime_security_approvals")
+@patch("armorer.main.AppRegistry", create=True)
+@patch("armorer.main.ConfigManager", create=True)
+@patch("armorer.main.subprocess.run")
+def test_run_noninteractive_defaults_to_background(mock_run, mock_config, mock_registry, mock_approvals, tmp_path):
+    install_dir = tmp_path / "installed" / "openclaw"
+    install_dir.mkdir(parents=True)
+    (install_dir / "docker-compose.yml").write_text(
+        "services:\n  app:\n    image: alpine:3.20\n"
+    )
+
+    app_meta = AppMetadata(
+        name="openclaw",
+        agent_id="openclaw",
+        install_path=str(install_dir),
+    )
+    mock_registry.return_value.get_app.return_value = app_meta
+    mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+
+    result = runner.invoke(app, ["run", "openclaw"])
+
+    assert result.exit_code == 0
+    assert "Non-interactive run detected; starting openclaw in background mode." in result.stdout
+    assert "active in background" in result.stdout
+    mock_run.assert_called_with(
+        ["docker", "compose", "up", "-d"],
+        cwd=install_dir,
+        env=mock_run.call_args.kwargs["env"],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )

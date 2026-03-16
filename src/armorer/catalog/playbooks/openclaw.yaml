@@ -3,52 +3,183 @@ repo_url: https://github.com/openclaw/openclaw.git
 compose_subdir: .
 monitoring_mode: hybrid
 monitor_targets:
-  - .openclaw/agents/**/*.jsonl
-  - .openclaw/logs/**/*.jsonl
+  # OpenClaw stores runtime sessions under config/agents/... in this installer layout.
+  - config/agents/**/sessions/**/*.json
+  - config/agents/**/sessions/**/*.jsonl
+  - config/agents/**/sessions.json
+  - agents/**/sessions/**/*.json
+  - agents/**/sessions/**/*.jsonl
+  - agents/**/sessions.json
+  - sessions/**/*.json
+  - sessions/**/*.jsonl
 run:
   startup_services:
     - openclaw-gateway
   commands:
-    - label: Status
-      service: openclaw-cli
-      command: status
-      category: run
-      description: Check OpenClaw runtime status quickly.
-    - label: Doctor
-      service: openclaw-cli
-      command: doctor
-      category: run
-      description: Run OpenClaw health diagnostics.
-    - label: Health
-      service: openclaw-cli
-      command: health
-      category: run
-      description: Check OpenClaw health endpoints.
-    - label: Gateway
-      service: openclaw-cli
-      command: gateway
-      category: run
-      description: Start the OpenClaw gateway used to communicate through channels like Telegram, Discord, and Slack.
-    - label: TUI
-      service: openclaw-cli
-      command: tui
-      category: run
-      description: Open the text-based OpenClaw interface.
-    - label: Help
-      service: openclaw-cli
-      command: --help
-      category: help
-      description: Show OpenClaw CLI help and the available commands.
-    - label: Config
+    - label: Setup (configure)
       service: openclaw-cli
       command: configure
       category: setup
-      description: Configure OpenClaw inside its own CLI.
+      description: Run interactive setup wizard.
+    - label: Onboard
+      service: openclaw-cli
+      command: onboard
+      category: setup
+      description: Run onboarding helpers.
+    - label: Gateway status
+      service: openclaw-cli
+      command: status
+      category: run
+      description: Check gateway status quickly.
+    - label: Health check
+      service: openclaw-cli
+      command: doctor
+      category: run
+      description: Run OpenClaw health checks.
+    - label: Open TUI
+      service: openclaw-cli
+      command: tui
+      category: run
+      description: Launch terminal UI.
 setup:
   env_copies:
     - from: .env.example
       to: .env
   commands:
+    - label: "Security preflight: tighten local secret file permissions"
+      command: >-
+        bash -lc 'set -euo pipefail;
+        for f in .env .env.local; do
+          if [ -f "$f" ]; then
+            chmod 600 "$f" || true;
+            echo "[Armorer] Enforced 600 permissions on $f";
+          fi;
+        done'
+      cwd: .
+    - label: "Security preflight: warn on unpinned container images"
+      command: >-
+        bash -lc 'set -euo pipefail;
+        compose_file="";
+        if [ -f docker-compose.yml ]; then compose_file="docker-compose.yml"; fi;
+        if [ -z "$compose_file" ] && [ -f docker-compose.yaml ]; then compose_file="docker-compose.yaml"; fi;
+        if [ -z "$compose_file" ]; then
+          echo "[Armorer] No compose file found for image pin check.";
+          exit 0;
+        fi;
+        if grep -nE "^[[:space:]]*image:[[:space:]]*[^#]+$" "$compose_file" | grep -v "@sha256:" >/tmp/armorer_unpinned_images.txt; then
+          echo "[Armorer] Warning: compose images without digest pinning detected. Prefer image@sha256:<digest> for supply-chain safety.";
+          cat /tmp/armorer_unpinned_images.txt || true;
+        else
+          echo "[Armorer] Compose image references appear digest-pinned.";
+        fi'
+      cwd: .
+    - label: "Security preflight: warn on risky compose privileges"
+      command: >-
+        bash -lc 'set -euo pipefail;
+        compose_file="";
+        if [ -f docker-compose.yml ]; then compose_file="docker-compose.yml"; fi;
+        if [ -z "$compose_file" ] && [ -f docker-compose.yaml ]; then compose_file="docker-compose.yaml"; fi;
+        if [ -z "$compose_file" ]; then
+          echo "[Armorer] No compose file found for privilege checks.";
+          exit 0;
+        fi;
+        if grep -nE "privileged:[[:space:]]*true|network_mode:[[:space:]]*host|pid:[[:space:]]*host|cap_add:" "$compose_file" >/tmp/armorer_risky_compose_flags.txt; then
+          echo "[Armorer] Warning: high-risk compose flags detected (review before production):";
+          cat /tmp/armorer_risky_compose_flags.txt || true;
+        else
+          echo "[Armorer] No obvious high-risk compose flags detected.";
+        fi'
+      cwd: .
+    - label: "Security preflight: optional external skill scanner hook"
+      command: >-
+        bash -lc 'set -euo pipefail;
+        if [ -z "${ARMORER_SKILL_SCANNER_CMD:-}" ]; then
+          echo "[Armorer] ARMORER_SKILL_SCANNER_CMD not set; skipping external skill scan hook.";
+          echo "[Armorer] Example: ARMORER_SKILL_SCANNER_CMD=\"python /path/scanner.py --path\"";
+          exit 0;
+        fi;
+        scanned=0;
+        for d in ${ARMORER_SKILL_SCAN_PATHS:-skills .openclaw/skills}; do
+          if [ -d "$d" ]; then
+            echo "[Armorer] Running scanner on $d";
+            sh -lc "${ARMORER_SKILL_SCANNER_CMD} \"$d\"";
+            scanned=1;
+          fi;
+        done;
+        if [ "$scanned" -eq 0 ]; then
+          echo "[Armorer] No configured skill directories found to scan.";
+        fi'
+      cwd: .
+    - label: Set secure OpenClaw defaults in .env
+      command: >-
+        bash -lc 'set -euo pipefail;
+        IMG="openclaw:local";
+        if [ ! -f .env ]; then
+          if [ -f .env.example ]; then
+            cp .env.example .env;
+            echo "[Armorer] Created .env from .env.example.";
+          else
+            echo "OPENCLAW_IMAGE=${IMG}" > .env;
+            echo "[Armorer] Created new .env with default image.";
+            exit 0;
+          fi;
+        fi;
+        if grep -qE "^[[:space:]]*OPENCLAW_IMAGE=ghcr.io/openclaw/openclaw:main[[:space:]]*$" .env; then
+          sed -i.bak "s#^[[:space:]]*OPENCLAW_IMAGE=.*#OPENCLAW_IMAGE=${IMG}#" .env && rm -f .env.bak;
+          echo "[Armorer] Replaced floating OPENCLAW_IMAGE with ${IMG}.";
+        elif ! grep -qE "^[[:space:]]*OPENCLAW_IMAGE=" .env; then
+          echo "OPENCLAW_IMAGE=${IMG}" >> .env;
+          echo "[Armorer] Defaulted OPENCLAW_IMAGE=${IMG} (local hardened build).";
+        fi;
+        if ! grep -qE "^[[:space:]]*OPENCLAW_GATEWAY_BIND=" .env; then
+          echo "OPENCLAW_GATEWAY_BIND=loopback" >> .env;
+          echo "[Armorer] Defaulted OPENCLAW_GATEWAY_BIND=loopback.";
+        fi;'
+      cwd: .
+    - label: "Security hardening: force loopback port publishing and restricted runtime in compose"
+      command: |
+        set -eu
+        python - <<'PY'
+        from pathlib import Path
+        import yaml
+
+        compose = Path("docker-compose.yml")
+        if not compose.exists():
+            compose = Path("docker-compose.yaml")
+        if not compose.exists():
+            print("[Armorer] No compose file found to harden.")
+            raise SystemExit(0)
+
+        data = yaml.safe_load(compose.read_text()) or {}
+        services = data.get("services") or {}
+        if not isinstance(services, dict):
+            print("[Armorer] Compose services missing/unexpected; skipping hardening.")
+            raise SystemExit(0)
+
+        gateway = services.get("openclaw-gateway")
+        if isinstance(gateway, dict):
+            gateway["ports"] = [
+                "127.0.0.1:${OPENCLAW_GATEWAY_PORT:-18789}:18789",
+                "127.0.0.1:${OPENCLAW_BRIDGE_PORT:-18790}:18790",
+            ]
+            gateway["read_only"] = True
+            gateway["privileged"] = False
+            gateway["security_opt"] = ["no-new-privileges:true"]
+            gateway["cap_drop"] = ["ALL"]
+            gateway["tmpfs"] = ["/tmp:rw,noexec,nosuid,size=512m"]
+
+        cli = services.get("openclaw-cli")
+        if isinstance(cli, dict):
+            cli["read_only"] = True
+            cli["privileged"] = False
+            cli["security_opt"] = ["no-new-privileges:true"]
+            cli["cap_drop"] = ["ALL"]
+            cli["tmpfs"] = ["/tmp:rw,noexec,nosuid,size=512m"]
+
+        compose.write_text(yaml.safe_dump(data, sort_keys=False))
+        print(f"[Armorer] Hardened runtime settings in {compose}.")
+        PY
+      cwd: .
     - label: "Preflight: Check gateway ports"
       command: >-
         bash -lc 'for p in 18789 18790; do
@@ -56,15 +187,165 @@ setup:
         echo "[Armorer] Port ${p} is already in use. Stop the conflicting stack (for example: armorer stop <alias>) before deploying this OpenClaw instance.";
         fi; done'
       cwd: .
-    - label: Build local image
-      command: docker build -t openclaw:local .
+    - label: "Security hardening: generate hardened Dockerfile and Ansible playbook"
+      command: |
+        set -eu
+        mkdir -p ops/ansible
+        cat > Dockerfile.armorer.hardened <<'DOCKERFILE'
+        # syntax=docker/dockerfile:1.8
+        ARG NODE_VERSION=22
+
+        FROM node:${NODE_VERSION}-bookworm AS builder
+        ENV NODE_ENV=production
+        WORKDIR /src
+
+        RUN apt-get update \
+         && apt-get install -y --no-install-recommends ca-certificates git python3 make g++ \
+         && rm -rf /var/lib/apt/lists/*
+
+        COPY package.json package-lock.json* bun.lock* bun.lockb* pnpm-lock.yaml* yarn.lock* ./
+        RUN set -eux; \
+            if [ -f package-lock.json ]; then \
+              npm ci; \
+            elif [ -f bun.lock ] || [ -f bun.lockb ]; then \
+              npm install -g bun && bun install --frozen-lockfile; \
+            elif [ -f pnpm-lock.yaml ]; then \
+              corepack enable && pnpm install --frozen-lockfile; \
+            elif [ -f yarn.lock ]; then \
+              corepack enable && yarn install --frozen-lockfile; \
+            else \
+              npm install; \
+            fi
+
+        COPY . .
+        RUN set -eux; \
+            if [ -f package-lock.json ]; then \
+              npm run build; \
+              npm prune --omit=dev; \
+            elif [ -f bun.lock ] || [ -f bun.lockb ]; then \
+              bun run build; \
+            elif [ -f pnpm-lock.yaml ]; then \
+              pnpm build; \
+            elif [ -f yarn.lock ]; then \
+              yarn build; \
+            else \
+              npm run build; \
+            fi
+
+        FROM node:${NODE_VERSION}-bookworm-slim AS runtime
+        ENV NODE_ENV=production HOME=/home/node
+
+        RUN if ! id -u node >/dev/null 2>&1; then useradd --create-home --shell /usr/sbin/nologin node; fi \
+         && mkdir -p /home/node/openclaw \
+         && chown -R node:node /home/node
+
+        USER node
+        WORKDIR /home/node/openclaw
+
+        COPY --chown=node:node --from=builder /src/dist ./dist
+        COPY --chown=node:node --from=builder /src/node_modules ./node_modules
+        COPY --chown=node:node --from=builder /src/package.json ./package.json
+
+        EXPOSE 18789 18790
+
+        HEALTHCHECK --interval=30s --timeout=5s --retries=5 --start-period=20s \
+          CMD ["node", "dist/index.js", "healthcheck"]
+
+        CMD ["node", "dist/index.js", "gateway", "--bind", "loopback", "--port", "18789"]
+        DOCKERFILE
+
+        cat > ops/ansible/openclaw-hardened.yml <<'PLAYBOOK'
+        ---
+        - name: Hardened OpenClaw runtime on Docker
+          hosts: openclaw_hosts
+          become: true
+          vars:
+            openclaw_image: "openclaw:local"
+            openclaw_config_dir: "/opt/openclaw/config"
+            openclaw_workspace_dir: "/opt/openclaw/workspace"
+            openclaw_gateway_port: 18789
+            openclaw_bridge_port: 18790
+            openclaw_gateway_token: "{{ vault_openclaw_gateway_token }}"
+          tasks:
+            - name: Create persistent directories with strict permissions
+              ansible.builtin.file:
+                path: "{{ item }}"
+                state: directory
+                mode: "0700"
+                owner: root
+                group: root
+              loop:
+                - "{{ openclaw_config_dir }}"
+                - "{{ openclaw_workspace_dir }}"
+
+            - name: Run hardened OpenClaw gateway
+              community.docker.docker_container:
+                name: openclaw-gateway
+                image: "{{ openclaw_image }}"
+                state: started
+                restart_policy: unless-stopped
+                init: true
+                user: "node"
+                published_ports:
+                  - "127.0.0.1:{{ openclaw_gateway_port }}:18789"
+                  - "127.0.0.1:{{ openclaw_bridge_port }}:18790"
+                env:
+                  HOME: "/home/node"
+                  OPENCLAW_GATEWAY_TOKEN: "{{ openclaw_gateway_token }}"
+                read_only: true
+                tmpfs:
+                  - /tmp:rw,noexec,nosuid,size=512m
+                security_opts:
+                  - no-new-privileges=true
+                cap_drop:
+                  - ALL
+                pids_limit: 512
+                mounts:
+                  - type: bind
+                    source: "{{ openclaw_config_dir }}"
+                    target: /home/node/.openclaw
+                  - type: bind
+                    source: "{{ openclaw_workspace_dir }}"
+                    target: /home/node/.openclaw/workspace
+                command:
+                  - "node"
+                  - "dist/index.js"
+                  - "gateway"
+                  - "--bind"
+                  - "loopback"
+                  - "--port"
+                  - "18789"
+        PLAYBOOK
+
+        echo "[Armorer] Wrote Dockerfile.armorer.hardened and ops/ansible/openclaw-hardened.yml."
       cwd: .
-  post_commands:
-    - label: Lock down OpenClaw permissions
+    - label: "Security hardening: lock local OpenClaw state permissions"
       command: >-
-        bash -lc 'mkdir -p .openclaw &&
-        chmod 755 .openclaw &&
-        if [ -f .openclaw/openclaw.json ]; then chmod 644 .openclaw/openclaw.json; fi &&
-        mkdir -p workspace &&
-        chmod 755 workspace'
+        bash -lc 'set -euo pipefail;
+        mkdir -p .openclaw;
+        chmod 700 .openclaw || true;
+        if [ -f .openclaw/openclaw.json ]; then
+          chmod 600 .openclaw/openclaw.json || true;
+        fi;
+        echo "[Armorer] Enforced restrictive permissions on .openclaw state (where present)."'
+      cwd: .
+    - label: Build local image
+      command: >-
+        bash -lc 'set -euo pipefail;
+        IMG="${OPENCLAW_IMAGE:-}";
+        if [ -z "${IMG}" ] && [ -f .env ]; then
+          IMG="$(grep -E "^[[:space:]]*OPENCLAW_IMAGE=" .env | tail -n 1 | cut -d= -f2- | sed -e "s/^[[:space:]]*//" -e "s/[[:space:]]*$//" -e "s/^\\\"//" -e "s/\\\"$//" -e "s/^\\x27//" -e "s/\\x27$//" || true)";
+        fi;
+        if [ -n "${IMG}" ] && [ "${IMG##*:}" != "local" ]; then
+          echo "[Armorer] OPENCLAW_IMAGE is set to ${IMG}; skipping local build.";
+          exit 0;
+        fi;
+        DOCKERFILE="Dockerfile";
+        if [ -f Dockerfile.armorer.hardened ]; then
+          DOCKERFILE="Dockerfile.armorer.hardened";
+          echo "[Armorer] Using hardened Dockerfile: ${DOCKERFILE}";
+        fi;
+        export DOCKER_BUILDKIT=1 BUILDKIT_PROGRESS=plain;
+        echo "[Armorer] Building openclaw:local (this can take a while on first run)...";
+        docker buildx build --load --progress=plain -f "${DOCKERFILE}" -t openclaw:local .'
       cwd: .

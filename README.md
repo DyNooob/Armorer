@@ -44,7 +44,27 @@ armorer configure
 armorer chat
 # then ask: install openclaw
 armorer run openclaw
+armorer-redteam run --target openclaw
 ```
+
+### Standalone Red-Team Tool
+
+Armorer now ships a separate pipeline-friendly evaluator CLI:
+
+```bash
+# end-to-end disposable flow: trigger -> scan -> red-team -> report -> cleanup
+armorer-redteam run --target openclaw
+
+# reuse an existing alias and keep it running
+armorer-redteam run --target openclaw --existing-alias openclaw-main --preserve
+
+# add external scanners with placeholders
+armorer-redteam run --target openclaw \
+  --external-tool "nmap -sV 127.0.0.1 -p 18789,18790" \
+  --external-tool "bash security/check_egress.sh {install_dir}"
+```
+
+Reports are written to `reports/redteam/<run_id>/summary.json` and `summary.pdf`.
 
 ### Example Workflow
 

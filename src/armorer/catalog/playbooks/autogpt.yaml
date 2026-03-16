@@ -1,8 +1,9 @@
 id: autogpt
 repo_url: https://github.com/Significant-Gravitas/AutoGPT.git
-compose_subdir: .
+compose_subdir: autogpt_platform
 run:
-  startup_services: []
+  startup_services:
+    - deps_backend
 setup:
   env_copies: []
   commands: []

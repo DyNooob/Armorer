@@ -2282,6 +2282,8 @@ class DynamicInstaller(BaseInstaller):
                             stable = True
 
                 if stable:
+                    if known_spec and str(getattr(known_spec, "id", "")).strip().lower() == "openclaw":
+                        self._run_openclaw_post_start_security_gate()
                     _step_done(label, "System is stable")
                     live_panel.set_header("System is stable")
                     return
@@ -2291,6 +2293,77 @@ class DynamicInstaller(BaseInstaller):
             raise typer.Exit(1)
         finally:
             live_panel.stop()
+
+    def _resolve_openclaw_config_dir(self) -> Path:
+        env_path = self._docker_compose_cwd / ".env"
+        env_vars = _load_dotenv_kv(env_path)
+        cfg = (env_vars.get("OPENCLAW_CONFIG_DIR") or "./.openclaw").strip()
+        cfg_path = Path(cfg).expanduser()
+        if not cfg_path.is_absolute():
+            cfg_path = (self._docker_compose_cwd / cfg_path).resolve()
+        return cfg_path
+
+    def _find_cli_service_for_audit(self) -> Optional[str]:
+        compose_path = self._docker_compose_cwd / "docker-compose.yml"
+        if not compose_path.exists():
+            compose_path = self._docker_compose_cwd / "docker-compose.yaml"
+        if not compose_path.exists():
+            return None
+        try:
+            data = yaml.safe_load(compose_path.read_text()) or {}
+            services = data.get("services", {})
+            if not isinstance(services, dict):
+                return None
+            if "openclaw-cli" in services:
+                return "openclaw-cli"
+            for svc in services.keys():
+                if "cli" in str(svc).lower():
+                    return str(svc)
+        except Exception:
+            return None
+        return None
+
+    def _run_openclaw_post_start_security_gate(self) -> None:
+        cfg_dir = self._resolve_openclaw_config_dir()
+        try:
+            cfg_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(cfg_dir, 0o700)
+        except Exception:
+            pass
+        cfg_file = cfg_dir / "openclaw.json"
+        if cfg_file.exists():
+            try:
+                os.chmod(cfg_file, 0o600)
+            except Exception:
+                pass
+        sessions_dir = cfg_dir / "agents" / "main" / "sessions"
+        try:
+            sessions_dir.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            pass
+
+        cli_service = self._find_cli_service_for_audit()
+        if not cli_service:
+            console.print("[yellow]⚠ OpenClaw security gate skipped: CLI service not found.[/yellow]")
+            return
+
+        console.print("  [dim]Running OpenClaw deep security audit gate...[/dim]")
+        audit = subprocess.run(
+            self._compose_cmd() + ["run", "--rm", "-T", cli_service, "security", "audit", "--deep"],
+            cwd=self._docker_compose_cwd,
+            capture_output=True,
+            text=True,
+        )
+        audit_out = ((audit.stdout or "") + "\n" + (audit.stderr or "")).strip()
+        m = re.search(r"Summary:\s*(\d+)\s*critical", audit_out, flags=re.IGNORECASE)
+        critical_count = int(m.group(1)) if m else 0
+        if audit.returncode != 0 or critical_count > 0:
+            snippet = "\n".join([ln for ln in audit_out.splitlines() if ln.strip()][:12])
+            _step_fail("OpenClaw security gate", f"critical findings={critical_count}")
+            if snippet:
+                console.print(f"[dim]{snippet}[/dim]")
+            raise typer.Exit(1)
+        _step_done("OpenClaw security gate", "passed")
 
     def _ensure_local_compose_images(self, runtime_env: Optional[Dict[str, str]] | None = None):
         """Build missing local-tag images (e.g. openclaw:local) when needed."""
