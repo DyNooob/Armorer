@@ -8,6 +8,8 @@ from typing import Any, Dict, List, Optional
 
 import yaml
 
+from armorer import docker_runner
+
 
 def load_compose_services(install_dir: Path) -> Dict[str, Any]:
     for name in ("docker-compose.yml", "docker-compose.yaml"):
@@ -48,11 +50,9 @@ def is_setup_like_command(run_args: List[str]) -> bool:
 
 
 def compose_service_is_running(install_dir: Path, service_name: str) -> bool:
-    result = subprocess.run(
-        ["docker", "compose", "ps", "--status", "running", "-q", service_name],
+    result = docker_runner.compose_ps(
         cwd=install_dir,
-        capture_output=True,
-        text=True,
+        args=["--status", "running", "-q", service_name],
     )
     return bool(result.stdout.strip())
 
@@ -175,12 +175,16 @@ def build_compose_service_command(
 
 
 def recreate_compose_service(install_dir: Path, service_name: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["docker", "compose", "up", "-d", "--force-recreate", service_name],
+    res = docker_runner.compose_generic(
         cwd=install_dir,
-        capture_output=True,
-        text=True,
+        subcommand=["up", "-d", "--force-recreate", service_name],
         check=False,
+    )
+    return subprocess.CompletedProcess(
+        args=list(res.args),
+        returncode=res.returncode,
+        stdout=res.stdout,
+        stderr=res.stderr,
     )
 
 
@@ -197,30 +201,23 @@ def wait_for_compose_service_ready(
     last_restart_count = 0
 
     while time.time() < deadline:
-        ps_res = subprocess.run(
-            ["docker", "compose", "ps", "-q", service_name],
+        ps_res = docker_runner.compose_ps(
             cwd=install_dir,
-            capture_output=True,
-            text=True,
-            check=False,
+            args=["-q", service_name],
         )
         container_id = str(ps_res.stdout or "").strip()
         if not container_id:
             time.sleep(poll_interval_seconds)
             continue
 
-        inspect_res = subprocess.run(
+        inspect_res = docker_runner.docker_run(
             [
-                "docker",
                 "inspect",
                 "-f",
                 "{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}|{{.RestartCount}}",
                 container_id,
             ],
             cwd=install_dir,
-            capture_output=True,
-            text=True,
-            check=False,
         )
         raw = str(inspect_res.stdout or "").strip()
         if raw:
@@ -243,22 +240,17 @@ def wait_for_compose_service_ready(
     ps_text = ""
     logs_text = ""
     try:
-        ps_dump = subprocess.run(
-            ["docker", "compose", "ps", "--format", "json"],
+        ps_dump = docker_runner.compose_ps(
             cwd=install_dir,
-            capture_output=True,
-            text=True,
-            check=False,
+            args=["--format", "json"],
         )
         ps_text = str(ps_dump.stdout or "").strip()
     except Exception:
         ps_text = ""
     try:
-        logs_dump = subprocess.run(
-            ["docker", "compose", "logs", "--tail", "40", service_name],
+        logs_dump = docker_runner.compose_generic(
             cwd=install_dir,
-            capture_output=True,
-            text=True,
+            subcommand=["logs", "--tail", "40", service_name],
             check=False,
         )
         logs_text = ((logs_dump.stdout or "") + "\n" + (logs_dump.stderr or "")).strip()

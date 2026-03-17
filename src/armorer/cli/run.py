@@ -4,7 +4,6 @@ import hashlib
 import json
 import os
 import re
-import subprocess
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -12,6 +11,7 @@ import yaml
 
 from armorer.cli import common as cli_common
 from armorer.cli import registry_helpers as cli_registry
+from armorer import docker_runner
 from armorer.apps.openclaw import runtime_cli as openclaw_runtime_cli
 
 
@@ -123,11 +123,13 @@ def extract_port_conflict(error_text: str) -> Optional[int]:
 
 def containers_using_port(port: int) -> List[str]:
     try:
-        res = subprocess.run(
-            ["docker", "ps", "--filter", f"publish={int(port)}", "--format", "{{.Names}}"],
-            capture_output=True,
-            text=True,
-            check=False,
+        res = docker_runner.docker_ps(
+            args=[
+                "--filter",
+                f"publish={int(port)}",
+                "--format",
+                "{{.Names}}",
+            ]
         )
         names = [ln.strip() for ln in (res.stdout or "").splitlines() if ln.strip()]
         return names
@@ -138,11 +140,11 @@ def containers_using_port(port: int) -> List[str]:
 def docker_published_ports() -> set:
     ports: set = set()
     try:
-        res = subprocess.run(
-            ["docker", "ps", "--format", "{{.Ports}}"],
-            capture_output=True,
-            text=True,
-            check=False,
+        res = docker_runner.docker_ps(
+            args=[
+                "--format",
+                "{{.Ports}}",
+            ]
         )
         for line in (res.stdout or "").splitlines():
             for m in re.finditer(r":(\d+)->", line):

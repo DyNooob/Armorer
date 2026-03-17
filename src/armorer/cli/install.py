@@ -15,6 +15,7 @@ from armorer.registry import AppRegistry
 from armorer.cli import common as cli_common
 from armorer.cli import registry_helpers as cli_registry
 from armorer.cli import core_lifecycle as cli_lifecycle
+from armorer import docker_runner
 
 
 def is_ignorable_cli_exit(container_name: str, status_text: str) -> bool:
@@ -454,11 +455,14 @@ def uninstall_impl(agent: str, force: bool) -> None:
 
     try:
         orphans = []
-        ps_res = subprocess.run(
-            ["docker", "ps", "-a", "--format", "{{.ID}}\t{{.Names}}\t{{.Label \"com.docker.compose.project.working_dir\"}}\t{{.Label \"com.docker.compose.project\"}}"],
-            capture_output=True, text=True
+        ps_res = docker_runner.docker_ps(
+            args=[
+                "-a",
+                "--format",
+                '{{.ID}}\t{{.Names}}\t{{.Label "com.docker.compose.project.working_dir"}}\t{{.Label "com.docker.compose.project"}}',
+            ]
         )
-        if ps_res.returncode == 0 and ps_res.stdout:
+        if ps_res.ok and ps_res.stdout:
             for line in ps_res.stdout.splitlines():
                 parts = line.split("\t")
                 if len(parts) >= 4:
@@ -474,7 +478,7 @@ def uninstall_impl(agent: str, force: bool) -> None:
                 cli_common.console.print(f"  - {cname} ({cid})")
             if force or questionary.confirm("Remove these orphaned containers?").ask():
                 ids = [o[0] for o in orphans]
-                subprocess.run(["docker", "rm", "-f"] + ids, check=False)
+                docker_runner.docker_rm(ids)
                 cli_common.console.print("[green]✓ Orphaned containers removed.[/green]")
     except Exception as e:
         cli_common.console.print(f"[yellow]⚠ Warning: Backup cleanup failed: {e}[/yellow]")
@@ -493,11 +497,14 @@ def cleanup_impl(pattern: str, force: bool) -> None:
     cli_common.console.print(f"[dim]Searching for containers matching '{pattern}'...[/dim]")
     try:
         orphans = []
-        ps_res = subprocess.run(
-            ["docker", "ps", "-a", "--format", "{{.ID}}\t{{.Names}}\t{{.Label \"com.docker.compose.project.working_dir\"}}\t{{.Label \"com.docker.compose.project\"}}"],
-            capture_output=True, text=True
+        ps_res = docker_runner.docker_ps(
+            args=[
+                "-a",
+                "--format",
+                '{{.ID}}\t{{.Names}}\t{{.Label "com.docker.compose.project.working_dir"}}\t{{.Label "com.docker.compose.project"}}',
+            ]
         )
-        if ps_res.returncode == 0 and ps_res.stdout:
+        if ps_res.ok and ps_res.stdout:
             for line in ps_res.stdout.splitlines():
                 parts = line.split("\t")
                 if len(parts) >= 4:
@@ -517,7 +524,7 @@ def cleanup_impl(pattern: str, force: bool) -> None:
             cli_common.console.print(f"  - {cname} ({cid}){p_label}")
         if force or questionary.confirm("Remove these containers?").ask():
             ids = [o[0] for o in orphans]
-            subprocess.run(["docker", "rm", "-f"] + ids, check=False)
+            docker_runner.docker_rm(ids)
             cli_common.console.print("[green]✓ Containers removed.[/green]")
     except Exception as e:
         cli_common.console.print(f"[red]Error during cleanup: {e}[/red]")

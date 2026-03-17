@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from armorer.config import ConfigManager
+from armorer import docker_runner
 
 from armorer.cli.common import armorer_config_dir, console, docker_daemon_unavailable, probe_docker_daemon
 
@@ -25,20 +26,16 @@ _CORE_PROVIDER_ENV_KEYS = {
 
 def inspect_named_container(name: str) -> Dict[str, Any]:
     """Return container state for the given name (exists, running, status)."""
-    result = subprocess.run(
-        [
-            "docker",
-            "ps",
+    result = docker_runner.docker_ps(
+        args=[
             "-a",
             "--filter",
             f"name=^{name}$",
             "--format",
             "{{.Names}}\t{{.Status}}",
-        ],
-        capture_output=True,
-        text=True,
+        ]
     )
-    if result.returncode != 0:
+    if not result.ok:
         return {"exists": False, "running": False, "status": ""}
     for raw_line in (result.stdout or "").splitlines():
         line = raw_line.strip()
@@ -394,7 +391,7 @@ def ensure_otel_bridge_autostart() -> None:
     if name in (ps.stdout or ""):
         return
 
-    subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+    docker_runner.docker_rm([name])
     run_cmd = [
         "docker", "run", "-d",
         "--name", name,
@@ -474,9 +471,9 @@ def ensure_armorer_core() -> None:
         best_effort_core_autostarts()
         return
     if core_state.get("exists"):
-        remove_result = subprocess.run(["docker", "rm", "-f", core_name], capture_output=True, text=True)
-        if remove_result.returncode != 0:
-            detail = ((remove_result.stderr or "") + "\n" + (remove_result.stdout or "")).strip()
+        remove_result = docker_runner.docker_rm([core_name])
+        if not remove_result.ok:
+            detail = (remove_result.stderr or remove_result.stdout).strip()
             console.print(f"[bold red]Failed to remove stale '{core_name}' container.[/bold red]")
             if detail:
                 console.print(f"[dim]{detail[:600]}[/dim]")
