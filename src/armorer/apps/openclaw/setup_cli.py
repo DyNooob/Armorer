@@ -329,10 +329,17 @@ def run_openclaw_telegram_pairing(
                 console.print(f"[dim]Telegram allowFrom now includes:[/dim] {', '.join(allow_from)}")
     else:
         console.print(
-            "[yellow]Telegram pairing was approved, but OpenClaw did not provide a sender account ID for automatic allowlist seeding.[/yellow]"
+            "[yellow]Telegram pairing was approved, but OpenClaw did not provide a sender account ID for automatic allowlist seeding.[/yellow]\n"
+            "[dim]This usually means the pending pairing request did not include an `account_id` field, so Armorer can't infer your Telegram numeric user ID automatically.[/dim]"
+        )
+        console.print(
+            "[dim]\nHow to find your Telegram numeric ID:\n"
+            "- Message [bold]@userinfobot[/bold] in Telegram and copy the numeric ID it shows.\n"
+            "- Or message your bot and, if it supports it, use a command like [bold]/id[/bold] (bot-specific).\n"
+            "- Paste one or more IDs below (comma-separated). You can leave it blank to skip and configure later.\n[/dim]"
         )
         if ui_confirm("Add Telegram allowlist IDs manually now?", default=True):
-            raw_ids = ui_text("Telegram ID(s) to allow (comma-separated, blank to skip):", "") or ""
+            raw_ids = ui_text("Telegram numeric ID(s) to allow (comma-separated, blank to skip):", "") or ""
             manual_ids = parse_allow_ids(raw_ids)
             if manual_ids:
                 with console.status("[bold cyan]Updating Telegram allowlist...[/bold cyan]"):

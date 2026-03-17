@@ -624,14 +624,26 @@ class DynamicInstaller(BaseInstaller):
             or re.search(r"\bdocker-compose\s+build\b", text)
         )
 
-    def _docker_build_local_image(self, image: str, cwd: Path, *, label: str) -> subprocess.CompletedProcess:
+    def _docker_build_local_image(
+        self,
+        image: str,
+        cwd: Path,
+        *,
+        label: str,
+        source_rev: Optional[str] = None,
+    ) -> subprocess.CompletedProcess:
         """Build a local image tag reliably.
 
         Some Docker installs route `docker build` through buildx without loading the result into the local
         image store. Using `docker buildx build --load` ensures the `image:tag` is available for compose.
         """
         env = self._docker_build_env()
-        cmd = ["docker", "buildx", "build", "--load", "--progress=plain", "-t", image, "."]
+        cmd = ["docker", "buildx", "build", "--load", "--progress=plain", "-t", image]
+        # When we know the git revision of the compose workspace, embed it as a
+        # label on the image so future installs can detect stale local images.
+        if source_rev:
+            cmd.extend(["--label", f"armorer.openclaw.source_rev={source_rev}"])
+        cmd.append(".")
         res = self._run_with_live_logs(cmd, cwd=cwd, label=label, check=False, env=env)
         if res.returncode != 0 and _looks_like_host_disk_full(res.stdout or ""):
             _render_host_disk_full_panel(label, res.stdout or "")
@@ -664,6 +676,45 @@ class DynamicInstaller(BaseInstaller):
         except Exception:
             return False
         return result.returncode == 0
+
+    def _compose_source_revision(self) -> Optional[str]:
+        """Best-effort git revision for the compose workspace."""
+        try:
+            res = subprocess.run(
+                ["git", "rev-parse", "HEAD"],
+                cwd=self._docker_compose_cwd,
+                capture_output=True,
+                text=True,
+            )
+            if res.returncode == 0:
+                rev = (res.stdout or "").strip()
+                return rev or None
+        except Exception:
+            return None
+        return None
+
+    @staticmethod
+    def _docker_image_source_revision(image: str) -> Optional[str]:
+        """Read the armorer.openclaw.source_rev label from an image, if present."""
+        try:
+            res = subprocess.run(
+                [
+                    "docker",
+                    "image",
+                    "inspect",
+                    image,
+                    "--format",
+                    "{{ index .Config.Labels \"armorer.openclaw.source_rev\" }}",
+                ],
+                capture_output=True,
+                text=True,
+            )
+        except Exception:
+            return None
+        if res.returncode != 0:
+            return None
+        value = (res.stdout or "").strip()
+        return value or None
 
     def _normalize_compose_yaml(self, content: str) -> str:
         """
@@ -1624,7 +1675,9 @@ class DynamicInstaller(BaseInstaller):
 
         if steps:
             console.print(f"  [dim]Preparing known repo for {self.app_name} before plan inference.[/dim]")
-            self._execute_setup_sequence(steps)
+            # This is a pre-inference pass; keep it quiet to avoid duplicating the
+            # full “Pre-Deployment Setup” panel shown later post-plan.
+            self._execute_setup_sequence(steps, show_banner=False, context="pre_inference")
 
         try:
             if compose_dir.exists():
@@ -1645,7 +1698,7 @@ class DynamicInstaller(BaseInstaller):
         # Run detected setup steps (env copies, Makefile targets, etc.)
         setup_steps = self._detect_setup_sequence()
         if setup_steps:
-            self._execute_setup_sequence(setup_steps)
+            self._execute_setup_sequence(setup_steps, show_banner=True, context="post_plan")
 
         self._maybe_configure_env()
 
@@ -1678,14 +1731,19 @@ class DynamicInstaller(BaseInstaller):
         )
         console.print()
 
-    def _execute_setup_sequence(self, steps: list[Dict[str, Any]]):
-        """Run pre-deployment setup steps with user visibility."""
-        console.print()
-        console.print(Panel(
-            "[bold yellow]🔧 Pre-Deployment Setup[/bold yellow]\n"
-            "Armorer detected setup steps that should run before deployment.",
-            border_style="yellow", expand=True
-        ))
+    def _execute_setup_sequence(self, steps: list[Dict[str, Any]], *, show_banner: bool = True, context: str = "unknown"):
+        """Run pre-deployment setup steps.
+
+        Note: this can run both pre-inference and post-plan; `show_banner=False`
+        avoids duplicating the big panel in the early phase.
+        """
+        if show_banner:
+            console.print()
+            console.print(Panel(
+                "[bold yellow]🔧 Pre-Deployment Setup[/bold yellow]\n"
+                "Armorer detected setup steps that should run before deployment.",
+                border_style="yellow", expand=True
+            ))
 
         for step in steps:
             step_type = step.get("type")
@@ -2382,6 +2440,12 @@ class DynamicInstaller(BaseInstaller):
         if not isinstance(services, dict):
             return
 
+        # Best-effort detection of when a previously-built local image is stale:
+        # if the git revision of the compose workspace has changed since the
+        # last build, and the image carries a different armorer.openclaw.source_rev
+        # label, we treat it as "missing" and rebuild it.
+        source_rev = self._compose_source_revision()
+
         # Compose reads .env from the working directory by default.
         compose_env = _load_dotenv_kv(self._docker_compose_cwd / ".env")
         if runtime_env:
@@ -2408,7 +2472,16 @@ class DynamicInstaller(BaseInstaller):
                 capture_output=True,
                 text=True,
             )
-            if img_check.returncode == 0:
+            img_exists = img_check.returncode == 0
+            if img_exists and source_rev:
+                label_rev = self._docker_image_source_revision(image)
+                # If the image was built from a different source revision, force
+                # a rebuild so new templates/docs are available to the runtime.
+                if label_rev == source_rev:
+                    continue
+            elif img_exists:
+                # No revision information available; keep existing behavior and
+                # reuse the image.
                 continue
 
             if svc.get("build"):
@@ -2425,8 +2498,13 @@ class DynamicInstaller(BaseInstaller):
 
             dockerfile = self._docker_compose_cwd / "Dockerfile"
             if dockerfile.exists():
-                console.print(f"  [dim]Building missing local image: {image}[/dim]")
-                self._docker_build_local_image(image, self._docker_compose_cwd, label=f"Building image {image}")
+                console.print(f"  [dim]Building missing or stale local image: {image}[/dim]")
+                self._docker_build_local_image(
+                    image,
+                    self._docker_compose_cwd,
+                    label=f"Building image {image}",
+                    source_rev=source_rev,
+                )
                 if not self._docker_image_exists(image):
                     raise typer.Exit(f"Required local image is still missing after build: {image}")
 
