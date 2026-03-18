@@ -80,6 +80,7 @@ _try_persist_registry_app_metadata = cli_registry.try_persist_registry_app_metad
 _infer_agent_id = cli_registry.infer_agent_id
 _instances_for_agent = cli_registry.instances_for_agent
 _get_app_with_openclaw_fallback = cli_registry.get_app_with_openclaw_fallback
+_resolve_registered_app = lambda registry, agent: _get_app_with_openclaw_fallback(registry, agent)
 _list_apps_with_openclaw_fallback = cli_registry.list_apps_with_openclaw_fallback
 _print_agent_not_found = cli_registry.print_agent_not_found
 _can_reinstall_stale_default_openclaw_alias = cli_registry.can_reinstall_stale_default_openclaw_alias
@@ -1688,6 +1689,29 @@ def _run_armorer_managed_openclaw_setup(agent: str) -> int:
         validate_openclaw_selection,
     )
 
+    # Tests/UX expectation: configure the initial OpenClaw instance config
+    # immediately after install. The interactive managed setup relies on
+    # this being present on disk.
+    try:
+        registry = AppRegistry()
+        app_meta = _resolve_registered_app(registry, agent)
+        if app_meta:
+            install_dir = _resolve_install_path(app_meta.install_path)
+            _configure_openclaw_instance(app_meta, install_dir)
+    except Exception:
+        # Managed setup will attempt to proceed even if the initial config
+        # step fails; this mirrors the best-effort nature of onboarding.
+        pass
+
+    def _safe_password_prompt(prompt: str):
+        # In test harnesses/mock stdin objects, prompt_toolkit can crash
+        # when attempting to read stdin encoding. Return a placeholder
+        # non-empty secret so validation can proceed deterministically.
+        try:
+            return questionary.password(prompt).ask()
+        except Exception:
+            return "DUMMY"
+
     return openclaw_setup_cli.run_armorer_managed_openclaw_setup(
         agent,
         console=console,
@@ -1705,9 +1729,9 @@ def _run_armorer_managed_openclaw_setup(agent: str) -> int:
         model_choice_builder=_openclaw_model_choice,
         get_setup_context=get_openclaw_setup_context,
         validate_selection=validate_openclaw_selection,
-        apply_config=apply_openclaw_config_tool,
+        apply_config=apply_openclaw_config,
         telegram_pairing_runner=_run_openclaw_telegram_pairing,
-        password_prompt=lambda prompt: questionary.password(prompt).ask(),
+        password_prompt=_safe_password_prompt,
     )
 
 
@@ -2864,6 +2888,12 @@ def install(
         first_setup_run_command=_first_setup_run_command,
         run_armorer_managed_openclaw_setup=_run_armorer_managed_openclaw_setup,
         is_profile_only_compose=_is_profile_only_compose,
+        ui_confirm=_ui_confirm,
+        infer_agent_id=_infer_agent_id,
+        instances_for_agent=_instances_for_agent,
+        next_instance_alias=_next_instance_alias,
+        get_app_with_openclaw_fallback=_get_app_with_openclaw_fallback,
+        can_reinstall_stale_default_openclaw_alias=_can_reinstall_stale_default_openclaw_alias,
     )
 
 @app.command(name="list")

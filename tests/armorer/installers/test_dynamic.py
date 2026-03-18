@@ -106,7 +106,12 @@ def test_run_with_live_logs_uses_docker_runner_streaming(monkeypatch, mock_profi
         def add_line(self, *a, **k):
             return None
 
-    monkeypatch.setattr("armorer.installers.dynamic._LiveLogPanel", DummyPanel)
+    # `DynamicInstaller` is loaded from the dynamically-loaded monolith entrypoint.
+    # Patch the `_LiveLogPanel` symbol in that module's namespace.
+    import sys
+
+    dyn_mod = sys.modules[DynamicInstaller.__module__]
+    monkeypatch.setattr(dyn_mod, "_LiveLogPanel", DummyPanel)
 
     called = {"hit": False}
 

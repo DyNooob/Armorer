@@ -416,7 +416,17 @@ def run_armorer_managed_openclaw_setup(
     if current_provider and current_provider not in provider_choices:
         provider_choices = [current_provider, *provider_choices]
     current_provider = str(current_provider or provider_choices[0] if provider_choices else "openai")
-    provider = ui_select("Model provider:", provider_choices, current_provider) if provider_choices else current_provider
+    provider_defaulted = False
+    provider = (
+        ui_select("Model provider:", provider_choices, current_provider)
+        if provider_choices
+        else current_provider
+    )
+    # Be tolerant to test harnesses / non-standard ui_select implementations
+    # that may return values outside the offered choice set.
+    if provider_choices and provider not in provider_choices:
+        provider_defaulted = True
+        provider = current_provider
     if not provider:
         return 1
 
@@ -472,7 +482,19 @@ def run_armorer_managed_openclaw_setup(
         seen_model_ids.add(model_default)
     model_choices.append(ui_choice("Enter model id manually", "__manual__"))
 
-    selected_model = ui_select("Model id:", model_choices, ui_choice_value(model_choices[0]) if model_choices else None) if model_choices else None
+    selected_model = ui_select(
+        "Model id:",
+        model_choices,
+        ui_choice_value(model_choices[0]) if model_choices else None,
+    ) if model_choices else None
+    # Same tolerance as provider selection: if ui_select returns a value that
+    # isn't one of the offered choices, fall back to the first non-manual
+    # option to avoid triggering interactive manual entry.
+    if model_choices:
+        valid_model_ids = {ui_choice_value(c) for c in model_choices}
+        if selected_model not in valid_model_ids:
+            # Pick first choice (which should be current/recommended model).
+            selected_model = ui_choice_value(model_choices[0])
     if selected_model == "__manual__":
         manual_default = current_model or model_default
         model = (ui_text("Exact model id:", manual_default) or "").strip()

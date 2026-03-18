@@ -172,8 +172,8 @@ def test_install_openclaw_runs_setup_immediately_after_install(
 @patch("armorer.main._ensure_runtime_security_approvals")
 @patch("armorer.main.AppRegistry", create=True)
 @patch("armorer.main.ConfigManager", create=True)
-@patch("armorer.main.subprocess.run")
-def test_run_noninteractive_defaults_to_background(mock_run, mock_config, mock_registry, mock_approvals, tmp_path):
+@patch("armorer.docker_runner.compose_up")
+def test_run_noninteractive_defaults_to_background(mock_compose_up, mock_config, mock_registry, mock_approvals, tmp_path):
     install_dir = tmp_path / "installed" / "openclaw"
     install_dir.mkdir(parents=True)
     (install_dir / "docker-compose.yml").write_text(
@@ -186,18 +186,12 @@ def test_run_noninteractive_defaults_to_background(mock_run, mock_config, mock_r
         install_path=str(install_dir),
     )
     mock_registry.return_value.get_app.return_value = app_meta
-    mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+    mock_compose_up.return_value = MagicMock(returncode=0, stdout="", stderr="")
 
     result = runner.invoke(app, ["run", "openclaw"])
 
     assert result.exit_code == 0
     assert "Non-interactive run detected; starting openclaw in background mode." in result.stdout
     assert "active in background" in result.stdout
-    mock_run.assert_called_with(
-        ["docker", "compose", "up", "-d"],
-        cwd=install_dir,
-        env=mock_run.call_args.kwargs["env"],
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
+    assert mock_compose_up.call_args.kwargs["cwd"] == install_dir
+    assert mock_compose_up.call_args.kwargs["timeout"] == 120

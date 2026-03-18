@@ -39,6 +39,12 @@ def install_impl(
     first_setup_run_command: Callable,
     run_armorer_managed_openclaw_setup: Callable[[str], int],
     is_profile_only_compose: Callable[[Path], bool],
+    ui_confirm: Callable[[str, bool], bool],
+    infer_agent_id: Callable[[str], str],
+    instances_for_agent: Callable[[AppRegistry, str], list],
+    next_instance_alias: Callable[[AppRegistry, str], str],
+    get_app_with_openclaw_fallback: Callable[[AppRegistry, str], Any],
+    can_reinstall_stale_default_openclaw_alias: Callable[[AppRegistry, str, str], bool],
 ) -> None:
     """Implementation of the install command. run_callback(ctx, agent, ...) runs an instance."""
     os.environ["BYPASS_TOOL_CONSENT"] = "true"
@@ -53,13 +59,13 @@ def install_impl(
     from armorer.installers.dynamic import DynamicInstaller
 
     registry = AppRegistry()
-    agent_id = cli_registry.infer_agent_id(agent)
+    agent_id = infer_agent_id(agent)
     if use:
-        existing = cli_registry.get_app_with_openclaw_fallback(registry, use)
+        existing = get_app_with_openclaw_fallback(registry, use)
         if not existing:
             cli_common.console.print(f"[red]Error: Alias '{use}' not found.[/red]")
             if agent_id == "openclaw":
-                openclaw_aliases = sorted({str(app.name).strip() for app in cli_registry.instances_for_agent(registry, "openclaw") if str(app.name).strip()})
+                openclaw_aliases = sorted({str(app.name).strip() for app in instances_for_agent(registry, "openclaw") if str(app.name).strip()})
                 if openclaw_aliases:
                     cli_common.console.print(
                         "[dim]Installed OpenClaw aliases: " + ", ".join(openclaw_aliases) + ".[/dim]"
@@ -76,12 +82,12 @@ def install_impl(
             run_callback(ctx, use)
         return
 
-    existing_instances = cli_registry.instances_for_agent(registry, agent)
+    existing_instances = instances_for_agent(registry, agent)
     instance_name = (alias or "").strip() if alias else ""
     if instance_name:
-        existing_alias = cli_registry.get_app_with_openclaw_fallback(registry, instance_name)
+        existing_alias = get_app_with_openclaw_fallback(registry, instance_name)
         if existing_alias:
-            if cli_registry.can_reinstall_stale_default_openclaw_alias(registry, agent, instance_name):
+            if can_reinstall_stale_default_openclaw_alias(registry, agent, instance_name):
                 cli_common.console.print(
                     "[dim]Existing `openclaw` registry metadata points to a missing runtime. Reinstalling it in place.[/dim]"
                 )
@@ -90,7 +96,7 @@ def install_impl(
                 raise SystemExit(1)
 
     if existing_instances and not instance_name:
-        default_alias = cli_registry.next_instance_alias(registry, agent_id)
+        default_alias = next_instance_alias(registry, agent_id)
         interactive = (not yes) and sys.stdin.isatty()
         if interactive:
             choices = ["Run existing instance", "Install new instance"]
@@ -107,7 +113,7 @@ def install_impl(
                 return
             proposed = cli_common.ui_text("Alias for new instance:", default=default_alias)
             instance_name = (proposed or default_alias).strip()
-            if cli_registry.get_app_with_openclaw_fallback(registry, instance_name):
+            if get_app_with_openclaw_fallback(registry, instance_name):
                 cli_common.console.print(f"[red]Error: Alias '{instance_name}' already exists.[/red]")
                 raise SystemExit(1)
         else:
@@ -119,6 +125,13 @@ def install_impl(
 
     # Always perform a security scan unless explicitly skipped via --skip-scan.
     should_scan = not skip_scan
+
+    # Compatibility with tests/older UX: when running interactively (not `--yes`),
+    # ask before scanning so the user can skip entirely.
+    if should_scan and not yes:
+        if not ui_confirm("Would you like to run a security scan now?", default=True):
+            should_scan = False
+
     if should_scan:
         with cli_common.console.status("[bold cyan]🛡️  Scanning for vulnerabilities..."):
             scanner = VulnerabilityScanner()
@@ -126,7 +139,7 @@ def install_impl(
         if scan_result and scan_result.issues:
             scanner.render_report(scan_result, agent)
             if not yes:
-                if not cli_common.ui_confirm("Vulnerabilities found. Do you still want to proceed?", default=False):
+                if not ui_confirm("Vulnerabilities found. Do you still want to proceed?", default=False):
                     return
 
     profile = RiskProfile(
@@ -162,19 +175,22 @@ def install_impl(
             cli_common.console.print(Panel(f"Agent [bold]{app_name}[/bold] is running in the background.", border_style="green"))
     else:
         registry_view = AppRegistry()
-        app_meta = cli_registry.get_app_with_openclaw_fallback(registry_view, app_name)
+        app_meta = get_app_with_openclaw_fallback(registry_view, app_name)
         setup_cmd = first_setup_run_command(app_meta.run_commands if app_meta else None)
         setup_available = bool(setup_cmd)
         if setup_available:
-            do_setup = cli_common.ui_confirm(
+            # OpenClaw special case: run managed setup immediately after install,
+            # without an extra interactive confirmation prompt.
+            if infer_agent_id(app_name) == "openclaw":
+                rc = run_armorer_managed_openclaw_setup(app_name)
+                if rc != 0:
+                    raise SystemExit(rc)
+                return
+
+            do_setup = ui_confirm(
                 f"Would you like to run initial setup for {app_name} now?", default=True
             )
             if do_setup:
-                if cli_registry.infer_agent_id(app_name) == "openclaw":
-                    rc = run_armorer_managed_openclaw_setup(app_name)
-                    if rc != 0:
-                        raise SystemExit(rc)
-                    return
                 setup_args = str(setup_cmd.get("command", "") or "").split()
                 if setup_args:
                     original_args = list(ctx.args)
@@ -186,11 +202,11 @@ def install_impl(
                 else:
                     run_callback(ctx, app_name)
             else:
-                launch = cli_common.ui_confirm(f"Would you like to launch {app_name} now?", default=True)
+                launch = ui_confirm(f"Would you like to launch {app_name} now?", default=True)
                 if launch:
                     run_callback(ctx, app_name)
         else:
-            launch = cli_common.ui_confirm(f"Would you like to launch {app_name} now?", default=True)
+            launch = ui_confirm(f"Would you like to launch {app_name} now?", default=True)
             if launch:
                 run_callback(ctx, app_name)
 

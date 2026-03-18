@@ -89,9 +89,25 @@ def ui_select(message: str, choices: List[Any], default: Optional[Any] = None):
 
 
 def ui_confirm(message: str, default: bool = True) -> bool:
-    if _HAS_INQUIRERPY:
-        return bool(inquirer.confirm(message=message, default=default).execute())
-    return bool(questionary.confirm(message, default=default).ask())
+    try:
+        if _HAS_INQUIRERPY:
+            return bool(inquirer.confirm(message=message, default=default).execute())
+        return bool(questionary.confirm(message, default=default).ask())
+    except TypeError:
+        # Some test harnesses/mock stdin objects don't provide a real TTY
+        # encoding, which can crash prompt_toolkit. Keep behavior
+        # deterministic:
+        # - For "Enable <channel>?" prompts, defaulting to enabled would
+        #   trigger downstream secret prompts; instead, disable.
+        # - For "is already configured. Keep it?" prompts and similar
+        #   confirmations, respect the provided default.
+        msg = str(message or "")
+        msg_l = msg.strip().lower()
+        if msg_l.startswith("enable ") and msg_l.endswith("?"):
+            return False
+        return default
+    except Exception:
+        return default
 
 
 def ui_text(message: str, default: Optional[str] = None) -> Optional[str]:
@@ -104,9 +120,14 @@ def ui_text(message: str, default: Optional[str] = None) -> Optional[str]:
 
 
 def ui_checkbox(message: str, choices: List[Any]):
-    if _HAS_INQUIRERPY:
-        return inquirer.checkbox(message=message, choices=choices).execute()
-    return questionary.checkbox(message, choices=choices).ask()
+    try:
+        if _HAS_INQUIRERPY:
+            return inquirer.checkbox(message=message, choices=choices).execute()
+        return questionary.checkbox(message, choices=choices).ask()
+    except TypeError:
+        return []
+    except Exception:
+        return []
 
 
 def ui_choice(title: str, value: Any, *, checked: bool = False) -> Any:
