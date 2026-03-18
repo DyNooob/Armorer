@@ -58,14 +58,12 @@ class ConfigManager:
         # Detect Docker environment
         self.is_docker = os.path.exists('/.dockerenv')
         
-        # Detect headless environment (Linux without DISPLAY)
-        self.use_keyring = True
-        if platform.system() == "Linux" and "DISPLAY" not in os.environ:
-             self.use_keyring = False
-
+        # Vault is the canonical cross-platform secret store.
+        # Only use keyring inside Docker (EncryptedKeyring, file-based) to
+        # avoid macOS Keychain popups and headless Linux failures.
+        self.use_keyring = False
         if self.is_docker:
-            # Inside Docker, we use a file-based encrypted keyring backend 
-            # stored in the persistent volume.
+            self.use_keyring = True
             from keyrings.alt.file import EncryptedKeyring
             kr = EncryptedKeyring()
             kr.file_path = str(self.CONFIG_DIR / "vault.cfg")
