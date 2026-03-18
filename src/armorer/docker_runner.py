@@ -871,3 +871,59 @@ def compose_exec(
         stderr=getattr(proc, "stderr", None) or "",
     )
 
+
+def run_streaming(
+    cmd: Sequence[str] | str,
+    *,
+    cwd: Optional[Path] = None,
+    env: Optional[Mapping[str, str]] = None,
+    shell: bool = False,
+    text: bool = True,
+    stdin=None,
+    stdout=None,
+    stderr=None,
+) -> subprocess.Popen:
+    """Start a streaming process (Popen) with consistent defaults.
+
+    This is intentionally thin: callers manage lifecycle (wait/terminate/kill).
+    """
+    if stdin is None:
+        stdin = subprocess.DEVNULL
+    if stdout is None:
+        stdout = subprocess.PIPE
+    if stderr is None:
+        stderr = subprocess.STDOUT
+    return subprocess.Popen(
+        cmd,
+        cwd=str(cwd) if cwd is not None else None,
+        env=_env_map(env),
+        shell=shell,
+        stdin=stdin,
+        stdout=stdout,
+        stderr=stderr,
+        text=text,
+    )
+
+
+def compose_up_streaming(
+    *,
+    cwd: Path,
+    services: Optional[Sequence[str]] = None,
+    profiles: Optional[Sequence[str]] = None,
+    env: Optional[Mapping[str, str]] = None,
+    remove_orphans: bool = True,
+    detach: bool = True,
+) -> subprocess.Popen:
+    """Start `docker compose up` with streaming output."""
+    cmd: List[str] = ["docker", "compose"]
+    for p in (profiles or []):
+        cmd.extend(["--profile", str(p)])
+    cmd.append("up")
+    if detach:
+        cmd.append("-d")
+    if remove_orphans:
+        cmd.append("--remove-orphans")
+    for svc in (services or []):
+        cmd.append(str(svc))
+    return run_streaming(cmd, cwd=cwd, env=env, shell=False, text=True)
+

@@ -563,13 +563,12 @@ class DynamicInstaller(BaseInstaller):
         panel.set_header(label)
         out_lines: list[str] = []
         try:
-            proc = subprocess.Popen(
+            from armorer.docker_runner import run_streaming
+            proc = run_streaming(
                 cmd,
                 cwd=cwd,
-                shell=shell,
                 env=effective_env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
+                shell=shell,
                 text=True,
             )
             assert proc.stdout is not None
@@ -2167,16 +2166,13 @@ class DynamicInstaller(BaseInstaller):
                 console.print(f"\n[bold cyan]  ⠿ {label} — Launching...[/bold cyan]")
                 live_panel.set_header("Launching containers")
 
-                launch_cmd = self._compose_cmd() + ["up", "-d", "--remove-orphans"]
-                if known_spec and known_spec.startup_services:
-                    launch_cmd.extend(known_spec.startup_services)
-                process = subprocess.Popen(
-                    launch_cmd,
+                from armorer.docker_runner import compose_up_streaming
+                process = compose_up_streaming(
                     cwd=self._docker_compose_cwd,
+                    services=known_spec.startup_services if known_spec and known_spec.startup_services else None,
                     env=runtime_env,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
+                    remove_orphans=True,
+                    detach=True,
                 )
 
                 output_buffer = []

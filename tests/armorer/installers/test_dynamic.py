@@ -82,6 +82,53 @@ def test_ensure_docker_running_runs_openclaw_preflight(monkeypatch, mock_profile
     assert seen["called"] is True
 
 
+def test_run_with_live_logs_uses_docker_runner_streaming(monkeypatch, mock_profile, tmp_path):
+    from armorer import docker_runner
+
+    installer = DynamicInstaller("test", mock_profile, [], options={"confirm": False, "live_ui": True})
+
+    # Force LiveLogPanel enabled but no-op to keep test quiet.
+    class DummyPanel:
+        enabled = True
+
+        def __init__(self, *a, **k):
+            pass
+
+        def start(self):
+            return None
+
+        def stop(self):
+            return None
+
+        def set_header(self, *a, **k):
+            return None
+
+        def add_line(self, *a, **k):
+            return None
+
+    monkeypatch.setattr("armorer.installers.dynamic._LiveLogPanel", DummyPanel)
+
+    called = {"hit": False}
+
+    class Proc:
+        def __init__(self):
+            self.returncode = 0
+            self.stdout = iter(["ok\n"])
+
+        def wait(self):
+            return 0
+
+    def fake_run_streaming(*args, **kwargs):
+        called["hit"] = True
+        return Proc()
+
+    monkeypatch.setattr(docker_runner, "run_streaming", fake_run_streaming)
+
+    res = installer._run_with_live_logs(["echo", "hi"], label="x", cwd=tmp_path)
+    assert called["hit"] is True
+    assert res.returncode == 0
+
+
 def test_openclaw_preflight_fails_when_docker_memory_too_low(monkeypatch, mock_profile):
     installer = DynamicInstaller("openclaw", mock_profile, [], options={"confirm": False})
 
