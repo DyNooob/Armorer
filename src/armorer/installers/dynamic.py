@@ -515,12 +515,9 @@ class DynamicInstaller(BaseInstaller):
             return list(self._compose_cmd_cache)
 
         try:
-            res = subprocess.run(
-                ["docker", "compose", "version"],
-                capture_output=True,
-                text=True,
-            )
-            if res.returncode == 0:
+            from armorer.docker_runner import compose_version as _compose_version_check
+            res = _compose_version_check()
+            if res.ok:
                 self._compose_cmd_cache = ["docker", "compose"]
                 return list(self._compose_cmd_cache)
         except Exception:
@@ -668,14 +665,11 @@ class DynamicInstaller(BaseInstaller):
     @staticmethod
     def _docker_image_exists(image: str) -> bool:
         try:
-            result = subprocess.run(
-                ["docker", "image", "inspect", image],
-                capture_output=True,
-                text=True,
-            )
+            from armorer.docker_runner import docker_image_inspect
+            result = docker_image_inspect(image)
+            return result.ok
         except Exception:
             return False
-        return result.returncode == 0
 
     def _compose_source_revision(self) -> Optional[str]:
         """Best-effort git revision for the compose workspace."""
@@ -697,23 +691,17 @@ class DynamicInstaller(BaseInstaller):
     def _docker_image_source_revision(image: str) -> Optional[str]:
         """Read the armorer.openclaw.source_rev label from an image, if present."""
         try:
-            res = subprocess.run(
-                [
-                    "docker",
-                    "image",
-                    "inspect",
-                    image,
-                    "--format",
-                    "{{ index .Config.Labels \"armorer.openclaw.source_rev\" }}",
-                ],
-                capture_output=True,
-                text=True,
-            )
+            from armorer.docker_runner import docker_image_inspect_format
+            result = docker_image_inspect_format(image, "{{json .Config.Labels}}")
         except Exception:
             return None
-        if res.returncode != 0:
+        if not result.ok:
             return None
-        value = (res.stdout or "").strip()
+        try:
+            labels = json.loads((result.stdout or "").strip() or "{}")
+        except Exception:
+            return None
+        value = (labels.get("armorer.openclaw.source_rev") or "").strip()
         return value or None
 
     def _normalize_compose_yaml(self, content: str) -> str:
@@ -1068,30 +1056,19 @@ class DynamicInstaller(BaseInstaller):
 
     def _docker_info_reachable(self) -> bool:
         try:
-            result = subprocess.run(
-                ["docker", "info"],
-                capture_output=True,
-                text=True,
-            )
+            from armorer.docker_runner import docker_info
+            result = docker_info()
+            return result.ok
         except Exception:
             return False
-        return result.returncode == 0
 
     def _docker_compose_available(self) -> bool:
         try:
-            compose_v2 = subprocess.run(
-                ["docker", "compose", "version"],
-                capture_output=True,
-                text=True,
-            )
+            from armorer.docker_runner import compose_version
+            compose_v2 = compose_version()
         except Exception:
-            compose_v2 = subprocess.CompletedProcess(
-                args=["docker", "compose", "version"],
-                returncode=1,
-                stdout="",
-                stderr="",
-            )
-        if compose_v2.returncode == 0:
+            compose_v2 = None
+        if compose_v2 is not None and compose_v2.ok:
             return True
         docker_compose = shutil.which("docker-compose")
         if not docker_compose:
@@ -1143,14 +1120,11 @@ class DynamicInstaller(BaseInstaller):
 
     def _docker_info_json(self) -> Optional[dict[str, Any]]:
         try:
-            result = subprocess.run(
-                ["docker", "info", "--format", "{{json .}}"],
-                capture_output=True,
-                text=True,
-            )
+            from armorer.docker_runner import docker_info
+            result = docker_info(format_template="{{json .}}")
         except Exception:
             return None
-        if result.returncode != 0:
+        if not result.ok:
             return None
         try:
             return json.loads((result.stdout or "").strip() or "{}")
@@ -1837,12 +1811,8 @@ class DynamicInstaller(BaseInstaller):
                 continue
 
             # Check 1: Does the binary exist? (with service dependencies)
-            check = subprocess.run(
-                self._compose_cmd() + ["run", "--rm", "-T", "--entrypoint", "which", service, cmd_binary],
-                cwd=self._docker_compose_cwd,
-                capture_output=True,
-                text=True,
-            )
+            from armorer.docker_runner import compose_run
+            check = compose_run(cwd=self._docker_compose_cwd, service=service, run_args=[cmd_binary], entrypoint="which")
 
             # Setup/onboard/configure commands are often interactive and may block on --help.
             # If binary resolution succeeded, trust and keep without forcing --help.
@@ -1851,12 +1821,7 @@ class DynamicInstaller(BaseInstaller):
                 continue
 
             # Check 2: Does it respond to --help? (Stronger check for some images)
-            check_help = subprocess.run(
-                self._compose_cmd() + ["run", "--rm", "-T", service, cmd_binary, "--help"],
-                cwd=self._docker_compose_cwd,
-                capture_output=True,
-                text=True,
-            )
+            check_help = compose_run(cwd=self._docker_compose_cwd, service=service, run_args=[cmd_binary, "--help"])
 
             if check.returncode == 0 or check_help.returncode == 0 or "Usage:" in (check_help.stdout or ""):
                 verified.append(cmd_data)
@@ -1873,14 +1838,9 @@ class DynamicInstaller(BaseInstaller):
         """Use the LLM to discover the correct binary when verification fails (A6)."""
         try:
             # List available binaries in the container
-            ls_bin = subprocess.run(
-                self._compose_cmd() + ["run", "--rm", "-T", "--entrypoint", "ls", service, "-F", "/usr/local/bin"],
-                cwd=self._docker_compose_cwd, capture_output=True, text=True
-            ).stdout or "(empty)"
-            ls_usr = subprocess.run(
-                self._compose_cmd() + ["run", "--rm", "-T", "--entrypoint", "ls", service, "-F", "/usr/bin"],
-                cwd=self._docker_compose_cwd, capture_output=True, text=True
-            ).stdout or "(empty)"
+            from armorer.docker_runner import compose_run
+            ls_bin = compose_run(cwd=self._docker_compose_cwd, service=service, run_args=["-F", "/usr/local/bin"], entrypoint="ls").stdout or "(empty)"
+            ls_usr = compose_run(cwd=self._docker_compose_cwd, service=service, run_args=["-F", "/usr/bin"], entrypoint="ls").stdout or "(empty)"
 
             prompt = (
                 f"The command '{cmd_data.get('command')}' (label: '{cmd_data.get('label')}') "
@@ -2003,10 +1963,8 @@ class DynamicInstaller(BaseInstaller):
 
                 # IMPORTANT: We MUST run this with stdin/stdout connected for interactive wizards
                 # to work correctly.
-                res = subprocess.run(
-                    self._compose_cmd() + ["run", "--rm", service] + cmd.split(),
-                    cwd=compose_cwd, stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr
-                )
+                from armorer.docker_runner import compose_run
+                res = compose_run(cwd=compose_cwd, service=service, run_args=cmd.split(), no_tty=False, interactive=True, stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr, rm=True)
 
                 if res.returncode == 0:
                     break
@@ -2019,10 +1977,7 @@ class DynamicInstaller(BaseInstaller):
                 # E1: Re-run with captured stderr to give the agent actual error text
                 console.print(f"  [yellow]⚠  Command failed (Exit Code {res.returncode}). Capturing error output...[/yellow]")
 
-                capture_res = subprocess.run(
-                    self._compose_cmd() + ["run", "--rm", "-T", service] + cmd.split(),
-                    cwd=compose_cwd, capture_output=True, text=True, timeout=30
-                )
+                capture_res = compose_run(cwd=compose_cwd, service=service, run_args=cmd.split(), timeout=30)
                 captured_error = (
                     (capture_res.stderr or "") + "\n" + (capture_res.stdout or "")
                 ).strip() or f"Interactive command failed with exit code {res.returncode}. No captured output."
@@ -2181,13 +2136,8 @@ class DynamicInstaller(BaseInstaller):
                 self._ensure_local_compose_images(runtime_env)
                 live_panel.set_header("Validating compose")
                 # 0. Pre-Flight Config Check (Catch syntax/variable errors early)
-                config_check = subprocess.run(
-                    self._compose_cmd() + ["config"],
-                    cwd=self._docker_compose_cwd,
-                    env=runtime_env,
-                    capture_output=True,
-                    text=True,
-                )
+                from armorer.docker_runner import compose_config
+                config_check = compose_config(cwd=self._docker_compose_cwd)
                 if config_check.returncode != 0:
                     err_sig = ((config_check.stderr or "") + "\n" + (config_check.stdout or "")).strip()
                     if err_sig == last_config_error_sig:
@@ -2256,30 +2206,19 @@ class DynamicInstaller(BaseInstaller):
                         profiles = self._collect_compose_profiles()
                         if profiles:
                             console.print(f"  [dim]No default services. Retrying with profiles: {', '.join(profiles)}[/dim]")
-                            profile_cmd = self._compose_cmd()
-                            for prof in profiles:
-                                profile_cmd.extend(["--profile", prof])
-                            profile_cmd.extend(["up", "-d", "--remove-orphans"])
-                            if known_spec and known_spec.startup_services:
-                                profile_cmd.extend(known_spec.startup_services)
-                            prof_res = subprocess.run(
-                                profile_cmd,
+                            from armorer.docker_runner import compose_up
+                            prof_res = compose_up(
                                 cwd=self._docker_compose_cwd,
+                                profiles=profiles,
+                                services=known_spec.startup_services if known_spec and known_spec.startup_services else None,
                                 env=runtime_env,
-                                capture_output=True,
-                                text=True,
                             )
                             if prof_res.returncode == 0:
                                 console.print("  [green]✓ Started stack using compose profiles.[/green]")
                                 continue
 
-                    full_capture = subprocess.run(
-                        self._compose_cmd() + ["up", "-d"],
-                        cwd=self._docker_compose_cwd,
-                        env=runtime_env,
-                        capture_output=True,
-                        text=True,
-                    )
+                    from armorer.docker_runner import compose_up as _compose_up
+                    full_capture = _compose_up(cwd=self._docker_compose_cwd, env=runtime_env)
                     error_context = (full_capture.stderr or "") + "\n" + (full_capture.stdout or "") + "\n" + "\n".join(output_buffer)
                     if _looks_like_host_disk_full(error_context):
                         _render_host_disk_full_panel(f"{label} (docker compose up)", error_context)
@@ -2308,11 +2247,8 @@ class DynamicInstaller(BaseInstaller):
                         if failed:
                             failed_name = failed[0].get("Name", "unknown")
                             live_panel.add_line(f"Crash detected in {failed_name}.")
-                            lr = subprocess.run(
-                                ["docker", "logs", "--tail", "100", failed_name],
-                                capture_output=True,
-                                text=True,
-                            )
+                            from armorer.docker_runner import docker_logs
+                            lr = docker_logs(failed_name, tail=100)
                             logs = (lr.stderr or "") + "\n" + (lr.stdout or "")
                             self._diagnose_and_repair(f"CONTAINER CRASH: {failed_name}\nLOGS:\n{logs}", history)
                             break
@@ -2327,11 +2263,8 @@ class DynamicInstaller(BaseInstaller):
                             if failed:
                                 status.update("[bold red]  ! Crash detected![/bold red]")
                                 failed_name = failed[0].get("Name", "unknown")
-                                lr = subprocess.run(
-                                    ["docker", "logs", "--tail", "100", failed_name],
-                                    capture_output=True,
-                                    text=True,
-                                )
+                                from armorer.docker_runner import docker_logs
+                                lr = docker_logs(failed_name, tail=100)
                                 logs = (lr.stderr or "") + "\n" + (lr.stdout or "")
                                 self._diagnose_and_repair(f"CONTAINER CRASH: {failed_name}\nLOGS:\n{logs}", history)
                                 break
@@ -2406,12 +2339,8 @@ class DynamicInstaller(BaseInstaller):
             return
 
         console.print("  [dim]Running OpenClaw deep security audit gate...[/dim]")
-        audit = subprocess.run(
-            self._compose_cmd() + ["run", "--rm", "-T", cli_service, "security", "audit", "--deep"],
-            cwd=self._docker_compose_cwd,
-            capture_output=True,
-            text=True,
-        )
+        from armorer.docker_runner import compose_run
+        audit = compose_run(cwd=self._docker_compose_cwd, service=cli_service, run_args=["security", "audit", "--deep"])
         audit_out = ((audit.stdout or "") + "\n" + (audit.stderr or "")).strip()
         m = re.search(r"Summary:\s*(\d+)\s*critical", audit_out, flags=re.IGNORECASE)
         critical_count = int(m.group(1)) if m else 0
@@ -2467,11 +2396,8 @@ class DynamicInstaller(BaseInstaller):
                 if not image.endswith(":local") and image not in hinted_local_images:
                     continue
 
-            img_check = subprocess.run(
-                ["docker", "image", "inspect", image],
-                capture_output=True,
-                text=True,
-            )
+            from armorer.docker_runner import docker_image_inspect
+            img_check = docker_image_inspect(image)
             img_exists = img_check.returncode == 0
             if img_exists and source_rev:
                 label_rev = self._docker_image_source_revision(image)
@@ -2569,25 +2495,23 @@ class DynamicInstaller(BaseInstaller):
 
         # Get actual filesystem view and system status
         fs_view = self._safe_fs_view(self.install_dir)
-        sys_context = subprocess.run(["docker", "ps", "-a"], capture_output=True, text=True).stdout
-        config_check = subprocess.run(self._compose_cmd() + ["config"], cwd=self._docker_compose_cwd, capture_output=True, text=True).stderr
+        from armorer.docker_runner import docker_ps
+        sys_context = docker_ps(args=["-a"]).stdout
+        from armorer.docker_runner import compose_config
+        config_check = compose_config(cwd=self._docker_compose_cwd).stderr
 
         # VISION FIX: Fetch logs for any container that isn't running healthy
         container_logs = ""
         try:
-            ps_json = subprocess.run(
-                self._compose_cmd() + ["ps", "-a", "--format", "json"],
-                cwd=self._docker_compose_cwd, capture_output=True, text=True
-            ).stdout
+            from armorer.docker_runner import compose_ps
+            ps_json = compose_ps(cwd=self._docker_compose_cwd, args=["-a", "--format", "json"]).stdout
             for line in ps_json.splitlines():
                 try:
                     c = json.loads(line)
                     if c.get("State") != "running" or c.get("Health") == "unhealthy":
                         name = c.get("Name")
-                        lr = subprocess.run(
-                            ["docker", "logs", "--tail", "80", name],
-                            capture_output=True, text=True
-                        )
+                        from armorer.docker_runner import docker_logs
+                        lr = docker_logs(name, tail=80)
                         logs = (lr.stderr or "") + "\n" + (lr.stdout or "")
                         container_logs += f"\n--- LOGS FOR {name} (stderr+stdout) ---\n{logs}\n"
                 except: pass
@@ -2823,14 +2747,11 @@ class DynamicInstaller(BaseInstaller):
 
         for name in sorted(names):
             try:
-                exists = subprocess.run(
-                    ["docker", "ps", "-a", "--filter", f"name=^/{name}$", "--format", "{{.ID}}"],
-                    capture_output=True,
-                    text=True,
-                )
+                from armorer.docker_runner import docker_ps_filter, docker_rm
+                exists = docker_ps_filter(name_filter=f"^/{name}$", format_template="{{.ID}}")
                 ids = [x.strip() for x in exists.stdout.splitlines() if x.strip()]
                 if ids:
-                    subprocess.run(["docker", "rm", "-f"] + ids, check=False, capture_output=True)
+                    docker_rm(ids, force=True)
             except Exception:
                 pass
 
@@ -2868,16 +2789,12 @@ class DynamicInstaller(BaseInstaller):
         if key in self._image_digest_cache:
             return self._image_digest_cache[key]
         try:
-            res = subprocess.run(
-                ["docker", "image", "inspect", key, "--format", "{{json .RepoDigests}}"],
-                capture_output=True,
-                text=True,
-                timeout=8,
-            )
-            if res.returncode != 0 or not res.stdout.strip():
+            from armorer.docker_runner import docker_image_repo_digests
+            result = docker_image_repo_digests(key)
+            if not result.ok or not result.stdout.strip():
                 self._image_digest_cache[key] = None
                 return None
-            digs = json.loads(res.stdout.strip())
+            digs = json.loads(result.stdout.strip())
             digest = digs[0] if isinstance(digs, list) and digs else None
             self._image_digest_cache[key] = digest
             return digest
@@ -3540,7 +3457,8 @@ class DynamicInstaller(BaseInstaller):
                     if not containers:
                         # If no containers and 'up' failed, don't wait 30s
                         # We use 'docker compose config' as a quick health check for the YML itself
-                        config_check = subprocess.run(self._compose_cmd() + ["config"], cwd=self._docker_compose_cwd, capture_output=True, text=True)
+                        from armorer.docker_runner import compose_config
+                        config_check = compose_config(cwd=self._docker_compose_cwd)
                         if config_check.returncode != 0:
                             # Pre-emptive strike: Try normalization if we see the env_file error
                             if "expected type 'string', got unconvertible type 'map" in config_check.stderr:
@@ -3556,7 +3474,8 @@ class DynamicInstaller(BaseInstaller):
                                     if fixed != orig:
                                         compose_path.write_text(fixed)
                                         status.update("[bold cyan]  ↻ Retrying with normalized config...[/bold cyan]")
-                                        subprocess.run(self._compose_cmd() + ["up", "-d"], cwd=self._docker_compose_cwd, capture_output=True)
+                                        from armorer.docker_runner import compose_up
+                                        compose_up(cwd=self._docker_compose_cwd)
                                         continue
 
                             status.update("[bold red]  ! Configuration error detected![/bold red]")
@@ -3603,10 +3522,8 @@ class DynamicInstaller(BaseInstaller):
             console.print(f"  [yellow]⚠  {label} — Unstable. Gathering diagnostics...[/yellow]")
 
             # Fetch deeper logs (100 lines)
-            logs = subprocess.run(
-                self._compose_cmd() + ["logs", "--tail", "100"],
-                cwd=self._docker_compose_cwd, capture_output=True, text=True,
-            )
+            from armorer.docker_runner import compose_logs
+            logs = compose_logs(cwd=self._docker_compose_cwd, tail=100)
             error_logs = (logs.stdout or "") + (logs.stderr or "")
 
             compose_content = ""
@@ -3652,8 +3569,9 @@ class DynamicInstaller(BaseInstaller):
             })
 
             console.print("  [cyan]↻  Restarting stack with new configuration...[/cyan]")
-            subprocess.run(self._compose_cmd() + ["down"], cwd=self._docker_compose_cwd, capture_output=True)
-            up_res = subprocess.run(self._compose_cmd() + ["up", "-d"], cwd=self._docker_compose_cwd, capture_output=True, text=True)
+            from armorer.docker_runner import compose_down, compose_up
+            compose_down(cwd=self._docker_compose_cwd)
+            up_res = compose_up(cwd=self._docker_compose_cwd)
             
             if up_res.returncode != 0:
                 console.print(f"  [yellow]!  Restart failed immediately: {up_res.stderr.strip().splitlines()[0]}[/yellow]")
@@ -3669,10 +3587,8 @@ class DynamicInstaller(BaseInstaller):
 
     def _get_containers(self) -> list:
         try:
-            result = subprocess.run(
-                self._compose_cmd() + ["ps", "--format", "json"],
-                cwd=self._docker_compose_cwd, capture_output=True, text=True,
-            )
+            from armorer.docker_runner import compose_ps
+            result = compose_ps(cwd=self._docker_compose_cwd, args=["--format", "json"])
             containers = []
             for line in (result.stdout or "").splitlines():
                 if line.strip():
@@ -3860,14 +3776,8 @@ class DynamicInstaller(BaseInstaller):
                 console.print(
                     f"  [cyan]▶  Running:[/cyan] {cmd_str} (via {service})"
                 )
-                subprocess.run(
-                    [
-                        "docker", "compose", "run", "--rm", "-T",
-                        service, "sh", "-c", cmd_str,
-                    ],
-                    cwd=self._docker_compose_cwd,
-                    capture_output=True,
-                )
+                from armorer.docker_runner import compose_run
+                compose_run(cwd=self._docker_compose_cwd, service=service, run_args=["sh", "-c", cmd_str])
             return True
         if fix_type == "tool_action":
             # The agent already applied the fix using tools (e.g. editor)

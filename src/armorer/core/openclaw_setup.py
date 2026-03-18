@@ -1072,13 +1072,18 @@ def _openclaw_compose_run(
         note = command_label if retries == 1 else f"{command_label} (attempt {attempt}/{retries})"
         handler._write_task_status(task_id, note)
         try:
-            result = subprocess.run(
-                ["docker", "compose", "run", "--rm", "-T", "openclaw-cli", *run_args],
+            from armorer.docker_runner import compose_run as _compose_run
+            result = _compose_run(
                 cwd=compose_dir,
-                capture_output=True,
-                text=True,
+                service="openclaw-cli",
+                run_args=run_args,
                 timeout=timeout_seconds,
             )
+            if result.returncode == 124 and "timeout" in result.stderr.lower():
+                raise subprocess.TimeoutExpired(
+                    cmd=["docker", "compose", "run", "openclaw-cli", *run_args],
+                    timeout=timeout_seconds,
+                )
         except SupersededTaskError:
             raise
         except subprocess.TimeoutExpired as exc:

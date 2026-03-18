@@ -9,6 +9,7 @@ import subprocess
 import time
 from pathlib import Path
 
+from armorer.docker_runner import compose_stop, compose_restart
 from armorer.messaging.telegram import escape_markdown_v2
 
 logger = logging.getLogger("ArmorerCore")
@@ -83,7 +84,7 @@ def _handle_guard_command(handler, prompt: str) -> str:
         if app:
             install_dir = handler._translate_to_container_path(app.install_path)
             try:
-                subprocess.run(["docker", "compose", "stop"], cwd=install_dir, capture_output=True, check=False)
+                compose_stop(cwd=Path(install_dir))
                 return f"{res} Agent `{app_name}` stop requested."
             except Exception as e:
                 return f"{res} Agent stop request failed: {e}"
@@ -96,8 +97,8 @@ def _handle_guard_command(handler, prompt: str) -> str:
             return f"Agent `{app_name}` not found."
         install_dir = handler._translate_to_container_path(app.install_path)
         try:
-            res = subprocess.run(["docker", "compose", "restart"], cwd=install_dir, capture_output=True, text=True, check=False)
-            if res.returncode == 0:
+            res = compose_restart(cwd=Path(install_dir))
+            if res.ok:
                 return f"Agent `{app_name}` restarted."
             return f"Restart failed for `{app_name}`: {(res.stderr or res.stdout or '').strip()}"
         except Exception as e:
