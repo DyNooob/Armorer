@@ -238,6 +238,19 @@ services:
 
     monkeypatch.setattr("armorer.apps.openclaw.skills.runtime_openclaw_bin_exists", fake_bin_exists)
     monkeypatch.setattr("armorer.apps.openclaw.skills.subprocess.run", fake_run)
+    # New behavior: docker/compose calls are routed through docker_runner.
+    from armorer import docker_runner
+
+    def fake_build_file(*, context, tag, dockerfile, **kwargs):
+        calls.append((["docker", "build", "-t", tag, "-f", str(dockerfile), "."], context, True))
+        return docker_runner.DockerResult(args=["docker", "build"], returncode=0, stdout="", stderr="")
+
+    def fake_compose_up(*, cwd, **kwargs):
+        calls.append((["docker", "compose", "up", "-d", "--force-recreate"], cwd, True))
+        return docker_runner.DockerResult(args=["docker", "compose", "up"], returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(docker_runner, "docker_build_file", fake_build_file)
+    monkeypatch.setattr(docker_runner, "compose_up", fake_compose_up)
 
     result = ensure_openclaw_skill_runtime_dependencies(tmp_path, [skill])
 

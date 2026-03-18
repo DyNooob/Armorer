@@ -8,6 +8,8 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
+from armorer import docker_runner
+
 from armorer.openclaw_config import (
     OPENCLAW_RUNTIME_IMAGE_DEFAULT,
     resolve_openclaw_runtime_image,
@@ -463,12 +465,7 @@ def preflight_interactive_custom_openclaw_run(
             )
 
     try:
-        inspect_result = run_process(
-            ["docker", "compose", "ps", "-q"],
-            cwd=compose_dir,
-            capture_output=True,
-            text=True,
-        )
+        inspect_result = docker_runner.compose_ps(cwd=compose_dir, args=["-q"])
     except Exception as exc:
         _warn_preflight_failure("Failed to inspect running services", str(exc).strip())
         return 1
@@ -485,12 +482,7 @@ def preflight_interactive_custom_openclaw_run(
 
     console.print("[dim]Stopping background services to free ports...[/dim]")
     try:
-        stop_result = run_process(
-            ["docker", "compose", "down"],
-            cwd=compose_dir,
-            capture_output=True,
-            text=True,
-        )
+        stop_result = docker_runner.compose_down(cwd=compose_dir)
     except Exception as exc:
         _warn_preflight_failure("Failed to stop background services", str(exc).strip())
         return None
@@ -543,27 +535,16 @@ def wait_openclaw_gateway_reachable(
 
     wait_budget = max(10, min(int(timeout_seconds), 75))
     deadline = time.time() + wait_budget
-    probe_cmd = [
-        "docker",
-        "compose",
-        "exec",
-        "-T",
-        "openclaw-gateway",
-        "node",
-        "dist/index.js",
-        "gateway",
-        "probe",
-    ]
+    probe_cmd = ["node", "dist/index.js", "gateway", "probe"]
     while time.time() < deadline:
         remaining = max(1, int(deadline - time.time()))
         probe_timeout = min(8, remaining)
         try:
-            res = subprocess.run(
-                probe_cmd,
+            res = docker_runner.compose_exec(
                 cwd=compose_dir,
+                service="openclaw-gateway",
+                exec_args=probe_cmd,
                 env=run_env,
-                capture_output=True,
-                text=True,
                 timeout=probe_timeout,
             )
         except subprocess.TimeoutExpired:
@@ -709,12 +690,11 @@ def maybe_apply_openclaw_setup_defaults(
         return
 
     def _cfg_get(path: str) -> str:
-        res = subprocess.run(
-            ["docker", "compose", "run", "--rm", "-T", "openclaw-cli", "config", "get", path],
+        res = docker_runner.compose_run(
             cwd=compose_dir,
+            service="openclaw-cli",
+            run_args=("config", "get", path),
             env=run_env,
-            capture_output=True,
-            text=True,
             timeout=post_setup_timeout,
         )
         stdout_text = (res.stdout or "").strip()
@@ -750,15 +730,14 @@ def maybe_apply_openclaw_setup_defaults(
         return compact in {"[]", "null", '""', "''"}
 
     def _cfg_set(path: str, value: str, strict_json: bool = False) -> bool:
-        cmd = ["docker", "compose", "run", "--rm", "-T", "openclaw-cli", "config", "set", path, value]
+        cmd = ["config", "set", path, value]
         if strict_json:
             cmd.append("--strict-json")
-        res = subprocess.run(
-            cmd,
+        res = docker_runner.compose_run(
             cwd=compose_dir,
+            service="openclaw-cli",
+            run_args=cmd,
             env=run_env,
-            capture_output=True,
-            text=True,
             timeout=post_setup_timeout,
         )
         if res.returncode == 0:
@@ -839,12 +818,11 @@ def maybe_apply_openclaw_setup_defaults(
         pairing_code = ui_text("Telegram pairing code (blank to skip):", "")
         code = re.sub(r"\s+", "", str(pairing_code or "")).upper()
         if code:
-            pair_res = subprocess.run(
-                ["docker", "compose", "run", "--rm", "-T", "openclaw-cli", "pairing", "approve", "telegram", code],
+            pair_res = docker_runner.compose_run(
                 cwd=compose_dir,
+                service="openclaw-cli",
+                run_args=("pairing", "approve", "telegram", code),
                 env=run_env,
-                capture_output=True,
-                text=True,
                 timeout=post_setup_timeout,
             )
             if pair_res.returncode == 0:

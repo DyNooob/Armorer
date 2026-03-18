@@ -80,11 +80,10 @@ class InstallerGraph:
                     self.builder.installer_instance._playbook_run_commands()
                 )
                 self.builder.installer_instance._register(is_git=False, run_commands=deterministic_cmds)
-                subprocess.run(
-                    ["docker", "compose", "down", "--remove-orphans"],
+                from armorer import docker_runner
+                docker_runner.compose_down(
                     cwd=self.builder.installer_instance._docker_compose_cwd,
-                    check=False,
-                    capture_output=True,
+                    remove_orphans=True,
                 )
                 self.builder.installer_instance._remove_container_name_conflicts()
                 console.print(f"  [dim]Using compose cwd: {self.builder.installer_instance._docker_compose_cwd}[/dim]")
@@ -176,11 +175,10 @@ class InstallerGraph:
                 self.builder.installer_instance._playbook_run_commands()
             )
             self.builder.installer_instance._register(is_git=False, run_commands=deterministic_cmds)
-            subprocess.run(
-                ["docker", "compose", "down", "--remove-orphans"],
+            from armorer import docker_runner
+            docker_runner.compose_down(
                 cwd=self.builder.installer_instance._docker_compose_cwd,
-                check=False,
-                capture_output=True,
+                remove_orphans=True,
             )
             self.builder.installer_instance._remove_container_name_conflicts()
             console.print(f"  [dim]Using compose cwd: {self.builder.installer_instance._docker_compose_cwd}[/dim]")

@@ -1,7 +1,11 @@
 from typing import Dict, Any, List
+from pathlib import Path
+
 from armorer.agent_sdk import tool
 import subprocess
 import json
+
+from armorer import docker_runner
 
 @tool
 def verify_deployment(install_path: str) -> str:
@@ -20,10 +24,7 @@ def verify_deployment(install_path: str) -> str:
         report = []
 
         # 1. Check Docker Compose version
-        version_cmd = subprocess.run(
-            ["docker", "compose", "version", "--short"],
-            capture_output=True, text=True
-        )
+        version_cmd = docker_runner.compose_version(short=True)
         
         if version_cmd.returncode == 0:
             version_str = version_cmd.stdout.strip()
@@ -39,10 +40,7 @@ def verify_deployment(install_path: str) -> str:
             except: pass
 
         # 2. Pre-flight: Config Validation
-        config_check = subprocess.run(
-            ["docker", "compose", "config", "-q"],
-            cwd=install_path, capture_output=True, text=True
-        )
+        config_check = docker_runner.compose_config(cwd=Path(install_path), quiet=True)
         if config_check.returncode != 0:
             err = config_check.stderr
             msg = f"CRITICAL: 'docker compose config' failed.\nError details: {err}"
@@ -52,10 +50,7 @@ def verify_deployment(install_path: str) -> str:
             return msg
 
         # 3. Runtime: Container Status
-        result = subprocess.run(
-            ["docker", "compose", "ps", "--format", "json"],
-            cwd=install_path, capture_output=True, text=True
-        )
+        result = docker_runner.compose_ps(cwd=Path(install_path), args=["--format", "json"])
         
         if result.returncode != 0:
             return f"Error checking runtime status: {result.stderr}"
@@ -111,10 +106,7 @@ def verify_deployment(install_path: str) -> str:
             report.append("\nFetching logs for crashed containers...\n")
             
             for c_name in crashed:
-                logs = subprocess.run(
-                    ["docker", "logs", "--tail", "50", c_name],
-                    capture_output=True, text=True
-                )
+                logs = docker_runner.docker_logs(c_name, tail=50)
                 report.append(f"\n--- Logs for {c_name} ---\n{logs.stdout}\n{logs.stderr}\n")
         
         return "\n".join(report)

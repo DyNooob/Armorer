@@ -664,13 +664,12 @@ def _apply_memory_action(install_dir: Path, action: Dict[str, Any]) -> bool:
         return False
     kind = action.get("kind")
     if kind == "compose_down":
+        from armorer import docker_runner
+
         args = action.get("args") or []
-        res = subprocess.run(
-            ["docker", "compose", "down"] + list(args),
-            cwd=install_dir,
-            capture_output=True,
-            text=True,
-        )
+        # Only support simple flag args here (e.g. ["-v"])
+        volumes = "-v" in args or "--volumes" in args
+        res = docker_runner.compose_down(cwd=install_dir, volumes=volumes)
         return res.returncode == 0
     return False
 
@@ -691,11 +690,11 @@ def _apply_learned_repairs_before_run(agent: str, install_dir: Path) -> None:
 
 def _parse_compose_ps_entries(install_dir: Path) -> tuple[List[Dict[str, Any]], str]:
     try:
-        res = subprocess.run(
-            ["docker", "compose", "ps", "-a", "--format", "json"],
+        from armorer import docker_runner
+
+        res = docker_runner.compose_ps(
             cwd=install_dir,
-            capture_output=True,
-            text=True,
+            args=["-a", "--format", "json"],
             timeout=10,
         )
         if res.returncode != 0:
@@ -778,12 +777,11 @@ def _defined_compose_services(install_dir: Path) -> List[str]:
 def _recent_compose_diagnostics(install_dir: Path, services: Optional[List[str]] = None) -> str:
     details: List[str] = []
     try:
-        ps_cmd = ["docker", "compose", "ps", "--all"]
-        ps_result = subprocess.run(
-            ps_cmd,
+        from armorer import docker_runner
+
+        ps_result = docker_runner.compose_ps(
             cwd=install_dir,
-            capture_output=True,
-            text=True,
+            args=["--all"],
             timeout=15,
         )
         ps_text = ((ps_result.stdout or "") + (ps_result.stderr or "")).strip()
@@ -793,14 +791,12 @@ def _recent_compose_diagnostics(install_dir: Path, services: Optional[List[str]]
         pass
 
     try:
-        log_cmd = ["docker", "compose", "logs", "--tail", "60"]
-        if services:
-            log_cmd.extend(services)
-        log_result = subprocess.run(
-            log_cmd,
+        from armorer import docker_runner
+
+        log_result = docker_runner.compose_logs(
             cwd=install_dir,
-            capture_output=True,
-            text=True,
+            tail=60,
+            services=services,
             timeout=20,
         )
         log_text = ((log_result.stdout or "") + (log_result.stderr or "")).strip()
@@ -814,11 +810,11 @@ def _recent_compose_diagnostics(install_dir: Path, services: Optional[List[str]]
 
 def _compose_service_state(install_dir: Path, service_name: str) -> tuple[str, bool]:
     try:
-        res = subprocess.run(
-            ["docker", "compose", "ps", "--format", "json"],
+        from armorer import docker_runner
+
+        res = docker_runner.compose_ps(
             cwd=install_dir,
-            capture_output=True,
-            text=True,
+            args=["--format", "json"],
             timeout=8,
         )
         if res.returncode == 0 and (res.stdout or "").strip():
@@ -864,20 +860,14 @@ def _ensure_startup_services_ready(
         return True
     startup_timeout = max(10, int(timeout_seconds))
     try:
-        up = subprocess.run(
-            ["docker", "compose", "up", "-d"] + services,
+        from armorer import docker_runner
+
+        up = docker_runner.compose_up(
             cwd=install_dir,
+            services=services,
             env=runtime_env,
-            capture_output=True,
-            text=True,
             timeout=startup_timeout,
         )
-    except subprocess.TimeoutExpired as exc:
-        timeout_value = int(exc.timeout) if exc.timeout is not None else startup_timeout
-        console.print(
-            f"[yellow]Failed to start prerequisite services:[/yellow] timed out after {timeout_value}s"
-        )
-        return False
     except Exception as exc:
         detail = str(exc).strip()
         console.print(f"[yellow]Failed to start prerequisite services:[/yellow] {detail[:600]}")
@@ -889,6 +879,13 @@ def _ensure_startup_services_ready(
             console.print(
                 "[dim]Docker daemon access is required for this command. Start Docker Desktop or grant access to /var/run/docker.sock, then retry.[/dim]"
             )
+        return False
+
+    if up.returncode == 124 and "timeout" in (up.stderr or "").lower():
+        timeout_value = startup_timeout
+        console.print(
+            f"[yellow]Failed to start prerequisite services:[/yellow] timed out after {timeout_value}s"
+        )
         return False
     if up.returncode != 0:
         detail = ((up.stderr or "") + "\n" + (up.stdout or "")).strip()
@@ -1228,13 +1225,14 @@ def _ensure_runtime_local_images(install_dir: Path, runtime_env: Optional[Dict[s
                 continue
         if not image.endswith(":local") and image not in hinted_local_images:
             continue
-        chk = subprocess.run(["docker", "image", "inspect", image], capture_output=True, text=True)
+        from armorer import docker_runner
+        chk = docker_runner.docker_image_inspect(image)
         if chk.returncode == 0:
             continue
         dockerfile = install_dir / "Dockerfile"
         if dockerfile.exists():
             console.print(f"[dim]Building missing local image: {image}[/dim]")
-            subprocess.run(["docker", "build", "-t", image, "."], cwd=install_dir, capture_output=True, text=True)
+            docker_runner.docker_build(context=install_dir, tag=image)
 
 
 def _build_runtime_env(install_dir: Path) -> Dict[str, str]:
@@ -1891,34 +1889,27 @@ def _collect_compose_diagnostics(install_dir: Path, seed_error: str = "") -> str
     if seed_error:
         chunks.append(seed_error)
     try:
-        config = subprocess.run(
-            ["docker", "compose", "config"],
-            cwd=install_dir,
-            capture_output=True,
-            text=True,
-            timeout=20,
-        )
+        from armorer import docker_runner
+        config = docker_runner.compose_config(cwd=install_dir, timeout=20)
         if config.returncode != 0:
             chunks.append(f"docker compose config error:\n{config.stderr}")
     except Exception as e:
         chunks.append(f"config-check exception: {e}")
     try:
-        ps = subprocess.run(
-            ["docker", "compose", "ps", "-a", "--format", "json"],
+        from armorer import docker_runner
+        ps = docker_runner.compose_ps(
             cwd=install_dir,
-            capture_output=True,
-            text=True,
+            args=["-a", "--format", "json"],
             timeout=20,
         )
         chunks.append(f"compose ps:\n{ps.stdout}")
     except Exception as e:
         chunks.append(f"ps exception: {e}")
     try:
-        logs = subprocess.run(
-            ["docker", "compose", "logs", "--tail", "160"],
+        from armorer import docker_runner
+        logs = docker_runner.compose_logs(
             cwd=install_dir,
-            capture_output=True,
-            text=True,
+            tail=160,
             timeout=30,
         )
         chunks.append((logs.stdout or "") + (logs.stderr or ""))
@@ -2507,12 +2498,8 @@ def run(
             run_mode = "interactive"
         elif mode_choice == "action::stop":
             try:
-                stop_result = subprocess.run(
-                    ["docker", "compose", "down"],
-                    cwd=compose_dir,
-                    capture_output=True,
-                    text=True,
-                )
+                from armorer import docker_runner
+                stop_result = docker_runner.compose_down(cwd=compose_dir)
             except Exception as exc:
                 detail = str(exc).strip()
                 console.print(f"[yellow]Failed to stop services:[/yellow] {detail[:600]}")
@@ -2579,9 +2566,11 @@ def run(
                         host_p = _resolve_install_path(str(abs_p), to_host=True)
                         run_env[key] = str(host_p)
 
-            up_cmd = ["docker", "compose", "up", "-d"]
+            from armorer import docker_runner
+
+            services: Optional[List[str]] = None
             if known_spec and known_spec.startup_services:
-                up_cmd.extend(known_spec.startup_services)
+                services = list(known_spec.startup_services)
             target_services = (
                 ", ".join(known_spec.startup_services)
                 if known_spec and known_spec.startup_services
@@ -2598,24 +2587,14 @@ def run(
             )
             timed_out = False
             try:
-                result = subprocess.run(
-                    up_cmd,
+                result = docker_runner.compose_up(
                     cwd=compose_dir,
+                    services=services,
                     env=run_env,
-                    capture_output=True,
-                    text=True,
                     timeout=startup_timeout,
                 )
-            except subprocess.TimeoutExpired:
-                # Some compose projects can wait on long health/migration chains.
-                # Treat timeout as provisional failure unless services actually appear.
-                timed_out = True
-                result = subprocess.CompletedProcess(
-                    up_cmd,
-                    124,
-                    "",
-                    f"compose up timed out after {startup_timeout}s",
-                )
+                if result.returncode == 124 and "timeout" in (result.stderr or "").lower():
+                    timed_out = True
             except Exception as exc:
                 detail = str(exc).strip()
                 console.print(f"[yellow]docker compose up failed:[/yellow] {detail[:600]}")
@@ -2631,29 +2610,16 @@ def run(
             if result.returncode != 0 and "no service selected" in ((result.stderr or "") + "\n" + (result.stdout or "")).lower():
                 profiles = _collect_compose_profiles(compose_dir)
                 if profiles:
-                    profile_cmd = ["docker", "compose"]
-                    for prof in profiles:
-                        profile_cmd.extend(["--profile", prof])
-                    profile_cmd.extend(["up", "-d"])
-                    if known_spec and known_spec.startup_services:
-                        profile_cmd.extend(known_spec.startup_services)
                     try:
-                        result = subprocess.run(
-                            profile_cmd,
+                        result = docker_runner.compose_up(
                             cwd=compose_dir,
+                            services=services,
+                            profiles=profiles,
                             env=run_env,
-                            capture_output=True,
-                            text=True,
                             timeout=startup_timeout,
                         )
-                    except subprocess.TimeoutExpired:
-                        timed_out = True
-                        result = subprocess.CompletedProcess(
-                            profile_cmd,
-                            124,
-                            "",
-                            f"compose up with profiles timed out after {startup_timeout}s",
-                        )
+                        if result.returncode == 124 and "timeout" in (result.stderr or "").lower():
+                            timed_out = True
                     except Exception as exc:
                         detail = str(exc).strip()
                         console.print(f"[yellow]docker compose up failed:[/yellow] {detail[:600]}")
@@ -2816,25 +2782,32 @@ def run(
                 preflight_rc = _preflight_interactive_custom_openclaw_run(compose_dir)
                 if preflight_rc is not None:
                     raise typer.Exit(preflight_rc)
-            run_cmd = ["docker", "compose", "run", "--rm", "--service-ports", service_name] + ctx.args
+            from armorer import docker_runner
             command_timeout = None
             if is_openclaw_agent and _openclaw_is_read_only_check(list(ctx.args)):
                 command_timeout = max(30, min(startup_timeout, 180))
             try:
-                result = subprocess.run(
-                    run_cmd,
+                # Need --service-ports; compose_run doesn't currently expose it.
+                # Use compose_generic so all compose invocations remain centralized.
+                result = docker_runner.compose_generic(
                     cwd=compose_dir,
+                    subcommand=[
+                        "run",
+                        "--rm",
+                        "--service-ports",
+                        service_name,
+                        *[str(a) for a in ctx.args],
+                    ],
                     env=run_env,
-                    **_subprocess_stdio_kwargs(),
-                    timeout=command_timeout,
+                    check=False,
                 )
             except KeyboardInterrupt:
                 console.print("\n[yellow]○ Run interrupted by user.[/yellow]")
                 raise typer.Exit(0)
             except subprocess.TimeoutExpired as exc:
                 timeout_value = int(exc.timeout) if exc.timeout is not None else int(command_timeout or 0)
-                console.print(f"[yellow]Command timed out after {timeout_value}s:[/yellow] {' '.join(run_cmd)}")
-                result = subprocess.CompletedProcess(run_cmd, 1, "", f"timed out after {timeout_value}s")
+                console.print(f"[yellow]Command timed out after {timeout_value}s.[/yellow]")
+                result = subprocess.CompletedProcess(["docker", "compose", "run"], 1, "", f"timed out after {timeout_value}s")
             except Exception as exc:
                 detail = str(exc).strip()
                 console.print(f"[yellow]Failed to run command:[/yellow] {detail[:600]}")
@@ -2846,7 +2819,7 @@ def run(
                     console.print(
                         "[dim]Docker daemon access is required for this command. Start Docker Desktop or grant access to /var/run/docker.sock, then retry.[/dim]"
                     )
-                result = subprocess.CompletedProcess(run_cmd, 1, "", detail)
+                result = subprocess.CompletedProcess(["docker", "compose", "run"], 1, "", detail)
             if result.returncode == 0:
                 break
             

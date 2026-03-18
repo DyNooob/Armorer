@@ -63,6 +63,40 @@ def test_install_interactive_no_scan(mock_confirm, mock_registry, mock_config, m
     mock_installer.assert_called()
 
 
+def test_uninstall_uses_docker_runner_compose_down(monkeypatch, tmp_path):
+    from armorer.cli import install as cli_install
+
+    class _App:
+        name = "fake"
+        agent_id = "fake"
+        install_path = str(tmp_path)
+
+    class _Registry:
+        def remove_app(self, name: str) -> None:
+            return None
+
+    monkeypatch.setattr(cli_install, "AppRegistry", lambda: _Registry())
+    monkeypatch.setattr(cli_install.cli_registry, "get_app_with_openclaw_fallback", lambda *a, **k: _App())
+    monkeypatch.setattr(cli_install.cli_registry, "resolve_install_path", lambda p: tmp_path)
+    # uninstall_impl imports questionary inside the function; patch the module import.
+    import types, sys
+    sys.modules["questionary"] = types.SimpleNamespace(confirm=lambda *a, **k: type("X", (), {"ask": lambda self: True})())
+
+    called = {}
+
+    def fake_compose_down(*, cwd, volumes=False, **kwargs):
+        called["cwd"] = cwd
+        called["volumes"] = volumes
+        return cli_install.docker_runner.DockerResult(args=["docker", "compose", "down"], returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(cli_install.docker_runner, "compose_down", fake_compose_down)
+
+    # --force avoids aborting on compose errors
+    cli_install.uninstall_impl("fake", force=True)
+    assert called["cwd"] == tmp_path
+    assert called["volumes"] is True
+
+
 @patch("armorer.main.load_dotenv")
 @patch("armorer.main._print_logo")
 @patch("armorer.main._check_notifications")

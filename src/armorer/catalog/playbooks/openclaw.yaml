@@ -329,23 +329,3 @@ setup:
         fi;
         echo "[Armorer] Enforced restrictive permissions on .openclaw state (where present)."'
       cwd: .
-    - label: Build local image
-      command: >-
-        bash -lc 'set -euo pipefail;
-        IMG="${OPENCLAW_IMAGE:-}";
-        if [ -z "${IMG}" ] && [ -f .env ]; then
-          IMG="$(grep -E "^[[:space:]]*OPENCLAW_IMAGE=" .env | tail -n 1 | cut -d= -f2- | sed -e "s/^[[:space:]]*//" -e "s/[[:space:]]*$//" -e "s/^\\\"//" -e "s/\\\"$//" -e "s/^\\x27//" -e "s/\\x27$//" || true)";
-        fi;
-        if [ -n "${IMG}" ] && [ "${IMG##*:}" != "local" ]; then
-          echo "[Armorer] OPENCLAW_IMAGE is set to ${IMG}; skipping local build.";
-          exit 0;
-        fi;
-        DOCKERFILE="Dockerfile";
-        if [ -f Dockerfile.armorer.hardened ]; then
-          DOCKERFILE="Dockerfile.armorer.hardened";
-          echo "[Armorer] Using hardened Dockerfile: ${DOCKERFILE}";
-        fi;
-        export DOCKER_BUILDKIT=1 BUILDKIT_PROGRESS=plain;
-        echo "[Armorer] Building openclaw:local (this can take a while on first run)...";
-        docker buildx build --load --progress=plain -f "${DOCKERFILE}" -t openclaw:local .'
-      cwd: .

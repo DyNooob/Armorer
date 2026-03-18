@@ -186,21 +186,16 @@ def _runtime_service_name(install_dir: Path) -> str:
 
 
 def _resolve_runtime_base_image(install_dir: Path, service_name: str, default_image: str) -> str:
-    ps = subprocess.run(
-        ["docker", "compose", "ps", "--status", "running", "-q", service_name],
+    from armorer import docker_runner
+
+    ps = docker_runner.compose_ps(
         cwd=install_dir,
-        capture_output=True,
-        text=True,
+        args=["--status", "running", "-q", service_name],
     )
     container_id = str(getattr(ps, "stdout", "") or "").strip()
     if not container_id:
         return default_image
-    inspect = subprocess.run(
-        ["docker", "inspect", container_id, "--format", "{{.Config.Image}}"],
-        cwd=install_dir,
-        capture_output=True,
-        text=True,
-    )
+    inspect = docker_runner.docker_container_inspect_format(container_id, "{{.Config.Image}}")
     image_ref = str(getattr(inspect, "stdout", "") or "").strip()
     if image_ref.startswith("sha256:"):
         return default_image
@@ -214,55 +209,44 @@ def _resolve_runtime_user(install_dir: Path, service_name: str, base_image: str,
         if configured_user:
             return configured_user
 
-    ps = subprocess.run(
-        ["docker", "compose", "ps", "--status", "running", "-q", service_name],
+    from armorer import docker_runner
+
+    ps = docker_runner.compose_ps(
         cwd=install_dir,
-        capture_output=True,
-        text=True,
+        args=["--status", "running", "-q", service_name],
     )
     container_id = str(getattr(ps, "stdout", "") or "").strip()
     if container_id:
-        inspect = subprocess.run(
-            ["docker", "inspect", container_id, "--format", "{{.Config.User}}"],
-            cwd=install_dir,
-            capture_output=True,
-            text=True,
-        )
+        inspect = docker_runner.docker_container_inspect_format(container_id, "{{.Config.User}}")
         runtime_user = _normalize_metadata_value(getattr(inspect, "stdout", ""))
         if runtime_user:
             return runtime_user
 
-    inspect_image = subprocess.run(
-        ["docker", "image", "inspect", base_image, "--format", "{{.Config.User}}"],
-        cwd=install_dir,
-        capture_output=True,
-        text=True,
-    )
+    inspect_image = docker_runner.docker_image_inspect_format(base_image, "{{.Config.User}}")
     return _normalize_metadata_value(getattr(inspect_image, "stdout", ""))
 
 
 def runtime_openclaw_bin_exists(install_dir: Path, bin_name: str, service_name: Optional[str] = None) -> bool:
     service = service_name or _runtime_service_name(install_dir)
     shell_cmd = f"command -v {shlex.quote(bin_name)} >/dev/null 2>&1"
-    ps = subprocess.run(
-        ["docker", "compose", "ps", "--status", "running", "-q", service],
+    from armorer import docker_runner
+
+    ps = docker_runner.compose_ps(
         cwd=install_dir,
-        capture_output=True,
-        text=True,
+        args=["--status", "running", "-q", service],
     )
     if ps.stdout.strip():
-        result = subprocess.run(
-            ["docker", "compose", "exec", "-T", service, "/bin/sh", "-lc", shell_cmd],
+        result = docker_runner.compose_exec(
             cwd=install_dir,
-            capture_output=True,
-            text=True,
+            service=service,
+            exec_args=("/bin/sh", "-lc", shell_cmd),
         )
     else:
-        result = subprocess.run(
-            ["docker", "compose", "run", "--rm", "-T", "--entrypoint", "/bin/sh", service, "-lc", shell_cmd],
+        result = docker_runner.compose_run(
             cwd=install_dir,
-            capture_output=True,
-            text=True,
+            service=service,
+            entrypoint="/bin/sh",
+            run_args=("-lc", shell_cmd),
         )
     return result.returncode == 0
 
@@ -410,16 +394,26 @@ def ensure_openclaw_skill_runtime_dependencies(
     dockerfile_path.write_text(dockerfile_text)
     override_path.write_text(override_text)
 
-    subprocess.run(
-        ["docker", "build", "-t", image_tag, "-f", str(dockerfile_path.relative_to(install_dir)), "."],
-        cwd=install_dir,
-        check=True,
+    from armorer import docker_runner
+
+    build_result = docker_runner.docker_build_file(
+        context=install_dir,
+        tag=image_tag,
+        dockerfile=dockerfile_path.relative_to(install_dir),
     )
-    subprocess.run(
-        ["docker", "compose", "up", "-d", "--force-recreate"],
+    if build_result.returncode != 0:
+        raise subprocess.CalledProcessError(
+            build_result.returncode, list(build_result.args), output=build_result.stdout, stderr=build_result.stderr
+        )
+    up_result = docker_runner.compose_up(
         cwd=install_dir,
-        check=True,
+        detach=True,
+        force_recreate=True,
     )
+    if up_result.returncode != 0:
+        raise subprocess.CalledProcessError(
+            up_result.returncode, list(up_result.args), output=up_result.stdout, stderr=up_result.stderr
+        )
 
     for skill in selected:
         check = check_openclaw_skill(skill, env_lookup=lambda _name: "present", bin_lookup=lambda name: runtime_openclaw_bin_exists(install_dir, name))

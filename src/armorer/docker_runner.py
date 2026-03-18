@@ -325,10 +325,104 @@ def docker_build(
     )
 
 
+def docker_build_file(
+    *,
+    context: Path,
+    tag: str,
+    dockerfile: Path,
+    build_args: Optional[Mapping[str, str]] = None,
+) -> DockerResult:
+    """Build a Docker image with an explicit Dockerfile path."""
+    if docker is not None:
+        client = docker.from_env()
+        try:
+            _, logs = client.images.build(
+                path=str(context),
+                tag=tag,
+                dockerfile=str(dockerfile),
+                buildargs={k: str(v) for k, v in (build_args or {}).items()},
+                rm=True,
+            )
+            stdout_lines: List[str] = []
+            for chunk in logs:
+                text = chunk.get("stream") or chunk.get("status") or ""
+                if text:
+                    stdout_lines.append(str(text).rstrip("\n"))
+            return DockerResult(
+                args=["docker", "build", "-t", tag, "-f", str(dockerfile), "."],
+                returncode=0,
+                stdout="\n".join(stdout_lines),
+                stderr="",
+            )
+        except Exception as exc:
+            return DockerResult(
+                args=["docker", "build", "-t", tag, "-f", str(dockerfile), "."],
+                returncode=1,
+                stdout="",
+                stderr=str(exc),
+            )
+
+    cmd: List[str] = ["docker", "build", "-t", tag, "-f", str(dockerfile), "."]
+    for k, v in (build_args or {}).items():
+        cmd.extend(["--build-arg", f"{k}={v}"])
+    proc = subprocess.run(
+        cmd,
+        cwd=str(context),
+        capture_output=True,
+        text=True,
+    )
+    return DockerResult(
+        args=cmd,
+        returncode=proc.returncode,
+        stdout=proc.stdout or "",
+        stderr=proc.stderr or "",
+    )
+
+
+def docker_container_inspect_format(container: str, format_template: str) -> DockerResult:
+    """Inspect a container with a limited set of Go-template formats.
+
+    Supports only the formats used by Armorer call sites; falls back to CLI for others.
+    """
+    supported = {
+        "{{.Config.Image}}": ("Config", "Image"),
+        "{{.Config.User}}": ("Config", "User"),
+    }
+    if docker is not None and format_template in supported:
+        client = docker.from_env()
+        try:
+            data = client.api.inspect_container(container)
+            section, key = supported[format_template]
+            value = str((data.get(section, {}) or {}).get(key, "") or "")
+            return DockerResult(
+                args=["docker", "inspect", container, "--format", format_template],
+                returncode=0,
+                stdout=value,
+                stderr="",
+            )
+        except Exception as exc:
+            return DockerResult(
+                args=["docker", "inspect", container, "--format", format_template],
+                returncode=1,
+                stdout="",
+                stderr=str(exc),
+            )
+
+    cmd = ["docker", "inspect", container, "--format", format_template]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    return DockerResult(
+        args=cmd,
+        returncode=proc.returncode,
+        stdout=proc.stdout or "",
+        stderr=proc.stderr or "",
+    )
+
+
 def compose_ps(
     *,
     cwd: Path,
     args: Optional[Iterable[str]] = None,
+    timeout: Optional[int] = None,
 ) -> DockerResult:
     """Run `docker compose ps` from a given directory."""
     cmd: List[str] = ["docker", "compose", "ps"]
@@ -339,12 +433,13 @@ def compose_ps(
         cwd=str(cwd),
         capture_output=True,
         text=True,
+        timeout=timeout,
     )
     return DockerResult(
         args=cmd,
-        returncode=proc.returncode,
-        stdout=proc.stdout or "",
-        stderr=proc.stderr or "",
+        returncode=getattr(proc, "returncode", 1),
+        stdout=getattr(proc, "stdout", None) or "",
+        stderr=getattr(proc, "stderr", None) or "",
     )
 
 
@@ -373,9 +468,9 @@ def compose_generic(
         )
     return DockerResult(
         args=cmd,
-        returncode=proc.returncode,
-        stdout=proc.stdout or "",
-        stderr=proc.stderr or "",
+        returncode=getattr(proc, "returncode", 1),
+        stdout=getattr(proc, "stdout", None) or "",
+        stderr=getattr(proc, "stderr", None) or "",
     )
 
 
@@ -464,8 +559,12 @@ def docker_image_inspect_format(
     """Inspect an image with a Go-template ``--format``."""
     cmd = ["docker", "image", "inspect", image, "--format", format_template]
     proc = subprocess.run(cmd, capture_output=True, text=True)
-    return DockerResult(args=cmd, returncode=proc.returncode,
-                        stdout=proc.stdout or "", stderr=proc.stderr or "")
+    return DockerResult(
+        args=cmd,
+        returncode=getattr(proc, "returncode", 1),
+        stdout=getattr(proc, "stdout", None) or "",
+        stderr=getattr(proc, "stderr", None) or "",
+    )
 
 
 def docker_image_repo_digests(image: str) -> DockerResult:
@@ -521,6 +620,8 @@ def compose_up(
     env: Optional[Mapping[str, str]] = None,
     remove_orphans: bool = True,
     detach: bool = True,
+    force_recreate: bool = False,
+    timeout: Optional[int] = None,
 ) -> DockerResult:
     """Run `docker compose up [-d] [--remove-orphans] [services]`."""
     cmd: List[str] = ["docker", "compose"]
@@ -531,25 +632,62 @@ def compose_up(
         cmd.append("-d")
     if remove_orphans:
         cmd.append("--remove-orphans")
+    if force_recreate:
+        cmd.append("--force-recreate")
     for svc in (services or []):
         cmd.append(str(svc))
-    proc = subprocess.run(cmd, cwd=str(cwd), env=_env_map(env),
-                          capture_output=True, text=True)
-    return DockerResult(args=cmd, returncode=proc.returncode,
-                        stdout=proc.stdout or "", stderr=proc.stderr or "")
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(cwd),
+            env=_env_map(env),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return DockerResult(
+            args=cmd,
+            returncode=124,
+            stdout="",
+            stderr="timeout expired",
+        )
+    return DockerResult(
+        args=cmd,
+        returncode=getattr(proc, "returncode", 1),
+        stdout=getattr(proc, "stdout", None) or "",
+        stderr=getattr(proc, "stderr", None) or "",
+    )
 
 
 def compose_down(
     *,
     cwd: Path,
     env: Optional[Mapping[str, str]] = None,
+    volumes: bool = False,
+    remove_orphans: bool = False,
+    timeout: Optional[int] = None,
 ) -> DockerResult:
-    """Run `docker compose down`."""
-    cmd = ["docker", "compose", "down"]
-    proc = subprocess.run(cmd, cwd=str(cwd), env=_env_map(env),
-                          capture_output=True, text=True)
-    return DockerResult(args=cmd, returncode=proc.returncode,
-                        stdout=proc.stdout or "", stderr=proc.stderr or "")
+    """Run `docker compose down` (optionally with -v / --remove-orphans)."""
+    cmd: List[str] = ["docker", "compose", "down"]
+    if volumes:
+        cmd.append("-v")
+    if remove_orphans:
+        cmd.append("--remove-orphans")
+    proc = subprocess.run(
+        cmd,
+        cwd=str(cwd),
+        env=_env_map(env),
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    return DockerResult(
+        args=cmd,
+        returncode=getattr(proc, "returncode", 1),
+        stdout=getattr(proc, "stdout", None) or "",
+        stderr=getattr(proc, "stderr", None) or "",
+    )
 
 
 def compose_run(
@@ -603,6 +741,7 @@ def compose_logs(
     cwd: Path,
     tail: Optional[int] = None,
     services: Optional[Sequence[str]] = None,
+    timeout: Optional[int] = None,
 ) -> DockerResult:
     """Run `docker compose logs [--tail N] [services]`."""
     cmd: List[str] = ["docker", "compose", "logs"]
@@ -610,9 +749,19 @@ def compose_logs(
         cmd.extend(["--tail", str(tail)])
     for svc in (services or []):
         cmd.append(str(svc))
-    proc = subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True)
-    return DockerResult(args=cmd, returncode=proc.returncode,
-                        stdout=proc.stdout or "", stderr=proc.stderr or "")
+    proc = subprocess.run(
+        cmd,
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    return DockerResult(
+        args=cmd,
+        returncode=getattr(proc, "returncode", 1),
+        stdout=getattr(proc, "stdout", None) or "",
+        stderr=getattr(proc, "stderr", None) or "",
+    )
 
 
 def compose_build(
@@ -626,50 +775,99 @@ def compose_build(
         cmd.append(str(svc))
     proc = subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True)
     return DockerResult(args=cmd, returncode=proc.returncode,
-                        stdout=proc.stdout or "", stderr=proc.stderr or "")
+                        stdout=getattr(proc, "stdout", None) or "", stderr=getattr(proc, "stderr", None) or "")
 
 
 def compose_config(
     *,
     cwd: Path,
+    quiet: bool = False,
+    timeout: Optional[int] = None,
 ) -> DockerResult:
     """Run `docker compose config` to validate compose files."""
     cmd = ["docker", "compose", "config"]
-    proc = subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True)
-    return DockerResult(args=cmd, returncode=proc.returncode,
-                        stdout=proc.stdout or "", stderr=proc.stderr or "")
+    if quiet:
+        cmd.append("-q")
+    proc = subprocess.run(
+        cmd,
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    return DockerResult(
+        args=cmd,
+        returncode=getattr(proc, "returncode", 1),
+        stdout=getattr(proc, "stdout", None) or "",
+        stderr=getattr(proc, "stderr", None) or "",
+    )
 
 
 def compose_stop(
     *,
     cwd: Path,
+    timeout: Optional[int] = None,
 ) -> DockerResult:
     """Run `docker compose stop`."""
     cmd = ["docker", "compose", "stop"]
-    proc = subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True)
+    proc = subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True, timeout=timeout)
     return DockerResult(args=cmd, returncode=proc.returncode,
-                        stdout=proc.stdout or "", stderr=proc.stderr or "")
+                        stdout=getattr(proc, "stdout", None) or "", stderr=getattr(proc, "stderr", None) or "")
 
 
 def compose_restart(
     *,
     cwd: Path,
+    timeout: Optional[int] = None,
 ) -> DockerResult:
     """Run `docker compose restart`."""
     cmd = ["docker", "compose", "restart"]
-    proc = subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True)
+    proc = subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True, timeout=timeout)
     return DockerResult(args=cmd, returncode=proc.returncode,
-                        stdout=proc.stdout or "", stderr=proc.stderr or "")
+                        stdout=getattr(proc, "stdout", None) or "", stderr=getattr(proc, "stderr", None) or "")
 
 
-def compose_version() -> DockerResult:
+def compose_version(*, short: bool = False) -> DockerResult:
     """Check if `docker compose` (v2) is available."""
     cmd = ["docker", "compose", "version"]
+    if short:
+        cmd.append("--short")
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True)
         return DockerResult(args=cmd, returncode=proc.returncode,
-                            stdout=proc.stdout or "", stderr=proc.stderr or "")
+                            stdout=getattr(proc, "stdout", None) or "", stderr=getattr(proc, "stderr", None) or "")
     except FileNotFoundError:
         return DockerResult(args=cmd, returncode=127,
                             stdout="", stderr="docker compose not found")
+
+
+def compose_exec(
+    *,
+    cwd: Path,
+    service: str,
+    exec_args: Sequence[str] = (),
+    env: Optional[Mapping[str, str]] = None,
+    no_tty: bool = True,
+    timeout: Optional[int] = None,
+) -> DockerResult:
+    """Run `docker compose exec [-T] <service> [args]`."""
+    cmd: List[str] = ["docker", "compose", "exec"]
+    if no_tty:
+        cmd.append("-T")
+    cmd.append(str(service))
+    cmd.extend(str(a) for a in exec_args)
+    proc = subprocess.run(
+        cmd,
+        cwd=str(cwd),
+        env=_env_map(env),
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    return DockerResult(
+        args=cmd,
+        returncode=getattr(proc, "returncode", 1),
+        stdout=getattr(proc, "stdout", None) or "",
+        stderr=getattr(proc, "stderr", None) or "",
+    )
 

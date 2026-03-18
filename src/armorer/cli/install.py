@@ -246,10 +246,10 @@ def list_apps_impl(*, is_ignorable_cli_exit_fn: Callable[[str, str], bool]) -> N
             install_path = cli_registry.resolve_install_path(app_meta.install_path)
             if not agent_statuses:
                 try:
-                    res = subprocess.run(
-                        ["docker", "compose", "ps", "--format", "json"],
+                    res = docker_runner.compose_ps(
                         cwd=install_path,
-                        capture_output=True, text=True, timeout=5,
+                        args=["--format", "json"],
+                        timeout=5,
                     )
                     if res.returncode == 0 and (res.stdout or "").strip():
                         parsed_entries = []
@@ -346,12 +346,7 @@ def stop_impl(agent: str) -> None:
         cli_common.console.print(f"[red]Error: Install path no longer exists:[/red] {install_dir}")
         raise SystemExit(1)
     try:
-        res = subprocess.run(
-            ["docker", "compose", "stop"],
-            cwd=install_dir,
-            capture_output=True,
-            text=True,
-        )
+        res = docker_runner.compose_stop(cwd=install_dir)
     except Exception as exc:
         detail = str(exc).strip()
         cli_common.console.print(f"[yellow]Failed to stop services:[/yellow] {detail[:600]}")
@@ -415,12 +410,7 @@ def uninstall_impl(agent: str, force: bool) -> None:
     if install_dir.exists():
         cli_common.console.print(f"[dim]Stopping containers in {install_dir}...[/dim]")
         try:
-            res = subprocess.run(
-                ["docker", "compose", "down", "-v"],
-                cwd=install_dir,
-                capture_output=True,
-                text=True,
-            )
+            res = docker_runner.compose_down(cwd=install_dir, volumes=True)
         except Exception as exc:
             detail = str(exc).strip()
             cli_common.console.print(f"[yellow]docker compose down failed:[/yellow] {detail[:600]}")
@@ -432,7 +422,9 @@ def uninstall_impl(agent: str, force: bool) -> None:
                 cli_common.console.print(
                     "[dim]Docker daemon access is required for this command. Start Docker Desktop or grant access to /var/run/docker.sock, then retry.[/dim]"
                 )
-            res = subprocess.CompletedProcess(["docker", "compose", "down", "-v"], 1, "", detail)
+            # Synthesize a failure-like result for downstream handling.
+            from armorer.docker_runner import DockerResult as _DR
+            res = _DR(args=["docker", "compose", "down", "-v"], returncode=1, stdout="", stderr=detail)
 
         if res.returncode != 0:
             detail = ((res.stderr or "") + "\n" + (res.stdout or "")).strip()
