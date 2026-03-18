@@ -4,6 +4,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+
 from armorer.agent_sdk import tool
 from armorer.apps.openclaw import (
     OpenClawInstanceConfig,

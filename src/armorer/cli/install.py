@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+
 from rich.panel import Panel
 from rich.table import Table
 

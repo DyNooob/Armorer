@@ -57,17 +57,11 @@ class ConfigManager:
 
         # Detect Docker environment
         self.is_docker = os.path.exists('/.dockerenv')
-        
-        # Vault is the canonical cross-platform secret store.
-        # Only use keyring inside Docker (EncryptedKeyring, file-based) to
-        # avoid macOS Keychain popups and headless Linux failures.
+
+        # Vault (vault.json) is the canonical secret store on all platforms.
+        # Keyring is disabled everywhere to avoid macOS Keychain popups on
+        # the host and EncryptedKeyring password prompts inside Docker.
         self.use_keyring = False
-        if self.is_docker:
-            self.use_keyring = True
-            from keyrings.alt.file import EncryptedKeyring
-            kr = EncryptedKeyring()
-            kr.file_path = str(self.CONFIG_DIR / "vault.cfg")
-            keyring.set_keyring(kr)
 
         # One-time hygiene: move legacy secrets out of .env into the vault.
         self._migrate_env_secrets_to_vault()
