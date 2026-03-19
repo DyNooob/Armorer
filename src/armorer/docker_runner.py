@@ -782,6 +782,7 @@ def compose_config(
     *,
     cwd: Path,
     quiet: bool = False,
+    env: Optional[Mapping[str, str]] = None,
     timeout: Optional[int] = None,
 ) -> DockerResult:
     """Run `docker compose config` to validate compose files."""
@@ -791,6 +792,7 @@ def compose_config(
     proc = subprocess.run(
         cmd,
         cwd=str(cwd),
+        env=_env_map(env),
         capture_output=True,
         text=True,
         timeout=timeout,
@@ -926,4 +928,3 @@ def compose_up_streaming(
     for svc in (services or []):
         cmd.append(str(svc))
     return run_streaming(cmd, cwd=cwd, env=env, shell=False, text=True)
-

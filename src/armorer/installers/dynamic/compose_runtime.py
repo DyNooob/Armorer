@@ -71,7 +71,10 @@ def start_and_stabilize_impl(
             # 0. Pre-Flight Config Check (Catch syntax/variable errors early)
             from armorer.docker_runner import compose_config
 
-            config_check = compose_config(cwd=installer._docker_compose_cwd)
+            config_check = compose_config(
+                cwd=installer._docker_compose_cwd,
+                env=runtime_env,
+            )
             if config_check.returncode != 0:
                 err_sig = ((config_check.stderr or "") + "\n" + (config_check.stdout or "")).strip()
                 if err_sig == last_config_error_sig:
@@ -262,4 +265,3 @@ def start_and_stabilize_impl(
         raise typer.Exit(1)
     finally:
         live_panel.stop()
-

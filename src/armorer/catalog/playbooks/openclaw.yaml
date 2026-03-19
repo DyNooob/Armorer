@@ -113,7 +113,7 @@ setup:
     - label: Set secure OpenClaw defaults in .env
       command: >-
         bash -lc 'set -euo pipefail;
-        IMG="openclaw:local";
+        IMG="ghcr.io/openclaw/openclaw:main";
         if [ ! -f .env ]; then
           if [ -f .env.example ]; then
             cp .env.example .env;
@@ -124,12 +124,9 @@ setup:
             exit 0;
           fi;
         fi;
-        if grep -qE "^[[:space:]]*OPENCLAW_IMAGE=ghcr.io/openclaw/openclaw:main[[:space:]]*$" .env; then
-          sed -i.bak "s#^[[:space:]]*OPENCLAW_IMAGE=.*#OPENCLAW_IMAGE=${IMG}#" .env && rm -f .env.bak;
-          echo "[Armorer] Replaced floating OPENCLAW_IMAGE with ${IMG}.";
-        elif ! grep -qE "^[[:space:]]*OPENCLAW_IMAGE=" .env; then
+        if ! grep -qE "^[[:space:]]*OPENCLAW_IMAGE=" .env; then
           echo "OPENCLAW_IMAGE=${IMG}" >> .env;
-          echo "[Armorer] Defaulted OPENCLAW_IMAGE=${IMG} (local hardened build).";
+          echo "[Armorer] Defaulted OPENCLAW_IMAGE=${IMG}.";
         fi;
         if ! grep -qE "^[[:space:]]*OPENCLAW_GATEWAY_BIND=" .env; then
           echo "OPENCLAW_GATEWAY_BIND=loopback" >> .env;
@@ -260,7 +257,7 @@ setup:
           hosts: openclaw_hosts
           become: true
           vars:
-            openclaw_image: "openclaw:local"
+            openclaw_image: "ghcr.io/openclaw/openclaw:main"
             openclaw_config_dir: "/opt/openclaw/config"
             openclaw_workspace_dir: "/opt/openclaw/workspace"
             openclaw_gateway_port: 18789

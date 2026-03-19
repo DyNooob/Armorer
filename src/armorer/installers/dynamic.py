@@ -10,7 +10,6 @@ import logging
 import typer
 import json
 import shutil
-from dotenv import dotenv_values
 from collections import deque
 from typing import List, Dict, Any, Optional
 from pydantic import BaseModel, Field, field_validator
@@ -830,7 +829,7 @@ class DynamicInstaller(BaseInstaller):
         return p
 
     def _compose_runtime_env(self) -> Dict[str, str]:
-        """Build env for docker compose so bind mounts always use host-visible paths."""
+        """Build env for docker compose so host-side compose calls share one env source of truth."""
         env = os.environ.copy()
         getuid = getattr(os, "getuid", None)
         getgid = getattr(os, "getgid", None)
@@ -847,6 +846,7 @@ class DynamicInstaller(BaseInstaller):
             raw = str(val or "").strip()
             if not raw:
                 continue
+            env[key] = raw
             if raw.startswith("./") or raw.startswith("../"):
                 env[key] = str((compose_dir / raw).resolve())
                 continue
@@ -859,46 +859,6 @@ class DynamicInstaller(BaseInstaller):
                 env[key] = str(self._host_visible_path(Path(cur)))
 
         if self._is_openclaw_target():
-            env["OPENCLAW_IMAGE"] = resolve_openclaw_runtime_image(
-                env,
-                fallback=OPENCLAW_RUNTIME_IMAGE_DEFAULT,
-            )
-
-        return env
-
-    def _docker_compose_env(self) -> Dict[str, str]:
-        """Compose env used by host-side `docker compose` calls.
-
-        This is separate from `_compose_runtime_env` and is intentionally small so
-        unit tests can deterministically patch `dotenv_values`.
-        """
-        env: Dict[str, str] = os.environ.copy()
-
-        compose_dir = self._docker_compose_cwd
-        env_path = compose_dir / ".env"
-        env_vars = dotenv_values(str(env_path)) or {}
-
-        for key, val in env_vars.items():
-            if val is None:
-                continue
-            raw = str(val).strip()
-            if not raw:
-                continue
-
-            # Translate relative compose values into host-visible bind sources.
-            if raw.startswith("./") or raw.startswith("../"):
-                env[key] = str(self._host_visible_path((compose_dir / raw).resolve()))
-                continue
-
-            # Absolute in the container namespace must be mapped back to host.
-            if raw.startswith("/"):
-                env[key] = str(self._host_visible_path(Path(raw)))
-                continue
-
-            env[key] = raw
-
-        # Ensure OpenClaw well-known directories are translated even if omitted.
-        if self._is_openclaw_target():
             env.setdefault(
                 "OPENCLAW_CONFIG_DIR",
                 str(self._host_visible_path(compose_dir / ".openclaw")),
@@ -907,8 +867,16 @@ class DynamicInstaller(BaseInstaller):
                 "OPENCLAW_WORKSPACE_DIR",
                 str(self._host_visible_path(compose_dir / "workspace")),
             )
+            env["OPENCLAW_IMAGE"] = resolve_openclaw_runtime_image(
+                env,
+                fallback=OPENCLAW_RUNTIME_IMAGE_DEFAULT,
+            )
 
         return env
+
+    def _docker_compose_env(self) -> Dict[str, str]:
+        """Compose env used by host-side `docker compose` calls."""
+        return self._compose_runtime_env()
 
     def _compose_run(self, compose_args: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
         """Run `docker compose <args>` via subprocess, with translated env."""
@@ -1678,7 +1646,11 @@ class DynamicInstaller(BaseInstaller):
                 self._did_autostart_after_install = True
 
         # Post-install menu
-        if run_commands and self.options.get("confirm", True):
+        if (
+            run_commands
+            and self.options.get("confirm", True)
+            and str(self.app_name or "").strip().lower() != "openclaw"
+        ):
             self._offer_run_menu(run_commands)
 
         console.print()
@@ -1798,8 +1770,21 @@ class DynamicInstaller(BaseInstaller):
         try:
             # List available binaries in the container
             from armorer.docker_runner import compose_run
-            ls_bin = compose_run(cwd=self._docker_compose_cwd, service=service, run_args=["-F", "/usr/local/bin"], entrypoint="ls").stdout or "(empty)"
-            ls_usr = compose_run(cwd=self._docker_compose_cwd, service=service, run_args=["-F", "/usr/bin"], entrypoint="ls").stdout or "(empty)"
+            runtime_env = self._compose_runtime_env()
+            ls_bin = compose_run(
+                cwd=self._docker_compose_cwd,
+                service=service,
+                run_args=["-F", "/usr/local/bin"],
+                entrypoint="ls",
+                env=runtime_env,
+            ).stdout or "(empty)"
+            ls_usr = compose_run(
+                cwd=self._docker_compose_cwd,
+                service=service,
+                run_args=["-F", "/usr/bin"],
+                entrypoint="ls",
+                env=runtime_env,
+            ).stdout or "(empty)"
 
             prompt = (
                 f"The command '{cmd_data.get('command')}' (label: '{cmd_data.get('label')}') "
@@ -1923,7 +1908,18 @@ class DynamicInstaller(BaseInstaller):
                 # IMPORTANT: We MUST run this with stdin/stdout connected for interactive wizards
                 # to work correctly.
                 from armorer.docker_runner import compose_run
-                res = compose_run(cwd=compose_cwd, service=service, run_args=cmd.split(), no_tty=False, interactive=True, stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr, rm=True)
+                res = compose_run(
+                    cwd=compose_cwd,
+                    service=service,
+                    run_args=cmd.split(),
+                    no_tty=False,
+                    interactive=True,
+                    stdin=sys.stdin,
+                    stdout=sys.stdout,
+                    stderr=sys.stderr,
+                    rm=True,
+                    env=self._compose_runtime_env(),
+                )
 
                 if res.returncode == 0:
                     break
@@ -1936,7 +1932,13 @@ class DynamicInstaller(BaseInstaller):
                 # E1: Re-run with captured stderr to give the agent actual error text
                 console.print(f"  [yellow]⚠  Command failed (Exit Code {res.returncode}). Capturing error output...[/yellow]")
 
-                capture_res = compose_run(cwd=compose_cwd, service=service, run_args=cmd.split(), timeout=30)
+                capture_res = compose_run(
+                    cwd=compose_cwd,
+                    service=service,
+                    run_args=cmd.split(),
+                    timeout=30,
+                    env=self._compose_runtime_env(),
+                )
                 captured_error = (
                     (capture_res.stderr or "") + "\n" + (capture_res.stdout or "")
                 ).strip() or f"Interactive command failed with exit code {res.returncode}. No captured output."
@@ -2136,7 +2138,12 @@ class DynamicInstaller(BaseInstaller):
 
         console.print("  [dim]Running OpenClaw deep security audit gate...[/dim]")
         from armorer.docker_runner import compose_run
-        audit = compose_run(cwd=self._docker_compose_cwd, service=cli_service, run_args=["security", "audit", "--deep"])
+        audit = compose_run(
+            cwd=self._docker_compose_cwd,
+            service=cli_service,
+            run_args=["security", "audit", "--deep"],
+            env=self._compose_runtime_env(),
+        )
         audit_out = ((audit.stdout or "") + "\n" + (audit.stderr or "")).strip()
         m = re.search(r"Summary:\s*(\d+)\s*critical", audit_out, flags=re.IGNORECASE)
         critical_count = int(m.group(1)) if m else 0
@@ -2224,7 +2231,10 @@ class DynamicInstaller(BaseInstaller):
         from armorer.docker_runner import docker_ps
         sys_context = docker_ps(args=["-a"]).stdout
         from armorer.docker_runner import compose_config
-        config_check = compose_config(cwd=self._docker_compose_cwd).stderr
+        config_check = compose_config(
+            cwd=self._docker_compose_cwd,
+            env=self._compose_runtime_env(),
+        ).stderr
 
         # VISION FIX: Fetch logs for any container that isn't running healthy
         container_logs = ""
@@ -3184,7 +3194,10 @@ class DynamicInstaller(BaseInstaller):
                         # If no containers and 'up' failed, don't wait 30s
                         # We use 'docker compose config' as a quick health check for the YML itself
                         from armorer.docker_runner import compose_config
-                        config_check = compose_config(cwd=self._docker_compose_cwd)
+                        config_check = compose_config(
+                            cwd=self._docker_compose_cwd,
+                            env=self._compose_runtime_env(),
+                        )
                         if config_check.returncode != 0:
                             # Pre-emptive strike: Try normalization if we see the env_file error
                             if "expected type 'string', got unconvertible type 'map" in config_check.stderr:
@@ -3503,7 +3516,12 @@ class DynamicInstaller(BaseInstaller):
                     f"  [cyan]▶  Running:[/cyan] {cmd_str} (via {service})"
                 )
                 from armorer.docker_runner import compose_run
-                compose_run(cwd=self._docker_compose_cwd, service=service, run_args=["sh", "-c", cmd_str])
+                compose_run(
+                    cwd=self._docker_compose_cwd,
+                    service=service,
+                    run_args=["sh", "-c", cmd_str],
+                    env=self._compose_runtime_env(),
+                )
             return True
         if fix_type == "tool_action":
             # The agent already applied the fix using tools (e.g. editor)

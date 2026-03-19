@@ -1,11 +1,13 @@
 from unittest.mock import MagicMock, patch, ANY
 from pathlib import Path
+import subprocess
 import pytest
 from armorer.installers.dynamic import DynamicInstaller
 from armorer.profiles import RiskProfile, NetworkPolicy, FilesystemPolicy
 from armorer.registry import AppRegistry, AppMetadata
 from armorer.installers.schemas import DeploymentPlan, ExecutionResult
 from armorer.agent_sdk import Status
+from armorer.catalog import resolve_playbook
 
 from armorer.installers.schemas import DeploymentPlan, ExecutionResult, AppStructure
 
@@ -205,6 +207,51 @@ def test_ensure_local_compose_images_uses_runtime_env_image_override(tmp_path, m
     installer._ensure_local_compose_images({"OPENCLAW_IMAGE": "ghcr.io/openclaw/openclaw:main"})
 
     assert inspected_images == []
+
+
+def test_openclaw_playbook_defaults_new_env_to_ghcr_main(tmp_path):
+    playbook = resolve_playbook("openclaw")
+    assert playbook is not None
+
+    default_step = next(
+        cmd for cmd in (playbook.commands or [])
+        if cmd.label == "Set secure OpenClaw defaults in .env"
+    )
+    (tmp_path / ".env.example").write_text("# example\n")
+
+    result = subprocess.run(
+        default_step.command,
+        cwd=tmp_path,
+        shell=True,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0
+    env_text = (tmp_path / ".env").read_text()
+    assert "OPENCLAW_IMAGE=ghcr.io/openclaw/openclaw:main" in env_text
+    assert "OPENCLAW_IMAGE=openclaw:local" not in env_text
+
+
+@patch("armorer.docker_runner.compose_run")
+def test_openclaw_security_gate_uses_resolved_runtime_env(mock_compose_run, tmp_path, monkeypatch):
+    installer = _make_installer_for_env(tmp_path)
+    installer.app_name = "openclaw"
+    installer.instance_name = "openclaw"
+    installer._compose_dir = tmp_path
+    (tmp_path / "docker-compose.yml").write_text(
+        "services:\n"
+        "  openclaw-cli:\n"
+        "    image: ${OPENCLAW_IMAGE:-openclaw:local}\n"
+    )
+    (tmp_path / ".env").write_text("OPENCLAW_IMAGE=ghcr.io/openclaw/openclaw:main\n")
+    mock_compose_run.return_value = MagicMock(returncode=0, stdout="Summary: 0 critical\n", stderr="")
+    monkeypatch.setattr(installer, "_resolve_openclaw_config_dir", lambda: tmp_path / ".openclaw")
+
+    installer._run_openclaw_post_start_security_gate()
+
+    assert mock_compose_run.call_count == 1
+    assert mock_compose_run.call_args.kwargs["env"]["OPENCLAW_IMAGE"] == "ghcr.io/openclaw/openclaw:main"
 
 
 def test_maybe_configure_env_merges_missing_values_into_existing_env_template(tmp_path, monkeypatch):

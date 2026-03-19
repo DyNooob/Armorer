@@ -207,17 +207,17 @@ def test_detect_post_config_sequence_uses_playbook_post_commands(mock_profile):
 def test_docker_compose_env_translates_container_paths_back_to_host(mock_profile, tmp_path, monkeypatch):
     installer = DynamicInstaller("openclaw", mock_profile, [], options={"confirm": False})
     installer.install_dir = Path("/app/installed/openclaw")
+    installer._compose_dir = installer.install_dir
 
     host_root = tmp_path / "project"
+    host_compose_dir = host_root / "installed" / "openclaw"
+    host_compose_dir.mkdir(parents=True)
+    (host_compose_dir / ".env").write_text(
+        "OPENCLAW_CONFIG_DIR=./.openclaw\n"
+        "OPENCLAW_WORKSPACE_DIR=./workspace\n"
+    )
     monkeypatch.setenv("HOST_PROJECT_ROOT", str(host_root))
     monkeypatch.setattr("armorer.installers.dynamic.os.path.exists", lambda p: p == "/.dockerenv")
-    monkeypatch.setattr(
-        "armorer.installers.dynamic.dotenv_values",
-        lambda path: {
-            "OPENCLAW_CONFIG_DIR": "./.openclaw",
-            "OPENCLAW_WORKSPACE_DIR": "./workspace",
-        },
-    )
 
     env = installer._docker_compose_env()
 
@@ -229,20 +229,31 @@ def test_docker_compose_env_translates_container_paths_back_to_host(mock_profile
 def test_compose_run_uses_translated_env(mock_run, mock_profile, tmp_path, monkeypatch):
     installer = DynamicInstaller("openclaw", mock_profile, [], options={"confirm": False})
     installer.install_dir = Path("/app/installed/openclaw")
+    installer._compose_dir = installer.install_dir
 
     host_root = tmp_path / "project"
+    host_compose_dir = host_root / "installed" / "openclaw"
+    host_compose_dir.mkdir(parents=True)
+    (host_compose_dir / ".env").write_text("OPENCLAW_WORKSPACE_DIR=./workspace\n")
     monkeypatch.setenv("HOST_PROJECT_ROOT", str(host_root))
     monkeypatch.setattr("armorer.installers.dynamic.os.path.exists", lambda p: p == "/.dockerenv")
-    monkeypatch.setattr(
-        "armorer.installers.dynamic.dotenv_values",
-        lambda path: {"OPENCLAW_WORKSPACE_DIR": "./workspace"},
-    )
     mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
 
     installer._compose_run(["config"], capture_output=True, text=True)
 
     called_env = mock_run.call_args.kwargs["env"]
     assert called_env["OPENCLAW_WORKSPACE_DIR"] == str(host_root / "installed" / "openclaw" / "workspace")
+
+
+def test_docker_compose_env_preserves_scalar_openclaw_image_from_env(mock_profile, tmp_path):
+    installer = DynamicInstaller("openclaw", mock_profile, [], options={"confirm": False})
+    installer.install_dir = tmp_path
+    installer._compose_dir = tmp_path
+    (tmp_path / ".env").write_text("OPENCLAW_IMAGE=openclaw:local\n")
+
+    env = installer._docker_compose_env()
+
+    assert env["OPENCLAW_IMAGE"] == "openclaw:local"
 
 
 def test_maybe_configure_env_bootstraps_openclaw_in_host_visible_dir(mock_profile, tmp_path, monkeypatch):

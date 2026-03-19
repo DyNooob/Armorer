@@ -126,12 +126,6 @@ def install_impl(
     # Always perform a security scan unless explicitly skipped via --skip-scan.
     should_scan = not skip_scan
 
-    # Compatibility with tests/older UX: when running interactively (not `--yes`),
-    # ask before scanning so the user can skip entirely.
-    if should_scan and not yes:
-        if not ui_confirm("Would you like to run a security scan now?", default=True):
-            should_scan = False
-
     if should_scan:
         with cli_common.console.status("[bold cyan]🛡️  Scanning for vulnerabilities..."):
             scanner = VulnerabilityScanner()

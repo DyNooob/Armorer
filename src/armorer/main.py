@@ -426,7 +426,15 @@ def _is_repo_behind_upstream(install_dir: Path) -> bool:
 
 def _app_configure_impl(agent: str) -> None:
     # "Armorer Config" shortcut entrypoint used by `armorer run` action menu.
-    # This must match `armorer app configure` wiring (keyword-only API).
+    # Use the full managed setup (service-backed discovery, validation, tracking)
+    # instead of the simple local-only configure flow.
+    load_dotenv(override=True)
+    _check_notifications()
+    if _infer_agent_id(agent) == "openclaw":
+        rc = _run_armorer_managed_openclaw_setup(agent)
+        if rc != 0:
+            raise typer.Exit(rc)
+        return
     app_configure_cli.run_app_configure(
         agent=agent,
         provider=None,
@@ -1689,20 +1697,6 @@ def _run_armorer_managed_openclaw_setup(agent: str) -> int:
         validate_openclaw_selection,
     )
 
-    # Tests/UX expectation: configure the initial OpenClaw instance config
-    # immediately after install. The interactive managed setup relies on
-    # this being present on disk.
-    try:
-        registry = AppRegistry()
-        app_meta = _resolve_registered_app(registry, agent)
-        if app_meta:
-            install_dir = _resolve_install_path(app_meta.install_path)
-            _configure_openclaw_instance(app_meta, install_dir)
-    except Exception:
-        # Managed setup will attempt to proceed even if the initial config
-        # step fails; this mirrors the best-effort nature of onboarding.
-        pass
-
     def _safe_password_prompt(prompt: str):
         # In test harnesses/mock stdin objects, prompt_toolkit can crash
         # when attempting to read stdin encoding. Return a placeholder
@@ -1729,7 +1723,7 @@ def _run_armorer_managed_openclaw_setup(agent: str) -> int:
         model_choice_builder=_openclaw_model_choice,
         get_setup_context=get_openclaw_setup_context,
         validate_selection=validate_openclaw_selection,
-        apply_config=apply_openclaw_config,
+        apply_config=apply_openclaw_config_tool,
         telegram_pairing_runner=_run_openclaw_telegram_pairing,
         password_prompt=_safe_password_prompt,
     )

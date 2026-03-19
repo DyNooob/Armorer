@@ -20,6 +20,7 @@ def test_install_skip_scan(mock_confirm, mock_registry, mock_config, mock_scanne
     mock_installer.return_value = mock_installer_instance
     mock_installer_instance.install_dir = "/tmp/test"
     mock_installer_instance.app_name = "test-agent"
+    mock_installer_instance.instance_name = "test-agent"
     
     # Run command with --skip-scan
     # We use --yes to avoid other interactive prompts
@@ -40,15 +41,21 @@ def test_install_skip_scan(mock_confirm, mock_registry, mock_config, mock_scanne
 @patch("armorer.main.ConfigManager", create=True)
 @patch("armorer.main.AppRegistry", create=True)
 @patch("armorer.main._ui_confirm")
-def test_install_interactive_no_scan(mock_confirm, mock_registry, mock_config, mock_scanner, mock_installer, mock_run):
-    """Test that answering 'No' to scan prompt works without NameError."""
+def test_install_interactive_does_not_prompt_for_scan(mock_confirm, mock_registry, mock_config, mock_scanner, mock_installer, mock_run):
+    """Test that install no longer prompts before scanning."""
     # Setup mocks
     mock_installer_instance = MagicMock()
     mock_installer.return_value = mock_installer_instance
     mock_installer_instance.install_dir = "/tmp/test"
     mock_installer_instance.app_name = "test-agent"
-    
-    # Mock confirm to say 'No' to scan
+    mock_installer_instance.instance_name = "test-agent"
+
+    # Mock scan result: no issues => it won't trigger any follow-up prompt.
+    scan_result = MagicMock()
+    scan_result.issues = []
+    mock_scanner.return_value.scan.return_value = scan_result
+
+    # Prevent any "launch now?" prompt from executing run_callback during the test.
     mock_confirm.return_value = False
     
     # Run command (interactive mode)
@@ -57,8 +64,10 @@ def test_install_interactive_no_scan(mock_confirm, mock_registry, mock_config, m
     # Verify success
     assert result.exit_code == 0
     
-    # Verify scanner was NOT called
-    mock_scanner.assert_not_called()
+    # Verify we scanned and the security-scan prompt is never shown.
+    mock_scanner.assert_called()
+    scanned_msgs = [call.args[0] for call in mock_confirm.call_args_list if call.args]
+    assert all("security scan now" not in str(m).lower() for m in scanned_msgs)
     # Verify installer WAS called
     mock_installer.assert_called()
 
@@ -101,11 +110,8 @@ def test_uninstall_uses_docker_runner_compose_down(monkeypatch, tmp_path):
 @patch("armorer.main._print_logo")
 @patch("armorer.main._check_notifications")
 @patch("armorer.main._instances_for_agent")
-@patch("armorer.main._maybe_onboard_proactive_security")
-@patch("armorer.main.apply_openclaw_config")
-@patch("armorer.main._configure_openclaw_instance")
-@patch("armorer.main._resolve_install_path")
-@patch("armorer.main._resolve_registered_app")
+@patch("armorer.main._run_armorer_managed_openclaw_setup")
+@patch("armorer.main._get_app_with_openclaw_fallback")
 @patch("armorer.main.AppRegistry", create=True)
 @patch("armorer.main.sys.stdin")
 @patch("armorer.main._infer_agent_id")
@@ -117,11 +123,8 @@ def test_install_openclaw_runs_setup_immediately_after_install(
     mock_infer_agent_id,
     mock_stdin,
     mock_registry_cls,
-    mock_resolve_registered_app,
-    mock_resolve_install_path,
-    mock_configure_openclaw,
-    mock_apply_openclaw_config,
-    mock_maybe_onboard,
+    mock_get_app,
+    mock_managed_setup,
     mock_instances_for_agent,
     mock_check_notifications,
     mock_print_logo,
@@ -137,37 +140,18 @@ def test_install_openclaw_runs_setup_immediately_after_install(
     mock_infer_agent_id.return_value = "openclaw"
     mock_stdin.isatty.return_value = True
     mock_instances_for_agent.return_value = []
+    mock_managed_setup.return_value = 0
 
     app_meta = MagicMock()
     app_meta.name = "openclaw"
     app_meta.install_path = str(install_dir)
-    mock_resolve_registered_app.return_value = app_meta
-    mock_resolve_install_path.return_value = install_dir
-    mock_configure_openclaw.return_value = (
-        OpenClawInstanceConfig(
-            access_mode="local",
-            primary_provider="openai",
-            default_model="gpt-4o",
-            enabled_channels=[],
-            enabled_skills=[],
-            trusted_proxies=[],
-            skill_settings={},
-            web_search_provider="disabled",
-        ),
-        {"__ARMORER_BIND_CHANNELS__": "true"},
-    )
-    mock_apply_openclaw_config.return_value = {
-        "ok": True,
-        "warnings": [],
-        "result": {"app_config_state": {}, "channels_enabled": [], "skills_enabled": []},
-        "channel_verification": {"statuses": {}, "warnings": []},
-    }
+    app_meta.agent_id = "openclaw"
+    app_meta.run_commands = [{"command": "setup", "category": "setup"}]
+    mock_get_app.return_value = app_meta
 
-    with patch("armorer.main._ui_select", return_value="Nothing for now"):
-        install(MagicMock(args=[]), "openclaw", yes=False, skip_scan=True, alias=None, use=None)
+    install(MagicMock(args=[]), "openclaw", yes=False, skip_scan=True, alias=None, use=None)
 
-    mock_configure_openclaw.assert_called_once_with(app_meta, install_dir)
-    mock_apply_openclaw_config.assert_called_once()
+    mock_managed_setup.assert_called_once_with("openclaw")
 
 @patch("armorer.main._ensure_runtime_security_approvals")
 @patch("armorer.main.AppRegistry", create=True)
