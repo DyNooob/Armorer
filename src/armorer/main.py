@@ -130,7 +130,7 @@ _openclaw_is_read_only_check = cli_run.openclaw_is_read_only_check
 _resolve_setup_cmd = cli_run.resolve_setup_cmd
 _auto_remap_conflicting_ports = cli_run.auto_remap_conflicting_ports
 
-app = typer.Typer(help="🛡️ Armorer: Secure AI Agent Orchestrator", no_args_is_help=True)
+app = typer.Typer(help="🛡️ Armorer: Secure AI Agent Orchestrator", no_args_is_help=False)
 
 _CORE_PROVIDER_ENV_KEYS = {
     "openai": "OPENAI_API_KEY",
@@ -2977,6 +2977,56 @@ def app_configure(
 # --- Core Management ---
 app.add_typer(cli_core_commands.get_core_app(), name="core")
 app.add_typer(cli_gateway.get_gateway_app(), name="gateway")
+
+
+@app.callback(invoke_without_command=True)
+def _armorer_cli_root(ctx: typer.Context) -> None:
+    """Run one-time onboarding on bare `armorer`, then TTY dashboard or help text."""
+    if ctx.invoked_subcommand is not None:
+        return
+
+    # Use Click context args (CliRunner isolates sys.argv; do not rely on global argv).
+    if ctx.args:
+        return
+
+    from armorer.cli import first_run as first_run_mod
+
+    cfg_dir = _armorer_config_dir()
+    if not first_run_mod.is_first_run_setup_complete(cfg_dir):
+        from armorer.cli import first_run_wizard as first_run_wizard_mod
+
+        ok = first_run_mod.run_first_run_onboarding(
+            config_impl=lambda: first_run_wizard_mod.run_initial_setup_wizard(
+                print_logo=_print_logo
+            ),
+            config_dir=cfg_dir,
+        )
+        if not ok:
+            console.print(
+                "[bold red]Armorer setup is required before use. Run `armorer` again to finish setup.[/bold red]"
+            )
+            raise typer.Exit(code=1)
+
+    from armorer.cli import dashboard as dashboard_mod
+
+    def _print_root_help_text() -> None:
+        formatter = ctx.make_formatter()
+        ctx.command.format_help(ctx, formatter)
+        typer.echo(formatter.getvalue().rstrip("\n"))
+
+    if dashboard_mod.should_use_dashboard():
+        dashboard_mod.run_interactive_loop(
+            is_ignorable_cli_exit_fn=_is_ignorable_cli_exit,
+            print_logo=_print_logo,
+            config_impl=lambda: cli_config_cmd.config_impl(
+                print_logo=_print_logo, armorer_config_dir=_armorer_config_dir
+            ),
+            print_help_text=_print_root_help_text,
+        )
+        raise typer.Exit(code=0)
+
+    _print_root_help_text()
+    raise typer.Exit(code=0)
 
 
 if __name__ == "__main__":

@@ -4,6 +4,8 @@ import re
 import time
 
 from armorer.core.prompt_parsing import _extract_reply_value, _is_yes, _is_no, _parse_csv_values
+from armorer.core import telegram_experimental_provisioning as tg_exp
+from armorer.messaging.telegram import TelegramGateway
 
 
 def _looks_like_telegram_setup_request(prompt: str) -> bool:
@@ -101,6 +103,113 @@ def _parse_telegram_admin_ids(text: str) -> tuple[list[str], list[str]]:
     return valid, invalid
 
 
+def _discover_targets_from_updates(gateway: TelegramGateway) -> list[dict]:
+    targets: list[dict] = []
+    seen_chat_ids: set[str] = set()
+    try:
+        updates = gateway.get_updates(timeout=0, allowed_updates=["message", "edited_message", "channel_post"])
+    except Exception:
+        return targets
+    for update in updates:
+        if not isinstance(update, dict):
+            continue
+        message = (
+            update.get("message")
+            or update.get("edited_message")
+            or update.get("channel_post")
+            or update.get("edited_channel_post")
+        )
+        if not isinstance(message, dict):
+            continue
+        chat = message.get("chat") if isinstance(message.get("chat"), dict) else {}
+        sender = message.get("from") if isinstance(message.get("from"), dict) else {}
+        chat_id = str(chat.get("id") or "").strip()
+        if not chat_id or chat_id in seen_chat_ids or not _is_valid_telegram_id(chat_id):
+            continue
+        seen_chat_ids.add(chat_id)
+        title = str(chat.get("title") or chat.get("username") or chat_id).strip()
+        target = {
+            "chat_id": chat_id,
+            "chat_type": str(chat.get("type") or "").strip(),
+            "title": title,
+        }
+        user_id = str(sender.get("id") or "").strip()
+        if user_id and _is_valid_telegram_id(user_id):
+            target["user_id"] = user_id
+        targets.append(target)
+    return targets
+
+
+def _recommended_ids_from_targets(targets: list[dict]) -> tuple[list[str], str]:
+    if not targets:
+        return [], ""
+    private_target = next((t for t in targets if str(t.get("chat_type") or "").lower() == "private"), targets[0])
+    alert_chat = str(private_target.get("chat_id") or "").strip()
+    admin_ids: list[str] = []
+    if alert_chat and _is_valid_telegram_id(alert_chat):
+        admin_ids.append(alert_chat)
+    user_id = str(private_target.get("user_id") or "").strip()
+    if user_id and _is_valid_telegram_id(user_id) and user_id not in admin_ids:
+        admin_ids.append(user_id)
+    return admin_ids, alert_chat
+
+
+def _is_truthy(text: str) -> bool:
+    return str(text or "").strip().lower() in {"1", "true", "on", "yes"}
+
+
+def _apply_token_and_autoconfigure(handler, source: str, conversation_id: str, token: str) -> tuple[str, dict]:
+    handler.config_manager.set_key("TELEGRAM_BOT_TOKEN", token)
+    # Official Bot API can't create bots, but once token is present we can
+    # bootstrap IDs from recent updates and reduce manual setup prompts.
+    try:
+        gateway = TelegramGateway(bot_token=token)
+        targets = _discover_targets_from_updates(gateway)
+    except Exception:
+        targets = []
+    admin_ids, alert_chat = _recommended_ids_from_targets(targets)
+    if admin_ids:
+        csv = ",".join(admin_ids)
+        handler.config_manager.set_key("ARMORER_TELEGRAM_ADMIN_USER_IDS", csv)
+        handler.config_manager.set_key("ARMORER_TELEGRAM_ADMIN_CHAT_IDS", csv)
+        handler.config_manager.set_key("ARMORER_TELEGRAM_ALLOW_UNCONFIGURED_ADMINS", "false")
+        if alert_chat:
+            handler.config_manager.set_key("TELEGRAM_ALERT_CHAT_ID", alert_chat)
+        handler.config_manager.set_key("ARMORER_GATEWAY_TELEGRAM_ENABLED", "true")
+        handler._clear_pending_decision(conversation_id)
+        message = (
+            "Saved TELEGRAM_BOT_TOKEN securely and auto-configured Telegram admin/access settings "
+            "from recent bot updates. Telegram configuration is ready."
+        )
+        if source == "cli":
+            return "", {
+                "message": message,
+                "ui_action": {
+                    "type": "interactive_command",
+                    "command": "armorer gateway telegram",
+                    "reason": "Starts Telegram long-polling gateway in this terminal.",
+                },
+            }
+        return "", {
+            "message": f"{message}\nRun `armorer gateway telegram` on the host to begin message polling."
+        }
+    handler._set_pending_decision(
+        conversation_id,
+        {"type": "telegram_setup_admins", "created_at": time.time()},
+    )
+    return "", {
+        "message": (
+            "Saved TELEGRAM_BOT_TOKEN securely. "
+            "Now provide allowed Telegram admin identifiers as comma-separated values "
+            "(user IDs and/or chat IDs). Reply `skip` to allow unconfigured admins (less secure)."
+        ),
+        "ui_action": {
+            "type": "text",
+            "message": "Enter admin user/chat IDs (comma-separated)",
+        },
+    }
+
+
 def _handle_telegram_setup_flow(handler, source: str, conversation_id: str, prompt: str) -> tuple[str, dict | None]:
     raw_prompt = str(prompt or "").strip()
     reply = _extract_reply_value(raw_prompt)
@@ -130,6 +239,56 @@ def _handle_telegram_setup_flow(handler, source: str, conversation_id: str, prom
         or handler.config_manager.get_key("ARMORER_GATEWAY_ALLOW_UNCONFIGURED_ADMINS")
         or "false"
     ).strip().lower() in {"1", "true", "on", "yes"}
+    experimental_enabled = _is_truthy(
+        handler.config_manager.get_key("ARMORER_TELEGRAM_EXPERIMENTAL_AUTOCREATE") or "false"
+    )
+
+    if pending_type == "telegram_setup_creation_mode":
+        if _is_no(reply):
+            handler._set_pending_decision(
+                conversation_id,
+                {"type": "telegram_setup_token", "created_at": time.time()},
+            )
+            return "", {
+                "message": "Using official flow. Paste TELEGRAM_BOT_TOKEN from BotFather.",
+                "ui_action": {
+                    "type": "text",
+                    "message": "Paste TELEGRAM_BOT_TOKEN",
+                    "sensitive": True,
+                },
+            }
+        if not _is_yes(reply):
+            handler._set_pending_decision(
+                conversation_id,
+                {"type": "telegram_setup_creation_mode", "created_at": time.time()},
+            )
+            return "", {
+                "message": (
+                    "Reply `yes` to try experimental bot creation automation, or `no` to use official BotFather token flow."
+                ),
+                "ui_action": {
+                    "type": "confirm",
+                    "message": "Try experimental Telegram bot creation automation?",
+                    "default": False,
+                },
+            }
+        result = tg_exp.attempt_bot_creation(handler.config_manager)
+        token_from_attempt = str(result.get("token") or "").strip()
+        if token_from_attempt:
+            return _apply_token_and_autoconfigure(handler, source, conversation_id, token_from_attempt)
+        handler._set_pending_decision(
+            conversation_id,
+            {"type": "telegram_setup_token", "created_at": time.time()},
+        )
+        reason = str(result.get("reason") or "Experimental provisioning did not produce a token.").strip()
+        return "", {
+            "message": f"{reason}\nContinue with official flow: paste TELEGRAM_BOT_TOKEN.",
+            "ui_action": {
+                "type": "text",
+                "message": "Paste TELEGRAM_BOT_TOKEN",
+                "sensitive": True,
+            },
+        }
 
     if pending_type == "telegram_setup_token":
         if reply.lower() in cancel_words:
@@ -172,22 +331,7 @@ def _handle_telegram_setup_flow(handler, source: str, conversation_id: str, prom
                     "sensitive": True,
                 },
             }
-        handler.config_manager.set_key("TELEGRAM_BOT_TOKEN", reply)
-        handler._set_pending_decision(
-            conversation_id,
-            {"type": "telegram_setup_admins", "created_at": time.time()},
-        )
-        return "", {
-            "message": (
-                "Saved TELEGRAM_BOT_TOKEN securely. "
-                "Now provide allowed Telegram admin identifiers as comma-separated values "
-                "(user IDs and/or chat IDs). Reply `skip` to allow unconfigured admins (less secure)."
-            ),
-            "ui_action": {
-                "type": "text",
-                "message": "Enter admin user/chat IDs (comma-separated)",
-            },
-        }
+        return _apply_token_and_autoconfigure(handler, source, conversation_id, reply)
 
     if pending_type == "telegram_setup_admins":
         if reply.lower() in cancel_words:
@@ -377,6 +521,22 @@ def _handle_telegram_setup_flow(handler, source: str, conversation_id: str, prom
         return raw_prompt, None
 
     if not token:
+        if experimental_enabled:
+            handler._set_pending_decision(
+                conversation_id,
+                {"type": "telegram_setup_creation_mode", "created_at": time.time()},
+            )
+            return "", {
+                "message": (
+                    "Experimental Telegram bot creation mode is enabled for this environment. "
+                    "Try it first, or continue with the official BotFather flow."
+                ),
+                "ui_action": {
+                    "type": "confirm",
+                    "message": "Try experimental Telegram bot creation automation?",
+                    "default": False,
+                },
+            }
         handler._set_pending_decision(
             conversation_id,
             {"type": "telegram_setup_token", "created_at": time.time()},

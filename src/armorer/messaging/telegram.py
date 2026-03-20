@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-import json
+import asyncio
 import os
 import re
-import uuid
 from pathlib import Path
 from typing import Any, Mapping, Optional
-from urllib import error, request
+
+from telegram import Bot
 
 from armorer.messaging.gateway import MessagingGateway
 from armorer.messaging.models import MessagingEvent, UserMapping
@@ -31,31 +31,51 @@ class TelegramGateway(MessagingGateway):
             )
         self.api_base = api_base.rstrip("/")
         self.timeout = timeout
+        self._bot = Bot(token=self.bot_token, base_url=f"{self.api_base}/bot")
 
-    def _api_url(self, method: str) -> str:
-        return f"{self.api_base}/bot{self.bot_token}/{method}"
+    def _run(self, awaitable: Any) -> Any:
+        try:
+            return asyncio.run(awaitable)
+        except RuntimeError:
+            # Fallback when a loop is already running in current thread.
+            loop = asyncio.new_event_loop()
+            try:
+                return loop.run_until_complete(awaitable)
+            finally:
+                loop.close()
+
+    def _to_result_dict(self, value: Any) -> Any:
+        if hasattr(value, "to_dict"):
+            return value.to_dict()
+        if isinstance(value, list):
+            out = []
+            for item in value:
+                if hasattr(item, "to_dict"):
+                    out.append(item.to_dict())
+                else:
+                    out.append(item)
+            return out
+        return value
 
     def _api_post(self, method: str, payload: Mapping[str, Any], timeout: Optional[int] = None) -> dict[str, Any]:
-        body = json.dumps(dict(payload)).encode("utf-8")
-        req = request.Request(
-            self._api_url(method),
-            data=body,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        request_timeout = int(timeout) if timeout is not None else self.timeout
-        try:
-            with request.urlopen(req, timeout=request_timeout) as resp:
-                data = json.loads(resp.read().decode("utf-8") or "{}")
-        except error.HTTPError as exc:
-            err_body = exc.read().decode("utf-8", errors="ignore")
-            raise RuntimeError(f"Telegram API HTTP {exc.code}: {err_body}") from exc
-        except error.URLError as exc:
-            raise RuntimeError(f"Telegram API connection error: {exc.reason}") from exc
-
-        if not data.get("ok", False):
-            raise RuntimeError(f"Telegram API error: {data}")
-        return data
+        p = dict(payload or {})
+        if timeout is not None:
+            p.setdefault("read_timeout", int(timeout))
+        if method == "sendMessage":
+            result = self._run(self._bot.send_message(**p))
+        elif method == "getMe":
+            result = self._run(self._bot.get_me(**p))
+        elif method == "getUpdates":
+            result = self._run(self._bot.get_updates(**p))
+        elif method == "sendChatAction":
+            result = self._run(self._bot.send_chat_action(**p))
+        elif method == "getChat":
+            result = self._run(self._bot.get_chat(**p))
+        elif method == "answerCallbackQuery":
+            result = self._run(self._bot.answer_callback_query(**p))
+        else:
+            raise RuntimeError(f"Unsupported Telegram API method: {method}")
+        return {"ok": True, "result": self._to_result_dict(result)}
 
     def _api_post_multipart(
         self,
@@ -66,48 +86,15 @@ class TelegramGateway(MessagingGateway):
         content_type: str = "application/octet-stream",
         timeout: Optional[int] = None,
     ) -> dict[str, Any]:
-        boundary = f"----armorer-{uuid.uuid4().hex}"
-        body = bytearray()
-
-        def _add_line(line: str) -> None:
-            body.extend(line.encode("utf-8"))
-            body.extend(b"\r\n")
-
-        for k, v in fields.items():
-            _add_line(f"--{boundary}")
-            _add_line(f'Content-Disposition: form-data; name="{k}"')
-            _add_line("")
-            _add_line(str(v))
-
-        _add_line(f"--{boundary}")
-        _add_line(
-            f'Content-Disposition: form-data; name="{file_field}"; filename="{file_path.name}"'
-        )
-        _add_line(f"Content-Type: {content_type}")
-        _add_line("")
-        body.extend(file_path.read_bytes())
-        body.extend(b"\r\n")
-        _add_line(f"--{boundary}--")
-
-        req = request.Request(
-            self._api_url(method),
-            data=bytes(body),
-            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
-            method="POST",
-        )
-        request_timeout = int(timeout) if timeout is not None else self.timeout
-        try:
-            with request.urlopen(req, timeout=request_timeout) as resp:
-                data = json.loads(resp.read().decode("utf-8") or "{}")
-        except error.HTTPError as exc:
-            err_body = exc.read().decode("utf-8", errors="ignore")
-            raise RuntimeError(f"Telegram API HTTP {exc.code}: {err_body}") from exc
-        except error.URLError as exc:
-            raise RuntimeError(f"Telegram API connection error: {exc.reason}") from exc
-
-        if not data.get("ok", False):
-            raise RuntimeError(f"Telegram API error: {data}")
-        return data
+        if method != "sendDocument":
+            raise RuntimeError(f"Unsupported Telegram multipart method: {method}")
+        payload = dict(fields or {})
+        if timeout is not None:
+            payload.setdefault("read_timeout", int(timeout))
+        with file_path.open("rb") as f:
+            payload[file_field] = f
+            result = self._run(self._bot.send_document(**payload))
+        return {"ok": True, "result": self._to_result_dict(result)}
 
     def send_message(
         self,
@@ -129,14 +116,17 @@ class TelegramGateway(MessagingGateway):
         return {
             "ok": bool(data.get("ok")),
             "provider": self.provider,
-            "message_id": str(result.get("message_id")) if result.get("message_id") is not None else None,
+            "message_id": str(result.get("message_id")) if isinstance(result, dict) and result.get("message_id") is not None else None,
             "raw": data,
         }
 
     def get_me(self) -> dict[str, Any]:
         data = self._api_post("getMe", {})
-        result = data.get("result", {}) if isinstance(data, dict) else {}
-        return result if isinstance(result, dict) else {}
+        me = data.get("result", {}) if isinstance(data, dict) else {}
+        if hasattr(me, "to_dict"):
+            data = me.to_dict()
+            return data if isinstance(data, dict) else {}
+        return me if isinstance(me, dict) else {}
 
     def send_document(
         self,
@@ -153,12 +143,17 @@ class TelegramGateway(MessagingGateway):
             fields["caption"] = caption
         if parse_mode:
             fields["parse_mode"] = parse_mode
-        data = self._api_post_multipart("sendDocument", fields, file_field="document", file_path=p)
+        data = self._api_post_multipart(
+            "sendDocument",
+            fields,
+            file_field="document",
+            file_path=p,
+        )
         result = data.get("result", {}) if isinstance(data, dict) else {}
         return {
             "ok": bool(data.get("ok")),
             "provider": self.provider,
-            "message_id": str(result.get("message_id")) if result.get("message_id") is not None else None,
+            "message_id": str(result.get("message_id")) if isinstance(result, dict) and result.get("message_id") is not None else None,
             "raw": data,
         }
 
@@ -182,15 +177,13 @@ class TelegramGateway(MessagingGateway):
         data = self._api_post("sendChatAction", {"chat_id": channel_id, "action": action})
         return {"ok": bool(data.get("ok")), "provider": self.provider, "raw": data}
 
-    def get_me(self) -> dict[str, Any]:
-        data = self._api_post("getMe", {})
-        result = data.get("result", {}) if isinstance(data, dict) else {}
-        return result if isinstance(result, dict) else {}
-
     def get_chat(self, chat_id: str) -> dict[str, Any]:
         data = self._api_post("getChat", {"chat_id": str(chat_id)})
         result = data.get("result", {}) if isinstance(data, dict) else {}
-        return result if isinstance(result, dict) else {}
+        if hasattr(result, "to_dict"):
+            data = result.to_dict()
+            return data if isinstance(data, dict) else {}
+        return {}
 
     def answer_callback_query(
         self, callback_query_id: str, text: Optional[str] = None, show_alert: bool = False
