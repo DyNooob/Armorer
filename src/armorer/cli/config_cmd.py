@@ -9,6 +9,7 @@ import questionary
 from rich.table import Table
 
 from armorer.cli import common as cli_common
+from armorer.cli.model_catalog import CUSTOM_MODEL_CHOICE, DEFAULT_MODELS, get_latest_models
 from armorer.config import ConfigManager
 
 
@@ -41,21 +42,23 @@ def config_impl(print_logo: Callable[[], None], armorer_config_dir: Callable[[],
                 continue
             config_manager.set_key("MODEL_PROVIDER", provider)
 
-            defaults = {
-                "openai": "gpt-4o",
-                "anthropic": "claude-sonnet-4-20250514",
-                "gemini": "gemini-2.0-flash",
-                "bedrock": "us.anthropic.claude-3-7-sonnet-20250219-v1:0",
-                "openrouter": "qwen/qwen-2.5-coder-32b-instruct",
-                "ollama": "llama3",
-            }
-            default_model = defaults.get(provider, "gpt-4o")
-            model = questionary.text(
-                f"Enter Model ID (default: {default_model}):",
+            default_model = DEFAULT_MODELS.get(provider, "gpt-4o")
+            model_choices = get_latest_models(provider, config_manager)
+            model_selection = questionary.select(
+                "Select Model ID:",
+                choices=model_choices + [CUSTOM_MODEL_CHOICE],
+                default=default_model if default_model in model_choices else None,
             ).ask()
-            model = model.strip() if model else ""
-            if not model:
-                model = default_model
+            if not model_selection:
+                continue
+            if model_selection == CUSTOM_MODEL_CHOICE:
+                model = questionary.text(
+                    f"Enter custom Model ID (default: {default_model}):",
+                    default=default_model,
+                ).ask()
+                model = model.strip() if model else default_model
+            else:
+                model = str(model_selection).strip()
             config_manager.set_key("Armorer_MODEL", model)
 
             if provider == "ollama":

@@ -990,6 +990,139 @@ def test_telegram_setup_flow_sets_config_and_returns_gateway_command(tmp_path: P
     assert cm.get_key("ARMORER_GATEWAY_TELEGRAM_ENABLED") == "true"
 
 
+def test_telegram_setup_flow_auto_discovers_ids_from_updates(tmp_path: Path, monkeypatch):
+    config_dir = _setup(tmp_path, monkeypatch)
+    handler = ArmorerCoreHandler(config_dir=config_dir)
+    handler.config_manager.use_keyring = False
+
+    class _FakeGateway:
+        def __init__(self, bot_token):
+            self.bot_token = bot_token
+
+        def get_updates(self, **_kwargs):
+            return [
+                {
+                    "message": {
+                        "chat": {"id": 900100200, "type": "private"},
+                        "from": {"id": 900100200},
+                    }
+                }
+            ]
+
+    monkeypatch.setattr("armorer.core.telegram_setup.TelegramGateway", _FakeGateway)
+
+    inbox = config_dir / "inbox"
+    (inbox / "tg_auto_1.json").write_text(
+        json.dumps(
+            {
+                "id": "tg_auto_1",
+                "prompt": "setup telegram integration",
+                "source": "cli",
+                "timestamp": 0,
+                "metadata": {"channel_id": "1"},
+            }
+        )
+    )
+    handler._process_inbox_task(str(inbox / "tg_auto_1.json"))
+
+    (inbox / "tg_auto_2.json").write_text(
+        json.dumps(
+            {
+                "id": "tg_auto_2",
+                "prompt": "UI input: 123456:abcDEF_token_sample_value",
+                "source": "cli",
+                "timestamp": 1,
+                "metadata": {"channel_id": "1"},
+            }
+        )
+    )
+    handler._process_inbox_task(str(inbox / "tg_auto_2.json"))
+    payload = json.loads(json.loads((config_dir / "outbox" / "tg_auto_2.json").read_text())["response"])
+
+    assert payload.get("ui_action", {}).get("type") == "interactive_command"
+    assert "auto-configured Telegram admin/access settings" in payload.get("message", "")
+
+    cm = ConfigManager()
+    cm.use_keyring = False
+    assert cm.get_key("ARMORER_TELEGRAM_ADMIN_USER_IDS") == "900100200"
+    assert cm.get_key("ARMORER_TELEGRAM_ADMIN_CHAT_IDS") == "900100200"
+    assert cm.get_key("TELEGRAM_ALERT_CHAT_ID") == "900100200"
+    assert cm.get_key("ARMORER_GATEWAY_TELEGRAM_ENABLED") == "true"
+
+
+def test_telegram_setup_experimental_mode_prompts_for_choice(tmp_path: Path, monkeypatch):
+    config_dir = _setup(tmp_path, monkeypatch)
+    handler = ArmorerCoreHandler(config_dir=config_dir)
+    handler.config_manager.use_keyring = False
+
+    cm = ConfigManager()
+    cm.use_keyring = False
+    cm.set_key("ARMORER_TELEGRAM_EXPERIMENTAL_AUTOCREATE", "true")
+
+    inbox = config_dir / "inbox"
+    (inbox / "tg_exp_1.json").write_text(
+        json.dumps(
+            {
+                "id": "tg_exp_1",
+                "prompt": "setup telegram integration",
+                "source": "cli",
+                "timestamp": 0,
+                "metadata": {"channel_id": "1"},
+            }
+        )
+    )
+    handler._process_inbox_task(str(inbox / "tg_exp_1.json"))
+    payload = json.loads(json.loads((config_dir / "outbox" / "tg_exp_1.json").read_text())["response"])
+    assert payload.get("ui_action", {}).get("type") == "confirm"
+    assert "experimental telegram bot creation" in payload.get("message", "").lower()
+
+
+def test_telegram_setup_experimental_mode_falls_back_to_token_prompt(tmp_path: Path, monkeypatch):
+    config_dir = _setup(tmp_path, monkeypatch)
+    handler = ArmorerCoreHandler(config_dir=config_dir)
+    handler.config_manager.use_keyring = False
+
+    cm = ConfigManager()
+    cm.use_keyring = False
+    cm.set_key("ARMORER_TELEGRAM_EXPERIMENTAL_AUTOCREATE", "true")
+
+    monkeypatch.setattr(
+        "armorer.core.telegram_experimental_provisioning.attempt_bot_creation",
+        lambda _cfg: {"status": "failed", "reason": "simulated experimental failure"},
+    )
+
+    inbox = config_dir / "inbox"
+    (inbox / "tg_exp_1.json").write_text(
+        json.dumps(
+            {
+                "id": "tg_exp_1",
+                "prompt": "setup telegram integration",
+                "source": "cli",
+                "timestamp": 0,
+                "metadata": {"channel_id": "1"},
+            }
+        )
+    )
+    handler._process_inbox_task(str(inbox / "tg_exp_1.json"))
+
+    (inbox / "tg_exp_2.json").write_text(
+        json.dumps(
+            {
+                "id": "tg_exp_2",
+                "prompt": "UI confirmation: yes",
+                "source": "cli",
+                "timestamp": 1,
+                "metadata": {"channel_id": "1"},
+            }
+        )
+    )
+    handler._process_inbox_task(str(inbox / "tg_exp_2.json"))
+    payload = json.loads(json.loads((config_dir / "outbox" / "tg_exp_2.json").read_text())["response"])
+    assert payload.get("ui_action", {}).get("type") == "text"
+    assert "simulated experimental failure" in payload.get("message", "")
+    assert "Paste TELEGRAM_BOT_TOKEN" in payload.get("ui_action", {}).get("message", "")
+
+
 def test_pending_telegram_setup_does_not_hijack_unrelated_prompt(tmp_path: Path, monkeypatch):
     config_dir = _setup(tmp_path, monkeypatch)
     handler = ArmorerCoreHandler(config_dir=config_dir)
