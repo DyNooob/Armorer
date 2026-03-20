@@ -40,6 +40,8 @@ dependencies = [
     "reportlab>=4.2.0",
     "docker>=7.1.0",
     "python-telegram-bot>=22.7",
+    "fastapi>=0.135.1",
+    "uvicorn>=0.40.0",
 ]
 requires-python = ">=3.10"
 

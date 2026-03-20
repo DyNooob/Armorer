@@ -5,11 +5,15 @@ so they can be replaced with Docker SDK for Python in a single place.
 """
 
 import os
+import shutil
 import subprocess
 import sys
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.request import Request, urlopen
+from urllib.error import URLError, HTTPError
 
 from armorer.config import ConfigManager
 from armorer import docker_runner
@@ -567,6 +571,72 @@ def ensure_armorer_core() -> None:
     best_effort_core_autostarts()
 
 
+def ensure_armorer_ui_container(
+    *,
+    host_port: int = 3000,
+    api_base: Optional[str] = None,
+) -> bool:
+    """Ensure the Armorer UI container is running and reachable on host_port."""
+    ui_name = "armorer-ui"
+    project_root = Path.cwd()
+    ui_dir = project_root / "web" / "armorer-ui-selfhost"
+    dockerfile = ui_dir / "Dockerfile"
+    if not dockerfile.exists():
+        console.print("[yellow]Armorer UI Dockerfile not found; skipping UI container bootstrap.[/yellow]")
+        return False
+
+    ui_state = inspect_named_container(ui_name)
+    if ui_state.get("running"):
+        return True
+    if ui_state.get("exists"):
+        remove_result = docker_runner.docker_rm([ui_name])
+        if not remove_result.ok:
+            detail = (remove_result.stderr or remove_result.stdout).strip()
+            console.print(f"[bold red]Failed to remove stale '{ui_name}' container.[/bold red]")
+            if detail:
+                console.print(f"[dim]{detail[:600]}[/dim]")
+            return False
+
+    with console.status("[bold cyan]Starting Armorer UI container..."):
+        build_cmd = [
+            "docker",
+            "build",
+            "-t",
+            "armorer-ui",
+            "-f",
+            str(dockerfile),
+            str(ui_dir),
+        ]
+        build_result = subprocess.run(build_cmd, capture_output=True, text=True)
+        if build_result.returncode != 0:
+            detail = ((build_result.stderr or "") + "\n" + (build_result.stdout or "")).strip()
+            console.print("[yellow]Failed to build Armorer UI image.[/yellow]")
+            if detail:
+                console.print(f"[dim]{detail[:600]}[/dim]")
+            return False
+
+        run_cmd = [
+            "docker",
+            "run",
+            "-d",
+            "--name",
+            ui_name,
+            "-p",
+            f"{int(host_port)}:3000",
+            "-e",
+            f"ARMORER_API_BASE={api_base or 'http://host.docker.internal:8788'}",
+            "armorer-ui",
+        ]
+        run_result = subprocess.run(run_cmd, capture_output=True, text=True)
+        if run_result.returncode != 0:
+            detail = ((run_result.stderr or "") + "\n" + (run_result.stdout or "")).strip()
+            console.print("[yellow]Failed to start Armorer UI container.[/yellow]")
+            if detail:
+                console.print(f"[dim]{detail[:600]}[/dim]")
+            return False
+    return True
+
+
 def check_self_dockerize() -> None:
     """Secure-by-default: run Armorer inside Docker unless explicitly disabled."""
     if os.path.exists("/.dockerenv"):
@@ -652,7 +722,39 @@ def check_self_dockerize() -> None:
             exec_cmd.extend(args)
         console.print()
         if exec_cmd:
-            os.execvp("docker", exec_cmd)
+            run_result = subprocess.run(exec_cmd)
+            return_code = int(getattr(run_result, "returncode", 1))
+            auto_open_ui = str(os.getenv("ARMORER_UI_AUTO_OPEN", "true")).strip().lower() in {
+                "1",
+                "true",
+                "yes",
+                "on",
+            }
+            if return_code == 0 and auto_open_ui and not args:
+                ui_url = str(os.getenv("ARMORER_UI_URL", "http://127.0.0.1:3000")).strip()
+
+                def _url_reachable(url: str) -> bool:
+                    try:
+                        req = Request(url, method="GET")
+                        with urlopen(req, timeout=1.0) as resp:
+                            return int(getattr(resp, "status", 200) or 200) < 500
+                    except (HTTPError, URLError, TimeoutError, ValueError):
+                        return False
+                    except Exception:
+                        return False
+
+                for _ in range(10):
+                    if _url_reachable(ui_url):
+                        try:
+                            if sys.platform == "darwin":
+                                subprocess.run(["open", ui_url], check=False)
+                            elif shutil.which("xdg-open"):
+                                subprocess.run(["xdg-open", ui_url], check=False)
+                        except Exception:
+                            pass
+                        break
+                    time.sleep(0.5)
+            raise SystemExit(return_code)
     except Exception as e:
         from armorer.messaging.bridge import _sanitize_bridge_user_text
 

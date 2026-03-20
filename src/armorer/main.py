@@ -102,6 +102,7 @@ _ensure_otel_bridge_autostart = cli_lifecycle.ensure_otel_bridge_autostart
 _ensure_self_docker_image = cli_lifecycle.ensure_self_docker_image
 _best_effort_core_autostarts = cli_lifecycle.best_effort_core_autostarts
 _ensure_armorer_core = cli_lifecycle.ensure_armorer_core
+_ensure_armorer_ui_container = cli_lifecycle.ensure_armorer_ui_container
 from armorer.cli import run as cli_run
 from armorer.cli import install as cli_install
 from armorer.cli import config_cmd as cli_config_cmd
@@ -2922,6 +2923,17 @@ def config():
     cli_config_cmd.config_impl(print_logo=_print_logo, armorer_config_dir=_armorer_config_dir)
 
 
+@app.command("ui-api")
+def ui_api(
+    host: str = typer.Option("127.0.0.1", "--host", help="Bind host for Armorer UI API."),
+    port: int = typer.Option(8788, "--port", help="Bind port for Armorer UI API."),
+):
+    """Run the self-hosted Armorer UI API service."""
+    import uvicorn
+
+    uvicorn.run("armorer.web.api:app", host=host, port=port, reload=False)
+
+
 app_cli = typer.Typer(help="Configure installed applications")
 app.add_typer(app_cli, name="app")
 
@@ -3015,6 +3027,147 @@ def _armorer_cli_root(ctx: typer.Context) -> None:
         typer.echo(formatter.getvalue().rstrip("\n"))
 
     if dashboard_mod.should_use_dashboard():
+        auto_open_ui = str(os.getenv("ARMORER_UI_AUTO_OPEN", "true")).strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }
+        ui_url = str(os.getenv("ARMORER_UI_URL", "http://127.0.0.1:3000")).strip()
+        if auto_open_ui and ui_url:
+            try:
+                import webbrowser
+                from urllib.parse import urlparse
+                from urllib.request import Request, urlopen
+                from urllib.error import URLError, HTTPError
+
+                def _url_reachable(url: str) -> bool:
+                    try:
+                        req = Request(url, method="GET")
+                        with urlopen(req, timeout=1.0) as resp:
+                            return int(getattr(resp, "status", 200) or 200) < 500
+                    except (HTTPError, URLError, TimeoutError, ValueError):
+                        return False
+                    except Exception:
+                        return False
+
+                def _start_local_ui_from_stdout() -> str:
+                    auto_start_ui = str(
+                        os.getenv("ARMORER_UI_AUTO_START", "true")
+                    ).strip().lower() in {"1", "true", "yes", "on"}
+                    if not auto_start_ui:
+                        return ""
+                    repo_root = Path(__file__).resolve().parents[2]
+                    ui_dir = repo_root / "web" / "armorer-ui-selfhost"
+                    if not (ui_dir / "package.json").exists():
+                        return ""
+                    npm_exe = shutil.which("npm")
+                    if not npm_exe:
+                        return ""
+
+                    log_dir = _armorer_config_dir() / "logs"
+                    log_dir.mkdir(parents=True, exist_ok=True)
+                    log_path = log_dir / "ui-dev.log"
+
+                    try:
+                        with open(log_path, "w", encoding="utf-8") as logf:
+                            logf.write(
+                                f"[{datetime.datetime.now().isoformat()}] Starting UI dev server via npm run dev\n"
+                            )
+                            subprocess.Popen(
+                                [
+                                    npm_exe,
+                                    "run",
+                                    "dev",
+                                    "--",
+                                    "--hostname",
+                                    "127.0.0.1",
+                                ],
+                                cwd=str(ui_dir),
+                                stdout=logf,
+                                stderr=logf,
+                                start_new_session=True,
+                            )
+                    except Exception:
+                        return ""
+
+                    for _ in range(25):
+                        time.sleep(1.0)
+                        try:
+                            content = log_path.read_text(encoding="utf-8", errors="ignore")
+                        except Exception:
+                            content = ""
+                        matches = re.findall(
+                            r"https?://(?:127\.0\.0\.1|localhost):(\d+)", content
+                        )
+                        for p in reversed(matches):
+                            candidate = f"{scheme}://127.0.0.1:{p}"
+                            if _url_reachable(candidate):
+                                return candidate
+                    return ""
+
+                parsed = urlparse(ui_url)
+                inside_sandbox = os.path.exists("/.dockerenv")
+
+                scheme = parsed.scheme or "http"
+                port = parsed.port or 3000
+
+                if inside_sandbox:
+                    hostname = parsed.hostname or "127.0.0.1"
+                    if hostname in {"127.0.0.1", "localhost"}:
+                        probe_url = f"{scheme}://host.docker.internal:{port}"
+                        host_hint = f"{scheme}://127.0.0.1:{port}"
+                    else:
+                        probe_url = ui_url
+                        host_hint = ui_url
+
+                    if _url_reachable(probe_url):
+                        console.print(
+                            f"[yellow]Running inside Armorer sandbox.[/yellow] Open this URL on host: {host_hint}"
+                        )
+                        raise typer.Exit(code=0)
+                    auto_start_ui = str(
+                        os.getenv("ARMORER_UI_AUTO_START", "true")
+                    ).strip().lower() in {"1", "true", "yes", "on"}
+                    if auto_start_ui:
+                        api_base = str(
+                            os.getenv("ARMORER_API_BASE", "http://host.docker.internal:8788")
+                        ).strip()
+                        if _ensure_armorer_ui_container(host_port=port, api_base=api_base):
+                            for _ in range(20):
+                                time.sleep(1.0)
+                                if _url_reachable(probe_url):
+                                    console.print(
+                                        f"[yellow]Running inside Armorer sandbox.[/yellow] Open this URL on host: {host_hint}"
+                                    )
+                                    raise typer.Exit(code=0)
+                    console.print(
+                        "[yellow]Running inside Armorer sandbox.[/yellow] "
+                        "Could not reach or auto-start the Armorer UI from the sandbox. "
+                        "Start the UI on the host and/or set ARMORER_UI_URL to a host-reachable URL."
+                    )
+                else:
+                    target_url = ui_url
+                    if not _url_reachable(target_url):
+                        started_url = _start_local_ui_from_stdout()
+                        if started_url:
+                            target_url = started_url
+                    if _url_reachable(target_url):
+                        opened = webbrowser.open(target_url, new=2)
+                        if opened:
+                            console.print(f"[green]Opening Armorer UI:[/green] {target_url}")
+                            raise typer.Exit(code=0)
+
+                console.print(
+                    f"[yellow]Could not auto-open browser for[/yellow] {ui_url}. Falling back to terminal dashboard."
+                )
+            except typer.Exit:
+                raise
+            except Exception:
+                console.print(
+                    f"[yellow]Could not auto-open browser for[/yellow] {ui_url}. Falling back to terminal dashboard."
+                )
+
         dashboard_mod.run_interactive_loop(
             is_ignorable_cli_exit_fn=_is_ignorable_cli_exit,
             print_logo=_print_logo,
