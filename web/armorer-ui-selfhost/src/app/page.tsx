@@ -60,6 +60,9 @@ export default function HomePage() {
       <section className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4">
         <h2 className="text-lg font-semibold">Quick Actions</h2>
         <div className="mt-3 flex flex-wrap gap-3">
+          <Link className="rounded-md bg-zinc-100 px-3 py-2 text-sm font-medium text-zinc-900 hover:bg-white" href="/chat">
+            Open Chat
+          </Link>
           <Link className="rounded-md bg-emerald-600 px-3 py-2 text-sm font-medium hover:bg-emerald-500" href="/agents/supported">
             Install Supported Agent
           </Link>
@@ -84,4 +87,3 @@ export default function HomePage() {
     </div>
   );
 }
-

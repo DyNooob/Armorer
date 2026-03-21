@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
+import { loadInitialUiToken, persistUiToken } from "@/lib/ui-token";
 
 type SupportedAgent = {
   id: string;
@@ -13,13 +14,19 @@ export default function SupportedAgentsPage() {
   const [query, setQuery] = useState("");
   const [token, setToken] = useState("");
   const [aliasMap, setAliasMap] = useState<Record<string, string>>({});
+  const [message, setMessage] = useState("");
 
   useEffect(() => {
+    void loadInitialUiToken().then((value) => setToken(value));
     fetch("/api/agents/supported")
       .then((r) => r.json())
       .then((d) => setAgents(d.agents || []))
       .catch(() => setAgents([]));
   }, []);
+
+  useEffect(() => {
+    persistUiToken(token);
+  }, [token]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -37,8 +44,10 @@ export default function SupportedAgentsPage() {
       body: JSON.stringify({ agent: id, alias: aliasMap[id] || undefined, skipScan: true }),
     });
     const data = await res.json();
-    if (data?.job_id) localStorage.setItem("armorer.activeJobId", data.job_id);
-    alert(data?.message || (data?.job_id ? `Started job ${data.job_id}` : "Failed to start install"));
+    if (data?.job_id) {
+      localStorage.setItem("armorer.activeJobId", data.job_id);
+    }
+    setMessage(data?.detail || data?.message || (data?.job_id ? `Started job ${data.job_id}` : "Failed to start install"));
   };
 
   return (
@@ -58,6 +67,7 @@ export default function SupportedAgentsPage() {
           onChange={(e) => setToken(e.target.value)}
         />
       </div>
+      {message ? <p className="text-sm text-emerald-300">{message}</p> : null}
 
       <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
         {filtered.map((a) => (
@@ -82,4 +92,3 @@ export default function SupportedAgentsPage() {
     </div>
   );
 }
-

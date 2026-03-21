@@ -2,15 +2,28 @@
 
 from __future__ import annotations
 
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Query
 
+from armorer.cli.core_lifecycle import ensure_armorer_core
+from armorer.config import ConfigManager, resolve_armorer_config_dir
+from armorer.core.response import _normalize_core_response
+from armorer.messaging import InboxOutboxRelay
+from armorer.messaging.bridge import build_local_cli_task_metadata
 from armorer.tools import orchestrator
 from armorer.web.auth import require_ui_token
-from armorer.web.schemas import InstallActionRequest, RunActionRequest, UninstallActionRequest
+from armorer.web.schemas import (
+    ChatRequest,
+    InstallActionRequest,
+    OpenClawChatRequest,
+    RunActionRequest,
+    UninstallActionRequest,
+)
 from armorer.web.services import (
     alerts_summary,
     installed_agents_summary,
+    openclaw_chat_history,
     read_recent_jobs,
+    run_openclaw_chat_turn,
     sanitize_job_payload,
     status_summary,
     supported_agents_summary,
@@ -78,3 +91,39 @@ def post_uninstall(req: UninstallActionRequest) -> dict:
         force=bool(req.force),
     )
 
+
+@app.post("/api/chat", dependencies=[Depends(require_ui_token)])
+def post_chat(req: ChatRequest) -> dict:
+    ensure_armorer_core()
+    config_dir = resolve_armorer_config_dir()
+    cm = ConfigManager()
+    relay = InboxOutboxRelay(
+        config_dir=config_dir,
+        signing_key=cm.get_key("ARMORER_TASK_SIGNING_KEY"),
+    )
+    metadata = build_local_cli_task_metadata()
+    session_id = str(req.sessionId or "").strip()
+    if session_id:
+        metadata["channel_id"] = f"web:{session_id}"
+    task_id = relay.submit_task(prompt=req.prompt, source="cli", metadata=metadata)
+    result = relay.wait_for_response(task_id, timeout=300, poll_interval=0.5, include_ui_hints=False)
+    raw_payload = result.get("raw", {}).get("response") if isinstance(result.get("raw"), dict) else {"message": result.get("message", "")}
+    payload = _normalize_core_response(raw_payload)
+    payload["ok"] = True
+    payload["task_id"] = task_id
+    if result.get("timed_out"):
+        payload["timed_out"] = True
+    return payload
+
+
+@app.get("/api/openclaw/chat/history", dependencies=[Depends(require_ui_token)])
+def get_openclaw_chat_history(
+    session_id: str = Query(alias="sessionId", min_length=1),
+    limit: int = Query(default=60, ge=1, le=200),
+) -> dict:
+    return openclaw_chat_history(session_id=session_id, limit=limit)
+
+
+@app.post("/api/openclaw/chat", dependencies=[Depends(require_ui_token)])
+def post_openclaw_chat(req: OpenClawChatRequest) -> dict:
+    return run_openclaw_chat_turn(prompt=req.prompt, session_id=req.sessionId)

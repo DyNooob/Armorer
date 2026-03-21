@@ -12,7 +12,6 @@ import questionary
 import datetime
 import uuid
 import time
-import secrets
 import tempfile
 from pathlib import Path
 from typing import List, Optional, Dict, Any, Tuple
@@ -103,6 +102,8 @@ _ensure_self_docker_image = cli_lifecycle.ensure_self_docker_image
 _best_effort_core_autostarts = cli_lifecycle.best_effort_core_autostarts
 _ensure_armorer_core = cli_lifecycle.ensure_armorer_core
 _ensure_armorer_ui_container = cli_lifecycle.ensure_armorer_ui_container
+_ensure_host_ui_api_process = cli_lifecycle._ensure_host_ui_api_process
+_resolve_ui_api_token = cli_lifecycle._resolve_ui_api_token
 from armorer.cli import run as cli_run
 from armorer.cli import install as cli_install
 from armorer.cli import config_cmd as cli_config_cmd
@@ -2931,6 +2932,7 @@ def ui_api(
     """Run the self-hosted Armorer UI API service."""
     import uvicorn
 
+    _resolve_ui_api_token()
     uvicorn.run("armorer.web.api:app", host=host, port=port, reload=False)
 
 
@@ -3033,11 +3035,11 @@ def _armorer_cli_root(ctx: typer.Context) -> None:
             "yes",
             "on",
         }
-        ui_url = str(os.getenv("ARMORER_UI_URL", "http://127.0.0.1:3000")).strip()
+        ui_url = str(os.getenv("ARMORER_UI_URL", "http://127.0.0.1:3000/chat")).strip()
         if auto_open_ui and ui_url:
             try:
                 import webbrowser
-                from urllib.parse import urlparse
+                from urllib.parse import urlparse, urlunparse
                 from urllib.request import Request, urlopen
                 from urllib.error import URLError, HTTPError
 
@@ -3050,6 +3052,11 @@ def _armorer_cli_root(ctx: typer.Context) -> None:
                         return False
                     except Exception:
                         return False
+
+                ui_token = _resolve_ui_api_token()
+                api_base = str(
+                    os.getenv("ARMORER_API_BASE", "http://127.0.0.1:8788")
+                ).strip()
 
                 def _start_local_ui_from_stdout() -> str:
                     auto_start_ui = str(
@@ -3070,6 +3077,9 @@ def _armorer_cli_root(ctx: typer.Context) -> None:
                     log_path = log_dir / "ui-dev.log"
 
                     try:
+                        env = os.environ.copy()
+                        env["ARMORER_API_BASE"] = api_base
+                        env["ARMORER_UI_DEFAULT_TOKEN"] = ui_token
                         with open(log_path, "w", encoding="utf-8") as logf:
                             logf.write(
                                 f"[{datetime.datetime.now().isoformat()}] Starting UI dev server via npm run dev\n"
@@ -3087,6 +3097,7 @@ def _armorer_cli_root(ctx: typer.Context) -> None:
                                 stdout=logf,
                                 stderr=logf,
                                 start_new_session=True,
+                                env=env,
                             )
                     except Exception:
                         return ""
@@ -3101,22 +3112,32 @@ def _armorer_cli_root(ctx: typer.Context) -> None:
                             r"https?://(?:127\.0\.0\.1|localhost):(\d+)", content
                         )
                         for p in reversed(matches):
-                            candidate = f"{scheme}://127.0.0.1:{p}"
+                            candidate = f"{scheme}://127.0.0.1:{p}{target_suffix}"
                             if _url_reachable(candidate):
                                 return candidate
                     return ""
+
+                prefer_local_ui = str(
+                    os.getenv("ARMORER_UI_PREFER_LOCAL", "true")
+                ).strip().lower() in {"1", "true", "yes", "on"}
 
                 parsed = urlparse(ui_url)
                 inside_sandbox = os.path.exists("/.dockerenv")
 
                 scheme = parsed.scheme or "http"
                 port = parsed.port or 3000
+                target_path = parsed.path or "/"
+                if not target_path.startswith("/"):
+                    target_path = f"/{target_path}"
+                target_suffix = urlunparse(
+                    ("", "", target_path, "", parsed.query or "", parsed.fragment or "")
+                )
 
                 if inside_sandbox:
                     hostname = parsed.hostname or "127.0.0.1"
                     if hostname in {"127.0.0.1", "localhost"}:
-                        probe_url = f"{scheme}://host.docker.internal:{port}"
-                        host_hint = f"{scheme}://127.0.0.1:{port}"
+                        probe_url = f"{scheme}://host.docker.internal:{port}{target_suffix}"
+                        host_hint = f"{scheme}://127.0.0.1:{port}{target_suffix}"
                     else:
                         probe_url = ui_url
                         host_hint = ui_url
@@ -3133,7 +3154,11 @@ def _armorer_cli_root(ctx: typer.Context) -> None:
                         api_base = str(
                             os.getenv("ARMORER_API_BASE", "http://host.docker.internal:8788")
                         ).strip()
-                        if _ensure_armorer_ui_container(host_port=port, api_base=api_base):
+                        if _ensure_armorer_ui_container(
+                            host_port=port,
+                            api_base=api_base,
+                            default_ui_token=ui_token,
+                        ):
                             for _ in range(20):
                                 time.sleep(1.0)
                                 if _url_reachable(probe_url):
@@ -3148,7 +3173,12 @@ def _armorer_cli_root(ctx: typer.Context) -> None:
                     )
                 else:
                     target_url = ui_url
-                    if not _url_reachable(target_url):
+                    _ensure_host_ui_api_process(api_base)
+                    if prefer_local_ui:
+                        started_url = _start_local_ui_from_stdout()
+                        if started_url:
+                            target_url = started_url
+                    elif not _url_reachable(target_url):
                         started_url = _start_local_ui_from_stdout()
                         if started_url:
                             target_url = started_url

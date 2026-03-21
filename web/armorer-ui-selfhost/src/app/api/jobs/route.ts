@@ -1,6 +1,5 @@
 import { proxyGet } from "@/lib/proxy";
 
 export async function GET() {
-  return proxyGet("/api/jobs");
+  return proxyGet(null, "/api/jobs");
 }
-

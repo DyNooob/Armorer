@@ -2,6 +2,8 @@
 
 import { useEffect, useMemo, useState } from "react";
 
+const POLL_MS_KEY = "armorer.pollMs";
+
 type JobPayload = {
   job_id: string;
   status: string;
@@ -14,6 +16,18 @@ type JobPayload = {
 export function JobProgressCard({ jobId }: { jobId: string }) {
   const [job, setJob] = useState<JobPayload | null>(null);
   const [watching, setWatching] = useState(true);
+  const [pollMs, setPollMs] = useState(1500);
+
+  useEffect(() => {
+    try {
+      const raw = Number(localStorage.getItem(POLL_MS_KEY) || "1500");
+      if (Number.isFinite(raw) && raw >= 500) {
+        setPollMs(raw);
+      }
+    } catch {
+      setPollMs(1500);
+    }
+  }, []);
 
   useEffect(() => {
     if (!watching) return;
@@ -28,9 +42,9 @@ export function JobProgressCard({ jobId }: { jobId: string }) {
         if (cancelled) return;
         setJob(data);
         const done = ["completed", "failed"].includes(String(data.status || "").toLowerCase());
-        if (!done) timer = setTimeout(poll, 1500);
+        if (!done) timer = setTimeout(poll, pollMs);
       } catch {
-        timer = setTimeout(poll, 2500);
+        timer = setTimeout(poll, Math.max(pollMs, 2500));
       }
     };
 
@@ -39,7 +53,7 @@ export function JobProgressCard({ jobId }: { jobId: string }) {
       cancelled = true;
       if (timer) clearTimeout(timer);
     };
-  }, [jobId, watching]);
+  }, [jobId, pollMs, watching]);
 
   const outputTail = useMemo(() => {
     if (!job?.recent_output?.length) return "Waiting for job output...";
@@ -69,4 +83,3 @@ export function JobProgressCard({ jobId }: { jobId: string }) {
     </div>
   );
 }
-

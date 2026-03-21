@@ -5,6 +5,7 @@ so they can be replaced with Docker SDK for Python in a single place.
 """
 
 import os
+import secrets
 import shutil
 import subprocess
 import sys
@@ -12,6 +13,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 from urllib.error import URLError, HTTPError
 
@@ -26,6 +28,97 @@ _CORE_PROVIDER_ENV_KEYS = {
     "gemini": "GEMINI_API_KEY",
     "openrouter": "OPENROUTER_API_KEY",
 }
+
+
+def _tail_detail(detail: str, *, limit: int = 4000) -> str:
+    text = str(detail or "").strip()
+    if len(text) <= limit:
+        return text
+    return f"...\n{text[-limit:]}"
+
+
+def _resolve_ui_api_token() -> str:
+    existing = str(os.getenv("ARMORER_UI_API_TOKEN", "")).strip()
+    if existing:
+        return existing
+
+    token_path = armorer_config_dir() / "ui-api-token"
+    try:
+        cached = token_path.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        cached = ""
+    except Exception:
+        cached = ""
+
+    if not cached:
+        cached = secrets.token_urlsafe(24)
+        token_path.parent.mkdir(parents=True, exist_ok=True)
+        token_path.write_text(cached + "\n", encoding="utf-8")
+        try:
+            os.chmod(token_path, 0o600)
+        except Exception:
+            pass
+
+    os.environ["ARMORER_UI_API_TOKEN"] = cached
+    return cached
+
+
+def _ensure_host_ui_api_process(api_base: str) -> bool:
+    parsed = urlparse(api_base or "http://127.0.0.1:8788")
+    scheme = parsed.scheme or "http"
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or 8788
+    if scheme not in {"http", "https"}:
+        return False
+    if host not in {"127.0.0.1", "localhost"}:
+        return False
+
+    status_url = f"{scheme}://{host}:{port}/api/status"
+
+    def _reachable() -> bool:
+        try:
+            req = Request(status_url, method="GET")
+            with urlopen(req, timeout=1.0) as resp:
+                return int(getattr(resp, "status", 200) or 200) < 500
+        except Exception:
+            return False
+
+    if _reachable():
+        return True
+
+    log_dir = armorer_config_dir() / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_path = log_dir / "ui-api.log"
+    env = os.environ.copy()
+    env["ARMORER_UI_API_TOKEN"] = _resolve_ui_api_token()
+
+    try:
+        with open(log_path, "w", encoding="utf-8") as logf:
+            subprocess.Popen(
+                [
+                    sys.executable,
+                    "-m",
+                    "uvicorn",
+                    "armorer.web.api:app",
+                    "--host",
+                    host,
+                    "--port",
+                    str(port),
+                ],
+                cwd=str(Path.cwd()),
+                stdout=logf,
+                stderr=logf,
+                start_new_session=True,
+                env=env,
+            )
+    except Exception:
+        return False
+
+    for _ in range(20):
+        time.sleep(0.5)
+        if _reachable():
+            return True
+    return False
 
 
 def inspect_named_container(name: str) -> Dict[str, Any]:
@@ -575,6 +668,7 @@ def ensure_armorer_ui_container(
     *,
     host_port: int = 3000,
     api_base: Optional[str] = None,
+    default_ui_token: Optional[str] = None,
 ) -> bool:
     """Ensure the Armorer UI container is running and reachable on host_port."""
     ui_name = "armorer-ui"
@@ -612,7 +706,7 @@ def ensure_armorer_ui_container(
             detail = ((build_result.stderr or "") + "\n" + (build_result.stdout or "")).strip()
             console.print("[yellow]Failed to build Armorer UI image.[/yellow]")
             if detail:
-                console.print(f"[dim]{detail[:600]}[/dim]")
+                console.print(f"[dim]{_tail_detail(detail)}[/dim]")
             return False
 
         run_cmd = [
@@ -625,6 +719,8 @@ def ensure_armorer_ui_container(
             f"{int(host_port)}:3000",
             "-e",
             f"ARMORER_API_BASE={api_base or 'http://host.docker.internal:8788'}",
+            "-e",
+            f"ARMORER_UI_DEFAULT_TOKEN={default_ui_token or ''}",
             "armorer-ui",
         ]
         run_result = subprocess.run(run_cmd, capture_output=True, text=True)
@@ -632,7 +728,7 @@ def ensure_armorer_ui_container(
             detail = ((run_result.stderr or "") + "\n" + (run_result.stdout or "")).strip()
             console.print("[yellow]Failed to start Armorer UI container.[/yellow]")
             if detail:
-                console.print(f"[dim]{detail[:600]}[/dim]")
+                console.print(f"[dim]{_tail_detail(detail)}[/dim]")
             return False
     return True
 
@@ -656,6 +752,9 @@ def check_self_dockerize() -> None:
             daemon_check = probe_docker_daemon()
             if daemon_check is not None:
                 raise RuntimeError(daemon_check)
+            if not args:
+                api_base = str(os.getenv("ARMORER_API_BASE", "http://127.0.0.1:8788")).strip()
+                _ensure_host_ui_api_process(api_base)
             force_rebuild = str(os.getenv("ARMORER_SANDBOX_REBUILD", "")).strip().lower() in {"1", "true", "yes", "on"}
             sandbox_name = os.getenv("ARMORER_SANDBOX_NAME", "armorer-sandbox")
 
@@ -731,7 +830,7 @@ def check_self_dockerize() -> None:
                 "on",
             }
             if return_code == 0 and auto_open_ui and not args:
-                ui_url = str(os.getenv("ARMORER_UI_URL", "http://127.0.0.1:3000")).strip()
+                ui_url = str(os.getenv("ARMORER_UI_URL", "http://127.0.0.1:3000/chat")).strip()
 
                 def _url_reachable(url: str) -> bool:
                     try:

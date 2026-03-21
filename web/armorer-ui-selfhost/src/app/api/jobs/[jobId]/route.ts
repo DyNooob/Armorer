@@ -5,6 +5,5 @@ export async function GET(
   ctx: { params: Promise<{ jobId: string }> }
 ) {
   const { jobId } = await ctx.params;
-  return proxyGet(`/api/jobs/${encodeURIComponent(jobId)}`);
+  return proxyGet(null, `/api/jobs/${encodeURIComponent(jobId)}`);
 }
-

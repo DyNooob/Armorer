@@ -21,3 +21,12 @@ class UninstallActionRequest(BaseModel):
     agent: str = Field(min_length=1)
     force: bool = True
 
+
+class ChatRequest(BaseModel):
+    prompt: str = Field(min_length=1)
+    sessionId: str | None = None
+
+
+class OpenClawChatRequest(BaseModel):
+    prompt: str = Field(min_length=1)
+    sessionId: str = Field(min_length=1)

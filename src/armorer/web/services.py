@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -170,6 +171,27 @@ def supported_agents_summary() -> dict[str, Any]:
     }
 
 
+def _openclaw_dashboard_url(install_path: str) -> str:
+    env_path = Path(str(install_path or "").strip()) / ".env"
+    if not env_path.exists():
+        return ""
+    try:
+        raw = env_path.read_text(encoding="utf-8")
+    except Exception:
+        return ""
+    values: dict[str, str] = {}
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        values[key.strip()] = value.strip()
+    port = str(values.get("OPENCLAW_GATEWAY_PORT") or "").strip()
+    if not port.isdigit():
+        return ""
+    return f"http://127.0.0.1:{port}/"
+
+
 def installed_agents_summary() -> dict[str, Any]:
     reg = AppRegistry()
     apps = reg.list_apps()
@@ -185,8 +207,142 @@ def installed_agents_summary() -> dict[str, Any]:
                 "run_commands": list(a.run_commands or []),
                 "channels_enabled": list(a.channels_enabled or []),
                 "skills_enabled": list(a.skills_enabled or []),
+                "dashboard_url": _openclaw_dashboard_url(a.install_path) if str(a.agent_id or a.name).strip().lower() == "openclaw" else "",
             }
             for a in apps
         ],
     }
 
+
+def _openclaw_install_dir() -> Path:
+    install_dir = Path.cwd() / "installed" / "openclaw"
+    if not install_dir.exists():
+        raise FileNotFoundError("OpenClaw install directory not found.")
+    return install_dir
+
+
+def _openclaw_sessions_dir() -> Path:
+    return _openclaw_install_dir() / ".openclaw" / "agents" / "main" / "sessions"
+
+
+def _strip_final_tags(text: str) -> str:
+    return re.sub(r"</?final>", "", text, flags=re.IGNORECASE).strip()
+
+
+def _extract_openclaw_message_text(entry: dict[str, Any]) -> str:
+    message = entry.get("message")
+    if not isinstance(message, dict):
+        return ""
+    content = message.get("content")
+    if not isinstance(content, list):
+        return ""
+    parts: list[str] = []
+    for item in content:
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("type") or "").strip().lower() != "text":
+            continue
+        text = str(item.get("text") or "").strip()
+        if text:
+            parts.append(text)
+    return _strip_final_tags("\n".join(parts).strip())
+
+
+def openclaw_chat_history(session_id: str, limit: int = 60) -> dict[str, Any]:
+    normalized_session = str(session_id or "").strip()
+    if not normalized_session:
+        raise ValueError("session_id is required")
+    transcript_path = _openclaw_sessions_dir() / f"{normalized_session}.jsonl"
+    if not transcript_path.exists():
+        return {"ok": True, "session_id": normalized_session, "messages": []}
+
+    messages: list[dict[str, Any]] = []
+    for raw_line in transcript_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            entry = json.loads(line)
+        except Exception:
+            continue
+        if not isinstance(entry, dict):
+            continue
+        if str(entry.get("type") or "").strip().lower() != "message":
+            continue
+        text = _extract_openclaw_message_text(entry)
+        if not text:
+            continue
+        message = entry.get("message")
+        role = str(message.get("role") or "").strip().lower() if isinstance(message, dict) else ""
+        messages.append(
+            {
+                "role": role if role in {"user", "assistant", "system"} else "assistant",
+                "text": text,
+                "timestamp": entry.get("timestamp"),
+            }
+        )
+    trimmed = messages[-max(1, min(int(limit), 500)) :]
+    return {"ok": True, "session_id": normalized_session, "messages": trimmed}
+
+
+def run_openclaw_chat_turn(prompt: str, session_id: str) -> dict[str, Any]:
+    normalized_prompt = str(prompt or "").strip()
+    normalized_session = str(session_id or "").strip()
+    if not normalized_prompt:
+        raise ValueError("prompt is required")
+    if not normalized_session:
+        raise ValueError("session_id is required")
+
+    completed = subprocess.run(
+        [
+            "docker",
+            "compose",
+            "-f",
+            "docker-compose.yml",
+            "exec",
+            "-T",
+            "openclaw-gateway",
+            "node",
+            "dist/index.js",
+            "agent",
+            "--message",
+            normalized_prompt,
+            "--session-id",
+            normalized_session,
+            "--json",
+        ],
+        cwd=str(_openclaw_install_dir()),
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+    )
+    if completed.returncode != 0:
+        detail = (completed.stderr or completed.stdout or "OpenClaw chat command failed.").strip()
+        raise RuntimeError(detail)
+
+    stdout = str(completed.stdout or "").strip()
+    json_start = stdout.find("{")
+    if json_start < 0:
+        raise RuntimeError("OpenClaw chat command returned non-JSON output.")
+    payload = json.loads(stdout[json_start:])
+    result = payload.get("result") if isinstance(payload, dict) else {}
+    payloads = result.get("payloads") if isinstance(result, dict) else []
+    reply_text = ""
+    if isinstance(payloads, list):
+        for item in payloads:
+            if not isinstance(item, dict):
+                continue
+            text = str(item.get("text") or "").strip()
+            if text:
+                reply_text = text
+                break
+
+    history = openclaw_chat_history(normalized_session, limit=60)
+    return {
+        "ok": True,
+        "session_id": normalized_session,
+        "message": reply_text,
+        "raw": payload,
+        "history": history.get("messages", []),
+    }

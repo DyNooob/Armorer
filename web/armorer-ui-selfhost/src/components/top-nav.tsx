@@ -6,6 +6,7 @@ import { Shield } from "lucide-react";
 
 const links = [
   { href: "/", label: "Overview" },
+  { href: "/chat", label: "Chat" },
   { href: "/agents/supported", label: "Supported" },
   { href: "/agents/installed", label: "Installed" },
   { href: "/alerts", label: "Alerts" },
@@ -41,4 +42,3 @@ export function TopNav() {
     </nav>
   );
 }
-

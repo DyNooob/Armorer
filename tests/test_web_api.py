@@ -47,3 +47,96 @@ def test_action_accepts_valid_token(monkeypatch):
     assert resp.status_code == 200
     assert resp.json()["job_id"] == "job-1"
 
+
+def test_chat_requires_token(monkeypatch):
+    monkeypatch.setenv("ARMORER_UI_API_TOKEN", "secret-token")
+    resp = client.post("/api/chat", json={"prompt": "hello"})
+    assert resp.status_code == 401
+
+
+def test_chat_accepts_valid_token(monkeypatch):
+    monkeypatch.setenv("ARMORER_UI_API_TOKEN", "secret-token")
+    monkeypatch.setattr("armorer.web.api.ensure_armorer_core", lambda: None)
+
+    class DummyRelay:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def submit_task(self, prompt, source, metadata=None):
+            assert prompt == "hello"
+            assert source == "cli"
+            assert metadata
+            return "task-1"
+
+        def wait_for_response(self, task_id, timeout=300, poll_interval=0.5, include_ui_hints=False):
+            assert task_id == "task-1"
+            return {
+                "raw": {
+                    "response": {
+                        "message": "Hi from Armorer",
+                        "ui_action": {"type": "confirm", "message": "Proceed?"},
+                    }
+                }
+            }
+
+    monkeypatch.setattr("armorer.web.api.InboxOutboxRelay", DummyRelay)
+    resp = client.post(
+        "/api/chat",
+        headers={"X-ARMORER-UI-TOKEN": "secret-token"},
+        json={"prompt": "hello", "sessionId": "browser-1"},
+    )
+    assert resp.status_code == 200
+    payload = resp.json()
+    assert payload["ok"] is True
+    assert payload["message"] == "Hi from Armorer"
+    assert payload["ui_action"]["type"] == "confirm"
+
+
+def test_openclaw_chat_history_requires_token(monkeypatch):
+    monkeypatch.setenv("ARMORER_UI_API_TOKEN", "secret-token")
+    resp = client.get("/api/openclaw/chat/history", params={"sessionId": "chat-1"})
+    assert resp.status_code == 401
+
+
+def test_openclaw_chat_history_accepts_valid_token(monkeypatch):
+    monkeypatch.setenv("ARMORER_UI_API_TOKEN", "secret-token")
+    monkeypatch.setattr(
+        "armorer.web.api.openclaw_chat_history",
+        lambda session_id, limit=60: {
+            "ok": True,
+            "session_id": session_id,
+            "messages": [{"role": "assistant", "text": "hello"}],
+        },
+    )
+    resp = client.get(
+        "/api/openclaw/chat/history",
+        headers={"X-ARMORER-UI-TOKEN": "secret-token"},
+        params={"sessionId": "chat-1", "limit": 5},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["messages"][0]["text"] == "hello"
+
+
+def test_openclaw_chat_accepts_valid_token(monkeypatch):
+    monkeypatch.setenv("ARMORER_UI_API_TOKEN", "secret-token")
+    monkeypatch.setattr(
+        "armorer.web.api.run_openclaw_chat_turn",
+        lambda prompt, session_id: {
+            "ok": True,
+            "session_id": session_id,
+            "message": "OPENCLAW_OK",
+            "history": [
+                {"role": "user", "text": prompt},
+                {"role": "assistant", "text": "OPENCLAW_OK"},
+            ],
+        },
+    )
+    resp = client.post(
+        "/api/openclaw/chat",
+        headers={"X-ARMORER-UI-TOKEN": "secret-token"},
+        json={"prompt": "hi", "sessionId": "chat-1"},
+    )
+    assert resp.status_code == 200
+    payload = resp.json()
+    assert payload["message"] == "OPENCLAW_OK"
+    assert payload["history"][-1]["text"] == "OPENCLAW_OK"
