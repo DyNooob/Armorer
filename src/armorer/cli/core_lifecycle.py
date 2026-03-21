@@ -4,13 +4,18 @@ All subprocess-based Docker invocations are in clearly named functions
 so they can be replaced with Docker SDK for Python in a single place.
 """
 
+import json
 import os
 import secrets
+import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import time
+import hashlib
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
@@ -20,7 +25,7 @@ from urllib.error import URLError, HTTPError
 from armorer.config import ConfigManager
 from armorer import docker_runner
 
-from armorer.cli.common import armorer_config_dir, console, docker_daemon_unavailable, probe_docker_daemon
+from armorer.cli.common import armorer_config_dir, console, docker_daemon_unavailable, probe_docker_daemon, ui_confirm
 
 _CORE_PROVIDER_ENV_KEYS = {
     "openai": "OPENAI_API_KEY",
@@ -29,12 +34,165 @@ _CORE_PROVIDER_ENV_KEYS = {
     "openrouter": "OPENROUTER_API_KEY",
 }
 
+_SELF_DOCKER_IMAGE = "armorer-cli"
+_UI_DOCKER_IMAGE = "armorer-ui"
+_DOCKER_FINGERPRINT_LABEL = "armorer.build_fingerprint"
+_DOCKER_IMAGE_REBUILD_PATHS: dict[str, tuple[str, ...]] = {
+    _SELF_DOCKER_IMAGE: ("Dockerfile", "pyproject.toml", "uv.lock"),
+    _UI_DOCKER_IMAGE: (
+        "web/armorer-ui-selfhost/Dockerfile",
+        "web/armorer-ui-selfhost/package.json",
+        "web/armorer-ui-selfhost/next.config.ts",
+        "web/armorer-ui-selfhost/postcss.config.mjs",
+        "web/armorer-ui-selfhost/tailwind.config.ts",
+        "web/armorer-ui-selfhost/tsconfig.json",
+        "web/armorer-ui-selfhost/src/app/layout.tsx",
+        "web/armorer-ui-selfhost/src/app/globals.css",
+        "web/armorer-ui-selfhost/src/app/page.tsx",
+        "web/armorer-ui-selfhost/src/app/api/bootstrap/route.ts",
+        "web/armorer-ui-selfhost/src/lib/proxy.ts",
+        "web/armorer-ui-selfhost/src/lib/ui-token.ts",
+        "web/armorer-ui-selfhost/src/lib/authed-fetch.ts",
+    ),
+}
+_UI_API_REBUILD_PATHS: tuple[str, ...] = (
+    "src/armorer/web",
+    "src/armorer/config.py",
+    "src/armorer/core/response.py",
+    "src/armorer/tools/orchestrator.py",
+)
+_LOCAL_UI_API_HOSTS = {"127.0.0.1", "localhost", "0.0.0.0", "::1", "::"}
+_HOST_MANAGED_COMMANDS = {"rebuild", "ui-api"}
+
+
+@dataclass
+class SelfDockerImageStatus:
+    exists: bool
+    needs_rebuild: bool
+    reason: str = ""
+    current_fingerprint: str = ""
+    image_fingerprint: str = ""
+
 
 def _tail_detail(detail: str, *, limit: int = 4000) -> str:
     text = str(detail or "").strip()
     if len(text) <= limit:
         return text
     return f"...\n{text[-limit:]}"
+
+
+def should_skip_self_dockerize(argv: Optional[List[str]] = None) -> bool:
+    args = [str(arg or "").strip() for arg in (argv or sys.argv[1:]) if str(arg or "").strip()]
+    if not args:
+        return False
+    return args[0] in _HOST_MANAGED_COMMANDS
+
+
+def _project_watch_paths(project_root: Path, rel_paths: tuple[str, ...]) -> list[Path]:
+    paths: list[Path] = []
+    for rel in rel_paths:
+        path = Path(project_root) / rel
+        if path.is_dir():
+            for subpath in sorted(p for p in path.rglob("*") if p.is_file()):
+                paths.append(subpath)
+        elif path.exists() and path.is_file():
+            paths.append(path)
+    return paths
+
+
+def _docker_rebuild_watch_paths(project_root: Path, image: str) -> list[Path]:
+    return _project_watch_paths(project_root, _DOCKER_IMAGE_REBUILD_PATHS.get(image, ()))
+
+
+def _docker_build_fingerprint(project_root: Path, image: str) -> str:
+    digest = hashlib.sha256()
+    for path in _docker_rebuild_watch_paths(project_root, image):
+        rel = str(path.relative_to(project_root))
+        try:
+            data = path.read_bytes()
+        except Exception:
+            data = b""
+        digest.update(rel.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(data)
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def _ui_api_build_fingerprint(project_root: Path) -> str:
+    digest = hashlib.sha256()
+    for path in _project_watch_paths(project_root, _UI_API_REBUILD_PATHS):
+        rel = str(path.relative_to(project_root))
+        try:
+            data = path.read_bytes()
+        except Exception:
+            data = b""
+        digest.update(rel.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(data)
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def _docker_image_fingerprint(image: str) -> str:
+    try:
+        result = subprocess.run(
+            ["docker", "image", "inspect", image, "--format", f"{{{{index .Config.Labels \"{_DOCKER_FINGERPRINT_LABEL}\"}}}}"],
+            capture_output=True,
+            text=True,
+        )
+    except Exception:
+        return ""
+    if result.returncode != 0:
+        return ""
+    value = (result.stdout or "").strip()
+    if value in {"", "<no value>"}:
+        return ""
+    return value
+
+
+def docker_image_status(project_root: Optional[Path] = None, image: str = _SELF_DOCKER_IMAGE) -> SelfDockerImageStatus:
+    root = Path(project_root or Path.cwd())
+    try:
+        inspect_result = subprocess.run(
+            ["docker", "image", "inspect", image],
+            capture_output=True,
+            text=True,
+        )
+    except Exception:
+        return SelfDockerImageStatus(exists=False, needs_rebuild=True, reason="Docker image inspection failed.")
+
+    if inspect_result.returncode != 0:
+        return SelfDockerImageStatus(exists=False, needs_rebuild=True, reason=f"Docker image `{image}` is missing.")
+
+    current_fingerprint = _docker_build_fingerprint(root, image)
+    image_fingerprint = _docker_image_fingerprint(image)
+    if not image_fingerprint:
+        return SelfDockerImageStatus(
+            exists=True,
+            needs_rebuild=True,
+            reason=f"Docker image `{image}` predates rebuild tracking.",
+            current_fingerprint=current_fingerprint,
+            image_fingerprint=image_fingerprint,
+        )
+    if image_fingerprint != current_fingerprint:
+        return SelfDockerImageStatus(
+            exists=True,
+            needs_rebuild=True,
+            reason=f"Docker-relevant files changed since `{image}` was built.",
+            current_fingerprint=current_fingerprint,
+            image_fingerprint=image_fingerprint,
+        )
+    return SelfDockerImageStatus(
+        exists=True,
+        needs_rebuild=False,
+        current_fingerprint=current_fingerprint,
+        image_fingerprint=image_fingerprint,
+    )
+
+
+def self_docker_image_status(project_root: Optional[Path] = None, image: str = _SELF_DOCKER_IMAGE) -> SelfDockerImageStatus:
+    return docker_image_status(project_root=project_root, image=image)
 
 
 def _resolve_ui_api_token() -> str:
@@ -63,17 +221,166 @@ def _resolve_ui_api_token() -> str:
     return cached
 
 
-def _ensure_host_ui_api_process(api_base: str) -> bool:
+def _parse_ui_api_base(api_base: str) -> tuple[bool, str, str, int, str]:
     parsed = urlparse(api_base or "http://127.0.0.1:8788")
     scheme = parsed.scheme or "http"
-    host = parsed.hostname or "127.0.0.1"
+    bind_host = parsed.hostname or "127.0.0.1"
     port = parsed.port or 8788
-    if scheme not in {"http", "https"}:
-        return False
-    if host not in {"127.0.0.1", "localhost"}:
+    is_local = scheme in {"http", "https"} and bind_host in _LOCAL_UI_API_HOSTS
+    connect_host = "127.0.0.1" if bind_host in _LOCAL_UI_API_HOSTS else bind_host
+    normalized = f"{scheme}://{connect_host}:{port}"
+    return is_local, bind_host, connect_host, port, normalized
+
+
+def list_running_host_ui_api_pids(exclude_pid: Optional[int] = None) -> List[int]:
+    current_pid = int(exclude_pid or 0)
+    try:
+        result = subprocess.run(
+            ["ps", "-axo", "pid=,args="],
+            capture_output=True,
+            text=True,
+        )
+    except Exception:
+        return []
+    if result.returncode != 0:
+        return []
+    pids: List[int] = []
+    for raw_line in (result.stdout or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        pid_text, _, args = line.partition(" ")
+        try:
+            pid = int(pid_text.strip())
+        except Exception:
+            continue
+        normalized_args = " ".join(args.split())
+        if "uvicorn armorer.web.api:app" not in normalized_args:
+            continue
+        if current_pid and pid == current_pid:
+            continue
+        pids.append(pid)
+    return pids
+
+
+def _running_ui_api_base_from_pid(pid: int) -> str:
+    try:
+        result = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "args="],
+            capture_output=True,
+            text=True,
+        )
+    except Exception:
+        return ""
+    if result.returncode != 0:
+        return ""
+    args_text = (result.stdout or "").strip()
+    if not args_text:
+        return ""
+    try:
+        parts = shlex.split(args_text)
+    except Exception:
+        parts = args_text.split()
+    host = "127.0.0.1"
+    port = "8788"
+    for idx, part in enumerate(parts):
+        if part == "--host" and idx + 1 < len(parts):
+            host = str(parts[idx + 1] or "").strip() or host
+        elif part.startswith("--host="):
+            host = part.split("=", 1)[1].strip() or host
+        elif part == "--port" and idx + 1 < len(parts):
+            port = str(parts[idx + 1] or "").strip() or port
+        elif part.startswith("--port="):
+            port = part.split("=", 1)[1].strip() or port
+    is_local, _bind_host, connect_host, parsed_port, normalized = _parse_ui_api_base(f"http://{host}:{port}")
+    if not is_local:
+        return ""
+    return normalized
+
+
+def resolve_managed_host_ui_api_base(explicit_api_base: str = "") -> str:
+    candidate = str(explicit_api_base or "").strip()
+    if candidate:
+        is_local, _bind_host, _connect_host, _port, normalized = _parse_ui_api_base(candidate)
+        if is_local:
+            return normalized
+    for pid in list_running_host_ui_api_pids():
+        discovered = _running_ui_api_base_from_pid(pid)
+        if discovered:
+            return discovered
+    return "http://127.0.0.1:8788"
+
+
+def _read_text_file(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8").strip()
+    except Exception:
+        return ""
+
+
+def _terminate_pid(pid: int, *, wait_s: float = 3.0) -> None:
+    if not is_pid_alive(pid):
+        return
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except Exception:
+        return
+    deadline = time.time() + wait_s
+    while time.time() < deadline:
+        if not is_pid_alive(pid):
+            return
+        time.sleep(0.1)
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except Exception:
+        pass
+
+
+def stop_host_ui_api_process(api_base: str = "http://127.0.0.1:8788") -> None:
+    is_local, _bind_host, _connect_host, _port, _normalized = _parse_ui_api_base(api_base)
+    if not is_local:
+        return
+
+    config_dir = armorer_config_dir()
+    pid_file = config_dir / "ui-api.pid"
+    fp_file = config_dir / "ui-api.fingerprint"
+    lock_file = config_dir / "ui-api.lock"
+
+    with advisory_lock(lock_file):
+        known_pids: list[int] = []
+        try:
+            pid = int(_read_text_file(pid_file) or "0")
+        except Exception:
+            pid = 0
+        if pid:
+            known_pids.append(pid)
+        for running_pid in list_running_host_ui_api_pids(exclude_pid=pid):
+            if running_pid not in known_pids:
+                known_pids.append(running_pid)
+        for running_pid in known_pids:
+            _terminate_pid(running_pid)
+        for path in (pid_file, fp_file):
+            try:
+                path.unlink()
+            except Exception:
+                pass
+
+
+def _ensure_host_ui_api_process(api_base: str, *, force_restart: bool = False, project_root: Optional[Path] = None) -> bool:
+    is_local, bind_host, connect_host, port, normalized = _parse_ui_api_base(api_base)
+    scheme = urlparse(normalized).scheme or "http"
+    if not is_local:
         return False
 
-    status_url = f"{scheme}://{host}:{port}/api/status"
+    status_url = f"{scheme}://{connect_host}:{port}/api/status"
+    root = Path(project_root or Path.cwd())
+    config_dir = armorer_config_dir()
+    config_dir.mkdir(parents=True, exist_ok=True)
+    pid_file = config_dir / "ui-api.pid"
+    fp_file = config_dir / "ui-api.fingerprint"
+    lock_file = config_dir / "ui-api.lock"
+    log_path = config_dir / "logs" / "ui-api.log"
+    current_fingerprint = _ui_api_build_fingerprint(root)
 
     def _reachable() -> bool:
         try:
@@ -83,36 +390,67 @@ def _ensure_host_ui_api_process(api_base: str) -> bool:
         except Exception:
             return False
 
-    if _reachable():
-        return True
-
-    log_dir = armorer_config_dir() / "logs"
+    log_dir = config_dir / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
-    log_path = log_dir / "ui-api.log"
     env = os.environ.copy()
     env["ARMORER_UI_API_TOKEN"] = _resolve_ui_api_token()
 
-    try:
-        with open(log_path, "w", encoding="utf-8") as logf:
-            subprocess.Popen(
-                [
-                    sys.executable,
-                    "-m",
-                    "uvicorn",
-                    "armorer.web.api:app",
-                    "--host",
-                    host,
-                    "--port",
-                    str(port),
-                ],
-                cwd=str(Path.cwd()),
-                stdout=logf,
-                stderr=logf,
-                start_new_session=True,
-                env=env,
-            )
-    except Exception:
-        return False
+    with advisory_lock(lock_file):
+        existing_fingerprint = _read_text_file(fp_file)
+        managed_pid = 0
+        try:
+            managed_pid = int(_read_text_file(pid_file) or "0")
+        except Exception:
+            managed_pid = 0
+
+        if (
+            not force_restart
+            and managed_pid
+            and is_pid_alive(managed_pid)
+            and existing_fingerprint == current_fingerprint
+            and _reachable()
+        ):
+            return True
+
+        running_pids = list_running_host_ui_api_pids(exclude_pid=managed_pid)
+        if managed_pid and is_pid_alive(managed_pid):
+            _terminate_pid(managed_pid)
+        for running_pid in running_pids:
+            _terminate_pid(running_pid)
+        for path in (pid_file, fp_file):
+            try:
+                path.unlink()
+            except Exception:
+                pass
+
+        try:
+            with open(log_path, "a", encoding="utf-8") as logf:
+                proc = subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-m",
+                        "uvicorn",
+                        "armorer.web.api:app",
+                        "--host",
+                        bind_host,
+                        "--port",
+                        str(port),
+                    ],
+                    cwd=str(root),
+                    stdout=logf,
+                    stderr=logf,
+                    stdin=subprocess.DEVNULL,
+                    start_new_session=True,
+                    env=env,
+                )
+        except Exception:
+            return False
+
+        try:
+            pid_file.write_text(str(proc.pid))
+            fp_file.write_text(current_fingerprint)
+        except Exception:
+            pass
 
     for _ in range(20):
         time.sleep(0.5)
@@ -513,17 +851,25 @@ def ensure_self_docker_image(project_root: Optional[Path] = None, *, force_rebui
     rebuild = force_rebuild
     if rebuild is None:
         rebuild = str(os.getenv("ARMORER_REBUILD_IMAGE", "")).strip().lower() in {"1", "true", "yes", "on"}
-
-    inspect_result = subprocess.run(
-        ["docker", "image", "inspect", "armorer-cli"],
-        capture_output=True,
-        text=True,
-    )
-    if inspect_result.returncode == 0 and not rebuild:
+    status = docker_image_status(root, _SELF_DOCKER_IMAGE)
+    if not rebuild and status.exists and not status.needs_rebuild:
         return True
+    if not rebuild and status.needs_rebuild:
+        if sys.stdin.isatty() and sys.stdout.isatty():
+            rebuild = ui_confirm(f"{status.reason} Rebuild the Armorer sandbox image now?", default=True)
+            if not rebuild:
+                console.print(f"[yellow]Reusing existing sandbox image `{_SELF_DOCKER_IMAGE}` even though it may be stale.[/yellow]")
+                return True
+        else:
+            rebuild = True
 
+    build_cmd = ["docker", "build", "-t", _SELF_DOCKER_IMAGE]
+    fingerprint = _docker_build_fingerprint(root, _SELF_DOCKER_IMAGE)
+    if fingerprint:
+        build_cmd.extend(["--label", f"{_DOCKER_FINGERPRINT_LABEL}={fingerprint}"])
+    build_cmd.append(".")
     build_result = subprocess.run(
-        ["docker", "build", "-t", "armorer-cli", "."],
+        build_cmd,
         cwd=root,
         capture_output=True,
         text=True,
@@ -564,7 +910,8 @@ def ensure_armorer_core() -> None:
             return
 
     core_state = inspect_named_container(core_name)
-    if core_state.get("running") and not is_dev:
+    image_status = docker_image_status(Path.cwd(), _SELF_DOCKER_IMAGE)
+    if core_state.get("running") and not is_dev and not image_status.needs_rebuild:
         best_effort_core_autostarts()
         return
     if core_state.get("exists"):
@@ -575,13 +922,15 @@ def ensure_armorer_core() -> None:
             if detail:
                 console.print(f"[dim]{detail[:600]}[/dim]")
             raise SystemExit(1)
+        if image_status.needs_rebuild:
+            console.print(f"[dim]{image_status.reason} Restarting Armorer Core with a rebuilt sandbox image.[/dim]")
 
     project_root = Path.cwd()
     host_root = os.getenv("HOST_PROJECT_ROOT", str(project_root))
     host_config = os.getenv("HOST_ARMORER_CONFIG", str(armorer_config_dir()))
     host_installed = str(Path(host_root) / "installed")
 
-    if not ensure_self_docker_image(force_rebuild=is_dev):
+    if not ensure_self_docker_image(force_rebuild=(is_dev or image_status.needs_rebuild)):
         console.print("[yellow]⚠ Docker image build failed. Falling back to host core process.[/yellow]")
         ensure_host_core_process()
         best_effort_core_autostarts()
@@ -669,18 +1018,58 @@ def ensure_armorer_ui_container(
     host_port: int = 3000,
     api_base: Optional[str] = None,
     default_ui_token: Optional[str] = None,
+    force_rebuild: bool = False,
 ) -> bool:
     """Ensure the Armorer UI container is running and reachable on host_port."""
-    ui_name = "armorer-ui"
+    # region agent log
+    def _agent_dbg_ui(hypothesis_id: str, location: str, message: str, data: dict) -> None:
+        try:
+            _logp = (
+                Path(__file__).resolve().parents[3]
+                / ".cursor"
+                / "debug-047d00.log"
+            )
+            _logp.parent.mkdir(parents=True, exist_ok=True)
+            _line = json.dumps(
+                {
+                    "sessionId": "047d00",
+                    "hypothesisId": hypothesis_id,
+                    "location": location,
+                    "message": message,
+                    "data": data,
+                    "timestamp": int(time.time() * 1000),
+                },
+                ensure_ascii=False,
+            )
+            with open(_logp, "a", encoding="utf-8") as _lf:
+                _lf.write(_line + "\n")
+        except Exception:
+            pass
+
+    # endregion
+
+    ui_name = _UI_DOCKER_IMAGE
     project_root = Path.cwd()
     ui_dir = project_root / "web" / "armorer-ui-selfhost"
     dockerfile = ui_dir / "Dockerfile"
+    _agent_dbg_ui(
+        "H3",
+        "core_lifecycle:ensure_armorer_ui_container",
+        "paths",
+        {
+            "cwd": str(project_root),
+            "ui_dir_exists": ui_dir.is_dir(),
+            "dockerfile_exists": dockerfile.exists(),
+            "host_port": int(host_port),
+        },
+    )
     if not dockerfile.exists():
         console.print("[yellow]Armorer UI Dockerfile not found; skipping UI container bootstrap.[/yellow]")
         return False
 
     ui_state = inspect_named_container(ui_name)
-    if ui_state.get("running"):
+    image_status = docker_image_status(project_root, _UI_DOCKER_IMAGE)
+    if ui_state.get("running") and not force_rebuild and not image_status.needs_rebuild:
         return True
     if ui_state.get("exists"):
         remove_result = docker_runner.docker_rm([ui_name])
@@ -690,18 +1079,33 @@ def ensure_armorer_ui_container(
             if detail:
                 console.print(f"[dim]{detail[:600]}[/dim]")
             return False
+        if force_rebuild:
+            console.print(f"[dim]Force rebuilding `{ui_name}`.[/dim]")
+        elif image_status.needs_rebuild:
+            console.print(f"[dim]{image_status.reason} Restarting Armorer UI with a rebuilt image.[/dim]")
 
     with console.status("[bold cyan]Starting Armorer UI container..."):
         build_cmd = [
             "docker",
             "build",
             "-t",
-            "armorer-ui",
+            _UI_DOCKER_IMAGE,
+            "--label",
+            f"{_DOCKER_FINGERPRINT_LABEL}={_docker_build_fingerprint(project_root, _UI_DOCKER_IMAGE)}",
             "-f",
             str(dockerfile),
             str(ui_dir),
         ]
         build_result = subprocess.run(build_cmd, capture_output=True, text=True)
+        _agent_dbg_ui(
+            "H2",
+            "core_lifecycle:ensure_armorer_ui_container",
+            "docker_build",
+            {
+                "returncode": build_result.returncode,
+                "stderr_tail": ((build_result.stderr or "")[-400:]),
+            },
+        )
         if build_result.returncode != 0:
             detail = ((build_result.stderr or "") + "\n" + (build_result.stdout or "")).strip()
             console.print("[yellow]Failed to build Armorer UI image.[/yellow]")
@@ -720,10 +1124,21 @@ def ensure_armorer_ui_container(
             "-e",
             f"ARMORER_API_BASE={api_base or 'http://host.docker.internal:8788'}",
             "-e",
+            f"ARMORER_UI_API_TOKEN={default_ui_token or ''}",
+            "-e",
             f"ARMORER_UI_DEFAULT_TOKEN={default_ui_token or ''}",
-            "armorer-ui",
+            _UI_DOCKER_IMAGE,
         ]
         run_result = subprocess.run(run_cmd, capture_output=True, text=True)
+        _agent_dbg_ui(
+            "H2",
+            "core_lifecycle:ensure_armorer_ui_container",
+            "docker_run",
+            {
+                "returncode": run_result.returncode,
+                "stderr_tail": ((run_result.stderr or "")[-400:]),
+            },
+        )
         if run_result.returncode != 0:
             detail = ((run_result.stderr or "") + "\n" + (run_result.stdout or "")).strip()
             console.print("[yellow]Failed to start Armorer UI container.[/yellow]")
@@ -757,6 +1172,8 @@ def check_self_dockerize() -> None:
                 _ensure_host_ui_api_process(api_base)
             force_rebuild = str(os.getenv("ARMORER_SANDBOX_REBUILD", "")).strip().lower() in {"1", "true", "yes", "on"}
             sandbox_name = os.getenv("ARMORER_SANDBOX_NAME", "armorer-sandbox")
+            image_status = self_docker_image_status(project_root, _SELF_DOCKER_IMAGE)
+            refresh_container = bool(force_rebuild or image_status.needs_rebuild)
 
             def _container_state(name: str) -> Optional[str]:
                 inspect = subprocess.run(
@@ -768,17 +1185,13 @@ def check_self_dockerize() -> None:
                     return None
                 return (inspect.stdout or "").strip() or None
 
-            image_present = subprocess.run(
-                ["docker", "image", "inspect", "armorer-cli"],
-                capture_output=True,
-                text=True,
-            ).returncode == 0
-            if force_rebuild:
+            if refresh_container:
                 subprocess.run(["docker", "rm", "-f", sandbox_name], capture_output=True, text=True)
-            if force_rebuild or not image_present:
-                console.print("[dim]Preparing sandbox image 'armorer-cli'...[/dim]")
-                subprocess.run(["docker", "build", "-t", "armorer-cli", "."], cwd=project_root, check=True)
-            else:
+            if refresh_container and image_status.reason:
+                console.print(f"[dim]{image_status.reason}[/dim]")
+            if not ensure_self_docker_image(project_root, force_rebuild=refresh_container):
+                raise RuntimeError("Failed to build Armorer sandbox image.")
+            elif not refresh_container:
                 console.print("[dim]Reusing existing sandbox image 'armorer-cli'.[/dim]")
 
             state = _container_state(sandbox_name)

@@ -18,6 +18,27 @@ def test_status_endpoint_shape(monkeypatch):
     assert "runtime_mode" in payload
 
 
+def test_settings_endpoint_shape(monkeypatch):
+    monkeypatch.setattr(
+        "armorer.web.api.settings_summary",
+        lambda: {
+            "ok": True,
+            "config_dir": "/tmp/.armorer",
+            "env_path": ".env",
+            "vault_path": "/tmp/.armorer/vault.json",
+            "non_secret_settings": [{"key": "MODEL_PROVIDER", "value": "openai", "source": "env_file"}],
+            "secret_settings": [{"key": "OPENAI_API_KEY", "configured": True, "source": "vault", "description": "", "aliases": []}],
+            "guard_settings": {"alerting_enabled": True},
+        },
+    )
+    resp = client.get("/api/settings")
+    assert resp.status_code == 200
+    payload = resp.json()
+    assert payload["ok"] is True
+    assert payload["non_secret_settings"][0]["key"] == "MODEL_PROVIDER"
+    assert payload["secret_settings"][0]["key"] == "OPENAI_API_KEY"
+
+
 def test_get_job_not_found(monkeypatch):
     monkeypatch.setattr(
         "armorer.web.api.orchestrator.get_job_status",

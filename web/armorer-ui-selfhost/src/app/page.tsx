@@ -24,7 +24,10 @@ export default function HomePage() {
   const [activeJobId, setActiveJobId] = useState<string>("");
 
   useEffect(() => {
-    fetch("/api/status").then((r) => r.json()).then(setStatus).catch(() => null);
+    fetch("/api/status")
+      .then((r) => r.json())
+      .then((payload) => setStatus(payload))
+      .catch(() => null);
     fetch("/api/alerts").then((r) => r.json()).then(setAlerts).catch(() => null);
     const remembered = localStorage.getItem("armorer.activeJobId") || "";
     if (remembered) setActiveJobId(remembered);

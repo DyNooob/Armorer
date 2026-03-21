@@ -1,40 +1,59 @@
 import { NextRequest, NextResponse } from "next/server";
 
-const API_BASE = (process.env.ARMORER_API_BASE || "http://127.0.0.1:8788").replace(/\/+$/, "");
 const UI_TOKEN_HEADER = "X-ARMORER-UI-TOKEN";
 
-function buildUpstreamUrl(path: string): string {
-  return `${API_BASE}${path.startsWith("/") ? path : `/${path}`}`;
+function candidateApiBases(): string[] {
+  const raw = [
+    process.env.ARMORER_API_BASE || "",
+    "http://127.0.0.1:8788",
+    "http://host.docker.internal:8788",
+  ];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const value of raw) {
+    const normalized = String(value || "").trim().replace(/\/+$/, "");
+    if (!normalized || seen.has(normalized)) continue;
+    seen.add(normalized);
+    out.push(normalized);
+  }
+  return out;
+}
+
+function buildUpstreamUrl(base: string, path: string): string {
+  return `${base}${path.startsWith("/") ? path : `/${path}`}`;
 }
 
 async function proxyUpstream(
   path: string,
   init?: RequestInit,
 ): Promise<NextResponse> {
-  try {
-    const upstream = await fetch(buildUpstreamUrl(path), {
-      cache: "no-store",
-      ...init,
-    });
-    const body = await upstream.text();
-    const contentType = upstream.headers.get("content-type") || "application/json; charset=utf-8";
-    return new NextResponse(body, {
-      status: upstream.status,
-      headers: {
-        "content-type": contentType,
-      },
-    });
-  } catch (error) {
-    const message =
-      error instanceof Error ? error.message : "Could not reach Armorer UI API.";
-    return NextResponse.json(
-      {
-        ok: false,
-        message,
-      },
-      { status: 502 },
-    );
+  let lastError = "Could not reach Armorer UI API.";
+  for (const base of candidateApiBases()) {
+    try {
+      const upstream = await fetch(buildUpstreamUrl(base, path), {
+        cache: "no-store",
+        ...init,
+      });
+      const body = await upstream.text();
+      const contentType = upstream.headers.get("content-type") || "application/json; charset=utf-8";
+      return new NextResponse(body, {
+        status: upstream.status,
+        headers: {
+          "content-type": contentType,
+        },
+      });
+    } catch (error) {
+      lastError =
+        error instanceof Error ? error.message : "Could not reach Armorer UI API.";
+    }
   }
+  return NextResponse.json(
+    {
+      ok: false,
+      message: lastError,
+    },
+    { status: 502 },
+  );
 }
 
 export async function proxyGet(

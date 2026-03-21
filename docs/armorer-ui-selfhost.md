@@ -60,6 +60,7 @@ Exposed by `src/armorer/web/api.py`:
 
 - header: `X-ARMORER-UI-TOKEN`
 - server env: `ARMORER_UI_API_TOKEN`
+- UI bootstrap uses the same `ARMORER_UI_API_TOKEN` value; `ARMORER_UI_DEFAULT_TOKEN` is only a compatibility fallback for older launches.
 
 ## Long-running UX behavior
 
@@ -83,4 +84,3 @@ cd web/armorer-ui-selfhost
 npm install
 ARMORER_API_BASE=http://127.0.0.1:8788 npm run dev
 ```
-

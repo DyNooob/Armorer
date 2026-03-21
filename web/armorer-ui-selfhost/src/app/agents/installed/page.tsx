@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
+import { authorizedFetch } from "@/lib/authed-fetch";
 import { loadInitialUiToken, persistUiToken } from "@/lib/ui-token";
 
 type InstalledAgent = {
@@ -32,10 +33,6 @@ export default function InstalledAgentsPage() {
       .catch(() => setPayload({ count: 0, agents: [] }));
   }, []);
 
-  useEffect(() => {
-    persistUiToken(token);
-  }, [token]);
-
   const agents = useMemo(() => payload?.agents || [], [payload]);
 
   const triggerJob = async (
@@ -47,13 +44,15 @@ export default function InstalledAgentsPage() {
     setBusyAgent(alias);
     setMessage("");
     try {
-      const res = await fetch(path, {
+      const res = await authorizedFetch(path, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "X-ARMORER-UI-TOKEN": token,
         },
         body: JSON.stringify(body),
+      }, {
+        token,
+        onTokenChange: setToken,
       });
       const data = await res.json();
       if (!res.ok) {
@@ -91,7 +90,11 @@ export default function InstalledAgentsPage() {
               className="mt-1 w-full rounded-md border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm md:w-96"
               placeholder="Required for run and uninstall actions"
               value={token}
-              onChange={(e) => setToken(e.target.value)}
+              onChange={(e) => {
+                const next = e.target.value;
+                setToken(next);
+                persistUiToken(next, { manual: true });
+              }}
             />
           </label>
           <button

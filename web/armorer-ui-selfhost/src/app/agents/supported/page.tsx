@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
+import { authorizedFetch } from "@/lib/authed-fetch";
 import { loadInitialUiToken, persistUiToken } from "@/lib/ui-token";
 
 type SupportedAgent = {
@@ -24,10 +25,6 @@ export default function SupportedAgentsPage() {
       .catch(() => setAgents([]));
   }, []);
 
-  useEffect(() => {
-    persistUiToken(token);
-  }, [token]);
-
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (!q) return agents;
@@ -35,13 +32,15 @@ export default function SupportedAgentsPage() {
   }, [agents, query]);
 
   const install = async (id: string) => {
-    const res = await fetch("/api/actions/install", {
+    const res = await authorizedFetch("/api/actions/install", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "X-ARMORER-UI-TOKEN": token,
       },
       body: JSON.stringify({ agent: id, alias: aliasMap[id] || undefined, skipScan: true }),
+    }, {
+      token,
+      onTokenChange: setToken,
     });
     const data = await res.json();
     if (data?.job_id) {
@@ -64,7 +63,11 @@ export default function SupportedAgentsPage() {
           className="w-80 rounded-md border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm"
           placeholder="X-ARMORER-UI-TOKEN"
           value={token}
-          onChange={(e) => setToken(e.target.value)}
+          onChange={(e) => {
+            const next = e.target.value;
+            setToken(next);
+            persistUiToken(next, { manual: true });
+          }}
         />
       </div>
       {message ? <p className="text-sm text-emerald-300">{message}</p> : null}

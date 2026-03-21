@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -79,6 +80,29 @@ def status_summary() -> dict[str, Any]:
     cm = ConfigManager()
     provider = (cm.get_key("MODEL_PROVIDER") or "").strip().lower()
     model = (cm.get_key("Armorer_MODEL") or "").strip()
+    # region agent log
+    try:
+        _logp = Path(__file__).resolve().parents[3] / ".cursor" / "debug-047d00.log"
+        _line = json.dumps(
+            {
+                "sessionId": "047d00",
+                "runId": "ui-setup-gate",
+                "hypothesisId": "H3",
+                "location": "services.py:status_summary",
+                "message": "status computed",
+                "data": {
+                    "provider": provider,
+                    "model_present": bool(model),
+                },
+                "timestamp": int(__import__("time").time() * 1000),
+            },
+            ensure_ascii=False,
+        )
+        with open(_logp, "a", encoding="utf-8") as _f:
+            _f.write(_line + "\n")
+    except Exception:
+        pass
+    # endregion
 
     key_map = {
         "openai": "OPENAI_API_KEY",
@@ -149,6 +173,94 @@ def alerts_summary() -> dict[str, Any]:
         "telegram_allow_unconfigured_admins": bool(settings.get("telegram_allow_unconfigured_admins", False)),
         "recent_alert_count": recent_count,
         "latest_alert_at": latest_at,
+    }
+
+
+def _load_guard_settings(config_dir: Path) -> dict[str, Any]:
+    settings_path = config_dir / "guard_settings.json"
+    try:
+        if settings_path.exists():
+            parsed = json.loads(settings_path.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                return parsed
+    except Exception:
+        pass
+    return {}
+
+
+def _setting_value(value: Any) -> Any:
+    if value is None:
+        return ""
+    if isinstance(value, (str, int, float, bool, list, dict)):
+        return value
+    return str(value)
+
+
+def settings_summary() -> dict[str, Any]:
+    cm = ConfigManager()
+    env_file_settings = cm.load_env()
+    vault = cm._load_vault()
+
+    non_secret_keys = set(env_file_settings.keys())
+    non_secret_keys.update(
+        key
+        for key, value in os.environ.items()
+        if value
+        and not cm.is_secret(key)
+        and (
+            key.startswith("ARMORER_")
+            or key in {"MODEL_PROVIDER", "Armorer_MODEL", "LANGFUSE_ENABLED", "LANGFUSE_BASE_URL", "OLLAMA_BASE_URL"}
+        )
+    )
+
+    non_secret = []
+    for key in sorted(non_secret_keys):
+        value = cm.get_key(key)
+        source = "env_file" if key in env_file_settings else "environment"
+        non_secret.append(
+            {
+                "key": key,
+                "value": _setting_value(value),
+                "source": source,
+            }
+        )
+
+    secret_keys = set(vault.get("secrets", {}).keys())
+    secret_keys.update(
+        key
+        for key, value in os.environ.items()
+        if value
+        and cm.is_secret(key)
+        and (
+            key.startswith("ARMORER_")
+            or key.endswith("_API_KEY")
+            or key in {"TELEGRAM_BOT_TOKEN", "LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY"}
+        )
+    )
+
+    secrets = []
+    for key in sorted(secret_keys):
+        meta = vault.get("keys", {}).get(key, {})
+        source = "vault" if key in vault.get("secrets", {}) else "environment"
+        configured = bool(cm.get_key(key))
+        secrets.append(
+            {
+                "key": key,
+                "configured": configured,
+                "source": source,
+                "description": str(meta.get("description") or "").strip(),
+                "aliases": [str(alias or "").strip() for alias in meta.get("aliases", []) if str(alias or "").strip()],
+            }
+        )
+
+    return {
+        "ok": True,
+        "config_dir": str(cm.CONFIG_DIR),
+        "env_path": str(cm.env_path),
+        "vault_path": str(cm.VAULT_FILE),
+        "non_secret_settings": non_secret,
+        "secret_settings": secrets,
+        "guard_settings": _load_guard_settings(Path(cm.CONFIG_DIR)),
     }
 
 

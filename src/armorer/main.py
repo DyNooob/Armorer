@@ -90,6 +90,7 @@ _inspect_named_container = cli_lifecycle.inspect_named_container
 _is_pid_alive = cli_lifecycle.is_pid_alive
 _list_running_telegram_gateway_pids = cli_lifecycle.list_running_telegram_gateway_pids
 _list_running_host_core_pids = cli_lifecycle.list_running_host_core_pids
+_list_running_host_ui_api_pids = cli_lifecycle.list_running_host_ui_api_pids
 _advisory_lock = cli_lifecycle.advisory_lock
 _release_owned_pid_file = cli_lifecycle.release_owned_pid_file
 _claim_telegram_gateway_singleton = cli_lifecycle.claim_telegram_gateway_singleton
@@ -103,6 +104,8 @@ _best_effort_core_autostarts = cli_lifecycle.best_effort_core_autostarts
 _ensure_armorer_core = cli_lifecycle.ensure_armorer_core
 _ensure_armorer_ui_container = cli_lifecycle.ensure_armorer_ui_container
 _ensure_host_ui_api_process = cli_lifecycle._ensure_host_ui_api_process
+_resolve_managed_host_ui_api_base = cli_lifecycle.resolve_managed_host_ui_api_base
+_stop_host_ui_api_process = cli_lifecycle.stop_host_ui_api_process
 _resolve_ui_api_token = cli_lifecycle._resolve_ui_api_token
 from armorer.cli import run as cli_run
 from armorer.cli import install as cli_install
@@ -461,7 +464,8 @@ def _app_configure_impl(agent: str) -> None:
     )
 
 
-cli_lifecycle.check_self_dockerize()
+if not cli_lifecycle.should_skip_self_dockerize():
+    cli_lifecycle.check_self_dockerize()
 
 
 def _print_logo():
@@ -2924,6 +2928,63 @@ def config():
     cli_config_cmd.config_impl(print_logo=_print_logo, armorer_config_dir=_armorer_config_dir)
 
 
+@app.command()
+def rebuild(
+    target: str = typer.Argument("all", help="What to rebuild: all, core, or ui."),
+    clean: bool = typer.Option(False, "--clean", help="Remove the managed image before rebuilding it."),
+):
+    """Rebuild Armorer-managed runtime components, including the host UI API."""
+    target_value = str(target or "all").strip().lower()
+    if target_value not in {"all", "core", "ui"}:
+        console.print("[bold red]Invalid rebuild target.[/bold red] Use `all`, `core`, or `ui`.")
+        raise typer.Exit(code=2)
+
+    failures: list[str] = []
+
+    if target_value in {"all", "core"}:
+        console.print("[dim]Rebuilding Armorer sandbox image `armorer-cli`...[/dim]")
+        core_state = _inspect_named_container("armorer-core")
+        if core_state.get("exists"):
+            subprocess.run(["docker", "rm", "-f", "armorer-core"], capture_output=True, text=True)
+        if clean:
+            subprocess.run(["docker", "rmi", "-f", "armorer-cli"], capture_output=True, text=True)
+        if not _ensure_self_docker_image(force_rebuild=True):
+            failures.append("core image rebuild failed")
+        else:
+            _ensure_armorer_core()
+
+    if target_value in {"all", "ui"}:
+        explicit_api_base = str(os.getenv("ARMORER_API_BASE", "")).strip()
+        host_ui_api_base = _resolve_managed_host_ui_api_base(explicit_api_base)
+        if clean or _list_running_host_ui_api_pids():
+            _stop_host_ui_api_process(host_ui_api_base)
+        if not _ensure_host_ui_api_process(host_ui_api_base, force_restart=True):
+            failures.append("ui api restart failed")
+
+        console.print("[dim]Rebuilding Armorer UI image `armorer-ui`...[/dim]")
+        ui_state = _inspect_named_container("armorer-ui")
+        if ui_state.get("exists"):
+            subprocess.run(["docker", "rm", "-f", "armorer-ui"], capture_output=True, text=True)
+        if clean:
+            subprocess.run(["docker", "rmi", "-f", "armorer-ui"], capture_output=True, text=True)
+        ui_token = _resolve_ui_api_token()
+        ui_kwargs: dict[str, Any] = {
+            "default_ui_token": ui_token,
+            "force_rebuild": True,
+        }
+        if explicit_api_base:
+            ui_kwargs["api_base"] = explicit_api_base
+        if not _ensure_armorer_ui_container(**ui_kwargs):
+            failures.append("ui image rebuild failed")
+
+    if failures:
+        console.print(f"[bold red]Rebuild failed:[/bold red] {'; '.join(failures)}")
+        raise typer.Exit(code=1)
+
+    label = "all managed images" if target_value == "all" else f"{target_value} image"
+    console.print(f"[green]Rebuild complete for {label}.[/green]")
+
+
 @app.command("ui-api")
 def ui_api(
     host: str = typer.Option("127.0.0.1", "--host", help="Bind host for Armorer UI API."),
@@ -3006,20 +3067,7 @@ def _armorer_cli_root(ctx: typer.Context) -> None:
     from armorer.cli import first_run as first_run_mod
 
     cfg_dir = _armorer_config_dir()
-    if not first_run_mod.is_first_run_setup_complete(cfg_dir):
-        from armorer.cli import first_run_wizard as first_run_wizard_mod
-
-        ok = first_run_mod.run_first_run_onboarding(
-            config_impl=lambda: first_run_wizard_mod.run_initial_setup_wizard(
-                print_logo=_print_logo
-            ),
-            config_dir=cfg_dir,
-        )
-        if not ok:
-            console.print(
-                "[bold red]Armorer setup is required before use. Run `armorer` again to finish setup.[/bold red]"
-            )
-            raise typer.Exit(code=1)
+    setup_complete = first_run_mod.is_first_run_setup_complete(cfg_dir)
 
     from armorer.cli import dashboard as dashboard_mod
 
@@ -3043,12 +3091,49 @@ def _armorer_cli_root(ctx: typer.Context) -> None:
                 from urllib.request import Request, urlopen
                 from urllib.error import URLError, HTTPError
 
+                # region agent log
+                def _agent_dbg_ui(hypothesis_id: str, location: str, message: str, data: dict) -> None:
+                    try:
+                        import json as _json
+
+                        _logp = (
+                            Path(__file__).resolve().parents[2]
+                            / ".cursor"
+                            / "debug-047d00.log"
+                        )
+                        _logp.parent.mkdir(parents=True, exist_ok=True)
+                        _line = _json.dumps(
+                            {
+                                "sessionId": "047d00",
+                                "hypothesisId": hypothesis_id,
+                                "location": location,
+                                "message": message,
+                                "data": data,
+                                "timestamp": int(time.time() * 1000),
+                            },
+                            ensure_ascii=False,
+                        )
+                        with open(_logp, "a", encoding="utf-8") as _lf:
+                            _lf.write(_line + "\n")
+                    except Exception:
+                        pass
+
+                # endregion
+
                 def _url_reachable(url: str) -> bool:
                     try:
                         req = Request(url, method="GET")
                         with urlopen(req, timeout=1.0) as resp:
                             return int(getattr(resp, "status", 200) or 200) < 500
-                    except (HTTPError, URLError, TimeoutError, ValueError):
+                    except HTTPError as he:
+                        _agent_dbg_ui(
+                            "H1",
+                            "main.py:_url_reachable",
+                            "http_error",
+                            {"url": url, "code": getattr(he, "code", None)},
+                        )
+                        return False
+                    except (URLError, TimeoutError, ValueError):
                         return False
                     except Exception:
                         return False
@@ -3079,6 +3164,7 @@ def _armorer_cli_root(ctx: typer.Context) -> None:
                     try:
                         env = os.environ.copy()
                         env["ARMORER_API_BASE"] = api_base
+                        env["ARMORER_UI_API_TOKEN"] = ui_token
                         env["ARMORER_UI_DEFAULT_TOKEN"] = ui_token
                         with open(log_path, "w", encoding="utf-8") as logf:
                             logf.write(
@@ -3142,7 +3228,33 @@ def _armorer_cli_root(ctx: typer.Context) -> None:
                         probe_url = ui_url
                         host_hint = ui_url
 
-                    if _url_reachable(probe_url):
+                    _agent_dbg_ui(
+                        "H4",
+                        "main.py:sandbox_ui_probe",
+                        "sandbox_probe_setup",
+                        {
+                            "ui_url": ui_url,
+                            "probe_url": probe_url,
+                            "port": port,
+                            "target_path": target_path,
+                            "cwd": str(Path.cwd()),
+                        },
+                    )
+                    _probe_ok0 = _url_reachable(probe_url)
+                    _root_url = f"{scheme}://host.docker.internal:{port}/"
+                    _root_ok = _url_reachable(_root_url)
+                    _agent_dbg_ui(
+                        "H1",
+                        "main.py:sandbox_ui_probe",
+                        "initial_probe",
+                        {
+                            "probe_url": probe_url,
+                            "reachable": _probe_ok0,
+                            "root_url": _root_url,
+                            "root_reachable": _root_ok,
+                        },
+                    )
+                    if _probe_ok0:
                         console.print(
                             f"[yellow]Running inside Armorer sandbox.[/yellow] Open this URL on host: {host_hint}"
                         )
@@ -3150,18 +3262,39 @@ def _armorer_cli_root(ctx: typer.Context) -> None:
                     auto_start_ui = str(
                         os.getenv("ARMORER_UI_AUTO_START", "true")
                     ).strip().lower() in {"1", "true", "yes", "on"}
+                    _agent_dbg_ui(
+                        "H2",
+                        "main.py:sandbox_ui_autostart",
+                        "before_ensure_container",
+                        {"auto_start_ui": auto_start_ui, "port": port},
+                    )
                     if auto_start_ui:
                         api_base = str(
                             os.getenv("ARMORER_API_BASE", "http://host.docker.internal:8788")
                         ).strip()
-                        if _ensure_armorer_ui_container(
+                        _ensured = _ensure_armorer_ui_container(
                             host_port=port,
                             api_base=api_base,
                             default_ui_token=ui_token,
-                        ):
-                            for _ in range(20):
+                        )
+                        _agent_dbg_ui(
+                            "H2",
+                            "main.py:sandbox_ui_autostart",
+                            "after_ensure_container",
+                            {"ensured": _ensured},
+                        )
+                        if _ensured:
+                            for _i in range(20):
                                 time.sleep(1.0)
-                                if _url_reachable(probe_url):
+                                _ok = _url_reachable(probe_url)
+                                if _i in (0, 9, 19) or _ok:
+                                    _agent_dbg_ui(
+                                        "H5",
+                                        "main.py:sandbox_ui_wait",
+                                        "poll_probe",
+                                        {"iteration": _i, "probe_url": probe_url, "reachable": _ok},
+                                    )
+                                if _ok:
                                     console.print(
                                         f"[yellow]Running inside Armorer sandbox.[/yellow] Open this URL on host: {host_hint}"
                                     )
@@ -3207,6 +3340,21 @@ def _armorer_cli_root(ctx: typer.Context) -> None:
             print_help_text=_print_root_help_text,
         )
         raise typer.Exit(code=0)
+
+    if not setup_complete:
+        from armorer.cli import first_run_wizard as first_run_wizard_mod
+
+        ok = first_run_mod.run_first_run_onboarding(
+            config_impl=lambda: first_run_wizard_mod.run_initial_setup_wizard(
+                print_logo=_print_logo
+            ),
+            config_dir=cfg_dir,
+        )
+        if not ok:
+            console.print(
+                "[bold red]Armorer setup is required before use. Run `armorer` again to finish setup.[/bold red]"
+            )
+            raise typer.Exit(code=1)
 
     _print_root_help_text()
     raise typer.Exit(code=0)

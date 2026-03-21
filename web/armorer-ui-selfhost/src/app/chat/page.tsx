@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { authorizedFetch } from "@/lib/authed-fetch";
 import { loadInitialUiToken, persistUiToken } from "@/lib/ui-token";
 
 const CHAT_SESSION_KEY = "armorer.chatSessionId";
@@ -136,13 +137,12 @@ export default function ChatPage() {
   }, []);
 
   useEffect(() => {
-    persistUiToken(token);
     try {
       localStorage.setItem(OPENCLAW_SESSION_KEY, openclawSessionId);
     } catch {
       // Ignore storage errors and keep the in-memory value.
     }
-  }, [openclawSessionId, token]);
+  }, [openclawSessionId]);
 
   useEffect(() => {
     setAgentThreads((prev) => {
@@ -240,13 +240,15 @@ export default function ChatPage() {
     setManagerPrompt("");
 
     try {
-      const res = await fetch("/api/chat", {
+      const res = await authorizedFetch("/api/chat", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "X-ARMORER-UI-TOKEN": token,
         },
         body: JSON.stringify({ prompt: trimmed, sessionId }),
+      }, {
+        token,
+        onTokenChange: setToken,
       });
       const data = (await res.json()) as ChatResponse;
       const reply = data?.message || (res.ok ? "No response." : "Chat request failed.");
@@ -286,17 +288,19 @@ export default function ChatPage() {
     }));
 
     try {
-      const res = await fetch("/api/actions/run", {
+      const res = await authorizedFetch("/api/actions/run", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "X-ARMORER-UI-TOKEN": token,
         },
         body: JSON.stringify({
           agent: agent.alias,
           mode: "background",
           ...(nextCommand ? { command: nextCommand } : {}),
         }),
+      }, {
+        token,
+        onTokenChange: setToken,
       });
       const data = await res.json();
       if (!res.ok) {
@@ -374,10 +378,9 @@ export default function ChatPage() {
     if (!token.trim()) return;
     if (selectedSurface !== "agent:openclaw") return;
     let cancelled = false;
-    fetch(`/api/openclaw/chat/history?sessionId=${encodeURIComponent(openclawSessionId)}`, {
-      headers: {
-        "X-ARMORER-UI-TOKEN": token,
-      },
+    authorizedFetch(`/api/openclaw/chat/history?sessionId=${encodeURIComponent(openclawSessionId)}`, undefined, {
+      token,
+      onTokenChange: setToken,
     })
       .then((r) => r.json())
       .then((data) => {
@@ -413,13 +416,15 @@ export default function ChatPage() {
     setOpenclawMessages((prev) => [...prev, { role: "user", text: trimmed }]);
     setOpenclawPrompt("");
     try {
-      const res = await fetch("/api/openclaw/chat", {
+      const res = await authorizedFetch("/api/openclaw/chat", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "X-ARMORER-UI-TOKEN": token,
         },
         body: JSON.stringify({ prompt: trimmed, sessionId: openclawSessionId }),
+      }, {
+        token,
+        onTokenChange: setToken,
       });
       const data = await res.json();
       if (!res.ok) {
@@ -486,7 +491,11 @@ export default function ChatPage() {
             <input
               className="mt-2 w-full rounded-2xl border border-zinc-700 bg-zinc-950 px-4 py-3 text-sm text-zinc-100 outline-none transition focus:border-emerald-500"
               value={token}
-              onChange={(e) => setToken(e.target.value)}
+              onChange={(e) => {
+                const next = e.target.value;
+                setToken(next);
+                persistUiToken(next, { manual: true });
+              }}
               placeholder="Required for chat and run actions"
             />
           </label>

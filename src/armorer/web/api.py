@@ -25,6 +25,7 @@ from armorer.web.services import (
     read_recent_jobs,
     run_openclaw_chat_turn,
     sanitize_job_payload,
+    settings_summary,
     status_summary,
     supported_agents_summary,
 )
@@ -41,6 +42,11 @@ def get_status() -> dict:
 @app.get("/api/alerts")
 def get_alerts() -> dict:
     return alerts_summary()
+
+
+@app.get("/api/settings")
+def get_settings() -> dict:
+    return settings_summary()
 
 
 @app.get("/api/agents/supported")
