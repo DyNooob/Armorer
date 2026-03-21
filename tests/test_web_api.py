@@ -1,4 +1,5 @@
 from fastapi.testclient import TestClient
+from types import SimpleNamespace
 
 from armorer.web.api import app
 
@@ -9,7 +10,12 @@ client = TestClient(app)
 def test_status_endpoint_shape(monkeypatch):
     monkeypatch.setattr(
         "armorer.web.api.status_summary",
-        lambda: {"ok": True, "runtime_mode": "docker-enabled", "core_running": True},
+        lambda: {
+            "ok": True,
+            "runtime_mode": "docker-enabled",
+            "core_running": True,
+            "telegram": {"enabled": True, "bot_token_configured": True, "routing_configured": True, "setup_complete": True},
+        },
     )
     resp = client.get("/api/status")
     assert resp.status_code == 200
@@ -29,6 +35,7 @@ def test_settings_endpoint_shape(monkeypatch):
             "non_secret_settings": [{"key": "MODEL_PROVIDER", "value": "openai", "source": "env_file"}],
             "secret_settings": [{"key": "OPENAI_API_KEY", "configured": True, "source": "vault", "description": "", "aliases": []}],
             "guard_settings": {"alerting_enabled": True},
+            "sections": {"llm": {"provider": "openai", "required_key": "OPENAI_API_KEY", "credential_present": True, "model_choices": ["gpt-5.4"]}},
         },
     )
     resp = client.get("/api/settings")
@@ -37,6 +44,147 @@ def test_settings_endpoint_shape(monkeypatch):
     assert payload["ok"] is True
     assert payload["non_secret_settings"][0]["key"] == "MODEL_PROVIDER"
     assert payload["secret_settings"][0]["key"] == "OPENAI_API_KEY"
+    assert payload["sections"]["llm"]["provider"] == "openai"
+    assert payload["sections"]["llm"]["required_key"] == "OPENAI_API_KEY"
+
+
+def test_settings_update_requires_token(monkeypatch):
+    monkeypatch.setenv("ARMORER_UI_API_TOKEN", "secret-token")
+    resp = client.post("/api/settings", json={"llm": {"provider": "openai"}})
+    assert resp.status_code == 401
+
+
+def test_settings_update_accepts_valid_token(monkeypatch):
+    monkeypatch.setenv("ARMORER_UI_API_TOKEN", "secret-token")
+    monkeypatch.setattr(
+        "armorer.web.api.update_settings",
+        lambda payload: {
+            "ok": True,
+            "config_dir": "/tmp/.armorer",
+            "env_path": ".env",
+            "vault_path": "/tmp/.armorer/vault.json",
+            "non_secret_settings": [],
+            "secret_settings": [],
+            "guard_settings": {},
+            "sections": {"llm": {"provider": payload["llm"]["provider"]}},
+        },
+    )
+    resp = client.post(
+        "/api/settings",
+        headers={"X-ARMORER-UI-TOKEN": "secret-token"},
+        json={"llm": {"provider": "gemini"}},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["sections"]["llm"]["provider"] == "gemini"
+
+
+def test_settings_secret_requires_token(monkeypatch):
+    monkeypatch.setenv("ARMORER_UI_API_TOKEN", "secret-token")
+    resp = client.get("/api/settings/secret", params={"key": "OPENAI_API_KEY"})
+    assert resp.status_code == 401
+
+
+def test_settings_secret_accepts_valid_token(monkeypatch):
+    monkeypatch.setenv("ARMORER_UI_API_TOKEN", "secret-token")
+    monkeypatch.setattr(
+        "armorer.web.api.reveal_secret_value",
+        lambda key: {"ok": True, "key": key, "configured": True, "value": "sk-live-demo"},
+    )
+    resp = client.get(
+        "/api/settings/secret",
+        headers={"X-ARMORER-UI-TOKEN": "secret-token"},
+        params={"key": "OPENAI_API_KEY"},
+    )
+    assert resp.status_code == 200
+    payload = resp.json()
+    assert payload["configured"] is True
+    assert payload["value"] == "sk-live-demo"
+
+
+def test_settings_telegram_sync_accepts_valid_token(monkeypatch):
+    monkeypatch.setenv("ARMORER_UI_API_TOKEN", "secret-token")
+    monkeypatch.setattr(
+        "armorer.web.api.sync_telegram_setup",
+        lambda: {
+            "ok": True,
+            "config_dir": "/tmp/.armorer",
+            "env_path": ".env",
+            "vault_path": "/tmp/.armorer/vault.json",
+            "non_secret_settings": [],
+            "secret_settings": [],
+            "guard_settings": {},
+            "sections": {"telegram": {"gateway_enabled": True, "bot_token_configured": True}},
+        },
+    )
+    resp = client.post(
+        "/api/settings/telegram/sync",
+        headers={"X-ARMORER-UI-TOKEN": "secret-token"},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["sections"]["telegram"]["bot_token_configured"] is True
+
+
+def test_core_service_running_detects_docker_container(monkeypatch):
+    monkeypatch.setattr("armorer.web.services.list_running_host_core_pids", lambda: [])
+    monkeypatch.setattr(
+        "armorer.web.services.subprocess.run",
+        lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout="armorer-core\n"),
+    )
+    from armorer.web.services import core_service_running
+
+    assert core_service_running() is True
+
+
+def test_update_settings_telegram_autoconfigures_from_recent_updates(monkeypatch):
+    from armorer.web import services
+
+    class DummyConfigManager:
+        CONFIG_DIR = "/tmp/.armorer"
+
+        def __init__(self):
+            self.values = {}
+
+        def get_key(self, key):
+            return self.values.get(key, "")
+
+        def set_key(self, key, value):
+            self.values[key] = value
+
+    class DummyGuard:
+        def __init__(self, _config_dir):
+            self.saved = None
+
+        def get_guard_settings(self):
+            return {}
+
+        def save_guard_settings(self, settings):
+            self.saved = settings
+
+    cfg = DummyConfigManager()
+    guard = DummyGuard("/tmp/.armorer")
+
+    monkeypatch.setattr(services, "ConfigManager", lambda: cfg)
+    monkeypatch.setattr(services, "ConversationGuard", lambda _config_dir: guard)
+    monkeypatch.setattr(services, "_discover_targets_from_updates", lambda _gateway: [{"chat_id": "12345", "chat_type": "private", "user_id": "67890"}])
+    monkeypatch.setattr(services, "_recommended_ids_from_targets", lambda _targets: (["12345", "67890"], "12345"))
+    monkeypatch.setattr(services, "TelegramGateway", lambda bot_token: SimpleNamespace(bot_token=bot_token))
+    monkeypatch.setattr(services, "settings_summary", lambda: {"ok": True})
+
+    payload = {
+        "telegram": {
+            "gateway_enabled": True,
+            "bot_token": "123456:ABC",
+        }
+    }
+    response = services.update_settings(payload)
+
+    assert response == {"ok": True}
+    assert cfg.values["TELEGRAM_BOT_TOKEN"] == "123456:ABC"
+    assert cfg.values["ARMORER_TELEGRAM_ADMIN_CHAT_IDS"] == "12345,67890"
+    assert cfg.values["ARMORER_TELEGRAM_ADMIN_USER_IDS"] == "12345,67890"
+    assert cfg.values["TELEGRAM_ALERT_CHAT_ID"] == "12345"
+    assert guard.saved["telegram_alert_chat_id"] == "12345"
+    assert guard.saved["telegram_allow_unconfigured_admins"] is False
 
 
 def test_get_job_not_found(monkeypatch):

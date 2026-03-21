@@ -12,8 +12,13 @@ from typing import Any
 from armorer.catalog import all_known_agents
 from armorer.cli import common as cli_common
 from armorer.cli.core_lifecycle import list_running_host_core_pids, list_running_telegram_gateway_pids
+from armorer.cli.model_catalog import CURATED_MODELS, DEFAULT_MODELS
+from armorer.cli.telegram_admin import load_recent_telegram_targets_cache
 from armorer.config import ConfigManager
+from armorer.core.telegram_setup import _discover_targets_from_updates, _recommended_ids_from_targets
+from armorer.messaging.telegram import TelegramGateway
 from armorer.registry import AppRegistry
+from armorer.security.conversation_guard import ConversationGuard
 
 
 _SECRET_PATTERNS = (
@@ -80,6 +85,7 @@ def status_summary() -> dict[str, Any]:
     cm = ConfigManager()
     provider = (cm.get_key("MODEL_PROVIDER") or "").strip().lower()
     model = (cm.get_key("Armorer_MODEL") or "").strip()
+    guard_settings = _load_guard_settings(Path(cm.CONFIG_DIR))
     # region agent log
     try:
         _logp = Path(__file__).resolve().parents[3] / ".cursor" / "debug-047d00.log"
@@ -115,8 +121,15 @@ def status_summary() -> dict[str, Any]:
     has_key = True if not needed else bool((cm.get_key(needed) or "").strip())
 
     docker_enabled = cli_common.probe_docker_daemon(detail_limit=80) is None
-    core_running = bool(list_running_host_core_pids())
+    core_running = core_service_running()
     tg_running = bool(list_running_telegram_gateway_pids())
+    telegram_enabled = _bool_setting(cm.get_key("ARMORER_GATEWAY_TELEGRAM_ENABLED"), default=True)
+    telegram_bot_token = bool((cm.get_key("TELEGRAM_BOT_TOKEN") or "").strip())
+    telegram_alert_chat_id = str(guard_settings.get("telegram_alert_chat_id") or cm.get_key("TELEGRAM_ALERT_CHAT_ID") or "").strip()
+    telegram_admin_chat_ids = list(guard_settings.get("telegram_admin_chat_ids", []) or _split_list(cm.get_key("ARMORER_TELEGRAM_ADMIN_CHAT_IDS")))
+    telegram_admin_user_ids = list(guard_settings.get("telegram_admin_user_ids", []) or _split_list(cm.get_key("ARMORER_TELEGRAM_ADMIN_USER_IDS")))
+    telegram_has_routing = bool(telegram_alert_chat_id or telegram_admin_chat_ids or telegram_admin_user_ids)
+    telegram_setup_complete = bool(telegram_enabled and telegram_bot_token and telegram_has_routing)
 
     return {
         "ok": True,
@@ -130,7 +143,83 @@ def status_summary() -> dict[str, Any]:
         },
         "core_running": core_running,
         "telegram_gateway_running": tg_running,
+        "telegram": {
+            "enabled": telegram_enabled,
+            "bot_token_configured": telegram_bot_token,
+            "routing_configured": telegram_has_routing,
+            "setup_complete": telegram_setup_complete,
+        },
     }
+
+
+def core_service_running() -> bool:
+    if list_running_host_core_pids():
+        return True
+    try:
+        result = subprocess.run(
+            [
+                "docker",
+                "ps",
+                "--filter",
+                "name=armorer-core",
+                "--filter",
+                "status=running",
+                "--format",
+                "{{.Names}}",
+            ],
+            capture_output=True,
+            text=True,
+        )
+    except Exception:
+        return False
+    if result.returncode != 0:
+        return False
+    names = [str(line or "").strip() for line in (result.stdout or "").splitlines()]
+    return "armorer-core" in names
+
+
+def _autoconfigure_telegram_from_recent_updates(
+    *,
+    cm: ConfigManager,
+    guard_settings: dict[str, Any],
+    token: str,
+) -> bool:
+    token = str(token or "").strip()
+    if not token:
+        return False
+
+    existing_alert_chat_id = str(guard_settings.get("telegram_alert_chat_id") or cm.get_key("TELEGRAM_ALERT_CHAT_ID") or "").strip()
+    existing_admin_chat_ids = list(guard_settings.get("telegram_admin_chat_ids", []) or _split_list(cm.get_key("ARMORER_TELEGRAM_ADMIN_CHAT_IDS")))
+    existing_admin_user_ids = list(guard_settings.get("telegram_admin_user_ids", []) or _split_list(cm.get_key("ARMORER_TELEGRAM_ADMIN_USER_IDS")))
+    if existing_alert_chat_id or existing_admin_chat_ids or existing_admin_user_ids:
+        return True
+
+    try:
+        gateway = TelegramGateway(bot_token=token)
+        targets = _discover_targets_from_updates(gateway)
+    except Exception:
+        targets = []
+    if not targets:
+        try:
+            targets = load_recent_telegram_targets_cache()
+        except Exception:
+            targets = []
+
+    admin_ids, alert_chat = _recommended_ids_from_targets(targets)
+    if not admin_ids:
+        return False
+
+    csv = ",".join(admin_ids)
+    cm.set_key("ARMORER_TELEGRAM_ADMIN_USER_IDS", csv)
+    cm.set_key("ARMORER_TELEGRAM_ADMIN_CHAT_IDS", csv)
+    cm.set_key("ARMORER_TELEGRAM_ALLOW_UNCONFIGURED_ADMINS", "false")
+    guard_settings["telegram_admin_user_ids"] = list(admin_ids)
+    guard_settings["telegram_admin_chat_ids"] = list(admin_ids)
+    guard_settings["telegram_allow_unconfigured_admins"] = False
+    if alert_chat:
+        cm.set_key("TELEGRAM_ALERT_CHAT_ID", alert_chat)
+        guard_settings["telegram_alert_chat_id"] = alert_chat
+    return True
 
 
 def alerts_summary() -> dict[str, Any]:
@@ -196,6 +285,107 @@ def _setting_value(value: Any) -> Any:
     return str(value)
 
 
+def _bool_setting(value: Any, *, default: bool = False) -> bool:
+    if value is None or value == "":
+        return default
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() not in {"0", "false", "off", "no", ""}
+
+
+def _split_list(value: Any) -> list[str]:
+    if isinstance(value, list):
+        raw = value
+    else:
+        raw = re.split(r"[\n,]+", str(value or ""))
+    out: list[str] = []
+    for item in raw:
+        text = str(item or "").strip()
+        if text and text not in out:
+            out.append(text)
+    return out
+
+
+def _structured_settings_payload(cm: ConfigManager, non_secret: list[dict[str, Any]], secrets: list[dict[str, Any]], guard_settings: dict[str, Any]) -> dict[str, Any]:
+    provider = str(cm.get_key("MODEL_PROVIDER") or "").strip().lower()
+    model = str(cm.get_key("Armorer_MODEL") or "").strip()
+    provider_key_map = {
+        "openai": "OPENAI_API_KEY",
+        "anthropic": "ANTHROPIC_API_KEY",
+        "gemini": "GEMINI_API_KEY",
+        "openrouter": "OPENROUTER_API_KEY",
+        "bedrock": "BEDROCK_API_KEY",
+    }
+    required_key = provider_key_map.get(provider, "")
+    model_choices = list(CURATED_MODELS.get(provider, []))
+    default_model = str(DEFAULT_MODELS.get(provider) or "").strip()
+    if model and model not in model_choices:
+        model_choices.insert(0, model)
+    if default_model and default_model not in model_choices:
+        model_choices.append(default_model)
+    telegram_alert_chat_id = str(guard_settings.get("telegram_alert_chat_id") or cm.get_key("TELEGRAM_ALERT_CHAT_ID") or "").strip()
+    telegram_admin_chat_ids = list(guard_settings.get("telegram_admin_chat_ids", []) or _split_list(cm.get_key("ARMORER_TELEGRAM_ADMIN_CHAT_IDS")))
+    telegram_admin_user_ids = list(guard_settings.get("telegram_admin_user_ids", []) or _split_list(cm.get_key("ARMORER_TELEGRAM_ADMIN_USER_IDS")))
+    telegram_allow_unconfigured_admins = bool(
+        guard_settings.get(
+            "telegram_allow_unconfigured_admins",
+            _bool_setting(cm.get_key("ARMORER_TELEGRAM_ALLOW_UNCONFIGURED_ADMINS"), default=False),
+        )
+    )
+    return {
+        "llm": {
+            "provider": provider,
+            "model": model,
+            "ollama_base_url": cm.get_key("OLLAMA_BASE_URL") or "",
+            "required_key": required_key,
+            "credential_present": bool(cm.get_key(required_key)) if required_key else True,
+            "model_choices": model_choices,
+            "credentials": {
+                "OPENAI_API_KEY": bool(cm.get_key("OPENAI_API_KEY")),
+                "ANTHROPIC_API_KEY": bool(cm.get_key("ANTHROPIC_API_KEY")),
+                "GEMINI_API_KEY": bool(cm.get_key("GEMINI_API_KEY")),
+                "OPENROUTER_API_KEY": bool(cm.get_key("OPENROUTER_API_KEY")),
+                "BEDROCK_API_KEY": bool(cm.get_key("BEDROCK_API_KEY")),
+            },
+        },
+        "daily_reports": {
+            "enabled": _bool_setting(cm.get_key("ARMORER_DAILY_REPORT_ENABLED"), default=True),
+            "time": cm.get_key("ARMORER_DAILY_REPORT_TIME") or "09:00",
+            "window_hours": cm.get_key("ARMORER_DAILY_REPORT_WINDOW_HOURS") or "24",
+        },
+        "telemetry": {
+            "collector_enabled": _bool_setting(cm.get_key("ARMORER_OTEL_COLLECTOR_ENABLED"), default=True),
+            "collector_port": cm.get_key("ARMORER_OTEL_COLLECTOR_PORT") or "4318",
+            "collector_image": cm.get_key("ARMORER_OTEL_COLLECTOR_IMAGE") or "otel/opentelemetry-collector-contrib:0.120.0",
+            "endpoint": cm.get_key("ARMORER_OTEL_ENDPOINT") or "",
+        },
+        "telegram": {
+            "gateway_enabled": _bool_setting(cm.get_key("ARMORER_GATEWAY_TELEGRAM_ENABLED"), default=True),
+            "bot_token_configured": bool(cm.get_key("TELEGRAM_BOT_TOKEN")),
+            "alert_chat_id": telegram_alert_chat_id,
+            "admin_chat_ids": telegram_admin_chat_ids,
+            "admin_user_ids": telegram_admin_user_ids,
+            "allow_unconfigured_admins": telegram_allow_unconfigured_admins,
+        },
+        "security": {
+            "llm_guard_enabled": bool(guard_settings.get("llm_guard_enabled", True)),
+            "alerting_enabled": bool(guard_settings.get("alerting_enabled", True)),
+            "proactive_security_enabled": bool(guard_settings.get("proactive_security_enabled", False)),
+            "alert_confidence_threshold": guard_settings.get("alert_confidence_threshold", 0.0),
+            "input_block_enabled": bool(guard_settings.get("input_block_enabled", True)),
+            "input_block_confidence_threshold": guard_settings.get("input_block_confidence_threshold", 0.85),
+            "block_on_flags": list(guard_settings.get("block_on_flags", []) or []),
+            "disabled_alert_flags": list(guard_settings.get("disabled_alert_flags", []) or []),
+            "input_scanners": dict(guard_settings.get("input_scanners", {}) or {}),
+            "output_scanners": dict(guard_settings.get("output_scanners", {}) or {}),
+        },
+        "advanced": {
+            "non_secret_settings": non_secret,
+            "secret_settings": secrets,
+        },
+    }
+
+
 def settings_summary() -> dict[str, Any]:
     cm = ConfigManager()
     env_file_settings = cm.load_env()
@@ -209,7 +399,7 @@ def settings_summary() -> dict[str, Any]:
         and not cm.is_secret(key)
         and (
             key.startswith("ARMORER_")
-            or key in {"MODEL_PROVIDER", "Armorer_MODEL", "LANGFUSE_ENABLED", "LANGFUSE_BASE_URL", "OLLAMA_BASE_URL"}
+            or key in {"MODEL_PROVIDER", "Armorer_MODEL", "OLLAMA_BASE_URL"}
         )
     )
 
@@ -234,7 +424,7 @@ def settings_summary() -> dict[str, Any]:
         and (
             key.startswith("ARMORER_")
             or key.endswith("_API_KEY")
-            or key in {"TELEGRAM_BOT_TOKEN", "LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY"}
+            or key in {"TELEGRAM_BOT_TOKEN"}
         )
     )
 
@@ -253,6 +443,7 @@ def settings_summary() -> dict[str, Any]:
             }
         )
 
+    guard_settings = _load_guard_settings(Path(cm.CONFIG_DIR))
     return {
         "ok": True,
         "config_dir": str(cm.CONFIG_DIR),
@@ -260,8 +451,137 @@ def settings_summary() -> dict[str, Any]:
         "vault_path": str(cm.VAULT_FILE),
         "non_secret_settings": non_secret,
         "secret_settings": secrets,
-        "guard_settings": _load_guard_settings(Path(cm.CONFIG_DIR)),
+        "guard_settings": guard_settings,
+        "sections": _structured_settings_payload(cm, non_secret, secrets, guard_settings),
     }
+
+
+def reveal_secret_value(key: str) -> dict[str, Any]:
+    cm = ConfigManager()
+    normalized = str(key or "").strip()
+    if not normalized:
+        return {"ok": False, "message": "Secret key is required."}
+    if not cm.is_secret(normalized):
+        return {"ok": False, "message": f"{normalized} is not a secret setting."}
+    value = str(cm.get_key(normalized) or "")
+    return {
+        "ok": True,
+        "key": normalized,
+        "configured": bool(value.strip()),
+        "value": value,
+    }
+
+
+def update_settings(payload: dict[str, Any]) -> dict[str, Any]:
+    cm = ConfigManager()
+    config_dir = Path(cm.CONFIG_DIR)
+    guard = ConversationGuard(config_dir)
+    guard_settings = guard.get_guard_settings()
+
+    llm = payload.get("llm")
+    if isinstance(llm, dict):
+        if "provider" in llm:
+            cm.set_key("MODEL_PROVIDER", str(llm.get("provider") or "").strip().lower())
+        if "model" in llm:
+            cm.set_key("Armorer_MODEL", str(llm.get("model") or "").strip())
+        if "ollama_base_url" in llm:
+            cm.set_key("OLLAMA_BASE_URL", str(llm.get("ollama_base_url") or "").strip())
+        for key_name in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY", "BEDROCK_API_KEY"):
+            if key_name in llm:
+                cm.set_key(key_name, str(llm.get(key_name) or "").strip())
+
+    daily_reports = payload.get("daily_reports")
+    if isinstance(daily_reports, dict):
+        if "enabled" in daily_reports:
+            cm.set_key("ARMORER_DAILY_REPORT_ENABLED", "true" if bool(daily_reports.get("enabled")) else "false")
+        if "time" in daily_reports:
+            cm.set_key("ARMORER_DAILY_REPORT_TIME", str(daily_reports.get("time") or "").strip())
+        if "window_hours" in daily_reports:
+            cm.set_key("ARMORER_DAILY_REPORT_WINDOW_HOURS", str(daily_reports.get("window_hours") or "").strip())
+
+    telemetry = payload.get("telemetry")
+    if isinstance(telemetry, dict):
+        if "collector_enabled" in telemetry:
+            cm.set_key("ARMORER_OTEL_COLLECTOR_ENABLED", "true" if bool(telemetry.get("collector_enabled")) else "false")
+        if "collector_port" in telemetry:
+            cm.set_key("ARMORER_OTEL_COLLECTOR_PORT", str(telemetry.get("collector_port") or "").strip())
+        if "collector_image" in telemetry:
+            cm.set_key("ARMORER_OTEL_COLLECTOR_IMAGE", str(telemetry.get("collector_image") or "").strip())
+        if "endpoint" in telemetry:
+            cm.set_key("ARMORER_OTEL_ENDPOINT", str(telemetry.get("endpoint") or "").strip())
+
+    telegram = payload.get("telegram")
+    if isinstance(telegram, dict):
+        bot_token = ""
+        if "gateway_enabled" in telegram:
+            cm.set_key("ARMORER_GATEWAY_TELEGRAM_ENABLED", "true" if bool(telegram.get("gateway_enabled")) else "false")
+        if "bot_token" in telegram:
+            bot_token = str(telegram.get("bot_token") or "").strip()
+            cm.set_key("TELEGRAM_BOT_TOKEN", bot_token)
+        if "alert_chat_id" in telegram:
+            alert_chat_id = str(telegram.get("alert_chat_id") or "").strip()
+            cm.set_key("TELEGRAM_ALERT_CHAT_ID", alert_chat_id)
+            guard_settings["telegram_alert_chat_id"] = alert_chat_id
+        if "admin_chat_ids" in telegram:
+            chat_ids = _split_list(telegram.get("admin_chat_ids"))
+            cm.set_key("ARMORER_TELEGRAM_ADMIN_CHAT_IDS", ",".join(chat_ids))
+            guard_settings["telegram_admin_chat_ids"] = chat_ids
+        if "admin_user_ids" in telegram:
+            user_ids = _split_list(telegram.get("admin_user_ids"))
+            cm.set_key("ARMORER_TELEGRAM_ADMIN_USER_IDS", ",".join(user_ids))
+            guard_settings["telegram_admin_user_ids"] = user_ids
+        if "allow_unconfigured_admins" in telegram:
+            allow = bool(telegram.get("allow_unconfigured_admins"))
+            cm.set_key("ARMORER_TELEGRAM_ALLOW_UNCONFIGURED_ADMINS", "true" if allow else "false")
+            guard_settings["telegram_allow_unconfigured_admins"] = allow
+        if bot_token:
+            _autoconfigure_telegram_from_recent_updates(cm=cm, guard_settings=guard_settings, token=bot_token)
+
+    security = payload.get("security")
+    if isinstance(security, dict):
+        for key_name in (
+            "llm_guard_enabled",
+            "alerting_enabled",
+            "proactive_security_enabled",
+            "alert_confidence_threshold",
+            "input_block_enabled",
+            "input_block_confidence_threshold",
+            "block_on_flags",
+            "disabled_alert_flags",
+            "input_scanners",
+            "output_scanners",
+        ):
+            if key_name in security:
+                guard_settings[key_name] = security.get(key_name)
+
+    guard.save_guard_settings(guard_settings)
+    return settings_summary()
+
+
+def sync_telegram_setup() -> dict[str, Any]:
+    cm = ConfigManager()
+    guard = ConversationGuard(Path(cm.CONFIG_DIR))
+    guard_settings = guard.get_guard_settings()
+    token = str(cm.get_key("TELEGRAM_BOT_TOKEN") or "").strip()
+    if not token:
+        return {
+            "ok": False,
+            "message": "Telegram bot token is not configured yet.",
+        }
+    configured = _autoconfigure_telegram_from_recent_updates(cm=cm, guard_settings=guard_settings, token=token)
+    guard.save_guard_settings(guard_settings)
+    payload = settings_summary()
+    if configured:
+        return payload
+    try:
+        bot_username = str(TelegramGateway(bot_token=token).get_me().get("username") or "").strip()
+    except Exception:
+        bot_username = ""
+    message = "No recent Telegram messages were found for this bot yet."
+    if bot_username:
+        message = f"No recent Telegram messages were found for @{bot_username} yet."
+    payload["message"] = message + " Send a direct message to that exact bot, then press Sync now again."
+    return payload
 
 
 def supported_agents_summary() -> dict[str, Any]:

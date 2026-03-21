@@ -519,6 +519,7 @@ class TelegramCoreBridge:
         self.config = ConfigManager()
         base_dir = relay.config_dir if isinstance(getattr(relay, "config_dir", None), Path) else resolve_armorer_config_dir()
         self.state_file = state_file or (base_dir / "telegram_gateway_state.json")
+        self._recent_targets_file = base_dir / "telegram_recent_targets.json"
         self.typing_interval = max(1.0, float(typing_interval))
         self.next_offset = 0
         self._recent_update_ids: deque[int] = deque(maxlen=512)
@@ -864,6 +865,46 @@ class TelegramCoreBridge:
         except Exception as exc:
             logger.warning("Failed saving Telegram gateway state: %s", exc)
 
+    def _record_recent_target(self, update: Mapping[str, Any], event: Any) -> None:
+        try:
+            message = (
+                update.get("message")
+                or update.get("edited_message")
+                or update.get("channel_post")
+                or update.get("edited_channel_post")
+            )
+            if not isinstance(message, Mapping):
+                return
+            chat = message.get("chat") if isinstance(message.get("chat"), Mapping) else {}
+            chat_id = str(event.channel_id or "").strip()
+            if not chat_id:
+                return
+            row = {
+                "chat_id": chat_id,
+                "chat_type": str(chat.get("type") or "").strip(),
+                "title": str(chat.get("title") or chat.get("username") or chat_id).strip(),
+                "user_id": str(event.user_id or "").strip(),
+                "updated_at": time.time(),
+            }
+            existing: list[dict[str, Any]] = []
+            if self._recent_targets_file.exists():
+                try:
+                    raw = json.loads(self._recent_targets_file.read_text(encoding="utf-8"))
+                    if isinstance(raw, list):
+                        existing = [item for item in raw if isinstance(item, dict)]
+                except Exception:
+                    existing = []
+            next_rows = [row]
+            for item in existing:
+                existing_chat_id = str(item.get("chat_id") or "").strip()
+                if not existing_chat_id or existing_chat_id == chat_id:
+                    continue
+                next_rows.append(item)
+            self._recent_targets_file.parent.mkdir(parents=True, exist_ok=True)
+            self._recent_targets_file.write_text(json.dumps(next_rows[:100], ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception as exc:
+            logger.debug("Failed recording recent Telegram target: %s", exc)
+
     def process_update(self, update: Mapping[str, Any]) -> Optional[dict[str, Any]]:
         callback = update.get("callback_query") if isinstance(update, Mapping) else None
         if isinstance(callback, Mapping):
@@ -872,6 +913,7 @@ class TelegramCoreBridge:
         event = self.gateway.normalize_event(update)
         if event is None:
             return None
+        self._record_recent_target(update, event)
         if not event.text.strip():
             return None
         if not self._is_admin(event.user_id, event.channel_id):

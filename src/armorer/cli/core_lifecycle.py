@@ -6,6 +6,7 @@ so they can be replaced with Docker SDK for Python in a single place.
 
 import json
 import os
+import re
 import secrets
 import shlex
 import shutil
@@ -79,6 +80,24 @@ def _tail_detail(detail: str, *, limit: int = 4000) -> str:
     if len(text) <= limit:
         return text
     return f"...\n{text[-limit:]}"
+
+
+def _print_raw_detail(detail: str, *, style: str = "dim", limit: int = 4000) -> None:
+    text = _tail_detail(detail, limit=limit)
+    if not text:
+        return
+    console.print(text, style=style, markup=False)
+
+
+def _print_docker_build_failure(image_name: str, detail: str) -> None:
+    console.print(f"[yellow]Failed to build {image_name}.[/yellow]")
+    lowered = str(detail or "").lower()
+    if "no space left on device" in lowered:
+        console.print(
+            "[bold yellow]Docker ran out of disk space during the build.[/bold yellow] "
+            "Retry with `armorer rebuild --prune` or free Docker space with `docker system df` and prune commands."
+        )
+    _print_raw_detail(detail)
 
 
 def should_skip_self_dockerize(argv: Optional[List[str]] = None) -> bool:
@@ -498,8 +517,29 @@ def is_pid_alive(pid: int) -> bool:
         return False
 
 
-def list_running_telegram_gateway_pids(exclude_pid: Optional[int] = None) -> List[int]:
+def _process_matches_armorer_config_dir(pid: int, config_dir: Optional[Path] = None) -> bool:
+    target_dir = Path(config_dir or armorer_config_dir())
+    try:
+        result = subprocess.run(
+            ["ps", "eww", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+        )
+    except Exception:
+        return True
+    if result.returncode != 0:
+        return False
+    output = " ".join((result.stdout or "").split())
+    home_match = re.search(r"\bHOME=([^ ]+)", output)
+    if not home_match:
+        return True
+    process_home = Path(home_match.group(1)).expanduser()
+    return (process_home / ".armorer") == target_dir
+
+
+def list_running_telegram_gateway_pids(exclude_pid: Optional[int] = None, config_dir: Optional[Path] = None) -> List[int]:
     current_pid = int(exclude_pid or 0)
+    target_dir = Path(config_dir or armorer_config_dir())
     try:
         result = subprocess.run(
             ["ps", "-axo", "pid=,args="],
@@ -524,6 +564,8 @@ def list_running_telegram_gateway_pids(exclude_pid: Optional[int] = None) -> Lis
         if "-m armorer.main gateway telegram" not in normalized_args:
             continue
         if current_pid and pid == current_pid:
+            continue
+        if not _process_matches_armorer_config_dir(pid, target_dir):
             continue
         pids.append(pid)
     return pids
@@ -877,9 +919,7 @@ def ensure_self_docker_image(project_root: Optional[Path] = None, *, force_rebui
     if build_result.returncode == 0:
         return True
     detail = ((build_result.stderr or "") + "\n" + (build_result.stdout or "")).strip()
-    console.print("[yellow]Failed to build Armorer sandbox image.[/yellow]")
-    if detail:
-        console.print(f"[dim]{detail[:600]}[/dim]")
+    _print_docker_build_failure("Armorer sandbox image", detail)
     return False
 
 
@@ -1108,9 +1148,7 @@ def ensure_armorer_ui_container(
         )
         if build_result.returncode != 0:
             detail = ((build_result.stderr or "") + "\n" + (build_result.stdout or "")).strip()
-            console.print("[yellow]Failed to build Armorer UI image.[/yellow]")
-            if detail:
-                console.print(f"[dim]{_tail_detail(detail)}[/dim]")
+            _print_docker_build_failure("Armorer UI image", detail)
             return False
 
         run_cmd = [

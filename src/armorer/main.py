@@ -2932,6 +2932,7 @@ def config():
 def rebuild(
     target: str = typer.Argument("all", help="What to rebuild: all, core, or ui."),
     clean: bool = typer.Option(False, "--clean", help="Remove the managed image before rebuilding it."),
+    prune: bool = typer.Option(False, "--prune", help="Prune Docker build cache and dangling images before and after rebuilding."),
 ):
     """Rebuild Armorer-managed runtime components, including the host UI API."""
     target_value = str(target or "all").strip().lower()
@@ -2940,6 +2941,14 @@ def rebuild(
         raise typer.Exit(code=2)
 
     failures: list[str] = []
+
+    def _prune_docker_cache(phase: str) -> None:
+        console.print(f"[dim]{phase}: pruning Docker build cache and dangling images...[/dim]")
+        subprocess.run(["docker", "builder", "prune", "-f"], capture_output=True, text=True)
+        subprocess.run(["docker", "image", "prune", "-f"], capture_output=True, text=True)
+
+    if prune:
+        _prune_docker_cache("Before rebuild")
 
     if target_value in {"all", "core"}:
         console.print("[dim]Rebuilding Armorer sandbox image `armorer-cli`...[/dim]")
@@ -2980,6 +2989,9 @@ def rebuild(
     if failures:
         console.print(f"[bold red]Rebuild failed:[/bold red] {'; '.join(failures)}")
         raise typer.Exit(code=1)
+
+    if prune:
+        _prune_docker_cache("After rebuild")
 
     label = "all managed images" if target_value == "all" else f"{target_value} image"
     console.print(f"[green]Rebuild complete for {label}.[/green]")

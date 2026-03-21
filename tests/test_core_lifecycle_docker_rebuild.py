@@ -2,6 +2,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from armorer.cli.core_lifecycle import (
+    _process_matches_armorer_config_dir,
     _UI_DOCKER_IMAGE,
     _ensure_host_ui_api_process,
     docker_image_status,
@@ -200,3 +201,16 @@ def test_should_skip_self_dockerize_for_host_managed_commands():
     assert should_skip_self_dockerize(["rebuild", "all", "--clean"]) is True
     assert should_skip_self_dockerize(["ui-api"]) is True
     assert should_skip_self_dockerize(["run", "agent"]) is False
+
+
+@patch("armorer.cli.core_lifecycle.subprocess.run")
+def test_process_matches_armorer_config_dir_uses_home_env(mock_run, tmp_path):
+    config_dir = tmp_path / ".armorer"
+    config_dir.mkdir(exist_ok=True)
+    mock_run.return_value = SimpleNamespace(
+        returncode=0,
+        stdout=f"PID=123 HOME={tmp_path} USER=tester",
+        stderr="",
+    )
+
+    assert _process_matches_armorer_config_dir(123, config_dir) is True

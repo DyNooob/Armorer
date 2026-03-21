@@ -1,22 +1,30 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { type ComponentType, type FormEvent, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import {
+  ChevronRight,
+  Eye,
+  EyeOff,
+  Lock,
+  Radar,
+  Shield,
+  Sparkles,
+  CheckCircle2,
+  TriangleAlert,
+} from "lucide-react";
+import { authorizedFetch } from "@/lib/authed-fetch";
 import { loadInitialUiToken, persistUiToken } from "@/lib/ui-token";
 
 const POLL_MS_KEY = "armorer.pollMs";
-
-type NonSecretSetting = {
-  key: string;
-  value: unknown;
-  source: string;
-};
-
-type SecretSetting = {
-  key: string;
-  configured: boolean;
-  source: string;
-  description: string;
-  aliases: string[];
+const SECRET_KEYS = ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY", "BEDROCK_API_KEY"] as const;
+type SecretKey = (typeof SECRET_KEYS)[number];
+const PROVIDER_KEY_MAP: Record<string, SecretKey | null> = {
+  openai: "OPENAI_API_KEY",
+  anthropic: "ANTHROPIC_API_KEY",
+  gemini: "GEMINI_API_KEY",
+  openrouter: "OPENROUTER_API_KEY",
+  bedrock: "BEDROCK_API_KEY",
+  ollama: null,
 };
 
 type SettingsPayload = {
@@ -24,42 +32,399 @@ type SettingsPayload = {
   config_dir: string;
   env_path: string;
   vault_path: string;
-  non_secret_settings: NonSecretSetting[];
-  secret_settings: SecretSetting[];
-  guard_settings: Record<string, unknown>;
+  sections: {
+    llm: {
+      provider: string;
+      model: string;
+      ollama_base_url: string;
+      required_key: string;
+      credential_present: boolean;
+      model_choices: string[];
+      credentials: Record<string, boolean>;
+    };
+    daily_reports: {
+      enabled: boolean;
+      time: string;
+      window_hours: string;
+    };
+    telemetry: {
+      collector_enabled: boolean;
+      collector_port: string;
+      collector_image: string;
+      endpoint: string;
+    };
+    telegram: {
+      gateway_enabled: boolean;
+      bot_token_configured: boolean;
+      alert_chat_id: string;
+      admin_chat_ids: string[];
+      admin_user_ids: string[];
+      allow_unconfigured_admins: boolean;
+    };
+    security: {
+      llm_guard_enabled: boolean;
+      alerting_enabled: boolean;
+      proactive_security_enabled: boolean;
+      alert_confidence_threshold: number;
+      input_block_enabled: boolean;
+      input_block_confidence_threshold: number;
+      block_on_flags: string[];
+      disabled_alert_flags: string[];
+      input_scanners: Record<string, { enabled: boolean; kwargs: Record<string, unknown> }>;
+      output_scanners: Record<string, { enabled: boolean; kwargs: Record<string, unknown> }>;
+    };
+  };
   message?: string;
 };
 
-function formatValue(value: unknown): string {
-  if (value === null || value === undefined || value === "") return "(empty)";
-  if (typeof value === "string") return value;
-  return JSON.stringify(value, null, 2);
+type SaveState = {
+  loading: boolean;
+  error: string;
+  success: string;
+};
+
+type SecretRevealState = {
+  visible: boolean;
+  loading: boolean;
+  error: string;
+};
+
+function surfaceClass() {
+  return "rounded-[28px] border border-zinc-800/70 bg-[linear-gradient(180deg,rgba(24,24,27,0.82),rgba(9,9,11,0.9))] shadow-[0_18px_50px_rgba(0,0,0,0.22)]";
+}
+
+function inputClass() {
+  return "w-full rounded-2xl border border-zinc-800 bg-zinc-950/80 px-4 py-3 text-sm text-zinc-100 outline-none transition placeholder:text-zinc-500 focus:border-emerald-500/50 focus:ring-2 focus:ring-emerald-500/20";
+}
+
+function areaClass() {
+  return `${inputClass()} min-h-28 resize-y`;
+}
+
+function toListText(value: string[]): string {
+  return value.join("\n");
+}
+
+function parseListText(value: string): string[] {
+  return value
+    .split(/\n|,/)
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
+function withNonEmptySecrets<T extends Record<string, unknown>>(base: T, keys: string[]): T {
+  const next = { ...base };
+  for (const key of keys) {
+    const value = String(next[key] ?? "").trim();
+    if (!value) {
+      delete next[key];
+    }
+  }
+  return next;
+}
+
+function SectionShell({
+  icon: Icon,
+  title,
+  description,
+  children,
+}: {
+  icon: ComponentType<{ className?: string }>;
+  title: string;
+  description: string;
+  children: ReactNode;
+}) {
+  return (
+    <section className={`${surfaceClass()} p-6`}>
+      <div className="flex items-start justify-between gap-4">
+        <div>
+          <div className="text-[11px] font-medium uppercase tracking-[0.24em] text-zinc-500">Section</div>
+          <h2 className="mt-2 text-[1.35rem] font-semibold tracking-tight text-zinc-50">{title}</h2>
+          <p className="mt-2 max-w-2xl text-[15px] leading-7 text-zinc-400">{description}</p>
+        </div>
+        <div className="rounded-2xl border border-white/10 bg-white/5 p-3.5">
+          <Icon className="h-5 w-5 text-zinc-100" />
+        </div>
+      </div>
+      <div className="mt-7">{children}</div>
+    </section>
+  );
+}
+
+function Field({
+  label,
+  hint,
+  children,
+}: {
+  label: string;
+  hint?: string;
+  children: ReactNode;
+}) {
+  return (
+    <label className="block space-y-2">
+      <div className="flex items-center justify-between gap-3">
+        <span className="text-sm font-medium text-zinc-100">{label}</span>
+        {hint ? <span className="text-[11px] uppercase tracking-[0.16em] text-zinc-500">{hint}</span> : null}
+      </div>
+      {children}
+    </label>
+  );
+}
+
+function SaveBar({ state, label }: { state: SaveState; label: string }) {
+  return (
+    <div className="flex flex-wrap items-center gap-3">
+      <button
+        className="rounded-2xl bg-emerald-400 px-4 py-2.5 text-sm font-semibold text-zinc-950 shadow-[0_10px_24px_rgba(16,185,129,0.25)] transition hover:bg-emerald-300 disabled:cursor-not-allowed disabled:opacity-60"
+        disabled={state.loading}
+      >
+        {state.loading ? "Saving..." : label}
+      </button>
+      {state.success ? <span className="text-sm text-emerald-300">{state.success}</span> : null}
+      {state.error ? <span className="text-sm text-rose-300">{state.error}</span> : null}
+    </div>
+  );
+}
+
+function ToggleRow({
+  title,
+  description,
+  checked,
+  onChange,
+}: {
+  title: string;
+  description: string;
+  checked: boolean;
+  onChange: (value: boolean) => void;
+}) {
+  return (
+    <div className="flex items-center justify-between gap-4 rounded-3xl border border-zinc-800/80 bg-zinc-950/55 px-5 py-4">
+      <div>
+        <div className="text-[15px] font-medium text-zinc-100">{title}</div>
+        <div className="mt-1 text-sm leading-6 text-zinc-400">{description}</div>
+      </div>
+      <div className="flex items-center gap-3">
+        <span className={`text-xs font-medium ${checked ? "text-emerald-200" : "text-zinc-500"}`}>{checked ? "On" : "Off"}</span>
+        <button
+          type="button"
+          role="switch"
+          aria-checked={checked}
+          onClick={() => onChange(!checked)}
+          className={`relative h-8 w-14 rounded-full border transition ${
+            checked ? "border-emerald-500/40 bg-emerald-500/20" : "border-zinc-700 bg-zinc-900"
+          }`}
+        >
+          <span
+            className={`absolute top-1 h-6 w-6 rounded-full bg-white transition ${
+              checked ? "left-7" : "left-1"
+            }`}
+          />
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function StatusBadge({ configured }: { configured: boolean }) {
+  return (
+    <span
+      className={`inline-flex rounded-full px-2.5 py-1 text-[11px] font-medium ${
+        configured ? "bg-emerald-500/15 text-emerald-200" : "bg-zinc-800 text-zinc-400"
+      }`}
+    >
+      {configured ? "Configured" : "Not set"}
+    </span>
+  );
+}
+
+function SecretField({
+  label,
+  configured,
+  value,
+  visible,
+  loading,
+  error,
+  onChange,
+  onReveal,
+}: {
+  label: string;
+  configured: boolean;
+  value: string;
+  visible: boolean;
+  loading: boolean;
+  error: string;
+  onChange: (value: string) => void;
+  onReveal: () => void;
+}) {
+  return (
+    <div className="rounded-3xl border border-zinc-800/80 bg-zinc-950/55 p-5">
+      <div className="mb-3 flex items-center justify-between gap-3">
+        <div className="space-y-1">
+          <div className="text-[15px] font-medium text-zinc-100">{label}</div>
+          <div className="text-sm leading-6 text-zinc-500">
+            {configured ? "Masked by default. Reveal only when you need to inspect or replace it." : "Add a credential to activate this provider."}
+          </div>
+        </div>
+        <StatusBadge configured={configured} />
+      </div>
+      <div className="flex gap-2">
+        <input
+          type={visible ? "text" : "password"}
+          className={inputClass()}
+          value={value}
+          placeholder={configured ? "••••••••••••••••" : "Not configured yet"}
+          onChange={(e) => onChange(e.target.value)}
+        />
+        <button
+          type="button"
+          className="inline-flex items-center justify-center rounded-2xl border border-zinc-800 bg-zinc-900 px-3 text-zinc-200 transition hover:border-zinc-700 hover:bg-zinc-800"
+          onClick={onReveal}
+          disabled={loading}
+          aria-label={visible ? `Hide ${label}` : `Reveal ${label}`}
+          title={visible ? "Hide" : "Reveal"}
+        >
+          {visible ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+        </button>
+      </div>
+      {loading ? <div className="mt-3 text-xs uppercase tracking-[0.16em] text-zinc-500">Loading current value...</div> : null}
+      {error ? <div className="mt-3 text-sm text-rose-300">{error}</div> : null}
+    </div>
+  );
 }
 
 export default function SettingsPage() {
+  const [activeTab, setActiveTab] = useState<"general" | "channels" | "security" | "advanced">("general");
+  const [advancedUnlocked, setAdvancedUnlocked] = useState(false);
   const [bind, setBind] = useState("127.0.0.1");
   const [pollMs, setPollMs] = useState("1500");
   const [token, setToken] = useState("");
   const [settings, setSettings] = useState<SettingsPayload | null>(null);
   const [error, setError] = useState("");
+  const [saving, setSaving] = useState<Record<string, SaveState>>({});
+  const [secretReveal, setSecretReveal] = useState<Record<string, SecretRevealState>>({});
+  const telegramTokenAutosaveRef = useRef<string>("");
+
+  const [llm, setLlm] = useState<Record<string, string>>({
+    provider: "openai",
+    model: "",
+    ollama_base_url: "",
+    OPENAI_API_KEY: "",
+    ANTHROPIC_API_KEY: "",
+    GEMINI_API_KEY: "",
+    OPENROUTER_API_KEY: "",
+    BEDROCK_API_KEY: "",
+  });
+  const [dailyReports, setDailyReports] = useState({ enabled: true, time: "09:00", window_hours: "24" });
+  const [telemetry, setTelemetry] = useState({ collector_enabled: true, collector_port: "4318", collector_image: "", endpoint: "" });
+  const [telegram, setTelegram] = useState({
+    gateway_enabled: true,
+    bot_token: "",
+    alert_chat_id: "",
+    admin_chat_ids: "",
+    admin_user_ids: "",
+    allow_unconfigured_admins: false,
+  });
+  const [security, setSecurity] = useState({
+    llm_guard_enabled: true,
+    alerting_enabled: true,
+    proactive_security_enabled: false,
+    alert_confidence_threshold: "0.35",
+    input_block_enabled: true,
+    input_block_confidence_threshold: "0.85",
+    block_on_flags: "",
+    disabled_alert_flags: "",
+    input_scanners: {} as Record<string, { enabled: boolean; kwargs: string }>,
+    output_scanners: {} as Record<string, { enabled: boolean; kwargs: string }>,
+  });
+
+  const applySettings = (payload: SettingsPayload) => {
+    setSettings(payload);
+    setLlm({
+      provider: payload.sections.llm.provider || "openai",
+      model: payload.sections.llm.model || "",
+      ollama_base_url: payload.sections.llm.ollama_base_url || "",
+      OPENAI_API_KEY: "",
+      ANTHROPIC_API_KEY: "",
+      GEMINI_API_KEY: "",
+      OPENROUTER_API_KEY: "",
+      BEDROCK_API_KEY: "",
+    });
+    setSecretReveal({});
+    setDailyReports({
+      enabled: payload.sections.daily_reports.enabled,
+      time: payload.sections.daily_reports.time || "09:00",
+      window_hours: payload.sections.daily_reports.window_hours || "24",
+    });
+    setTelemetry({
+      collector_enabled: payload.sections.telemetry.collector_enabled,
+      collector_port: payload.sections.telemetry.collector_port || "4318",
+      collector_image: payload.sections.telemetry.collector_image || "",
+      endpoint: payload.sections.telemetry.endpoint || "",
+    });
+    setTelegram({
+      gateway_enabled: payload.sections.telegram.gateway_enabled,
+      bot_token: "",
+      alert_chat_id: payload.sections.telegram.alert_chat_id || "",
+      admin_chat_ids: toListText(payload.sections.telegram.admin_chat_ids),
+      admin_user_ids: toListText(payload.sections.telegram.admin_user_ids),
+      allow_unconfigured_admins: payload.sections.telegram.allow_unconfigured_admins,
+    });
+    telegramTokenAutosaveRef.current = payload.sections.telegram.bot_token_configured ? "__configured__" : "";
+    setSecurity({
+      llm_guard_enabled: payload.sections.security.llm_guard_enabled,
+      alerting_enabled: payload.sections.security.alerting_enabled,
+      proactive_security_enabled: payload.sections.security.proactive_security_enabled,
+      alert_confidence_threshold: String(payload.sections.security.alert_confidence_threshold ?? 0.35),
+      input_block_enabled: payload.sections.security.input_block_enabled,
+      input_block_confidence_threshold: String(payload.sections.security.input_block_confidence_threshold ?? 0.85),
+      block_on_flags: toListText(payload.sections.security.block_on_flags || []),
+      disabled_alert_flags: toListText(payload.sections.security.disabled_alert_flags || []),
+      input_scanners: Object.fromEntries(
+        Object.entries(payload.sections.security.input_scanners || {}).map(([name, config]) => [
+          name,
+          {
+            enabled: Boolean(config?.enabled),
+            kwargs: config?.kwargs && Object.keys(config.kwargs).length ? JSON.stringify(config.kwargs, null, 2) : "",
+          },
+        ]),
+      ),
+      output_scanners: Object.fromEntries(
+        Object.entries(payload.sections.security.output_scanners || {}).map(([name, config]) => [
+          name,
+          {
+            enabled: Boolean(config?.enabled),
+            kwargs: config?.kwargs && Object.keys(config.kwargs).length ? JSON.stringify(config.kwargs, null, 2) : "",
+          },
+        ]),
+      ),
+    });
+  };
+
+  const loadSettings = async () => {
+    const res = await fetch("/api/settings", { cache: "no-store" });
+    const payload = (await res.json()) as SettingsPayload;
+    if (!res.ok || payload.ok === false) {
+      throw new Error(payload.message || "Failed to load Armorer settings.");
+    }
+    applySettings(payload);
+  };
 
   useEffect(() => {
     void loadInitialUiToken().then((value) => setToken(value));
-    void fetch("/api/settings", { cache: "no-store" })
-      .then(async (res) => {
-        const payload = (await res.json()) as SettingsPayload;
-        if (!res.ok || payload.ok === false) {
-          throw new Error(payload.message || "Failed to load Armorer settings.");
-        }
-        setSettings(payload);
-      })
-      .catch((err: unknown) => {
-        setError(err instanceof Error ? err.message : "Failed to load Armorer settings.");
-      });
+    void loadSettings().catch((err: unknown) => {
+      setError(err instanceof Error ? err.message : "Failed to load Armorer settings.");
+    });
     try {
       setPollMs(localStorage.getItem(POLL_MS_KEY) || "1500");
     } catch {
-      // Ignore storage errors and keep defaults.
+      // Ignore storage errors.
+    }
+  }, []);
+
+  useEffect(() => {
+    const requested = new URLSearchParams(window.location.search).get("tab");
+    if (requested === "general" || requested === "channels" || requested === "security" || requested === "advanced") {
+      setActiveTab(requested);
     }
   }, []);
 
@@ -67,127 +432,976 @@ export default function SettingsPage() {
     try {
       localStorage.setItem(POLL_MS_KEY, pollMs);
     } catch {
-      // Ignore storage errors and keep in-memory values.
+      // Ignore storage errors.
     }
   }, [pollMs]);
 
+  useEffect(() => {
+    const trimmed = telegram.bot_token.trim();
+    if (!trimmed) return;
+    if (trimmed === telegramTokenAutosaveRef.current) return;
+    const timer = window.setTimeout(() => {
+      telegramTokenAutosaveRef.current = trimmed;
+      void saveSection("telegram", {
+        telegram: {
+          gateway_enabled: telegram.gateway_enabled,
+          bot_token: trimmed,
+          alert_chat_id: telegram.alert_chat_id,
+          admin_chat_ids: parseListText(telegram.admin_chat_ids),
+          admin_user_ids: parseListText(telegram.admin_user_ids),
+          allow_unconfigured_admins: telegram.allow_unconfigured_admins,
+        },
+      });
+    }, 700);
+    return () => window.clearTimeout(timer);
+  }, [
+    telegram.bot_token,
+    telegram.gateway_enabled,
+    telegram.alert_chat_id,
+    telegram.admin_chat_ids,
+    telegram.admin_user_ids,
+    telegram.allow_unconfigured_admins,
+  ]);
+
+  const saveFeedback = (name: string) => saving[name] || { loading: false, error: "", success: "" };
+
+  const saveSection = async (name: string, body: Record<string, unknown>) => {
+    setSaving((prev) => ({ ...prev, [name]: { loading: true, error: "", success: "" } }));
+    try {
+      const res = await authorizedFetch(
+        "/api/settings",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body),
+        },
+        {
+          token,
+          onTokenChange: (value) => setToken(value),
+        },
+      );
+      const payload = (await res.json()) as SettingsPayload;
+      if (!res.ok || payload.ok === false) {
+        throw new Error(payload.message || "Failed to save settings.");
+      }
+      applySettings(payload);
+      setSaving((prev) => ({ ...prev, [name]: { loading: false, error: "", success: "Saved." } }));
+    } catch (err: unknown) {
+      setSaving((prev) => ({
+        ...prev,
+        [name]: {
+          loading: false,
+          error: err instanceof Error ? err.message : "Failed to save settings.",
+          success: "",
+        },
+      }));
+    }
+  };
+
+  const syncTelegramSetup = async () => {
+    setSaving((prev) => ({ ...prev, telegramSync: { loading: true, error: "", success: "" } }));
+    try {
+      const res = await authorizedFetch(
+        "/api/settings/telegram/sync",
+        {
+          method: "POST",
+        },
+        {
+          token,
+          onTokenChange: (value) => setToken(value),
+        },
+      );
+      const payload = (await res.json()) as SettingsPayload;
+      if (!res.ok || payload.ok === false) {
+        throw new Error(payload.message || "Could not sync Telegram setup.");
+      }
+      applySettings(payload);
+      setSaving((prev) => ({
+        ...prev,
+        telegramSync: {
+          loading: false,
+          error: "",
+          success: payload.message || "Telegram state refreshed.",
+        },
+      }));
+    } catch (err: unknown) {
+      setSaving((prev) => ({
+        ...prev,
+        telegramSync: {
+          loading: false,
+          error: err instanceof Error ? err.message : "Could not sync Telegram setup.",
+          success: "",
+        },
+      }));
+    }
+  };
+
+  const revealSecret = async (key: string, setter: (value: string) => void) => {
+    const state = secretReveal[key];
+    if (state?.visible) {
+      setSecretReveal((prev) => ({ ...prev, [key]: { ...prev[key], visible: false, error: "" } }));
+      return;
+    }
+    if (state && !state.loading && !state.error) {
+      setSecretReveal((prev) => ({ ...prev, [key]: { ...prev[key], visible: true } }));
+      return;
+    }
+    setSecretReveal((prev) => ({ ...prev, [key]: { visible: false, loading: true, error: "" } }));
+    try {
+      const res = await authorizedFetch(`/api/settings/secret?key=${encodeURIComponent(key)}`, undefined, {
+        token,
+        onTokenChange: (value) => setToken(value),
+      });
+      const payload = (await res.json()) as { ok: boolean; value?: string; message?: string };
+      if (!res.ok || payload.ok === false) {
+        throw new Error(payload.message || `Failed to reveal ${key}.`);
+      }
+      setter(String(payload.value || ""));
+      setSecretReveal((prev) => ({ ...prev, [key]: { visible: true, loading: false, error: "" } }));
+    } catch (err: unknown) {
+      setSecretReveal((prev) => ({
+        ...prev,
+        [key]: {
+          visible: false,
+          loading: false,
+          error: err instanceof Error ? err.message : `Failed to reveal ${key}.`,
+        },
+      }));
+    }
+  };
+
+  const providerChoices = ["openai", "anthropic", "gemini", "openrouter", "bedrock", "ollama"];
+  const modelChoices = useMemo(
+    () => Array.from(new Set([...(settings?.sections.llm.model_choices || []), llm.model].filter(Boolean))),
+    [settings, llm.model],
+  );
+  const activeCredentialKey = PROVIDER_KEY_MAP[llm.provider] ?? null;
+  const llmWarning = settings?.sections.llm.required_key && !settings.sections.llm.credential_present;
+  const telegramTokenConfigured = Boolean(settings?.sections.telegram.bot_token_configured || telegram.bot_token.trim());
+  const telegramIdentityConfigured = Boolean(
+    settings?.sections.telegram.alert_chat_id ||
+      settings?.sections.telegram.admin_chat_ids.length ||
+      settings?.sections.telegram.admin_user_ids.length ||
+      telegram.alert_chat_id.trim() ||
+      telegram.admin_chat_ids.trim() ||
+      telegram.admin_user_ids.trim(),
+  );
+  const telegramWaitingForFirstMessage = telegram.gateway_enabled && telegramTokenConfigured && !telegramIdentityConfigured;
+
+  const serializeScannerConfig = (scanners: Record<string, { enabled: boolean; kwargs: string }>) => {
+    const next: Record<string, { enabled: boolean; kwargs: Record<string, unknown> }> = {};
+    for (const [name, config] of Object.entries(scanners)) {
+      let kwargs: Record<string, unknown> = {};
+      const raw = String(config.kwargs || "").trim();
+      if (raw) {
+        kwargs = JSON.parse(raw) as Record<string, unknown>;
+      }
+      next[name] = { enabled: Boolean(config.enabled), kwargs };
+    }
+    return next;
+  };
+
+  const tabs = [
+    { id: "general" as const, label: "General", hint: "Models and daily ops" },
+    { id: "channels" as const, label: "Channels", hint: "External access" },
+    { id: "security" as const, label: "Security", hint: "Guardrails and alerts" },
+    { id: "advanced" as const, label: "Advanced", hint: "UI overrides and telemetry" },
+  ];
+  const telegramStepStates = [
+    {
+      title: "Enable the gateway",
+      description: "Turn on Telegram access so Armorer can expose a chat surface.",
+      complete: telegram.gateway_enabled,
+    },
+    {
+      title: "Connect your bot",
+      description: "Paste the bot token from BotFather so Armorer can authenticate.",
+      complete: settings?.sections.telegram.bot_token_configured || Boolean(telegram.bot_token.trim()),
+    },
+    {
+      title: "Send your first Telegram message",
+      description: "Message the bot once so Armorer can discover your Telegram user ID and private chat ID automatically.",
+      complete: telegramIdentityConfigured,
+    },
+  ];
+
   return (
-    <div className="space-y-4">
-      <h1 className="text-2xl font-bold">Settings</h1>
-
-      <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4 space-y-3">
-        <h2 className="text-lg font-semibold">Browser Overrides</h2>
-        <p className="text-sm text-zinc-300">
-          Actions require <code className="text-zinc-100">X-ARMORER-UI-TOKEN</code>. By default the UI syncs this from the server and only uses a saved browser value as a manual override.
-        </p>
-        <label className="block text-sm text-zinc-300">
-          Saved UI token
-          <input
-            className="mt-1 w-full rounded-md border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm"
-            value={token}
-            onChange={(e) => {
-              const next = e.target.value;
-              setToken(next);
-              persistUiToken(next, { manual: true });
-            }}
-          />
-        </label>
-        <label className="block text-sm text-zinc-300">
-          Preferred bind host (docs)
-          <input
-            className="mt-1 w-full rounded-md border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm"
-            value={bind}
-            onChange={(e) => setBind(e.target.value)}
-          />
-        </label>
-        <label className="block text-sm text-zinc-300">
-          Polling interval (ms)
-          <input
-            className="mt-1 w-full rounded-md border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm"
-            value={pollMs}
-            onChange={(e) => setPollMs(e.target.value)}
-          />
-        </label>
-        <p className="text-xs text-zinc-500">
-          The polling interval is stored in this browser. The token is refreshed from the server when possible and only stays pinned locally when you enter a manual override.
-        </p>
-      </div>
-
-      <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4 space-y-2">
-        <h2 className="text-lg font-semibold">Armorer Paths</h2>
-        {settings ? (
-          <div className="space-y-1 text-sm text-zinc-300">
-            <p><span className="text-zinc-500">Config dir:</span> <code>{settings.config_dir}</code></p>
-            <p><span className="text-zinc-500">Env file:</span> <code>{settings.env_path}</code></p>
-            <p><span className="text-zinc-500">Vault file:</span> <code>{settings.vault_path}</code></p>
+    <div className="space-y-6">
+      <section className="relative overflow-hidden rounded-[28px] border border-zinc-800 bg-[radial-gradient(circle_at_top_left,_rgba(16,185,129,0.18),_transparent_28%),linear-gradient(180deg,rgba(24,24,27,0.92),rgba(9,9,11,0.96))] p-7 shadow-[0_20px_80px_rgba(0,0,0,0.35)]">
+        <div className="absolute right-0 top-0 h-44 w-44 rounded-full bg-emerald-500/10 blur-3xl" />
+        <div className="relative flex flex-col gap-6 lg:flex-row lg:items-end lg:justify-between">
+          <div className="max-w-2xl">
+            <div className="inline-flex items-center gap-2 rounded-full border border-emerald-500/20 bg-emerald-500/10 px-3 py-1 text-xs font-medium text-emerald-200">
+              <Sparkles className="h-3.5 w-3.5" />
+              Settings control plane
+            </div>
+            <h1 className="mt-4 text-3xl font-semibold tracking-tight text-zinc-50 sm:text-4xl">Tune Armorer without touching raw config files.</h1>
+            <p className="mt-3 max-w-xl text-sm leading-7 text-zinc-300">
+              Configure providers, channels, and guardrails from guided controls. Riskier browser-level overrides and telemetry live in Advanced.
+            </p>
           </div>
-        ) : (
-          <p className="text-sm text-zinc-400">{error || "Loading Armorer settings..."}</p>
-        )}
+          <div className="grid gap-3 sm:grid-cols-3 lg:min-w-[440px]">
+            <div className="rounded-2xl border border-white/10 bg-white/5 p-4">
+              <div className="text-xs uppercase tracking-[0.2em] text-zinc-500">Provider</div>
+              <div className="mt-3 text-xl font-semibold text-zinc-50">{settings?.sections.llm.provider || "Unset"}</div>
+            </div>
+            <div className="rounded-2xl border border-white/10 bg-white/5 p-4">
+              <div className="text-xs uppercase tracking-[0.2em] text-zinc-500">Security</div>
+              <div className="mt-3 text-xl font-semibold text-zinc-50">{settings?.sections.security.alerting_enabled ? "Alerting on" : "Alerting off"}</div>
+            </div>
+            <div className="rounded-2xl border border-white/10 bg-white/5 p-4">
+              <div className="text-xs uppercase tracking-[0.2em] text-zinc-500">Channel</div>
+              <div className="mt-3 text-xl font-semibold text-zinc-50">{settings?.sections.telegram.gateway_enabled ? "Telegram live" : "No gateway"}</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {error && !settings ? <div className="rounded-2xl border border-rose-500/30 bg-rose-500/10 p-4 text-sm text-rose-200">{error}</div> : null}
+
+      <div className="rounded-[24px] border border-zinc-800/80 bg-zinc-900/40 p-2">
+        <div className="grid gap-2 md:grid-cols-4">
+          {tabs.map((tab) => {
+            const active = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setActiveTab(tab.id)}
+                className={`rounded-2xl px-4 py-3 text-left transition ${
+                  active ? "bg-zinc-100 text-zinc-950" : "text-zinc-300 hover:bg-zinc-800/60"
+                }`}
+              >
+                <div className="text-sm font-semibold">{tab.label}</div>
+                <div className={`text-xs ${active ? "text-zinc-700" : "text-zinc-500"}`}>{tab.hint}</div>
+              </button>
+            );
+          })}
+        </div>
       </div>
 
-      <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4 space-y-3">
-        <h2 className="text-lg font-semibold">Non-Secret Settings</h2>
-        {settings ? (
-          settings.non_secret_settings.length ? (
-            <div className="space-y-3">
-              {settings.non_secret_settings.map((item) => (
-                <div key={item.key} className="rounded-lg border border-zinc-800 bg-zinc-950/60 p-3">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <code className="text-zinc-100">{item.key}</code>
-                    <span className="rounded-full border border-zinc-700 px-2 py-0.5 text-xs text-zinc-400">{item.source}</span>
+      {activeTab === "general" ? (
+        <div className="space-y-6">
+          <SectionShell icon={Radar} title="Model setup" description="Pick a provider, choose a model, and manage credentials without exposing them by default.">
+            <form
+              className="space-y-6"
+              onSubmit={(e: FormEvent) => {
+                e.preventDefault();
+                void saveSection(
+                  "llm",
+                  { llm: withNonEmptySecrets({ ...llm }, [...SECRET_KEYS]) },
+                );
+              }}
+            >
+              {llmWarning ? (
+                <div className="rounded-2xl border border-amber-600/40 bg-amber-500/10 p-4 text-sm text-amber-100">
+                  <div className="flex items-start gap-3">
+                    <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0" />
+                    <div>
+                      <div className="font-medium">The active provider is missing a required credential.</div>
+                      <div className="mt-1 text-amber-100/80">
+                        Armorer is set to <code>{settings?.sections.llm.provider}</code>, but <code>{settings?.sections.llm.required_key}</code> is not configured.
+                      </div>
+                    </div>
                   </div>
-                  <pre className="mt-2 whitespace-pre-wrap break-words text-xs text-zinc-300">{formatValue(item.value)}</pre>
+                </div>
+              ) : null}
+
+              <div className="grid gap-3 md:grid-cols-3 xl:grid-cols-6">
+                {providerChoices.map((provider) => {
+                  const active = llm.provider === provider;
+                  return (
+                    <button
+                      key={provider}
+                      type="button"
+                      onClick={() => setLlm((prev) => ({ ...prev, provider }))}
+                      className={`rounded-3xl border p-4 text-left transition ${
+                        active
+                          ? "border-emerald-500/40 bg-emerald-500/12 shadow-[0_10px_24px_rgba(16,185,129,0.08)]"
+                          : "border-zinc-800/80 bg-zinc-950/55 hover:border-zinc-700"
+                      }`}
+                    >
+                      <div className="text-[15px] font-medium capitalize text-zinc-100">{provider}</div>
+                      <div className="mt-2 text-sm text-zinc-500">
+                        {settings?.sections.llm.credentials[`${provider.toUpperCase()}_API_KEY`] ? "Credential stored" : provider === "ollama" ? "Local runtime" : "Needs credential"}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="grid gap-5 lg:grid-cols-[1.2fr_0.8fr]">
+                <Field label="Model">
+                  <div className="space-y-3">
+                    <div className="flex flex-wrap gap-2">
+                      {modelChoices.map((modelId) => (
+                        <button
+                          key={modelId}
+                          type="button"
+                          onClick={() => setLlm((prev) => ({ ...prev, model: modelId }))}
+                          className={`rounded-full px-3 py-1.5 text-xs font-medium transition ${
+                            llm.model === modelId
+                              ? "bg-zinc-100 text-zinc-950"
+                              : "border border-zinc-800/80 bg-zinc-950/55 text-zinc-300 hover:border-zinc-700"
+                          }`}
+                        >
+                          {modelId}
+                        </button>
+                      ))}
+                    </div>
+                    <input
+                      className={inputClass()}
+                      value={llm.model}
+                      onChange={(e) => setLlm((prev) => ({ ...prev, model: e.target.value }))}
+                      placeholder="Use one of the suggested models or type a custom model ID"
+                    />
+                  </div>
+                </Field>
+
+                {llm.provider === "ollama" ? (
+                  <Field label="Ollama Base URL" hint="Only used when Ollama is selected.">
+                    <input
+                      className={inputClass()}
+                      value={llm.ollama_base_url}
+                      onChange={(e) => setLlm((prev) => ({ ...prev, ollama_base_url: e.target.value }))}
+                      placeholder="http://127.0.0.1:11434"
+                    />
+                  </Field>
+                ) : (
+                  <div className="rounded-3xl border border-zinc-800/80 bg-zinc-950/55 p-5">
+                    <div className="text-[15px] font-medium text-zinc-100">Active requirement</div>
+                    <div className="mt-2 text-sm leading-6 text-zinc-400">
+                      {settings?.sections.llm.required_key ? (
+                        <>
+                          This provider expects <code>{settings.sections.llm.required_key}</code>.
+                        </>
+                      ) : (
+                        "This provider does not require a stored API key."
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {activeCredentialKey ? (
+                <div className="grid gap-4 xl:grid-cols-2">
+                  <SecretField
+                    label={activeCredentialKey}
+                    configured={Boolean(settings?.sections.llm.credentials[activeCredentialKey])}
+                    value={llm[activeCredentialKey] || ""}
+                    visible={Boolean(secretReveal[activeCredentialKey]?.visible)}
+                    loading={Boolean(secretReveal[activeCredentialKey]?.loading)}
+                    error={secretReveal[activeCredentialKey]?.error || ""}
+                    onChange={(value) => setLlm((prev) => ({ ...prev, [activeCredentialKey]: value }))}
+                    onReveal={() =>
+                      revealSecret(activeCredentialKey, (value) =>
+                        setLlm((prev) => ({ ...prev, [activeCredentialKey]: value })),
+                      )
+                    }
+                  />
+                </div>
+              ) : null}
+
+              <SaveBar state={saveFeedback("llm")} label="Save model settings" />
+            </form>
+          </SectionShell>
+
+          <SectionShell icon={Sparkles} title="Daily reports" description="Keep routine reporting simple with a clean schedule instead of editing raw timing config.">
+            <form
+              className="space-y-5"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void saveSection("daily", { daily_reports: dailyReports });
+              }}
+            >
+              <ToggleRow
+                title="Daily summaries"
+                description="Send a scheduled operational digest without manual prompting."
+                checked={dailyReports.enabled}
+                onChange={(enabled) => setDailyReports((prev) => ({ ...prev, enabled }))}
+              />
+              <div className="grid gap-4 md:grid-cols-2">
+                <Field label="Send time">
+                  <input
+                    type="time"
+                    className={inputClass()}
+                    value={dailyReports.time}
+                    onChange={(e) => setDailyReports((prev) => ({ ...prev, time: e.target.value }))}
+                  />
+                </Field>
+                <Field label="Lookback window">
+                  <div className="relative">
+                    <input
+                      type="number"
+                      min="1"
+                      className={`${inputClass()} pr-16`}
+                      value={dailyReports.window_hours}
+                      onChange={(e) => setDailyReports((prev) => ({ ...prev, window_hours: e.target.value }))}
+                    />
+                    <span className="pointer-events-none absolute right-4 top-1/2 -translate-y-1/2 text-sm text-zinc-500">hours</span>
+                  </div>
+                </Field>
+              </div>
+              <SaveBar state={saveFeedback("daily")} label="Save report schedule" />
+            </form>
+          </SectionShell>
+        </div>
+      ) : null}
+
+      {activeTab === "channels" ? (
+        <SectionShell icon={ChevronRight} title="Telegram access" description="Start with a simple personal bot setup, then open advanced routing only if you need it.">
+          <form
+            className="space-y-5"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void saveSection("telegram", {
+                telegram: {
+                  gateway_enabled: telegram.gateway_enabled,
+                  alert_chat_id: telegram.alert_chat_id,
+                  admin_chat_ids: parseListText(telegram.admin_chat_ids),
+                  admin_user_ids: parseListText(telegram.admin_user_ids),
+                  allow_unconfigured_admins: telegram.allow_unconfigured_admins,
+                  ...(telegram.bot_token.trim() ? { bot_token: telegram.bot_token } : {}),
+                },
+              });
+            }}
+          >
+            <div className="rounded-3xl border border-zinc-800/80 bg-zinc-950/55 p-5">
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <div className="text-[15px] font-medium text-zinc-100">Telegram setup checklist</div>
+                  <div className="mt-1 text-sm leading-6 text-zinc-400">Work top to bottom. The default path is just gateway plus bot token. Alert routing and extra admins are optional advanced controls.</div>
+                </div>
+                <span className="rounded-full bg-zinc-800 px-3 py-1 text-xs font-medium text-zinc-200">
+                  {telegramStepStates.filter((step) => step.complete).length}/{telegramStepStates.length} complete
+                </span>
+              </div>
+              <div className="mt-4 grid gap-3 lg:grid-cols-3">
+                {telegramStepStates.map((step, index) => (
+                  <div
+                    key={step.title}
+                    className={`rounded-2xl border p-4 ${
+                      step.complete
+                        ? "border-emerald-500/30 bg-emerald-500/10"
+                        : "border-zinc-800/80 bg-zinc-900/60"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-3">
+                      <span className="text-[11px] uppercase tracking-[0.2em] text-zinc-500">Step {index + 1}</span>
+                      {step.complete ? <CheckCircle2 className="h-4 w-4 text-emerald-300" /> : <span className="h-2.5 w-2.5 rounded-full bg-amber-400" />}
+                    </div>
+                    <div className="mt-3 text-[15px] font-medium text-zinc-100">{step.title}</div>
+                    <div className="mt-2 text-sm leading-6 text-zinc-400">{step.description}</div>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <div className="rounded-3xl border border-zinc-800/80 bg-zinc-950/55 p-5">
+              <div className="text-[15px] font-medium text-zinc-100">Quick path</div>
+              <div className="mt-2 text-sm leading-6 text-zinc-400">
+                1. Turn on the gateway. 2. Paste your BotFather token. 3. Save. Open advanced routing only if you want dedicated alert delivery or extra admins.
+              </div>
+            </div>
+
+            <div className="rounded-3xl border border-zinc-800/80 bg-zinc-950/55 p-5">
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <div className="text-[15px] font-medium text-zinc-100">Step-by-step setup guide</div>
+                  <div className="mt-1 text-sm leading-6 text-zinc-400">
+                    Open only the part you need. This keeps setup approachable for first-time users.
+                  </div>
+                </div>
+              </div>
+              <div className="mt-4 space-y-3">
+                <details className="rounded-2xl border border-zinc-800/80 bg-zinc-900/60 p-4">
+                  <summary className="cursor-pointer list-none text-sm font-medium text-zinc-100">
+                    1. Create a Telegram bot with BotFather
+                  </summary>
+                  <div className="mt-3 space-y-2 text-sm leading-6 text-zinc-400">
+                    <p>Open Telegram and search for <code>@BotFather</code>.</p>
+                    <p>Send <code>/newbot</code> and follow the prompts for a bot name and username.</p>
+                    <p>BotFather will return a token that looks like <code>123456:ABC-DEF...</code>. Paste that into <code>TELEGRAM_BOT_TOKEN</code> below.</p>
+                  </div>
+                </details>
+
+                <details className="rounded-2xl border border-zinc-800/80 bg-zinc-900/60 p-4">
+                  <summary className="cursor-pointer list-none text-sm font-medium text-zinc-100">
+                    2. Start a private chat with your bot
+                  </summary>
+                  <div className="mt-3 space-y-2 text-sm leading-6 text-zinc-400">
+                    <p>Open your new bot in Telegram and send it a message from the personal account you want to use.</p>
+                    <p>This keeps the initial setup focused on one person and one conversation instead of asking for admin routing upfront.</p>
+                  </div>
+                </details>
+
+                <details className="rounded-2xl border border-zinc-800/80 bg-zinc-900/60 p-4">
+                  <summary className="cursor-pointer list-none text-sm font-medium text-zinc-100">
+                    3. Optional advanced access and alert routing
+                  </summary>
+                  <div className="mt-3 space-y-2 text-sm leading-6 text-zinc-400">
+                    <p>Use advanced routing only if you want a dedicated alert destination, group/channel delivery, or extra admin identities.</p>
+                    <p><code>Alert chat ID</code> is optional and is mainly useful when proactive monitoring should send alerts to a specific destination.</p>
+                    <p><code>Admin chat IDs</code> and <code>Admin user IDs</code> are advanced allowlist overrides for shared or multi-admin setups.</p>
+                  </div>
+                </details>
+
+                <details className="rounded-2xl border border-zinc-800/80 bg-zinc-900/60 p-4">
+                  <summary className="cursor-pointer list-none text-sm font-medium text-zinc-100">
+                    4. Save and verify
+                  </summary>
+                  <div className="mt-3 space-y-2 text-sm leading-6 text-zinc-400">
+                    <p>Turn on <code>Telegram gateway</code>, paste the token, then click <code>Save Telegram settings</code>.</p>
+                    <p>If you later want proactive alerts or multi-admin access, open the advanced routing section and add the relevant IDs there.</p>
+                  </div>
+                </details>
+              </div>
+            </div>
+
+            <div className="grid gap-4 lg:grid-cols-1">
+              <ToggleRow
+                title="Telegram gateway"
+                description="Expose Armorer through Telegram for remote prompts and agent control."
+                checked={telegram.gateway_enabled}
+                onChange={(gateway_enabled) => setTelegram((prev) => ({ ...prev, gateway_enabled }))}
+              />
+            </div>
+
+            <div className="rounded-3xl border border-zinc-800/80 bg-zinc-950/55 p-5">
+              <div className="flex items-start justify-between gap-4">
+                <div>
+                  <div className="text-[15px] font-medium text-zinc-100">Step 1: Add your bot token</div>
+                  <div className="mt-2 text-sm leading-6 text-zinc-400">
+                    Paste the BotFather token here. Armorer saves it automatically and then uses recent Telegram updates to learn your user ID and private chat ID after you message the bot.
+                  </div>
+                </div>
+                <StatusBadge configured={settings?.sections.telegram.bot_token_configured || false} />
+              </div>
+              <div className="mt-4">
+                <input
+                  type={secretReveal.TELEGRAM_BOT_TOKEN?.visible ? "text" : "password"}
+                  className={inputClass()}
+                  value={telegram.bot_token}
+                  placeholder={(settings?.sections.telegram.bot_token_configured || false) ? "••••••••••••••••" : "123456:ABC-DEF..."}
+                  onChange={(e) => setTelegram((prev) => ({ ...prev, bot_token: e.target.value }))}
+                />
+              </div>
+              <div className="mt-3 flex flex-wrap items-center gap-3 text-xs">
+                <button
+                  type="button"
+                  className="rounded-full border border-zinc-700 px-3 py-1.5 text-zinc-300 hover:bg-zinc-800"
+                  onClick={() =>
+                    revealSecret("TELEGRAM_BOT_TOKEN", (value) =>
+                      setTelegram((prev) => ({ ...prev, bot_token: value })),
+                    )
+                  }
+                >
+                  {secretReveal.TELEGRAM_BOT_TOKEN?.visible ? "Hide token" : "Reveal saved token"}
+                </button>
+                <span className="text-zinc-500">
+                  {saveFeedback("telegram").loading && telegram.bot_token.trim()
+                    ? "Saving token..."
+                    : settings?.sections.telegram.bot_token_configured || telegram.bot_token.trim()
+                      ? "Saved automatically"
+                      : "Waiting for token"}
+                </span>
+              </div>
+            </div>
+
+            <div className="rounded-3xl border border-zinc-800/80 bg-zinc-950/55 p-5">
+              <div className="text-[15px] font-medium text-zinc-100">How Armorer gets your Telegram user ID</div>
+              <div className="mt-2 space-y-2 text-sm leading-6 text-zinc-400">
+                <p>After the token is saved, open your bot in Telegram and send it a message from the account you want to use.</p>
+                <p>Armorer can then read the recent bot updates and auto-discover your <code>from.id</code> and private <code>chat.id</code> from Telegram.</p>
+                <p>If no recent updates are available yet, the advanced routing section is still there as a fallback for manual IDs.</p>
+              </div>
+            </div>
+
+            {telegramWaitingForFirstMessage ? (
+              <div className="rounded-3xl border border-amber-600/40 bg-amber-500/10 p-5">
+                <div className="flex items-start gap-3">
+                  <span className="mt-1 inline-flex h-2.5 w-2.5 animate-pulse rounded-full bg-amber-300" />
+                  <div>
+                    <div className="text-[15px] font-medium text-amber-100">Waiting for your first Telegram message</div>
+                    <div className="mt-2 text-sm leading-6 text-amber-100/80">
+                      Your bot token is saved. Open the bot in Telegram and send it a message from your account. Once Armorer sees that update, it can discover your user ID and private chat automatically.
+                    </div>
+                    <div className="mt-4 flex flex-wrap items-center gap-3">
+                      <button
+                        type="button"
+                        onClick={() => void syncTelegramSetup()}
+                        disabled={saveFeedback("telegramSync").loading}
+                        className="rounded-full bg-amber-200 px-4 py-2 text-sm font-medium text-zinc-950 hover:bg-amber-100 disabled:cursor-not-allowed disabled:opacity-60"
+                      >
+                        {saveFeedback("telegramSync").loading ? "Checking..." : "Sync now"}
+                      </button>
+                      {saveFeedback("telegramSync").success ? (
+                        <span className="text-sm text-emerald-200">{saveFeedback("telegramSync").success}</span>
+                      ) : null}
+                      {saveFeedback("telegramSync").error ? (
+                        <span className="text-sm text-rose-200">{saveFeedback("telegramSync").error}</span>
+                      ) : null}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            ) : null}
+
+            <details className="rounded-3xl border border-zinc-800/80 bg-zinc-950/55 p-5">
+              <summary className="cursor-pointer list-none text-[15px] font-medium text-zinc-100">
+                Advanced access and alert routing
+              </summary>
+              <div className="mt-2 text-sm leading-6 text-zinc-400">
+                Use this only if you want dedicated Telegram alert delivery, group or channel routing, or multiple admins.
+              </div>
+              <div className="mt-5 space-y-5">
+                <ToggleRow
+                  title="Allow unconfigured admins"
+                  description="Temporary fallback mode before you finish locking down explicit admin IDs."
+                  checked={telegram.allow_unconfigured_admins}
+                  onChange={(allow_unconfigured_admins) => setTelegram((prev) => ({ ...prev, allow_unconfigured_admins }))}
+                />
+
+                <div className="grid gap-4 md:grid-cols-2">
+                  <Field label="Alert chat ID" hint="Optional dedicated destination for proactive security alerts.">
+                    <input
+                      className={inputClass()}
+                      value={telegram.alert_chat_id}
+                      onChange={(e) => setTelegram((prev) => ({ ...prev, alert_chat_id: e.target.value }))}
+                      placeholder="123456789"
+                    />
+                  </Field>
+                  <div className="rounded-3xl border border-zinc-800/80 bg-zinc-950/55 p-5 text-sm leading-6 text-zinc-400">
+                    Use one value per line or separate with commas. You can paste from Telegram and clean it up later.
+                  </div>
+                </div>
+
+                <div className="grid gap-4 md:grid-cols-2">
+                  <Field label="Admin chat IDs">
+                    <textarea
+                      className={areaClass()}
+                      value={telegram.admin_chat_ids}
+                      onChange={(e) => setTelegram((prev) => ({ ...prev, admin_chat_ids: e.target.value }))}
+                      placeholder="1001234567890"
+                    />
+                  </Field>
+                  <Field label="Admin user IDs">
+                    <textarea
+                      className={areaClass()}
+                      value={telegram.admin_user_ids}
+                      onChange={(e) => setTelegram((prev) => ({ ...prev, admin_user_ids: e.target.value }))}
+                      placeholder="123456789"
+                    />
+                  </Field>
+                </div>
+              </div>
+            </details>
+
+            <SaveBar state={saveFeedback("telegram")} label="Save Telegram settings" />
+          </form>
+        </SectionShell>
+      ) : null}
+
+      {activeTab === "security" ? (
+        <SectionShell icon={Shield} title="Guardrails and alerting" description="Tune how aggressively Armorer watches prompts and outputs, and keep the advanced JSON isolated to each scanner.">
+          <form
+            className="space-y-6"
+            onSubmit={(e) => {
+              e.preventDefault();
+              try {
+                void saveSection("security", {
+                  security: {
+                    ...security,
+                    alert_confidence_threshold: Number(security.alert_confidence_threshold),
+                    input_block_confidence_threshold: Number(security.input_block_confidence_threshold),
+                    block_on_flags: parseListText(security.block_on_flags),
+                    disabled_alert_flags: parseListText(security.disabled_alert_flags),
+                    input_scanners: serializeScannerConfig(security.input_scanners),
+                    output_scanners: serializeScannerConfig(security.output_scanners),
+                  },
+                });
+              } catch (saveError) {
+                setSaving((prev) => ({
+                  ...prev,
+                  security: {
+                    loading: false,
+                    success: "",
+                    error: saveError instanceof Error ? saveError.message : "Invalid scanner JSON.",
+                  },
+                }));
+              }
+            }}
+          >
+            <div className="grid gap-4 lg:grid-cols-2">
+              <ToggleRow
+                title="LLM Guard"
+                description="Inspect model input and output before risky content becomes an incident."
+                checked={security.llm_guard_enabled}
+                onChange={(llm_guard_enabled) => setSecurity((prev) => ({ ...prev, llm_guard_enabled }))}
+              />
+              <ToggleRow
+                title="Security alerts"
+                description="Create alerts when scanner confidence exceeds the configured threshold."
+                checked={security.alerting_enabled}
+                onChange={(alerting_enabled) => setSecurity((prev) => ({ ...prev, alerting_enabled }))}
+              />
+              <ToggleRow
+                title="Proactive monitoring"
+                description="Send security alerts through Telegram so Armorer can notify you away from the dashboard."
+                checked={security.proactive_security_enabled}
+                onChange={(proactive_security_enabled) => setSecurity((prev) => ({ ...prev, proactive_security_enabled }))}
+              />
+              <ToggleRow
+                title="Input blocking"
+                description="Stop suspicious prompts before they reach the selected provider."
+                checked={security.input_block_enabled}
+                onChange={(input_block_enabled) => setSecurity((prev) => ({ ...prev, input_block_enabled }))}
+              />
+            </div>
+
+            {security.proactive_security_enabled ? (
+              <div className="rounded-2xl border border-amber-600/40 bg-amber-500/10 p-4 text-sm text-amber-100">
+                <div className="flex items-start gap-3">
+                  <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0" />
+                  <div>
+                    <div className="font-medium">Telegram setup is required for proactive monitoring.</div>
+                    <div className="mt-1 text-amber-100/80">
+                      Configure the Telegram gateway and add at least one alert destination in <code>Channels</code> so Armorer has somewhere to deliver security alerts.
+                    </div>
+                  </div>
+                </div>
+              </div>
+            ) : null}
+
+            <div className="grid gap-5 lg:grid-cols-2">
+              <div className="rounded-3xl border border-zinc-800/80 bg-zinc-950/55 p-5">
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <div className="text-[15px] font-medium text-zinc-100">Alert confidence</div>
+                    <div className="mt-1 text-sm leading-6 text-zinc-400">How certain the guard must be before it creates an alert.</div>
+                  </div>
+                  <div className="rounded-full bg-zinc-800 px-3 py-1 text-xs font-medium text-zinc-200">{security.alert_confidence_threshold}</div>
+                </div>
+                <input
+                  type="range"
+                  min="0"
+                  max="1"
+                  step="0.05"
+                  className="mt-4 w-full accent-emerald-400"
+                  value={security.alert_confidence_threshold}
+                  onChange={(e) => setSecurity((prev) => ({ ...prev, alert_confidence_threshold: e.target.value }))}
+                />
+              </div>
+              <div className="rounded-3xl border border-zinc-800/80 bg-zinc-950/55 p-5">
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <div className="text-[15px] font-medium text-zinc-100">Input block confidence</div>
+                    <div className="mt-1 text-sm leading-6 text-zinc-400">Higher values reduce false positives but allow more borderline traffic through.</div>
+                  </div>
+                  <div className="rounded-full bg-zinc-800 px-3 py-1 text-xs font-medium text-zinc-200">{security.input_block_confidence_threshold}</div>
+                </div>
+                <input
+                  type="range"
+                  min="0"
+                  max="1"
+                  step="0.05"
+                  className="mt-4 w-full accent-emerald-400"
+                  value={security.input_block_confidence_threshold}
+                  onChange={(e) => setSecurity((prev) => ({ ...prev, input_block_confidence_threshold: e.target.value }))}
+                />
+              </div>
+            </div>
+
+            <div className="grid gap-4 lg:grid-cols-2">
+              <Field label="Flags that should block immediately" hint="One flag per line or comma-separated.">
+                <textarea
+                  className={areaClass()}
+                  value={security.block_on_flags}
+                  onChange={(e) => setSecurity((prev) => ({ ...prev, block_on_flags: e.target.value }))}
+                  placeholder="prompt_injection"
+                />
+              </Field>
+              <Field label="Flags that should never alert" hint="Use sparingly to intentionally mute noisy categories.">
+                <textarea
+                  className={areaClass()}
+                  value={security.disabled_alert_flags}
+                  onChange={(e) => setSecurity((prev) => ({ ...prev, disabled_alert_flags: e.target.value }))}
+                  placeholder="benign_internal_test"
+                />
+              </Field>
+            </div>
+
+            <div className="grid gap-5 xl:grid-cols-2">
+              {[
+                {
+                  title: "Input scanners",
+                  scannerMap: security.input_scanners,
+                  fieldKey: "input_scanners" as const,
+                },
+                {
+                  title: "Output scanners",
+                  scannerMap: security.output_scanners,
+                  fieldKey: "output_scanners" as const,
+                },
+              ].map(({ title, scannerMap, fieldKey }) => (
+                <div key={title} className="space-y-3 rounded-3xl border border-zinc-800/80 bg-zinc-950/55 p-5">
+                  <div>
+                    <div className="text-[15px] font-semibold text-zinc-100">{title}</div>
+                    <div className="mt-1 text-sm leading-6 text-zinc-400">Enable individual checks and only open JSON kwargs when you need deeper tuning.</div>
+                  </div>
+                  {Object.entries(scannerMap as Record<string, { enabled: boolean; kwargs: string }>).map(([name, config]) => (
+                    <details key={name} className="rounded-3xl border border-zinc-800/80 bg-zinc-950/70 p-4">
+                      <summary className="flex cursor-pointer list-none items-center justify-between gap-4">
+                        <div>
+                          <div className="text-sm font-medium text-zinc-100">{name}</div>
+                          <div className="text-xs text-zinc-500">Expand only if you need advanced kwargs.</div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.preventDefault();
+                            setSecurity((prev) => ({
+                              ...prev,
+                              [fieldKey]: {
+                                ...(prev[fieldKey as "input_scanners" | "output_scanners"] as Record<string, { enabled: boolean; kwargs: string }>),
+                                [name]: {
+                                  ...(prev[fieldKey as "input_scanners" | "output_scanners"] as Record<string, { enabled: boolean; kwargs: string }>)[name],
+                                  enabled: !config.enabled,
+                                },
+                              },
+                            }));
+                          }}
+                          className={`rounded-full px-3 py-1 text-xs font-medium ${
+                            config.enabled ? "bg-emerald-500/15 text-emerald-200" : "bg-zinc-800 text-zinc-400"
+                          }`}
+                        >
+                          {config.enabled ? "Enabled" : "Disabled"}
+                        </button>
+                      </summary>
+                      <div className="mt-4">
+                        <Field label="Scanner kwargs JSON" hint="Optional parser-level overrides for this individual scanner.">
+                          <textarea
+                            className={`${areaClass()} font-mono text-xs`}
+                            value={config.kwargs}
+                            onChange={(e) =>
+                              setSecurity((prev) => ({
+                                ...prev,
+                                [fieldKey]: {
+                                  ...(prev[fieldKey as "input_scanners" | "output_scanners"] as Record<string, { enabled: boolean; kwargs: string }>),
+                                  [name]: {
+                                    ...(prev[fieldKey as "input_scanners" | "output_scanners"] as Record<string, { enabled: boolean; kwargs: string }>)[name],
+                                    kwargs: e.target.value,
+                                  },
+                                },
+                              }))
+                            }
+                            placeholder='{"threshold": 0.85}'
+                          />
+                        </Field>
+                      </div>
+                    </details>
+                  ))}
                 </div>
               ))}
             </div>
-          ) : (
-            <p className="text-sm text-zinc-400">No non-secret Armorer settings were found.</p>
-          )
-        ) : (
-          <p className="text-sm text-zinc-400">{error || "Loading Armorer settings..."}</p>
-        )}
-      </div>
 
-      <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4 space-y-3">
-        <h2 className="text-lg font-semibold">Secret Settings</h2>
-        {settings ? (
-          settings.secret_settings.length ? (
-            <div className="space-y-3">
-              {settings.secret_settings.map((item) => (
-                <div key={item.key} className="rounded-lg border border-zinc-800 bg-zinc-950/60 p-3 space-y-2">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <code className="text-zinc-100">{item.key}</code>
-                    <span className={`rounded-full border px-2 py-0.5 text-xs ${item.configured ? "border-emerald-700 text-emerald-300" : "border-zinc-700 text-zinc-400"}`}>
-                      {item.configured ? "configured" : "missing"}
-                    </span>
-                    <span className="rounded-full border border-zinc-700 px-2 py-0.5 text-xs text-zinc-400">{item.source}</span>
+            <SaveBar state={saveFeedback("security")} label="Save security controls" />
+          </form>
+        </SectionShell>
+      ) : null}
+
+      {activeTab === "advanced" ? (
+        <div className="space-y-6">
+          <SectionShell icon={Lock} title="Advanced browser overrides" description="UI-only overrides are hidden by default so everyday settings stay safe and simple.">
+            {!advancedUnlocked ? (
+              <div className="flex flex-col gap-4 rounded-3xl border border-zinc-800/80 bg-zinc-950/55 p-5 md:flex-row md:items-center md:justify-between">
+                <div>
+                  <div className="text-[15px] font-medium text-zinc-100">Advanced controls are locked</div>
+                  <div className="mt-1 text-sm leading-6 text-zinc-400">
+                    This is where the manual UI token override and local browser polling tweaks live. Most users should never need to touch them.
                   </div>
-                  {item.description ? <p className="text-sm text-zinc-300">{item.description}</p> : null}
-                  {item.aliases.length ? (
-                    <p className="text-xs text-zinc-500">Aliases: {item.aliases.join(", ")}</p>
-                  ) : null}
                 </div>
-              ))}
-            </div>
-          ) : (
-            <p className="text-sm text-zinc-400">No secret keys are stored in Armorer yet.</p>
-          )
-        ) : (
-          <p className="text-sm text-zinc-400">{error || "Loading Armorer settings..."}</p>
-        )}
-      </div>
+                <button
+                  type="button"
+                  className="rounded-2xl bg-zinc-100 px-4 py-2.5 text-sm font-semibold text-zinc-950"
+                  onClick={() => setAdvancedUnlocked(true)}
+                >
+                  Unlock Advanced
+                </button>
+              </div>
+            ) : (
+              <div className="space-y-4">
+                <div className="rounded-3xl border border-amber-600/40 bg-amber-500/10 p-5 text-sm leading-6 text-amber-100">
+                  Advanced mode is unlocked for this browser session. Changes here affect only how this UI talks to Armorer.
+                </div>
+                <SecretField
+                  label="Armorer UI token override"
+                  configured={Boolean(token)}
+                  value={token}
+                  visible={Boolean(secretReveal.ARMORER_UI_TOKEN?.visible)}
+                  loading={false}
+                  error=""
+                  onChange={(value) => {
+                    setToken(value);
+                    persistUiToken(value, { manual: true });
+                  }}
+                  onReveal={() =>
+                    setSecretReveal((prev) => ({
+                      ...prev,
+                      ARMORER_UI_TOKEN: {
+                        visible: !prev.ARMORER_UI_TOKEN?.visible,
+                        loading: false,
+                        error: "",
+                      },
+                    }))
+                  }
+                />
+                <div className="grid gap-4 md:grid-cols-2">
+                  <Field label="Preferred bind host" hint="Documentation and browser hint only.">
+                    <input className={inputClass()} value={bind} onChange={(e) => setBind(e.target.value)} />
+                  </Field>
+                  <Field label="Polling interval" hint="How often the UI checks background job updates.">
+                    <div className="relative">
+                      <input className={`${inputClass()} pr-14`} value={pollMs} onChange={(e) => setPollMs(e.target.value)} />
+                      <span className="pointer-events-none absolute right-4 top-1/2 -translate-y-1/2 text-sm text-zinc-500">ms</span>
+                    </div>
+                  </Field>
+                </div>
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    className="rounded-2xl border border-zinc-700 px-4 py-2 text-sm font-medium text-zinc-200"
+                    onClick={() => setAdvancedUnlocked(false)}
+                  >
+                    Lock Advanced
+                  </button>
+                </div>
+              </div>
+            )}
+          </SectionShell>
 
-      <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4 space-y-3">
-        <h2 className="text-lg font-semibold">Guard Settings</h2>
-        {settings ? (
-          <pre className="overflow-x-auto whitespace-pre-wrap break-words rounded-lg border border-zinc-800 bg-zinc-950/60 p-3 text-xs text-zinc-300">
-            {formatValue(settings.guard_settings)}
-          </pre>
-        ) : (
-          <p className="text-sm text-zinc-400">{error || "Loading Armorer settings..."}</p>
-        )}
-      </div>
+          <SectionShell icon={Shield} title="Runtime paths" description="Operational metadata stays here for troubleshooting without exposing the full raw payload.">
+            {!settings ? (
+              <p className="text-sm text-zinc-400">Loading Armorer settings...</p>
+            ) : (
+              <div className="grid gap-4 md:grid-cols-3">
+                <div className="rounded-3xl border border-zinc-800/80 bg-zinc-950/55 p-4">
+                  <div className="text-xs uppercase tracking-[0.2em] text-zinc-500">Config Dir</div>
+                  <div className="mt-3 break-all text-sm text-zinc-200">{settings.config_dir}</div>
+                </div>
+                <div className="rounded-3xl border border-zinc-800/80 bg-zinc-950/55 p-4">
+                  <div className="text-xs uppercase tracking-[0.2em] text-zinc-500">Env File</div>
+                  <div className="mt-3 break-all text-sm text-zinc-200">{settings.env_path}</div>
+                </div>
+                <div className="rounded-3xl border border-zinc-800/80 bg-zinc-950/55 p-4">
+                  <div className="text-xs uppercase tracking-[0.2em] text-zinc-500">Vault File</div>
+                  <div className="mt-3 break-all text-sm text-zinc-200">{settings.vault_path}</div>
+                </div>
+              </div>
+            )}
+          </SectionShell>
+        </div>
+      ) : null}
     </div>
   );
 }

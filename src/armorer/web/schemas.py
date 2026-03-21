@@ -30,3 +30,11 @@ class ChatRequest(BaseModel):
 class OpenClawChatRequest(BaseModel):
     prompt: str = Field(min_length=1)
     sessionId: str = Field(min_length=1)
+
+
+class SettingsUpdateRequest(BaseModel):
+    llm: dict | None = None
+    daily_reports: dict | None = None
+    telemetry: dict | None = None
+    telegram: dict | None = None
+    security: dict | None = None

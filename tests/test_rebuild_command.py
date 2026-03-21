@@ -176,3 +176,31 @@ def test_rebuild_ui_honors_explicit_api_base_env(mock_resolve_token, mock_resolv
     mock_resolve_ui_api_base.assert_called_once_with("http://127.0.0.1:8788")
     mock_ensure_ui_api.assert_called_once_with("http://127.0.0.1:8788", force_restart=True)
     assert mock_ensure_ui.call_args.kwargs["api_base"] == "http://127.0.0.1:8788"
+
+
+@patch("armorer.main._ensure_armorer_ui_container", return_value=True)
+@patch("armorer.main._ensure_host_ui_api_process", return_value=True)
+@patch("armorer.main._list_running_host_ui_api_pids", return_value=[])
+@patch("armorer.main._resolve_managed_host_ui_api_base", return_value="http://127.0.0.1:8788")
+@patch("armorer.main._resolve_ui_api_token", return_value="ui-token")
+@patch("armorer.main._ensure_armorer_core")
+@patch("armorer.main._inspect_named_container", side_effect=[{"exists": False, "running": False, "status": ""}, {"exists": False, "running": False, "status": ""}])
+@patch("armorer.main._ensure_self_docker_image", return_value=True)
+@patch("armorer.main.subprocess.run")
+def test_rebuild_prune_cleans_builder_cache_before_and_after(
+    mock_run,
+    mock_ensure_self,
+    mock_inspect,
+    mock_ensure_core,
+    mock_resolve_token,
+    mock_list_ui_api_pids,
+    mock_resolve_ui_api_base,
+    mock_ensure_ui_api,
+    mock_ensure_ui,
+):
+    result = runner.invoke(app, ["rebuild", "--prune"])
+
+    assert result.exit_code == 0
+    commands = [call.args[0] for call in mock_run.call_args_list]
+    assert commands.count(["docker", "builder", "prune", "-f"]) == 2
+    assert commands.count(["docker", "image", "prune", "-f"]) == 2

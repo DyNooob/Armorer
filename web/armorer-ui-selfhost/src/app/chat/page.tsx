@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { authorizedFetch } from "@/lib/authed-fetch";
-import { loadInitialUiToken, persistUiToken } from "@/lib/ui-token";
+import { loadInitialUiToken } from "@/lib/ui-token";
 
 const CHAT_SESSION_KEY = "armorer.chatSessionId";
 const OPENCLAW_SESSION_KEY = "armorer.openclawSessionId";
@@ -486,19 +486,12 @@ export default function ChatPage() {
         </section>
 
         <section className="rounded-[28px] border border-zinc-800 bg-zinc-900/70 p-5">
-          <label className="block text-sm text-zinc-300">
-            UI token
-            <input
-              className="mt-2 w-full rounded-2xl border border-zinc-700 bg-zinc-950 px-4 py-3 text-sm text-zinc-100 outline-none transition focus:border-emerald-500"
-              value={token}
-              onChange={(e) => {
-                const next = e.target.value;
-                setToken(next);
-                persistUiToken(next, { manual: true });
-              }}
-              placeholder="Required for chat and run actions"
-            />
-          </label>
+          <div className="rounded-2xl border border-zinc-800 bg-zinc-950/80 p-4 text-sm leading-6 text-zinc-400">
+            Chat authentication is managed automatically. If you ever need a manual UI token override, use{" "}
+            <Link href="/settings?tab=advanced" className="text-emerald-300 hover:text-emerald-200">
+              Advanced settings
+            </Link>.
+          </div>
           <div className="mt-4 rounded-2xl border border-zinc-800 bg-zinc-950/80 p-4">
             <p className="text-xs uppercase tracking-[0.22em] text-zinc-500">Manager Session</p>
             <p className="mt-2 break-all font-mono text-xs text-zinc-300">{sessionId || "initializing..."}</p>
@@ -528,7 +521,7 @@ export default function ChatPage() {
               Jobs
             </Link>
             <Link href="/agents/installed" className="rounded-full border border-zinc-700 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800">
-              Installed
+              Your Agents
             </Link>
             <Link href="/alerts" className="rounded-full border border-zinc-700 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800">
               Alerts
@@ -622,7 +615,7 @@ export default function ChatPage() {
                   key={starter}
                   type="button"
                   onClick={() => void sendManagerPrompt(starter)}
-                  disabled={!token.trim() || managerBusy}
+                  disabled={managerBusy}
                   className="rounded-full border border-zinc-700 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   {starter}
@@ -645,13 +638,13 @@ export default function ChatPage() {
                 <textarea
                   className="min-h-24 w-full resize-none bg-transparent text-sm leading-6 text-zinc-100 outline-none placeholder:text-zinc-500"
                   value={managerPrompt}
-                  onChange={(e) => setManagerPrompt(e.target.value)}
-                  onKeyDown={(event) => {
-                    if (event.key === "Enter" && !event.shiftKey) {
-                      event.preventDefault();
-                      if (token.trim() && !managerBusy) void sendManagerPrompt(managerPrompt);
-                    }
-                  }}
+                    onChange={(e) => setManagerPrompt(e.target.value)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter" && !event.shiftKey) {
+                        event.preventDefault();
+                        if (!managerBusy) void sendManagerPrompt(managerPrompt);
+                      }
+                    }}
                   placeholder={
                     actionLabel === "text"
                       ? "Type the value Armorer requested and press Enter"
@@ -661,7 +654,7 @@ export default function ChatPage() {
               </div>
               <div className="flex justify-end">
                 <button
-                  disabled={!token.trim() || managerBusy || !managerPrompt.trim()}
+                  disabled={managerBusy || !managerPrompt.trim()}
                   className="rounded-full bg-emerald-600 px-5 py-2.5 text-sm font-medium text-white hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   {managerBusy ? "Sending..." : actionLabel === "text" ? "Submit Reply" : "Send Message"}
@@ -733,7 +726,7 @@ export default function ChatPage() {
                     onKeyDown={(event) => {
                       if (event.key === "Enter" && !event.shiftKey) {
                         event.preventDefault();
-                        if (token.trim() && !openclawBusy) void sendOpenClawPrompt(openclawPrompt);
+                        if (!openclawBusy) void sendOpenClawPrompt(openclawPrompt);
                       }
                     }}
                     placeholder="Message OpenClaw directly. Press Enter to send, Shift+Enter for a new line."
@@ -741,7 +734,7 @@ export default function ChatPage() {
                 </div>
                 <div className="flex justify-end">
                   <button
-                    disabled={!token.trim() || openclawBusy || !openclawPrompt.trim()}
+                    disabled={openclawBusy || !openclawPrompt.trim()}
                     className="rounded-full bg-emerald-600 px-5 py-2.5 text-sm font-medium text-white hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     {openclawBusy ? "Sending..." : "Send Message"}
@@ -858,7 +851,7 @@ export default function ChatPage() {
                 <button
                   type="button"
                   onClick={() => void sendAgentCommand(selectedAgent)}
-                  disabled={!token.trim() || selectedThread.busy}
+                  disabled={selectedThread.busy}
                   className="rounded-full bg-emerald-600 px-4 py-2 text-xs font-medium text-white hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   Run Default
@@ -871,7 +864,7 @@ export default function ChatPage() {
                       key={`${selectedAgent.alias}-${label}-${command}`}
                       type="button"
                       onClick={() => void sendAgentCommand(selectedAgent, command)}
-                      disabled={!token.trim() || selectedThread.busy}
+                      disabled={selectedThread.busy}
                       className="rounded-full border border-zinc-700 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-50"
                     >
                       {label}
@@ -899,7 +892,7 @@ export default function ChatPage() {
                     onKeyDown={(event) => {
                       if (event.key === "Enter" && !event.shiftKey) {
                         event.preventDefault();
-                        if (token.trim() && !selectedThread.busy) void sendAgentCommand(selectedAgent, selectedThread.pendingCommand);
+                        if (!selectedThread.busy) void sendAgentCommand(selectedAgent, selectedThread.pendingCommand);
                       }
                     }}
                     placeholder={`Send a command to ${selectedAgent.alias}. Examples: status, doctor, configure, onboard, tui.`}
@@ -907,7 +900,7 @@ export default function ChatPage() {
                 </div>
                 <div className="flex justify-end">
                   <button
-                    disabled={!token.trim() || selectedThread.busy || !selectedThread.pendingCommand.trim()}
+                    disabled={selectedThread.busy || !selectedThread.pendingCommand.trim()}
                     className="rounded-full bg-emerald-600 px-5 py-2.5 text-sm font-medium text-white hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     {selectedThread.busy ? "Running..." : "Send Command"}

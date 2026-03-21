@@ -47,7 +47,7 @@ class TelegramGateway(MessagingGateway):
     def _to_result_dict(self, value: Any) -> Any:
         if hasattr(value, "to_dict"):
             return value.to_dict()
-        if isinstance(value, list):
+        if isinstance(value, (list, tuple)):
             out = []
             for item in value:
                 if hasattr(item, "to_dict"):

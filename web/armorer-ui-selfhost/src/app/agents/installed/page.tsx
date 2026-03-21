@@ -1,8 +1,9 @@
 "use client";
 
+import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
 import { authorizedFetch } from "@/lib/authed-fetch";
-import { loadInitialUiToken, persistUiToken } from "@/lib/ui-token";
+import { loadInitialUiToken } from "@/lib/ui-token";
 
 type InstalledAgent = {
   alias: string;
@@ -76,27 +77,21 @@ export default function InstalledAgentsPage() {
   return (
     <div className="space-y-5">
       <section className="space-y-1">
-        <h1 className="text-2xl font-bold">Installed Agents</h1>
+        <h1 className="text-2xl font-bold">Your Agents</h1>
         <p className="text-sm text-zinc-400">
-          Existing Armorer installs and actions that already work through the current API.
+          Agents already managed by Armorer and ready for run, status, doctor, or uninstall actions.
         </p>
       </section>
 
       <section className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4">
         <div className="flex flex-col gap-3 md:flex-row md:items-end md:justify-between">
-          <label className="block text-sm text-zinc-300">
-            X-ARMORER-UI-TOKEN
-            <input
-              className="mt-1 w-full rounded-md border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm md:w-96"
-              placeholder="Required for run and uninstall actions"
-              value={token}
-              onChange={(e) => {
-                const next = e.target.value;
-                setToken(next);
-                persistUiToken(next, { manual: true });
-              }}
-            />
-          </label>
+          <div className="text-sm text-zinc-400">
+            Authentication is managed automatically. Use{" "}
+            <Link href="/settings?tab=advanced" className="text-emerald-300 hover:text-emerald-200">
+              Advanced settings
+            </Link>{" "}
+            only if you need a manual UI token override.
+          </div>
           <button
             className="rounded-md border border-zinc-700 px-3 py-2 text-sm hover:bg-zinc-800"
             onClick={() => {
@@ -126,7 +121,7 @@ export default function InstalledAgentsPage() {
                   <p className="text-sm text-zinc-400">{agent.agent_id}</p>
                 </div>
                 <span className="rounded-full border border-zinc-700 px-2 py-1 text-xs text-zinc-300">
-                  installed
+                  managed
                 </span>
               </div>
 
@@ -216,7 +211,7 @@ export default function InstalledAgentsPage() {
 
       {!agents.length ? (
         <section className="rounded-xl border border-dashed border-zinc-800 bg-zinc-900/30 p-6 text-sm text-zinc-400">
-          No installed agents were returned by Armorer.
+          No managed agents were returned by Armorer.
         </section>
       ) : null}
     </div>

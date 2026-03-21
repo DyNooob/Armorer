@@ -16,6 +16,7 @@ from armorer.web.schemas import (
     InstallActionRequest,
     OpenClawChatRequest,
     RunActionRequest,
+    SettingsUpdateRequest,
     UninstallActionRequest,
 )
 from armorer.web.services import (
@@ -23,9 +24,12 @@ from armorer.web.services import (
     installed_agents_summary,
     openclaw_chat_history,
     read_recent_jobs,
+    reveal_secret_value,
     run_openclaw_chat_turn,
     sanitize_job_payload,
     settings_summary,
+    sync_telegram_setup,
+    update_settings,
     status_summary,
     supported_agents_summary,
 )
@@ -47,6 +51,24 @@ def get_alerts() -> dict:
 @app.get("/api/settings")
 def get_settings() -> dict:
     return settings_summary()
+
+
+@app.post("/api/settings", dependencies=[Depends(require_ui_token)])
+def post_settings(req: SettingsUpdateRequest) -> dict:
+    return update_settings(req.model_dump(exclude_none=True))
+
+
+@app.get("/api/settings/secret", dependencies=[Depends(require_ui_token)])
+def get_settings_secret(key: str = Query(min_length=1)) -> dict:
+    return reveal_secret_value(key)
+
+
+@app.post("/api/settings/telegram/sync", dependencies=[Depends(require_ui_token)])
+def post_settings_telegram_sync() -> dict:
+    payload = sync_telegram_setup()
+    if payload.get("ok") is False:
+        raise HTTPException(status_code=400, detail=payload.get("message", "Failed to sync Telegram setup."))
+    return payload
 
 
 @app.get("/api/agents/supported")

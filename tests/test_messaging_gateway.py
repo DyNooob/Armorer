@@ -150,6 +150,21 @@ def test_telegram_get_updates():
     )
 
 
+def test_telegram_api_post_converts_tuple_updates_to_dicts():
+    gw = TelegramGateway(bot_token="test-token")
+
+    class _FakeUpdate:
+        def to_dict(self):
+            return {"update_id": 1001, "message": {"message_id": 10, "text": "hi"}}
+
+    with patch.object(gw, "_run", return_value=(_FakeUpdate(),)):
+        payload = gw._api_post("getUpdates", {"timeout": 0})
+
+    assert payload["ok"] is True
+    assert isinstance(payload["result"], list)
+    assert payload["result"][0]["update_id"] == 1001
+
+
 def test_telegram_send_chat_action():
     gw = TelegramGateway(bot_token="test-token")
     with patch.object(gw, "_api_post", return_value={"ok": True, "result": True}) as mock_post:

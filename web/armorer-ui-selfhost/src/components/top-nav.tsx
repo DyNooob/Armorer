@@ -7,8 +7,8 @@ import { Shield } from "lucide-react";
 const links = [
   { href: "/", label: "Overview" },
   { href: "/chat", label: "Chat" },
-  { href: "/agents/supported", label: "Supported" },
-  { href: "/agents/installed", label: "Installed" },
+  { href: "/agents/supported", label: "Discover" },
+  { href: "/agents/installed", label: "Your Agents" },
   { href: "/alerts", label: "Alerts" },
   { href: "/jobs", label: "Jobs" },
   { href: "/settings", label: "Settings" },
