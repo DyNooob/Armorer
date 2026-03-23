@@ -3,7 +3,10 @@
 import json
 import logging
 import re
+import time
 from pathlib import Path
+
+from armorer import db as armorer_db
 
 logger = logging.getLogger("ArmorerCore")
 
@@ -208,7 +211,31 @@ def _poll_otel_events(handler) -> None:
                         app_name = _extract_otel_app_name(handler, {"attributes": rec.get("attributes", {})}, event_file)
                         if not app_name:
                             continue
+                        attrs = rec.get("attributes", {}) if isinstance(rec.get("attributes"), dict) else {}
                         scan = handler.guard.inspect_input(text)
+                        try:
+                            armorer_db.insert_runtime_event(
+                                handler.config_dir,
+                                {
+                                    "ts": time.time(),
+                                    "agent_alias": app_name,
+                                    "agent_id": app_name,
+                                    "event_type": "otel",
+                                    "subtype": "guard_signal" if scan.suspicious else "record",
+                                    "severity": "warn" if scan.suspicious else "info",
+                                    "path": str(event_file),
+                                    "verdict": "suspicious" if scan.suspicious else "observed",
+                                    "process_name": str(attrs.get("service.name") or attrs.get("serviceName") or ""),
+                                    "raw": {
+                                        "text": text[:400],
+                                        "attributes": attrs,
+                                        "confidence": scan.confidence,
+                                        "reasons": scan.reasons,
+                                    },
+                                },
+                            )
+                        except Exception:
+                            pass
                         handler.guard.append_history(
                             conversation_id=f"agent:{app_name}",
                             role="agent_runtime",

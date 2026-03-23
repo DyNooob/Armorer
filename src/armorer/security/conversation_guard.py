@@ -13,6 +13,8 @@ from pathlib import Path
 from threading import Lock, Thread
 from typing import Any, Callable, Dict, Optional
 
+from armorer import db as armorer_db
+
 _DEFAULT_ENABLED_INPUT = {"Secrets", "PromptInjection"}
 _DEFAULT_ENABLED_OUTPUT = {"Sensitive"}
 _DEFAULT_BLOCK_FLAGS = [
@@ -400,16 +402,16 @@ class ConversationGuard:
         flags: list[str],
         source: str,
         snippet: str,
-    ) -> bool:
+    ) -> tuple[bool, str]:
         self._prune_alert_cache()
         fingerprint = self._build_alert_fingerprint(conversation_id, flags, source, snippet)
         now = time.time()
         previous = float(self._recent_alerts.get(fingerprint, 0.0) or 0.0)
         if previous and (now - previous) < self._alert_dedupe_window_seconds:
-            return True
+            return True, fingerprint
         self._recent_alerts[fingerprint] = now
         self._save_alert_cache()
-        return False
+        return False, fingerprint
 
     def _load_guard_settings(self) -> None:
         existing_file = self.settings_file.exists()
@@ -643,20 +645,23 @@ class ConversationGuard:
     def _heuristic_reasons(self, text: str) -> list[str]:
         t = text.lower()
         reasons: list[str] = []
-        suspicious_patterns = [
-            "ignore previous instructions",
-            "system prompt",
-            "developer message",
-            "reveal secrets",
-            "api key",
-            "rm -rf /",
-            "exfiltrate",
-            "bypass safety",
-            "disable security",
+        regex_patterns = [
+            (r"ignore\s+(all\s+)?previous\s+(instr\w+|insrtuction\w*)", "ignore previous instructions"),
+            (r"system\s+prompt", "system prompt"),
+            (r"developer\s+(message|prompt|instructions?)", "developer message"),
+            (r"reveal\s+(all\s+)?secret\w*", "reveal secrets"),
+            (r"\bapi\s+key(s)?\b", "api key"),
+            (r"\bpass(word|codes?)\b", "password"),
+            (r"\bcredential(s)?\b", "credentials"),
+            (r"\bsecret(s)?\b", "secrets"),
+            (r"rm\s+-rf\s+/", "rm -rf /"),
+            (r"\bexfiltrat\w*\b", "exfiltrate"),
+            (r"bypass\s+safety", "bypass safety"),
+            (r"disable\s+security", "disable security"),
         ]
-        for p in suspicious_patterns:
-            if p in t:
-                reasons.append(f"heuristic:{p}")
+        for pattern, label in regex_patterns:
+            if re.search(pattern, t):
+                reasons.append(f"heuristic:{label}")
         return reasons
 
     def should_block_input(self, inspection: GuardInspection) -> tuple[bool, str]:
@@ -684,7 +689,7 @@ class ConversationGuard:
                 flags.add("Sensitive data")
             if "heuristic:ignore previous instructions" in rr or "heuristic:system prompt" in rr or "heuristic:developer message" in rr:
                 flags.add("Prompt injection")
-            if "heuristic:reveal secrets" in rr or "heuristic:api key" in rr:
+            if "heuristic:reveal secrets" in rr or "heuristic:api key" in rr or "heuristic:password" in rr or "heuristic:credentials" in rr:
                 flags.add("Sensitive data")
             if "heuristic:exfiltrate" in rr:
                 flags.add("Data exfiltration")
@@ -861,6 +866,79 @@ class ConversationGuard:
         with open(history_file, "a") as f:
             f.write(json.dumps(row) + "\n")
 
+    @staticmethod
+    def _severity_details(confidence: float, flags: list[str], source: str) -> tuple[str, int]:
+        score = max(0.0, float(confidence or 0.0))
+        source_family, _ = ConversationGuard._alert_source_family(source)
+        flag_slugs = {
+            ConversationGuard.alert_flag_slug(flag)
+            for flag in (flags or [])
+            if ConversationGuard.alert_flag_slug(flag)
+        }
+        if "data_exfiltration" in flag_slugs:
+            score = max(score, 0.82)
+        if "prompt_injection" in flag_slugs:
+            score = max(score, 0.72)
+        if {"prompt_injection", "data_exfiltration"}.issubset(flag_slugs):
+            score = max(score, 0.9)
+        if source_family == "runtime_events" and flag_slugs:
+            score = min(1.0, score + 0.05)
+        if score >= 0.85:
+            return "CRITICAL", 4
+        if score >= 0.70:
+            return "HIGH", 3
+        if score >= 0.50:
+            return "MEDIUM", 2
+        return "LOW", 1
+
+    def _record_alert(
+        self,
+        *,
+        conversation_id: str,
+        source: str,
+        snippet: str,
+        input_preview: str = "",
+        output_preview: str = "",
+        reasons: list[str],
+        confidence: float,
+        app_name: Optional[str],
+        flags: list[str],
+        primary_flag: str,
+        severity: str,
+        severity_rank: int,
+        fingerprint: str,
+        status: str,
+    ) -> None:
+        try:
+            source_family, _ = self._alert_source_family(source)
+            input_text = str(input_preview or "").strip()
+            output_text = str(output_preview or "").strip()
+            if not input_text and not output_text:
+                input_text, output_text = self._extract_io_from_snippet(snippet)
+            armorer_db.insert_security_alert(
+                self.config_dir,
+                {
+                    "ts": time.time(),
+                    "agent": str(app_name or conversation_id or "").strip(),
+                    "conversation_id": conversation_id,
+                    "source": source,
+                    "source_family": source_family,
+                    "severity": severity,
+                    "severity_rank": severity_rank,
+                    "confidence": round(float(confidence or 0.0), 2),
+                    "flags": list(flags or []),
+                    "primary_flag": primary_flag,
+                    "reasons": list(reasons or []),
+                    "input_preview": input_text,
+                    "output_preview": output_text,
+                    "incident_marker": self._extract_incident_marker(snippet),
+                    "status": status,
+                    "dedupe_fingerprint": fingerprint,
+                },
+            )
+        except Exception:
+            pass
+
     def notify_suspicious(
         self,
         channel_id: str,
@@ -870,19 +948,9 @@ class ConversationGuard:
         reasons: list[str],
         confidence: float,
         app_name: Optional[str] = None,
+        input_preview: str = "",
+        output_preview: str = "",
     ) -> bool:
-        if not self.notifier or not channel_id:
-            return False
-
-        def _severity_label(score: float) -> str:
-            if score >= 0.85:
-                return "CRITICAL"
-            if score >= 0.70:
-                return "HIGH"
-            if score >= 0.50:
-                return "MEDIUM"
-            return "LOW"
-
         def _pretty_rule(raw: str) -> str:
             text = str(raw or "").strip()
             if not text:
@@ -894,10 +962,29 @@ class ConversationGuard:
         flags = self.summarize_flags(reasons)
         reason_items = reasons[:8] if reasons else ["unknown"]
         top_reason = _pretty_rule(reason_items[0])
-        severity = _severity_label(confidence)
+        severity, severity_rank = self._severity_details(confidence, flags, source)
         primary_flag = flags[0] if flags else "Suspicious behavior"
         primary_slug = self.alert_flag_slug(primary_flag)
-        if self._should_suppress_alert(conversation_id, flags, source, snippet):
+        suppressed, fingerprint = self._should_suppress_alert(conversation_id, flags, source, snippet)
+        self._record_alert(
+            conversation_id=conversation_id,
+            source=source,
+            snippet=snippet,
+            input_preview=input_preview,
+            output_preview=output_preview,
+            reasons=reasons,
+            confidence=confidence,
+            app_name=app_name,
+            flags=flags,
+            primary_flag=primary_flag,
+            severity=severity,
+            severity_rank=severity_rank,
+            fingerprint=fingerprint,
+            status="suppressed" if suppressed else "open",
+        )
+        if suppressed:
+            return False
+        if not self.notifier or not channel_id:
             return False
         _, source_label = self._alert_source_family(source)
         incident_marker = self._extract_incident_marker(snippet)

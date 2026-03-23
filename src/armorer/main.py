@@ -113,6 +113,9 @@ from armorer.cli import config_cmd as cli_config_cmd
 from armorer.cli import chat as cli_chat
 from armorer.cli import gateway as cli_gateway
 from armorer.cli import core_commands as cli_core_commands
+from armorer.cli import alerts as cli_alerts
+from armorer.cli import monitor as cli_monitor
+from armorer.cli import ebpf as cli_ebpf
 
 _extract_run_cli_overrides = cli_run.extract_run_cli_overrides
 _repair_memory_path = cli_run.repair_memory_path
@@ -2870,6 +2873,47 @@ def run(
 def scan(agent: str):
     """Perform a deep security audit on an installed agent."""
     cli_install.scan_impl(agent)
+
+@app.command()
+def alerts(
+    sort: str = typer.Option("criticality", "--sort", help="Sort by `criticality` or `time`."),
+    status: str = typer.Option("", "--status", help="Filter by alert status."),
+    agent: str = typer.Option("", "--agent", help="Filter by agent alias."),
+    limit: int = typer.Option(50, "--limit", min=1, max=200, help="Maximum number of alert rows to show."),
+):
+    """List persisted Armorer security alerts."""
+    cli_alerts.alerts_impl(
+        config_dir=_armorer_config_dir(),
+        sort=sort,
+        status=status,
+        agent=agent,
+        limit=limit,
+    )
+
+@app.command()
+def monitor(
+    agent: str = typer.Option("", "--agent", help="Filter by agent alias."),
+    event_type: str = typer.Option("", "--event-type", help="Filter by runtime event type."),
+    limit: int = typer.Option(100, "--limit", min=1, max=500, help="Maximum number of runtime events to show."),
+):
+    """List persisted runtime monitoring events."""
+    cli_monitor.monitor_impl(
+        config_dir=_armorer_config_dir(),
+        agent=agent,
+        event_type=event_type,
+        limit=limit,
+    )
+
+@app.command("ebpf-status")
+def ebpf_status():
+    """Show current host/container eBPF monitoring capabilities."""
+    cli_ebpf.ebpf_status_impl()
+
+
+@app.command("ebpf-plan")
+def ebpf_plan():
+    """Show the planned eBPF rollout path for runtime monitoring."""
+    cli_ebpf.ebpf_plan_impl()
 
 @app.command()
 def install(
