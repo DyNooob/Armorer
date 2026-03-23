@@ -14,6 +14,7 @@ from armorer.web.auth import require_ui_token
 from armorer.web.schemas import (
     ChatRequest,
     InstallActionRequest,
+    OpenClawSetupApplyRequest,
     OpenClawChatRequest,
     RunActionRequest,
     SettingsUpdateRequest,
@@ -21,7 +22,9 @@ from armorer.web.schemas import (
 )
 from armorer.web.services import (
     alerts_summary,
+    apply_openclaw_setup,
     installed_agents_summary,
+    openclaw_setup_summary,
     openclaw_chat_history,
     read_recent_jobs,
     reveal_secret_value,
@@ -79,6 +82,22 @@ def get_supported_agents() -> dict:
 @app.get("/api/agents/installed")
 def get_installed_agents() -> dict:
     return installed_agents_summary()
+
+
+@app.get("/api/openclaw/setup", dependencies=[Depends(require_ui_token)])
+def get_openclaw_setup(agent: str = Query(min_length=1)) -> dict:
+    payload = openclaw_setup_summary(agent)
+    if not payload.get("ok"):
+        raise HTTPException(status_code=404, detail=payload.get("message", "OpenClaw setup context not found"))
+    return payload
+
+
+@app.post("/api/openclaw/setup", dependencies=[Depends(require_ui_token)])
+def post_openclaw_setup(req: OpenClawSetupApplyRequest, agent: str = Query(min_length=1)) -> dict:
+    payload = apply_openclaw_setup(agent, req.model_dump(exclude_none=True))
+    if payload.get("ok") is False:
+        raise HTTPException(status_code=400, detail=payload.get("message", "Failed to apply OpenClaw setup"))
+    return payload
 
 
 @app.get("/api/jobs")

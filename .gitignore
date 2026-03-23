@@ -210,6 +210,7 @@ __marimo__/
 
 # Node
 node_modules/
+web/armorer-ui-selfhost/.next/
 
 # Temporary/personal files
 cris*.json

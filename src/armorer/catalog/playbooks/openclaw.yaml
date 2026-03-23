@@ -114,6 +114,17 @@ setup:
       command: >-
         bash -lc 'set -euo pipefail;
         IMG="ghcr.io/openclaw/openclaw:main";
+        generate_token() {
+          if command -v python3 >/dev/null 2>&1; then
+            python3 -c "import secrets; print(secrets.token_hex(32))"
+            return
+          fi;
+          if command -v openssl >/dev/null 2>&1; then
+            openssl rand -hex 32
+            return
+          fi;
+          date +%s | shasum | awk "{print \$1}"
+        };
         if [ ! -f .env ]; then
           if [ -f .env.example ]; then
             cp .env.example .env;
@@ -131,6 +142,15 @@ setup:
         if ! grep -qE "^[[:space:]]*OPENCLAW_GATEWAY_BIND=" .env; then
           echo "OPENCLAW_GATEWAY_BIND=loopback" >> .env;
           echo "[Armorer] Defaulted OPENCLAW_GATEWAY_BIND=loopback.";
+        fi;
+        if ! grep -qE "^[[:space:]]*OPENCLAW_GATEWAY_TOKEN=" .env || grep -qE "^[[:space:]]*OPENCLAW_GATEWAY_TOKEN=change-me-to-a-long-random-token([[:space:]]*)$" .env; then
+          TOKEN="$(generate_token)";
+          if grep -qE "^[[:space:]]*OPENCLAW_GATEWAY_TOKEN=" .env; then
+            OPENCLAW_GATEWAY_TOKEN_REPLACEMENT="${TOKEN}" python3 -c "from pathlib import Path; import os; env = Path(\".env\"); target = \"OPENCLAW_GATEWAY_TOKEN=\"; replacement = target + os.environ[\"OPENCLAW_GATEWAY_TOKEN_REPLACEMENT\"]; lines = env.read_text().splitlines(); env.write_text(\"\\n\".join(replacement if line.lstrip().startswith(target) else line for line in lines) + \"\\n\")"
+          else
+            echo "OPENCLAW_GATEWAY_TOKEN=${TOKEN}" >> .env;
+          fi;
+          echo "[Armorer] Generated OPENCLAW_GATEWAY_TOKEN for secure local gateway auth.";
         fi;'
       cwd: .
     - label: "Security hardening: force loopback port publishing and restricted runtime in compose"
@@ -159,6 +179,11 @@ setup:
                 "127.0.0.1:${OPENCLAW_GATEWAY_PORT:-18789}:18789",
                 "127.0.0.1:${OPENCLAW_BRIDGE_PORT:-18790}:18790",
             ]
+            gateway_env = gateway.get("environment")
+            if not isinstance(gateway_env, dict):
+                gateway_env = {}
+                gateway["environment"] = gateway_env
+            gateway_env["OPENCLAW_BUNDLED_PLUGINS_DIR"] = "/app/dist/extensions"
             gateway["read_only"] = True
             gateway["privileged"] = False
             gateway["security_opt"] = ["no-new-privileges:true"]
@@ -167,6 +192,11 @@ setup:
 
         cli = services.get("openclaw-cli")
         if isinstance(cli, dict):
+            cli_env = cli.get("environment")
+            if not isinstance(cli_env, dict):
+                cli_env = {}
+                cli["environment"] = cli_env
+            cli_env["OPENCLAW_BUNDLED_PLUGINS_DIR"] = "/app/dist/extensions"
             cli["read_only"] = True
             cli["privileged"] = False
             cli["security_opt"] = ["no-new-privileges:true"]

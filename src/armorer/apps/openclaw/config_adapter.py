@@ -11,14 +11,36 @@ from armorer.openclaw_config import (
     derive_openclaw_control_ui_origins,
     ensure_openclaw_bootstrap_config,
     ensure_openclaw_instance_ports,
+    resolve_openclaw_runtime_image,
 )
 
 
-_PROVIDER_ENV_KEYS = {
+OPENCLAW_PROVIDER_ENV_KEYS = {
     "openai": "OPENAI_API_KEY",
     "anthropic": "ANTHROPIC_API_KEY",
     "gemini": "GEMINI_API_KEY",
+    "google": "GEMINI_API_KEY",
+    "groq": "GROQ_API_KEY",
+    "xai": "XAI_API_KEY",
+    "moonshot": "MOONSHOT_API_KEY",
+    "kimi": "KIMI_API_KEY",
+    "mistral": "MISTRAL_API_KEY",
+    "together": "TOGETHER_API_KEY",
+    "cerebras": "CEREBRAS_API_KEY",
+    "perplexity": "PERPLEXITY_API_KEY",
+    "huggingface": "HUGGINGFACE_HUB_TOKEN",
+    "nvidia": "NVIDIA_API_KEY",
+    "qianfan": "QIANFAN_API_KEY",
+    "volcengine": "VOLCANO_ENGINE_API_KEY",
+    "byteplus": "BYTEPLUS_API_KEY",
+    "venice": "VENICE_API_KEY",
+    "sglang": "SGLANG_API_KEY",
+    "zai": "ZAI_API_KEY",
+    "modelstudio": "MODELSTUDIO_API_KEY",
+    "synthetic": "SYNTHETIC_API_KEY",
+    "litellm": "LITELLM_API_KEY",
     "openrouter": "OPENROUTER_API_KEY",
+    "ollama": "OLLAMA_BASE_URL",
 }
 
 _PROVIDER_WRITE_ALIASES = {
@@ -290,7 +312,7 @@ def load_openclaw_instance_config(install_dir: Path, app_state: Dict[str, Any] |
     skill_settings = dict(state.get("skill_settings") or {})
     web_search_provider = str(state.get("web_search_provider") or "disabled")
 
-    for provider, key in _PROVIDER_ENV_KEYS.items():
+    for provider, key in OPENCLAW_PROVIDER_ENV_KEYS.items():
         if env.get(key):
             primary_provider = str(state.get("primary_provider") or provider)
             break
@@ -367,6 +389,7 @@ def apply_openclaw_instance_config(
     env_path = install_dir / ".env"
     env = _load_env_map(env_path)
     env, _ = canonicalize_openclaw_mount_env_paths(install_dir, env)
+    env["OPENCLAW_IMAGE"] = resolve_openclaw_runtime_image(env)
     env.setdefault("OPENCLAW_GATEWAY_TOKEN", secrets.token_hex(32))
     gateway_token = str(env.get("OPENCLAW_GATEWAY_TOKEN") or "").strip()
     if not _valid_gateway_token(gateway_token):
@@ -380,7 +403,7 @@ def apply_openclaw_instance_config(
     }
     env["OPENCLAW_GATEWAY_BIND"] = bind_by_mode.get(config.access_mode, "loopback")
 
-    provider_key = _PROVIDER_ENV_KEYS.get(config.primary_provider)
+    provider_key = OPENCLAW_PROVIDER_ENV_KEYS.get(config.primary_provider)
     if provider_key and secrets_map.get(provider_key):
         env[provider_key] = secrets_map[provider_key]
 
@@ -400,8 +423,8 @@ def apply_openclaw_instance_config(
     _save_env_map(env_path, env)
 
     runtime_env_updates: Dict[str, str] = {}
-    runtime_env_managed_keys: List[str] = list(_PROVIDER_ENV_KEYS.values()) + list(_WEB_ENV_KEYS.values())
-    provider_key = _PROVIDER_ENV_KEYS.get(config.primary_provider)
+    runtime_env_managed_keys: List[str] = list(OPENCLAW_PROVIDER_ENV_KEYS.values()) + list(_WEB_ENV_KEYS.values())
+    provider_key = OPENCLAW_PROVIDER_ENV_KEYS.get(config.primary_provider)
     if provider_key:
         provider_secret = str(secrets_map.get(provider_key) or env.get(provider_key) or "").strip()
         if provider_secret:

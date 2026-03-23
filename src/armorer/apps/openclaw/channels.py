@@ -309,6 +309,24 @@ def verify_openclaw_channels(install_dir: Path, enabled_channels: List[str]) -> 
             "raw": payload,
         }
 
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        detail_line = detail.splitlines()[-1] if detail else "OpenClaw channel verification failed."
+        for channel in enabled_channels:
+            statuses[channel] = {
+                "configured": False,
+                "verified": False,
+                "linked": False,
+                "detail": detail_line,
+            }
+        warnings.append(detail_line)
+        return {
+            "ok": False,
+            "statuses": statuses,
+            "warnings": warnings,
+            "raw": payload,
+        }
+
     accounts = payload.get("channelAccounts", {}) if isinstance(payload.get("channelAccounts"), dict) else {}
     for channel in enabled_channels:
         raw_accounts = accounts.get(channel)

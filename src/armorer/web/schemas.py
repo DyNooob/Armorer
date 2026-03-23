@@ -38,3 +38,17 @@ class SettingsUpdateRequest(BaseModel):
     telemetry: dict | None = None
     telegram: dict | None = None
     security: dict | None = None
+    restartTelegramGateway: bool | None = None
+
+
+class OpenClawSetupApplyRequest(BaseModel):
+    provider: str = Field(min_length=1)
+    model: str = Field(min_length=1)
+    providerApiKey: str | None = None
+    telegramEnabled: bool = True
+    telegramBotToken: str | None = None
+    reuseArmorerTelegramIdentity: bool = False
+    enabledSkills: list[str] | None = None
+    webSearchProvider: str | None = "disabled"
+    webSearchApiKey: str | None = None
+    pairingCode: str | None = None

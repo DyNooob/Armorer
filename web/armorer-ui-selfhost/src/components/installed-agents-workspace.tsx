@@ -1,0 +1,1066 @@
+"use client";
+
+import Link from "next/link";
+import { useRouter } from "next/navigation";
+import { useEffect, useMemo, useState } from "react";
+import {
+  CheckCircle2,
+  LoaderCircle,
+  MessageSquareShare,
+  Settings2,
+  ShieldCheck,
+  Sparkles,
+  Trash2,
+} from "lucide-react";
+import { authorizedFetch } from "@/lib/authed-fetch";
+import { loadInitialUiToken } from "@/lib/ui-token";
+
+const PENDING_INSTALL_KEY = "armorer.pendingInstall";
+
+type OpenClawSetupState = {
+  requires_setup: boolean;
+  provider: string;
+  model: string;
+  provider_credential_present: boolean;
+  enabled_channels: string[];
+  enabled_skills: string[];
+  telegram_ready: boolean;
+};
+
+type InstalledAgent = {
+  alias: string;
+  agent_id: string;
+  install_path: string;
+  description: string;
+  run_commands: Array<Record<string, string>>;
+  channels_enabled: string[];
+  skills_enabled: string[];
+  status?: {
+    state?: string;
+    summary?: string;
+    health?: string;
+    container_statuses?: string[];
+  };
+  dashboard_url?: string;
+  setup?: OpenClawSetupState;
+};
+
+type InstalledAgentsPayload = {
+  count: number;
+  agents: InstalledAgent[];
+};
+
+type JobPayload = {
+  job_id: string;
+  status: string;
+  phase: string;
+  message: string;
+  recent_output?: string[];
+};
+
+type PendingInstall = {
+  jobId: string;
+  agentId: string;
+  alias: string;
+};
+
+type PendingUninstall = {
+  jobId: string;
+  alias: string;
+};
+
+type OpenClawSetupContext = {
+  current_config: {
+    primary_provider: string;
+    default_model: string;
+    enabled_channels: string[];
+    enabled_skills: string[];
+    web_search_provider: string;
+  };
+  options: {
+    providers: string[];
+    provider_default_models: Record<string, string>;
+    provider_models: Record<string, string[]>;
+    provider_discovery_error?: string;
+    skills: Array<{
+      key: string;
+      name: string;
+      description: string;
+      ready: boolean;
+      missing_env: string[];
+      missing_bins: string[];
+      install_help: string[];
+    }>;
+  };
+};
+
+type OpenClawSetupPayload = {
+  ok: boolean;
+  setup: OpenClawSetupState;
+  context: OpenClawSetupContext;
+  armorer_telegram_identity: {
+    available: boolean;
+    alert_chat_id: string;
+    admin_chat_ids: string[];
+    admin_user_ids: string[];
+  };
+  pending_pairings: Array<{
+    code?: string;
+  }>;
+};
+
+type OpenClawSetupForm = {
+  provider: string;
+  model: string;
+  providerApiKey: string;
+  telegramEnabled: boolean;
+  telegramBotToken: string;
+  reuseArmorerTelegramIdentity: boolean;
+  enabledSkills: string[];
+  webSearchProvider: string;
+  webSearchApiKey: string;
+  pairingCode: string;
+};
+
+type InstalledAgentsWorkspaceProps = {
+  detailAlias?: string;
+};
+
+function panelClass() {
+  return "rounded-[28px] border border-zinc-800/70 bg-[linear-gradient(180deg,rgba(24,24,27,0.82),rgba(9,9,11,0.9))] shadow-[0_18px_50px_rgba(0,0,0,0.22)]";
+}
+
+function statusPill(label: string, tone: "good" | "warn" | "neutral" = "neutral") {
+  const toneClass =
+    tone === "good"
+      ? "border-emerald-500/20 bg-emerald-500/10 text-emerald-200"
+      : tone === "warn"
+        ? "border-amber-500/20 bg-amber-500/10 text-amber-200"
+        : "border-zinc-700 bg-zinc-900/80 text-zinc-300";
+  return <span className={`rounded-full border px-3 py-1 text-xs font-medium ${toneClass}`}>{label}</span>;
+}
+
+function agentStatusTone(status?: InstalledAgent["status"]): "good" | "warn" | "neutral" {
+  const health = String(status?.health || "").toLowerCase();
+  const state = String(status?.state || "").toLowerCase();
+  if (["healthy", "running"].includes(health) || state === "running") return "good";
+  if (["starting", "degraded", "partial", "stopped", "down", "unhealthy", "not_running"].includes(health) || ["partial", "stopped", "not_running"].includes(state)) {
+    return "warn";
+  }
+  return "neutral";
+}
+
+function agentStatusLabel(status?: InstalledAgent["status"]): string {
+  const state = String(status?.state || "").toLowerCase();
+  const health = String(status?.health || "").toLowerCase();
+  if (state === "running") return "Running";
+  if (state === "partial") return "Needs attention";
+  if (state === "stopped" || state === "not_running") return "Offline";
+  if (health === "starting") return "Starting";
+  return "Status unavailable";
+}
+
+function installStepState(activePhase: string, step: "prepare" | "install" | "verify" | "setup"): "done" | "current" | "pending" {
+  const order = ["prepare", "install", "verify", "setup"];
+  const currentIndex = Math.max(order.indexOf(activePhase), 0);
+  const stepIndex = order.indexOf(step);
+  if (stepIndex < currentIndex) return "done";
+  if (stepIndex === currentIndex) return "current";
+  return "pending";
+}
+
+function installPhaseKey(job?: JobPayload | null): "prepare" | "install" | "verify" | "setup" {
+  const phase = String(job?.phase || "").toLowerCase();
+  const message = String(job?.message || "").toLowerCase();
+  if (phase.includes("verify") || message.includes("verify")) return "verify";
+  if (phase.includes("install") || phase.includes("clone") || message.includes("install")) return "install";
+  if (phase.includes("setup") || message.includes("setup")) return "setup";
+  return "prepare";
+}
+
+function installHeadline(job?: JobPayload | null, agentId?: string): string {
+  const phase = installPhaseKey(job);
+  if (phase === "install") return "Installing files and managed services";
+  if (phase === "verify") return "Checking runtime health";
+  if (phase === "setup") return "Finishing setup handoff";
+  return `Preparing ${agentId || "agent"} for managed install`;
+}
+
+function installSummary(job?: JobPayload | null, alias?: string): string {
+  const phase = installPhaseKey(job);
+  if (phase === "install") return `${alias || "This agent"} is being installed by Armorer. You can keep browsing while this runs in the background.`;
+  if (phase === "verify") return "Armorer is verifying that the install completed cleanly before it appears as ready.";
+  if (phase === "setup") return "Install is almost done. Armorer will bring you into setup automatically when it is ready.";
+  return "Armorer is preparing the environment and starting the install job.";
+}
+
+function installStepPill(label: string, state: "done" | "current" | "pending") {
+  const klass =
+    state === "done"
+      ? "border-emerald-500/20 bg-emerald-500/10 text-emerald-200"
+      : state === "current"
+        ? "border-amber-500/20 bg-amber-500/10 text-amber-200"
+        : "border-zinc-800 bg-zinc-950/70 text-zinc-500";
+  return <span className={`rounded-full border px-3 py-1 text-xs font-medium ${klass}`}>{label}</span>;
+}
+
+function newSetupForm(payload: OpenClawSetupPayload): OpenClawSetupForm {
+  const current = payload.context.current_config || {
+    primary_provider: "openai",
+    default_model: "",
+    enabled_channels: [],
+    enabled_skills: [],
+    web_search_provider: "disabled",
+  };
+  const provider = current.primary_provider || "openai";
+  const defaultModel =
+    current.default_model ||
+    payload.context.options.provider_default_models?.[provider] ||
+    "";
+  return {
+    provider,
+    model: defaultModel,
+    providerApiKey: "",
+    telegramEnabled: current.enabled_channels?.includes("telegram") || !current.enabled_channels?.length,
+    telegramBotToken: "",
+    reuseArmorerTelegramIdentity: Boolean(payload.armorer_telegram_identity?.available),
+    enabledSkills: current.enabled_skills || [],
+    webSearchProvider: current.web_search_provider || "disabled",
+    webSearchApiKey: "",
+    pairingCode: String(payload.pending_pairings?.[0]?.code || ""),
+  };
+}
+
+export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWorkspaceProps) {
+  const router = useRouter();
+  const [payload, setPayload] = useState<InstalledAgentsPayload | null>(null);
+  const [token, setToken] = useState("");
+  const [busyAgent, setBusyAgent] = useState("");
+  const [message, setMessage] = useState("");
+  const [pendingInstall, setPendingInstall] = useState<PendingInstall | null>(null);
+  const [pendingInstallJob, setPendingInstallJob] = useState<JobPayload | null>(null);
+  const [pendingUninstall, setPendingUninstall] = useState<PendingUninstall | null>(null);
+  const [pendingUninstallJob, setPendingUninstallJob] = useState<JobPayload | null>(null);
+  const [confirmUninstallAlias, setConfirmUninstallAlias] = useState("");
+  const [setupAgentAlias, setSetupAgentAlias] = useState("");
+  const [setupPayload, setSetupPayload] = useState<OpenClawSetupPayload | null>(null);
+  const [setupForm, setSetupForm] = useState<OpenClawSetupForm | null>(null);
+  const [setupBusy, setSetupBusy] = useState(false);
+  const [setupMessage, setSetupMessage] = useState("");
+
+  const fetchInstalled = async () => {
+    try {
+      const res = await fetch("/api/agents/installed", { cache: "no-store" });
+      const data = (await res.json()) as InstalledAgentsPayload;
+      setPayload(data);
+      return data;
+    } catch {
+      const fallback = { count: 0, agents: [] };
+      setPayload(fallback);
+      return fallback;
+    }
+  };
+
+  useEffect(() => {
+    void loadInitialUiToken().then((value) => setToken(value));
+    void fetchInstalled();
+    try {
+      const raw = localStorage.getItem(PENDING_INSTALL_KEY);
+      if (raw) {
+        setPendingInstall(JSON.parse(raw) as PendingInstall);
+      }
+    } catch {
+      setPendingInstall(null);
+    }
+  }, []);
+
+  useEffect(() => {
+    setSetupPayload(null);
+    setSetupForm(null);
+    setSetupMessage("");
+  }, [setupAgentAlias]);
+
+  useEffect(() => {
+    if (!pendingInstall?.jobId) return;
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const res = await fetch(`/api/jobs/${encodeURIComponent(pendingInstall.jobId)}`, { cache: "no-store" });
+        if (!res.ok) return;
+        const job = (await res.json()) as JobPayload;
+        if (cancelled) return;
+        setPendingInstallJob(job);
+        const latest = await fetchInstalled();
+        const installedAgent = (latest.agents || []).find((agent) => agent.alias === pendingInstall.alias);
+        const status = String(job.status || "").toLowerCase();
+        if (installedAgent && status === "completed") {
+          try {
+            localStorage.removeItem(PENDING_INSTALL_KEY);
+          } catch {
+            // Ignore storage errors.
+          }
+          setPendingInstall(null);
+          if ((installedAgent.agent_id || "").toLowerCase() === "openclaw") {
+            router.replace(`/agents/installed/${encodeURIComponent(installedAgent.alias)}/setup`);
+          }
+          return;
+        }
+        if (!["completed", "failed"].includes(status)) {
+          window.setTimeout(poll, 1500);
+          return;
+        }
+        if (status === "failed") {
+          try {
+            localStorage.removeItem(PENDING_INSTALL_KEY);
+          } catch {
+            // Ignore storage errors.
+          }
+          setPendingInstall(null);
+          setMessage(job.message || "Install failed.");
+        }
+      } catch {
+        window.setTimeout(poll, 2000);
+      }
+    };
+    void poll();
+    return () => {
+      cancelled = true;
+    };
+  }, [pendingInstall]);
+
+  useEffect(() => {
+    if (!pendingUninstall?.jobId) return;
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const res = await fetch(`/api/jobs/${encodeURIComponent(pendingUninstall.jobId)}`, { cache: "no-store" });
+        if (!res.ok) return;
+        const job = (await res.json()) as JobPayload;
+        if (cancelled) return;
+        setPendingUninstallJob(job);
+        const latest = await fetchInstalled();
+        const stillInstalled = (latest.agents || []).some((agent) => agent.alias === pendingUninstall.alias);
+        const status = String(job.status || "").toLowerCase();
+        if (!stillInstalled && status === "completed") {
+          setPendingUninstall(null);
+          setPendingUninstallJob(null);
+          setMessage(`${pendingUninstall.alias} was removed.`);
+          if (setupAgentAlias === pendingUninstall.alias) {
+            setSetupAgentAlias("");
+            router.replace("/agents/installed");
+          }
+          return;
+        }
+        if (!["completed", "failed"].includes(status)) {
+          window.setTimeout(poll, 1500);
+          return;
+        }
+        if (status === "completed") {
+          setPendingUninstall(null);
+          setPendingUninstallJob(null);
+          setMessage(job.message || `${pendingUninstall.alias} was removed.`);
+          if (setupAgentAlias === pendingUninstall.alias) {
+            setSetupAgentAlias("");
+            router.replace("/agents/installed");
+          }
+          return;
+        }
+        setPendingUninstall(null);
+        setPendingUninstallJob(null);
+        setMessage(job.message || `Uninstall ${pendingUninstall.alias} failed.`);
+      } catch {
+        window.setTimeout(poll, 2000);
+      }
+    };
+    void poll();
+    return () => {
+      cancelled = true;
+    };
+  }, [pendingUninstall, router, setupAgentAlias]);
+
+  const agents = useMemo(() => payload?.agents || [], [payload]);
+  const visibleAgents = useMemo(
+    () => (detailAlias ? agents.filter((agent) => agent.alias === detailAlias) : agents),
+    [agents, detailAlias],
+  );
+  const setupAgent = useMemo(
+    () => agents.find((agent) => agent.alias === setupAgentAlias && String(agent.agent_id || "").toLowerCase() === "openclaw") || null,
+    [agents, setupAgentAlias],
+  );
+
+  useEffect(() => {
+    if (!setupAgentAlias || !token || !setupAgent) return;
+    let cancelled = false;
+    const loadSetup = async () => {
+      try {
+        const res = await authorizedFetch(`/api/openclaw/setup?agent=${encodeURIComponent(setupAgentAlias)}`, {
+          method: "GET",
+        }, {
+          token,
+          onTokenChange: setToken,
+        });
+        const data = (await res.json()) as OpenClawSetupPayload;
+        if (!res.ok || cancelled) return;
+        setSetupPayload(data);
+        setSetupForm((current) => current || newSetupForm(data));
+      } catch {
+        if (!cancelled) {
+          setSetupMessage("Armorer could not load the OpenClaw setup context.");
+        }
+      }
+    };
+    void loadSetup();
+    return () => {
+      cancelled = true;
+    };
+  }, [setupAgentAlias, setupAgent, token]);
+
+  const triggerJob = async (
+    alias: string,
+    path: string,
+    body: Record<string, unknown>,
+    successLabel: string,
+  ) => {
+    setBusyAgent(alias);
+    setMessage("");
+    try {
+      const res = await authorizedFetch(path, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(body),
+      }, {
+        token,
+        onTokenChange: setToken,
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setMessage(data?.detail || data?.message || `${successLabel} failed.`);
+        return;
+      }
+      if (data?.job_id) {
+        localStorage.setItem("armorer.activeJobId", data.job_id);
+        setMessage(`${successLabel} started. Tracking job ${String(data.job_id).slice(0, 8)}.`);
+        return;
+      }
+      setMessage(data?.message || `${successLabel} requested.`);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : `${successLabel} failed.`;
+      setMessage(detail);
+    } finally {
+      setBusyAgent("");
+    }
+  };
+
+  const startUninstall = async (alias: string) => {
+    setBusyAgent(alias);
+    setMessage("");
+    setConfirmUninstallAlias("");
+    try {
+      const res = await authorizedFetch("/api/actions/uninstall", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ agent: alias, force: true }),
+      }, {
+        token,
+        onTokenChange: setToken,
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setMessage(data?.detail || data?.message || `Uninstall ${alias} failed.`);
+        return;
+      }
+      if (data?.job_id) {
+        setPendingUninstall({ alias, jobId: data.job_id });
+        setPendingUninstallJob(null);
+        setMessage(`Uninstall ${alias} started. Removing it once the job completes.`);
+        return;
+      }
+      const latest = await fetchInstalled();
+      if (!(latest.agents || []).some((agent) => agent.alias === alias)) {
+        setMessage(`${alias} was removed.`);
+      } else {
+        setMessage(data?.message || `Uninstall ${alias} requested.`);
+      }
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : `Uninstall ${alias} failed.`);
+    } finally {
+      setBusyAgent("");
+    }
+  };
+
+  const applySetup = async () => {
+    if (!setupAgentAlias || !setupForm) return;
+    setSetupBusy(true);
+    setSetupMessage("");
+    try {
+      const res = await authorizedFetch(`/api/openclaw/setup?agent=${encodeURIComponent(setupAgentAlias)}`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(setupForm),
+      }, {
+        token,
+        onTokenChange: setToken,
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setSetupMessage(data?.detail || data?.message || "OpenClaw setup failed.");
+        return;
+      }
+      const warnings = Array.isArray(data?.warnings) && data.warnings.length ? ` ${data.warnings[0]}` : "";
+      setSetupMessage(`${data?.message || "OpenClaw setup applied."}${warnings}`);
+      await fetchInstalled();
+      const setupRes = await authorizedFetch(`/api/openclaw/setup?agent=${encodeURIComponent(setupAgentAlias)}`, {
+        method: "GET",
+      }, {
+        token,
+        onTokenChange: setToken,
+      });
+      if (setupRes.ok) {
+        const nextPayload = (await setupRes.json()) as OpenClawSetupPayload;
+        setSetupPayload(nextPayload);
+        setSetupForm(newSetupForm(nextPayload));
+      }
+    } catch (error) {
+      setSetupMessage(error instanceof Error ? error.message : "OpenClaw setup failed.");
+    } finally {
+      setSetupBusy(false);
+    }
+  };
+
+  const selectedProviderDefaultModel =
+    setupForm && setupPayload
+      ? (setupPayload.context.options.provider_default_models?.[setupForm.provider] || "")
+      : "";
+  const selectedProviderModels =
+    setupForm && setupPayload
+      ? [
+          ...new Set(
+            [
+              ...(setupPayload.context.options.provider_models?.[setupForm.provider] || []),
+              selectedProviderDefaultModel,
+              setupForm.model,
+            ].filter(Boolean),
+          ),
+        ]
+      : [];
+
+  const pendingInstallCardVisible =
+    pendingInstall &&
+    (!agents.some((agent) => agent.alias === pendingInstall.alias) ||
+      !["completed", "failed"].includes(String(pendingInstallJob?.status || "").toLowerCase()));
+
+  return (
+    <div className="space-y-6">
+      <section className="space-y-2">
+        <h1 className="text-3xl font-semibold tracking-tight text-zinc-50">Your Agents</h1>
+        <p className="max-w-3xl text-sm leading-7 text-zinc-400">
+          Managed agents live here. Install jobs land here automatically, and OpenClaw setup stays inside Armorer’s guided flow instead of dropping you into OpenClaw-native onboarding.
+        </p>
+      </section>
+
+      <section className={`${panelClass()} p-5`}>
+        <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
+          <div className="text-sm leading-7 text-zinc-400">
+            Authentication is handled automatically. Use{" "}
+            <Link href="/settings?tab=advanced" className="text-emerald-300 hover:text-emerald-200">
+              Advanced settings
+            </Link>{" "}
+            only if you need to override the internal UI token manually.
+          </div>
+          <button
+            className="rounded-2xl border border-zinc-700 px-4 py-2 text-sm text-zinc-200 hover:bg-zinc-800"
+            onClick={() => {
+              void fetchInstalled();
+              router.refresh();
+            }}
+          >
+            Refresh
+          </button>
+        </div>
+        {message ? <p className="mt-3 text-sm text-emerald-300">{message}</p> : null}
+      </section>
+
+      {pendingInstallCardVisible && pendingInstall ? (
+        <section className={`${panelClass()} p-6`}>
+          {(() => {
+            const activePhase = installPhaseKey(pendingInstallJob);
+            return (
+              <>
+          <div className="flex items-start justify-between gap-4">
+            <div>
+              <div className="text-[11px] uppercase tracking-[0.24em] text-zinc-500">Installing now</div>
+              <h2 className="mt-2 text-[1.35rem] font-semibold tracking-tight text-zinc-50">{pendingInstall.alias}</h2>
+              <p className="mt-2 text-sm leading-7 text-zinc-400">
+                {installSummary(pendingInstallJob, pendingInstall.alias)}
+              </p>
+            </div>
+            <div className="rounded-2xl border border-emerald-500/20 bg-emerald-500/10 p-3">
+              <LoaderCircle className="h-5 w-5 animate-spin text-emerald-200" />
+            </div>
+          </div>
+          <div className="mt-5 rounded-[24px] border border-zinc-800/80 bg-zinc-950/55 p-5">
+            <div className="text-sm font-medium text-zinc-100">
+              {installHeadline(pendingInstallJob, pendingInstall.agentId)}
+            </div>
+            <div className="mt-2 text-sm text-zinc-400">
+              {pendingInstallJob?.message || "Queued"}
+            </div>
+            <div className="mt-4 flex flex-wrap gap-2">
+              {installStepPill("Prepare", installStepState(activePhase, "prepare"))}
+              {installStepPill("Install", installStepState(activePhase, "install"))}
+              {installStepPill("Verify", installStepState(activePhase, "verify"))}
+              {installStepPill("Setup", installStepState(activePhase, "setup"))}
+            </div>
+            {pendingInstall.jobId ? (
+              <div className="mt-4">
+                <Link
+                  href={`/jobs/${encodeURIComponent(pendingInstall.jobId)}`}
+                  className="inline-flex items-center gap-2 rounded-2xl border border-zinc-700 px-4 py-2 text-sm text-zinc-200 hover:bg-zinc-800"
+                >
+                  View terminal output
+                </Link>
+              </div>
+            ) : null}
+          </div>
+              </>
+            );
+          })()}
+        </section>
+      ) : null}
+
+      <section className="grid gap-4 xl:grid-cols-2">
+        {visibleAgents.map((agent) => {
+          const runCommands = (agent.run_commands || [])
+            .map((entry) => String(entry?.label || entry?.command || "").trim())
+            .filter(Boolean);
+          const isBusy = busyAgent === agent.alias;
+          const isOpenClaw = String(agent.agent_id || "").toLowerCase() === "openclaw";
+          const setup = agent.setup;
+          const setupRequired = Boolean(setup?.requires_setup);
+          const isInstalling = Boolean(
+            pendingInstall &&
+              pendingInstall.alias === agent.alias &&
+              !["completed", "failed"].includes(String(pendingInstallJob?.status || "").toLowerCase()),
+          );
+          const isUninstalling = Boolean(
+            pendingUninstall &&
+              pendingUninstall.alias === agent.alias &&
+              !["completed", "failed"].includes(String(pendingUninstallJob?.status || "").toLowerCase()),
+          );
+          const runBlockedBySetup = isOpenClaw && setupRequired;
+          const isExpanded = setupAgentAlias === agent.alias && isOpenClaw;
+          const statusTone = isInstalling || isUninstalling ? "warn" : agentStatusTone(agent.status);
+          const statusLabel = isUninstalling ? "Uninstalling" : isInstalling ? "Installing" : agentStatusLabel(agent.status);
+          const statusSummary = isUninstalling
+            ? (pendingUninstallJob?.message || `Removing ${agent.alias}...`)
+            : isInstalling
+            ? (pendingInstallJob?.message || `Installing ${agent.agent_id}...`)
+            : (agent.status?.summary || "No runtime status available yet.");
+          const awaitingUninstallConfirmation = confirmUninstallAlias === agent.alias;
+          return (
+            <article key={agent.alias} className={`${panelClass()} p-5`}>
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <div className="text-[11px] uppercase tracking-[0.24em] text-zinc-500">Managed agent</div>
+                  <h2 className="mt-2 text-[1.25rem] font-semibold tracking-tight text-zinc-50">{agent.alias}</h2>
+                  <p className="mt-1 text-sm text-zinc-400">{agent.agent_id}</p>
+                </div>
+                <div className="flex flex-wrap justify-end gap-2">
+                  {statusPill(statusLabel, statusTone)}
+                  {isOpenClaw
+                    ? statusPill(
+                        isUninstalling ? "Removing" : isInstalling ? "Install in progress" : setupRequired ? "Setup required" : "Configured",
+                        isUninstalling ? "warn" : isInstalling ? "warn" : setupRequired ? "warn" : "good",
+                      )
+                    : statusPill("Managed", "good")}
+                </div>
+              </div>
+
+              <p className="mt-4 text-sm leading-7 text-zinc-300">{agent.description || "No description available."}</p>
+
+              <dl className="mt-5 grid gap-3 text-sm text-zinc-300 sm:grid-cols-2">
+                <div>
+                  <dt className="text-[11px] uppercase tracking-[0.24em] text-zinc-500">Runtime</dt>
+                  <dd className="mt-1">{statusSummary}</dd>
+                </div>
+                <div>
+                  <dt className="text-[11px] uppercase tracking-[0.24em] text-zinc-500">Health</dt>
+                  <dd className="mt-1">{statusLabel}</dd>
+                </div>
+                <div>
+                  <dt className="text-[11px] uppercase tracking-[0.24em] text-zinc-500">Channels</dt>
+                  <dd className="mt-1">{agent.channels_enabled?.length ? agent.channels_enabled.join(", ") : "none"}</dd>
+                </div>
+                <div>
+                  <dt className="text-[11px] uppercase tracking-[0.24em] text-zinc-500">Skills</dt>
+                  <dd className="mt-1">{agent.skills_enabled?.length ? agent.skills_enabled.join(", ") : "none"}</dd>
+                </div>
+                {isOpenClaw && setup && !setupRequired ? (
+                  <>
+                    <div>
+                      <dt className="text-[11px] uppercase tracking-[0.24em] text-zinc-500">Provider</dt>
+                      <dd className="mt-1">{setup.provider || "not configured"}</dd>
+                    </div>
+                    <div>
+                      <dt className="text-[11px] uppercase tracking-[0.24em] text-zinc-500">Model</dt>
+                      <dd className="mt-1 break-all">{setup.model || "not configured"}</dd>
+                    </div>
+                  </>
+                ) : null}
+                {isOpenClaw && setupRequired && !isInstalling && !isUninstalling ? (
+                  <div className="sm:col-span-2">
+                    <dt className="text-[11px] uppercase tracking-[0.24em] text-zinc-500">Next step</dt>
+                    <dd className="mt-1 text-amber-200">Finish OpenClaw setup before starting the agent.</dd>
+                  </div>
+                ) : null}
+              </dl>
+
+              <div className="mt-5 flex flex-wrap gap-2">
+                {isOpenClaw && !isInstalling && !isUninstalling ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      router.push(`/agents/installed/${encodeURIComponent(agent.alias)}/setup`);
+                    }}
+                    className={`inline-flex items-center gap-2 rounded-2xl px-4 py-2 text-sm font-medium ${setupRequired ? "bg-emerald-400 text-zinc-950" : "border border-zinc-700 text-zinc-200 hover:bg-zinc-800"}`}
+                  >
+                    <Settings2 className="h-4 w-4" />
+                    {setupRequired ? "Continue setup" : "Edit setup"}
+                  </button>
+                ) : null}
+                <button
+                  disabled={isBusy || isInstalling || isUninstalling || runBlockedBySetup}
+                  onClick={() =>
+                    triggerJob(
+                      agent.alias,
+                      "/api/actions/run",
+                      { agent: agent.alias, mode: "background" },
+                      `Run ${agent.alias}`,
+                    )
+                  }
+                  className="rounded-2xl bg-emerald-600 px-4 py-2 text-sm font-medium text-white hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-60"
+                  title={runBlockedBySetup ? "Finish setup first" : undefined}
+                >
+                  Run
+                </button>
+                {agent.dashboard_url ? (
+                  <Link
+                    href={agent.dashboard_url}
+                    target="_blank"
+                    className="rounded-2xl border border-zinc-700 px-4 py-2 text-sm text-zinc-200 hover:bg-zinc-800"
+                  >
+                    Open native UI
+                  </Link>
+                ) : null}
+                {isUninstalling ? (
+                  <div className="inline-flex items-center gap-2 rounded-2xl border border-rose-500/20 bg-rose-500/10 px-4 py-2 text-sm text-rose-200">
+                    <LoaderCircle className="h-4 w-4 animate-spin" />
+                    Uninstalling
+                  </div>
+                ) : (
+                  <button
+                    disabled={isBusy || isInstalling}
+                    onClick={() => setConfirmUninstallAlias(agent.alias)}
+                    className="inline-flex items-center gap-2 rounded-2xl border border-rose-500/20 bg-rose-500/10 px-4 py-2 text-sm text-rose-200 hover:bg-rose-500/15 disabled:cursor-not-allowed disabled:opacity-60"
+                  >
+                    <Trash2 className="h-4 w-4" />
+                    Uninstall
+                  </button>
+                )}
+              </div>
+
+              {awaitingUninstallConfirmation ? (
+                <div className="mt-4 rounded-[22px] border border-rose-500/20 bg-rose-500/10 p-4">
+                  <div className="text-sm font-medium text-rose-100">Uninstall {agent.alias}?</div>
+                  <p className="mt-2 text-sm leading-7 text-rose-200/90">
+                    This removes the managed agent from Armorer and stops tracking it here. The uninstall may take a moment while Armorer shuts down containers and cleans up the install.
+                  </p>
+                  <div className="mt-4 flex flex-wrap gap-3">
+                    <button
+                      type="button"
+                      onClick={() => void startUninstall(agent.alias)}
+                      className="inline-flex items-center gap-2 rounded-2xl bg-rose-500 px-4 py-2 text-sm font-medium text-white hover:bg-rose-400"
+                    >
+                      <Trash2 className="h-4 w-4" />
+                      Yes, uninstall
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmUninstallAlias("")}
+                      className="rounded-2xl border border-zinc-700 px-4 py-2 text-sm text-zinc-200 hover:bg-zinc-800"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              ) : null}
+
+              {isExpanded && !setupPayload ? (
+                <div className="mt-6 rounded-[24px] border border-zinc-800/80 bg-zinc-950/55 p-5">
+                  <div className="flex items-start justify-between gap-4">
+                    <div>
+                      <div className="text-[11px] uppercase tracking-[0.24em] text-zinc-500">OpenClaw setup</div>
+                      <h3 className="mt-2 text-[1.15rem] font-semibold tracking-tight text-zinc-50">Loading setup context</h3>
+                      <p className="mt-2 text-sm leading-7 text-zinc-400">
+                        Armorer is loading the current OpenClaw configuration, available providers, models, and skills for this agent.
+                      </p>
+                    </div>
+                    <LoaderCircle className="h-5 w-5 animate-spin text-emerald-300" />
+                  </div>
+                  {setupMessage ? (
+                    <div className="mt-4 rounded-2xl border border-amber-500/20 bg-amber-500/10 px-4 py-3 text-sm text-amber-200">
+                      {setupMessage}
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+
+              {isExpanded && setupPayload && setupForm ? (
+                <div className="mt-6 rounded-[24px] border border-zinc-800/80 bg-zinc-950/55 p-5">
+                  <div className="flex items-start justify-between gap-4">
+                    <div>
+                      <div className="text-[11px] uppercase tracking-[0.24em] text-zinc-500">OpenClaw setup</div>
+                      <h3 className="mt-2 text-[1.15rem] font-semibold tracking-tight text-zinc-50">Model, Telegram, skills, review</h3>
+                      <p className="mt-2 text-sm leading-7 text-zinc-400">
+                        Armorer applies this configuration for OpenClaw directly. Your Telegram identity can be reused for allowlists, but the bot token below is specific to this agent.
+                      </p>
+                    </div>
+                    <Sparkles className="h-5 w-5 text-zinc-500" />
+                  </div>
+
+                  <div className="mt-6 grid gap-6 xl:grid-cols-2">
+                    <div className="space-y-4">
+                      <div>
+                        <label className="text-sm font-medium text-zinc-100">Provider</label>
+                        <select
+                          value={setupForm.provider}
+                          onChange={(event) =>
+                            setSetupForm((current) =>
+                              current
+                                ? {
+                                    ...current,
+                                    provider: event.target.value,
+                                    model: setupPayload.context.options.provider_default_models?.[event.target.value] || current.model,
+                                  }
+                                : current,
+                            )
+                          }
+                          className="mt-2 w-full rounded-2xl border border-zinc-800 bg-zinc-950/80 px-4 py-3 text-sm text-zinc-100"
+                        >
+                          {setupPayload.context.options.providers.map((provider) => (
+                            <option key={provider} value={provider}>
+                              {provider}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div>
+                        <label className="text-sm font-medium text-zinc-100">Model ID</label>
+                        <select
+                          value={setupForm.model}
+                          onChange={(event) => setSetupForm((current) => current ? { ...current, model: event.target.value } : current)}
+                          className="mt-2 w-full rounded-2xl border border-zinc-800 bg-zinc-950/80 px-4 py-3 text-sm text-zinc-100"
+                        >
+                          {selectedProviderModels.map((model) => (
+                            <option key={model} value={model}>
+                              {model}
+                            </option>
+                          ))}
+                        </select>
+                        {selectedProviderDefaultModel ? (
+                          <p className="mt-2 text-xs text-zinc-500">Recommended default: {selectedProviderDefaultModel}</p>
+                        ) : null}
+                        {setupPayload.context.options.provider_discovery_error ? (
+                          <p className="mt-2 text-xs text-amber-300">
+                            OpenClaw model discovery fell back to defaults: {setupPayload.context.options.provider_discovery_error}
+                          </p>
+                        ) : null}
+                      </div>
+
+                      <div>
+                        <label className="text-sm font-medium text-zinc-100">Provider API credential</label>
+                        <input
+                          type="password"
+                          value={setupForm.providerApiKey}
+                          onChange={(event) => setSetupForm((current) => current ? { ...current, providerApiKey: event.target.value } : current)}
+                          className="mt-2 w-full rounded-2xl border border-zinc-800 bg-zinc-950/80 px-4 py-3 text-sm text-zinc-100"
+                          placeholder={setupPayload.setup.provider_credential_present ? "Leave blank to keep the current credential" : "Paste the credential for this provider"}
+                        />
+                      </div>
+                    </div>
+
+                    <div className="space-y-4">
+                      <div className="rounded-[22px] border border-zinc-800/80 bg-zinc-900/70 p-4">
+                        <div className="flex items-start justify-between gap-3">
+                          <div>
+                            <div className="text-sm font-medium text-zinc-100">Telegram channel</div>
+                            <p className="mt-1 text-sm leading-7 text-zinc-400">OpenClaw uses its own Telegram bot token. Armorer can seed the OpenClaw allowlist from your existing Armorer Telegram identity.</p>
+                          </div>
+                          {statusPill(setupForm.telegramEnabled ? "Enabled" : "Disabled", setupForm.telegramEnabled ? "good" : "neutral")}
+                        </div>
+                        <label className="mt-4 flex items-center gap-3 text-sm text-zinc-200">
+                          <input
+                            type="checkbox"
+                            checked={setupForm.telegramEnabled}
+                            onChange={(event) => setSetupForm((current) => current ? { ...current, telegramEnabled: event.target.checked } : current)}
+                          />
+                          Enable Telegram for this agent
+                        </label>
+                        {setupForm.telegramEnabled ? (
+                          <>
+                            <input
+                              type="password"
+                              value={setupForm.telegramBotToken}
+                              onChange={(event) => setSetupForm((current) => current ? { ...current, telegramBotToken: event.target.value } : current)}
+                              className="mt-4 w-full rounded-2xl border border-zinc-800 bg-zinc-950/80 px-4 py-3 text-sm text-zinc-100"
+                              placeholder="Bot token for this OpenClaw agent"
+                            />
+                            <label className="mt-3 flex items-start gap-3 text-sm text-zinc-200">
+                              <input
+                                type="checkbox"
+                                checked={setupForm.reuseArmorerTelegramIdentity}
+                                onChange={(event) =>
+                                  setSetupForm((current) => current ? { ...current, reuseArmorerTelegramIdentity: event.target.checked } : current)
+                                }
+                              />
+                              <span>
+                                Reuse my existing Armorer Telegram identity for OpenClaw allowlists.
+                                {setupPayload.armorer_telegram_identity.available ? (
+                                  <span className="mt-1 block text-xs text-zinc-500">
+                                    Armorer can seed OpenClaw from chat/user IDs like {setupPayload.armorer_telegram_identity.alert_chat_id || setupPayload.armorer_telegram_identity.admin_user_ids[0]}.
+                                  </span>
+                                ) : (
+                                  <span className="mt-1 block text-xs text-zinc-500">Armorer Telegram identity is not available yet.</span>
+                                )}
+                              </span>
+                            </label>
+                            <input
+                              value={setupForm.pairingCode}
+                              onChange={(event) => setSetupForm((current) => current ? { ...current, pairingCode: event.target.value } : current)}
+                              className="mt-4 w-full rounded-2xl border border-zinc-800 bg-zinc-950/80 px-4 py-3 text-sm uppercase tracking-[0.2em] text-zinc-100"
+                              placeholder="Optional pairing code"
+                            />
+                          </>
+                        ) : null}
+                      </div>
+
+                      <div className="rounded-[22px] border border-zinc-800/80 bg-zinc-900/70 p-4">
+                        <div className="text-sm font-medium text-zinc-100">Skills</div>
+                        <p className="mt-1 text-sm leading-7 text-zinc-400">Only ready skills should be enabled here. Armorer will skip anything that is missing credentials or runtime dependencies.</p>
+                        <div className="mt-4 space-y-3">
+                          {setupPayload.context.options.skills.map((skill) => {
+                            const selected = setupForm.enabledSkills.includes(skill.key);
+                            return (
+                              <label key={skill.key} className="flex items-start gap-3 rounded-2xl border border-zinc-800/70 bg-zinc-950/60 p-3 text-sm text-zinc-200">
+                                <input
+                                  type="checkbox"
+                                  checked={selected}
+                                  onChange={(event) =>
+                                    setSetupForm((current) =>
+                                      current
+                                        ? {
+                                            ...current,
+                                            enabledSkills: event.target.checked
+                                              ? [...current.enabledSkills, skill.key]
+                                              : current.enabledSkills.filter((value) => value !== skill.key),
+                                          }
+                                        : current,
+                                    )
+                                  }
+                                />
+                                <span className="min-w-0">
+                                  <span className="block font-medium text-zinc-100">{skill.name || skill.key}</span>
+                                  {skill.description ? <span className="mt-1 block text-xs leading-6 text-zinc-500">{skill.description}</span> : null}
+                                  <span className="mt-2 flex flex-wrap gap-2">
+                                    {statusPill(skill.ready ? "Ready" : "Needs attention", skill.ready ? "good" : "warn")}
+                                    {skill.missing_env?.length ? statusPill(`Missing ${skill.missing_env.join(", ")}`, "warn") : null}
+                                    {skill.missing_bins?.length ? statusPill(`Runtime ${skill.missing_bins.join(", ")}`, "warn") : null}
+                                  </span>
+                                </span>
+                              </label>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="mt-6 rounded-[22px] border border-zinc-800/80 bg-zinc-900/70 p-4">
+                    <div className="flex items-start gap-3">
+                      <ShieldCheck className="mt-0.5 h-4 w-4 text-emerald-300" />
+                      <div className="text-sm leading-7 text-zinc-300">
+                        Review: Armorer will configure OpenClaw with provider <span className="font-medium text-zinc-100">{setupForm.provider}</span>, model <span className="font-medium text-zinc-100">{setupForm.model}</span>, Telegram <span className="font-medium text-zinc-100">{setupForm.telegramEnabled ? "enabled" : "disabled"}</span>, and {setupForm.enabledSkills.length || 0} selected skill{setupForm.enabledSkills.length === 1 ? "" : "s"}.
+                      </div>
+                    </div>
+                  </div>
+
+                  {setupMessage ? (
+                    <div className="mt-4 rounded-2xl border border-emerald-500/20 bg-emerald-500/10 px-4 py-3 text-sm text-emerald-200">
+                      {setupMessage}
+                    </div>
+                  ) : null}
+
+                  <div className="mt-5 flex flex-wrap gap-3">
+                    <button
+                      type="button"
+                      onClick={() => void applySetup()}
+                      disabled={setupBusy}
+                      className="inline-flex items-center gap-2 rounded-2xl bg-emerald-400 px-5 py-3 text-sm font-semibold text-zinc-950 disabled:cursor-not-allowed disabled:opacity-60"
+                    >
+                      {setupBusy ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <CheckCircle2 className="h-4 w-4" />}
+                      Apply setup
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSetupAgentAlias("");
+                        router.push("/agents/installed");
+                      }}
+                      className="rounded-2xl border border-zinc-700 px-5 py-3 text-sm text-zinc-200 hover:bg-zinc-800"
+                    >
+                      Close
+                    </button>
+                    {setupPayload.pending_pairings?.length ? (
+                      <div className="inline-flex items-center gap-2 rounded-2xl border border-amber-500/20 bg-amber-500/10 px-4 py-3 text-sm text-amber-200">
+                        <MessageSquareShare className="h-4 w-4" />
+                        Pending pairing detected. Paste the code above to approve it during setup.
+                      </div>
+                    ) : null}
+                  </div>
+                </div>
+              ) : null}
+            </article>
+          );
+        })}
+      </section>
+
+      {detailAlias && payload && !visibleAgents.length ? (
+        <section className={`${panelClass()} p-6`}>
+          <div className="text-[11px] uppercase tracking-[0.24em] text-zinc-500">Agent detail</div>
+          <h2 className="mt-2 text-[1.2rem] font-semibold tracking-tight text-zinc-50">Agent not found</h2>
+          <p className="mt-2 text-sm leading-7 text-zinc-400">
+            Armorer does not currently have an installed agent named <span className="text-zinc-200">{detailAlias}</span>.
+          </p>
+          <div className="mt-4">
+            <Link href="/agents/installed" className="rounded-2xl border border-zinc-700 px-4 py-2 text-sm text-zinc-200 hover:bg-zinc-800">
+              Back to Your Agents
+            </Link>
+          </div>
+        </section>
+      ) : null}
+
+      {!visibleAgents.length && !pendingInstallCardVisible && !detailAlias ? (
+        <section className="rounded-xl border border-dashed border-zinc-800 bg-zinc-900/30 p-6 text-sm text-zinc-400">
+          No managed agents were returned by Armorer.
+        </section>
+      ) : null}
+    </div>
+  );
+}

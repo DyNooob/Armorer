@@ -22,6 +22,26 @@ CREDENTIAL_HELP: Dict[str, Dict[str, str]] = {
         "summary": "Create a key in OpenRouter and use that key to access routed models.",
         "where": "OpenRouter dashboard -> Keys.",
     },
+    "GROQ_API_KEY": {
+        "title": "Groq API Key",
+        "summary": "Create a Groq API key and paste it here to use Groq-hosted models.",
+        "where": "Groq console -> API Keys.",
+    },
+    "MISTRAL_API_KEY": {
+        "title": "Mistral API Key",
+        "summary": "Create a Mistral API key for the workspace you want OpenClaw to use.",
+        "where": "Mistral console -> API keys.",
+    },
+    "TOGETHER_API_KEY": {
+        "title": "Together API Key",
+        "summary": "Create a Together API key to use Together-hosted model endpoints.",
+        "where": "Together dashboard -> API Keys.",
+    },
+    "CEREBRAS_API_KEY": {
+        "title": "Cerebras API Key",
+        "summary": "Create a Cerebras API key for Cerebras-hosted model inference.",
+        "where": "Cerebras cloud console -> API keys.",
+    },
     "OLLAMA_BASE_URL": {
         "title": "Ollama Base URL",
         "summary": "Use the local or remote Ollama HTTP endpoint Armorer should call.",

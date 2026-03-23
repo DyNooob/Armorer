@@ -3,6 +3,7 @@ import os
 import re
 import socket
 import subprocess
+import secrets
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -426,6 +427,16 @@ def ensure_openclaw_runtime_bootstrap(compose_dir: Path) -> Dict[str, Path]:
     env = _load_env_map(env_path)
     env, changed = canonicalize_openclaw_mount_env_paths(runtime_dir, env)
 
+    runtime_image = resolve_openclaw_runtime_image(env)
+    if str(env.get("OPENCLAW_IMAGE") or "").strip() != runtime_image:
+        env["OPENCLAW_IMAGE"] = runtime_image
+        changed = True
+
+    gateway_token = str(env.get("OPENCLAW_GATEWAY_TOKEN") or "").strip()
+    if len(gateway_token) < 16:
+        env["OPENCLAW_GATEWAY_TOKEN"] = secrets.token_hex(32)
+        changed = True
+
     if changed or not env_path.exists():
         env_path.parent.mkdir(parents=True, exist_ok=True)
         _save_env_map(env_path, env)
@@ -492,6 +503,11 @@ def validate_openclaw_runtime_bootstrap(compose_dir: Path) -> List[str]:
     if not config_path.exists():
         issues.append(f"bootstrap config is missing: {config_path}")
         return issues
+    if not str(env.get("OPENCLAW_IMAGE") or "").strip():
+        issues.append("runtime env is missing OPENCLAW_IMAGE")
+    gateway_token = str(env.get("OPENCLAW_GATEWAY_TOKEN") or "").strip()
+    if len(gateway_token) < 16:
+        issues.append("runtime env is missing a valid OPENCLAW_GATEWAY_TOKEN")
 
     try:
         data = json.loads(config_path.read_text())

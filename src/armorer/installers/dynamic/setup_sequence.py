@@ -70,7 +70,8 @@ def execute_setup_sequence_impl(
 
         elif step_type == "command":
             cmd = step.get("command", "")
-            cwd = Path(step.get("cwd", str(installer.install_dir)))
+            raw_cwd = Path(step.get("cwd", str(installer.install_dir)))
+            cwd = raw_cwd if raw_cwd.is_absolute() else Path(installer.install_dir) / raw_cwd
             required = bool(step.get("required", True))
             if cmd:
                 res = installer._run_with_live_logs(
@@ -100,4 +101,3 @@ def execute_setup_sequence_impl(
                         )
 
     console.print()
-

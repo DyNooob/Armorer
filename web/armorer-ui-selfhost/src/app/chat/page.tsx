@@ -2,11 +2,14 @@
 
 import Link from "next/link";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { Clock3, MessageSquareText, Plus, Search, Wand2 } from "lucide-react";
 import { authorizedFetch } from "@/lib/authed-fetch";
 import { loadInitialUiToken } from "@/lib/ui-token";
 
 const CHAT_SESSION_KEY = "armorer.chatSessionId";
 const OPENCLAW_SESSION_KEY = "armorer.openclawSessionId";
+const MANAGER_HISTORY_KEY = "armorer.managerChatHistory";
+const OPENCLAW_RECENT_SESSIONS_KEY = "armorer.openclawRecentSessions";
 
 type ChatMessage = {
   role: "user" | "assistant" | "system";
@@ -49,6 +52,13 @@ type AgentThreadState = {
   lastJob?: JobPayload | null;
 };
 
+type SavedSession = {
+  id: string;
+  title: string;
+  updatedAt: number;
+  messages: ChatMessage[];
+};
+
 const STARTER_PROMPTS = [
   "Show current system status",
   "List installed agents and their health",
@@ -89,18 +99,48 @@ function commandSummary(command: string): string {
   return command.trim() ? command.trim() : "default run";
 }
 
+function defaultManagerMessages(): ChatMessage[] {
+  return [
+    {
+      role: "system",
+      text: "Armorer is the manager. Use this thread for orchestration, status, setup, repairs, and cross-agent coordination.",
+    },
+  ];
+}
+
+function deriveSessionTitle(messages: ChatMessage[]): string {
+  const firstUser = messages.find((message) => message.role === "user" && message.text.trim());
+  if (!firstUser) return "New manager chat";
+  return firstUser.text.trim().slice(0, 52);
+}
+
+function relativeTimeLabel(timestamp: number): string {
+  const diff = Math.max(0, Date.now() - timestamp);
+  const minutes = Math.floor(diff / 60000);
+  if (minutes < 1) return "just now";
+  if (minutes < 60) return `${minutes}m ago`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h ago`;
+  const days = Math.floor(hours / 24);
+  return `${days}d ago`;
+}
+
+function historyButtonClass(active: boolean) {
+  return `w-full rounded-2xl border px-3 py-3 text-left transition ${
+    active
+      ? "border-emerald-500/50 bg-emerald-950/20 text-white"
+      : "border-zinc-800 bg-zinc-950/70 text-zinc-300 hover:bg-zinc-900"
+  }`;
+}
+
 export default function ChatPage() {
   const [token, setToken] = useState("");
   const [sessionId, setSessionId] = useState("");
   const [installedAgents, setInstalledAgents] = useState<InstalledAgent[]>([]);
   const [selectedSurface, setSelectedSurface] = useState("manager");
 
-  const [managerMessages, setManagerMessages] = useState<ChatMessage[]>([
-    {
-      role: "system",
-      text: "Armorer is the manager. Use this thread for orchestration, status, setup, repairs, and cross-agent coordination.",
-    },
-  ]);
+  const [managerMessages, setManagerMessages] = useState<ChatMessage[]>(defaultManagerMessages);
+  const [managerSessions, setManagerSessions] = useState<SavedSession[]>([]);
   const [managerPrompt, setManagerPrompt] = useState("");
   const [managerBusy, setManagerBusy] = useState(false);
   const [pendingAction, setPendingAction] = useState<UiAction | null>(null);
@@ -111,6 +151,7 @@ export default function ChatPage() {
       text: "OpenClaw messages here are backed by the real OpenClaw gateway session store.",
     },
   ]);
+  const [openclawRecentSessions, setOpenclawRecentSessions] = useState<string[]>([]);
   const [openclawPrompt, setOpenclawPrompt] = useState("");
   const [openclawBusy, setOpenclawBusy] = useState(false);
   const [openclawError, setOpenclawError] = useState("");
@@ -125,7 +166,26 @@ export default function ChatPage() {
       const remembered = localStorage.getItem(CHAT_SESSION_KEY) || makeSessionId();
       setSessionId(remembered);
       localStorage.setItem(CHAT_SESSION_KEY, remembered);
-      setOpenclawSessionId(localStorage.getItem(OPENCLAW_SESSION_KEY) || "armorer-ui-chat");
+      const rawManagerSessions = JSON.parse(localStorage.getItem(MANAGER_HISTORY_KEY) || "[]");
+      const storedManagerSessions = Array.isArray(rawManagerSessions) ? rawManagerSessions as SavedSession[] : [];
+      setManagerSessions(storedManagerSessions);
+      const matchingManagerSession = storedManagerSessions.find((entry) => entry.id === remembered);
+      setManagerMessages(
+        matchingManagerSession?.messages?.length ? matchingManagerSession.messages : defaultManagerMessages(),
+      );
+
+      const rememberedOpenClaw = localStorage.getItem(OPENCLAW_SESSION_KEY) || "armorer-ui-chat";
+      setOpenclawSessionId(rememberedOpenClaw);
+      const rawOpenClawSessions = JSON.parse(localStorage.getItem(OPENCLAW_RECENT_SESSIONS_KEY) || "[]");
+      const storedOpenClawSessions = Array.isArray(rawOpenClawSessions)
+        ? rawOpenClawSessions.map((value) => String(value || "").trim()).filter(Boolean)
+        : [];
+      const nextRecentSessions = [
+        rememberedOpenClaw,
+        ...storedOpenClawSessions.filter((value) => value !== rememberedOpenClaw),
+      ].slice(0, 10);
+      setOpenclawRecentSessions(nextRecentSessions);
+      localStorage.setItem(OPENCLAW_RECENT_SESSIONS_KEY, JSON.stringify(nextRecentSessions));
     } catch {
       setSessionId(makeSessionId());
     }
@@ -139,10 +199,43 @@ export default function ChatPage() {
   useEffect(() => {
     try {
       localStorage.setItem(OPENCLAW_SESSION_KEY, openclawSessionId);
+      const nextRecentSessions = [
+        openclawSessionId,
+        ...openclawRecentSessions.filter((value) => value !== openclawSessionId),
+      ].filter(Boolean).slice(0, 10);
+      setOpenclawRecentSessions(nextRecentSessions);
+      localStorage.setItem(OPENCLAW_RECENT_SESSIONS_KEY, JSON.stringify(nextRecentSessions));
     } catch {
       // Ignore storage errors and keep the in-memory value.
     }
   }, [openclawSessionId]);
+
+  useEffect(() => {
+    if (!sessionId) return;
+    const nextSession: SavedSession = {
+      id: sessionId,
+      title: deriveSessionTitle(managerMessages),
+      updatedAt: Date.now(),
+      messages: managerMessages,
+    };
+    setManagerSessions((current) => {
+      const nextSessions = [
+        nextSession,
+        ...current.filter((entry) => entry.id !== sessionId),
+      ].slice(0, 12);
+      try {
+        localStorage.setItem(MANAGER_HISTORY_KEY, JSON.stringify(nextSessions));
+      } catch {
+        // Ignore persistence errors and keep the in-memory state.
+      }
+      return nextSessions;
+    });
+    try {
+      localStorage.setItem(CHAT_SESSION_KEY, sessionId);
+    } catch {
+      // Ignore persistence errors and keep the in-memory state.
+    }
+  }, [managerMessages, sessionId]);
 
   useEffect(() => {
     setAgentThreads((prev) => {
@@ -356,13 +449,26 @@ export default function ChatPage() {
     }
   };
 
+  const switchManagerSession = (nextSessionId: string) => {
+    const found = managerSessions.find((entry) => entry.id === nextSessionId);
+    setSessionId(nextSessionId);
+    setManagerMessages(found?.messages?.length ? found.messages : defaultManagerMessages());
+    setPendingAction(null);
+    setManagerPrompt("");
+    try {
+      localStorage.setItem(CHAT_SESSION_KEY, nextSessionId);
+    } catch {
+      // Ignore storage errors and keep the in-memory value.
+    }
+  };
+
   const startFresh = () => {
     const next = makeSessionId();
     setSessionId(next);
     setManagerMessages([
       {
         role: "system",
-        text: "Started a new manager session. Previous history remains in Armorer Core session storage.",
+        text: "Started a new manager session. Previous history remains available in the chat history rail.",
       },
     ]);
     setPendingAction(null);
@@ -456,6 +562,7 @@ export default function ChatPage() {
       subtitle: String(agent.agent_id || "").toLowerCase() === "openclaw" ? "Real chat + dashboard" : agent.dashboard_url ? "Agent UI + commands" : "Agent commands",
     })),
   ];
+  const visibleManagerHistory = managerSessions.filter((entry) => entry.messages?.length);
 
   return (
     <div className="grid gap-6 xl:grid-cols-[280px_minmax(0,1fr)]">
@@ -516,6 +623,34 @@ export default function ChatPage() {
               </button>
             </div>
           </div>
+          <div className="mt-4 rounded-2xl border border-zinc-800 bg-zinc-950/80 p-4">
+            <div className="flex items-center gap-2 text-xs uppercase tracking-[0.22em] text-zinc-500">
+              <Clock3 className="h-3.5 w-3.5" />
+              Recent Manager Chats
+            </div>
+            <div className="mt-3 space-y-2">
+              {visibleManagerHistory.length ? (
+                visibleManagerHistory.slice(0, 6).map((entry) => (
+                  <button
+                    key={entry.id}
+                    type="button"
+                    onClick={() => switchManagerSession(entry.id)}
+                    className={historyButtonClass(entry.id === sessionId)}
+                  >
+                    <div className="truncate text-sm font-medium">{entry.title || "Manager chat"}</div>
+                    <div className="mt-1 flex items-center justify-between gap-3 text-xs text-zinc-400">
+                      <span className="truncate">{entry.messages.length} messages</span>
+                      <span>{relativeTimeLabel(entry.updatedAt)}</span>
+                    </div>
+                  </button>
+                ))
+              ) : (
+                <div className="rounded-2xl border border-dashed border-zinc-800 px-3 py-4 text-sm text-zinc-500">
+                  Your recent manager conversations will appear here.
+                </div>
+              )}
+            </div>
+          </div>
           <div className="mt-4 flex flex-wrap gap-2">
             <Link href="/jobs" className="rounded-full border border-zinc-700 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800">
               Jobs
@@ -536,12 +671,23 @@ export default function ChatPage() {
             <div className="flex items-center justify-between gap-4">
               <div>
                 <p className="text-xs uppercase tracking-[0.28em] text-zinc-500">Manager</p>
+                <h2 className="mt-1 text-xl font-semibold text-white">Armorer Manager</h2>
                 <p className="mt-1 text-sm text-zinc-300">Armorer coordinates the system and routes you toward the right agent or action.</p>
               </div>
               <div className="flex items-center gap-2 text-xs text-zinc-400">
                 <span className={`h-2.5 w-2.5 rounded-full ${managerBusy ? "bg-amber-400" : "bg-emerald-400"}`} />
                 {managerBusy ? "Replying" : "Ready"}
               </div>
+            </div>
+            <div className="mt-4 flex flex-wrap items-center gap-2 text-xs text-zinc-400">
+              <span className="inline-flex items-center gap-2 rounded-full border border-zinc-700 bg-zinc-950/50 px-3 py-1.5">
+                <MessageSquareText className="h-3.5 w-3.5" />
+                Session {sessionId ? sessionId.slice(0, 8) : "loading"}
+              </span>
+              <span className="inline-flex items-center gap-2 rounded-full border border-zinc-700 bg-zinc-950/50 px-3 py-1.5">
+                <Wand2 className="h-3.5 w-3.5" />
+                {pendingAction ? "Waiting for your input" : "Free-form orchestration"}
+              </span>
             </div>
           </div>
 
@@ -757,6 +903,40 @@ export default function ChatPage() {
                 />
               </label>
               <p className="mt-3 text-xs text-zinc-500">This maps to OpenClaw’s persisted transcript file, so you can keep or switch sessions explicitly.</p>
+            </section>
+
+            <section className="rounded-[28px] border border-zinc-800 bg-zinc-900/70 p-5">
+              <div className="flex items-center gap-2 text-xs uppercase tracking-[0.28em] text-zinc-500">
+                <Clock3 className="h-3.5 w-3.5" />
+                Recent OpenClaw Sessions
+              </div>
+              <div className="mt-3 space-y-2">
+                {openclawRecentSessions.length ? (
+                  openclawRecentSessions.map((value) => (
+                    <button
+                      key={value}
+                      type="button"
+                      onClick={() => setOpenclawSessionId(value)}
+                      className={historyButtonClass(value === openclawSessionId)}
+                    >
+                      <div className="truncate text-sm font-medium">{value}</div>
+                      <div className="mt-1 text-xs text-zinc-400">Switch transcript</div>
+                    </button>
+                  ))
+                ) : (
+                  <div className="rounded-2xl border border-dashed border-zinc-800 px-3 py-4 text-sm text-zinc-500">
+                    OpenClaw sessions you use here will be saved for quick switching.
+                  </div>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => setOpenclawSessionId(`openclaw-${makeSessionId()}`)}
+                className="mt-3 inline-flex items-center gap-2 rounded-full border border-zinc-700 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                New OpenClaw Session
+              </button>
             </section>
 
             <section className="rounded-[28px] border border-zinc-800 bg-zinc-900/70 p-5">

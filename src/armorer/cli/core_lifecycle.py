@@ -63,7 +63,7 @@ _UI_API_REBUILD_PATHS: tuple[str, ...] = (
     "src/armorer/tools/orchestrator.py",
 )
 _LOCAL_UI_API_HOSTS = {"127.0.0.1", "localhost", "0.0.0.0", "::1", "::"}
-_HOST_MANAGED_COMMANDS = {"rebuild", "ui-api"}
+_HOST_MANAGED_COMMANDS = {"install", "uninstall", "rebuild", "ui-api"}
 
 
 @dataclass
@@ -798,6 +798,53 @@ def ensure_telegram_gateway_autostart() -> None:
             console.print("[dim]Skipping Telegram gateway autostart: Armorer config dir is not writable.[/dim]")
             return
     console.print("[dim]📡 Telegram gateway auto-started.[/dim]")
+
+
+def stop_telegram_gateway_process(config_dir: Optional[Path] = None) -> bool:
+    target_config_dir = Path(config_dir or armorer_config_dir())
+    pid_file = target_config_dir / "gateway-telegram.pid"
+    lock_file = target_config_dir / "gateway-telegram.lock"
+
+    stopped = False
+    with advisory_lock(lock_file):
+        known_pids: list[int] = []
+        try:
+            pid = int(_read_text_file(pid_file) or "0")
+        except Exception:
+            pid = 0
+        if pid:
+            known_pids.append(pid)
+        for running_pid in list_running_telegram_gateway_pids(exclude_pid=pid, config_dir=target_config_dir):
+            if running_pid not in known_pids:
+                known_pids.append(running_pid)
+        for running_pid in known_pids:
+            if is_pid_alive(running_pid):
+                stopped = True
+            _terminate_pid(running_pid)
+        try:
+            pid_file.unlink()
+        except Exception:
+            pass
+    return stopped
+
+
+def restart_telegram_gateway_process() -> tuple[bool, str]:
+    cm = ConfigManager()
+    enabled = (cm.get_key("ARMORER_GATEWAY_TELEGRAM_ENABLED") or "true").strip().lower()
+    token = str(cm.get_key("TELEGRAM_BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN") or "").strip()
+
+    stop_telegram_gateway_process()
+
+    if enabled in {"0", "false", "off", "no"}:
+        return True, "Telegram gateway stopped."
+    if not token:
+        return False, "Telegram bot token is missing, so Armorer could not restart the Telegram gateway."
+
+    ensure_telegram_gateway_autostart()
+    running_pids = list_running_telegram_gateway_pids()
+    if running_pids:
+        return True, "Telegram gateway restarted."
+    return False, "Armorer saved the Telegram settings, but could not restart the Telegram gateway."
 
 
 def write_otel_collector_config(config_dir: Path) -> Path:

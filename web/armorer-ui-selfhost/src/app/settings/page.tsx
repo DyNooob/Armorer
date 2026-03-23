@@ -1,6 +1,6 @@
 "use client";
 
-import { type ComponentType, type FormEvent, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import { type ComponentType, type FormEvent, type ReactNode, useEffect, useMemo, useState } from "react";
 import {
   ChevronRight,
   Eye,
@@ -40,6 +40,8 @@ type SettingsPayload = {
       required_key: string;
       credential_present: boolean;
       model_choices: string[];
+      provider_model_choices: Record<string, string[]>;
+      provider_default_models: Record<string, string>;
       credentials: Record<string, boolean>;
     };
     daily_reports: {
@@ -87,6 +89,13 @@ type SecretRevealState = {
   visible: boolean;
   loading: boolean;
   error: string;
+};
+
+type TelegramRestartFlowState = {
+  open: boolean;
+  phase: "confirm" | "working" | "success" | "error";
+  message: string;
+  tokenChanged: boolean;
 };
 
 function surfaceClass() {
@@ -302,7 +311,12 @@ export default function SettingsPage() {
   const [error, setError] = useState("");
   const [saving, setSaving] = useState<Record<string, SaveState>>({});
   const [secretReveal, setSecretReveal] = useState<Record<string, SecretRevealState>>({});
-  const telegramTokenAutosaveRef = useRef<string>("");
+  const [telegramRestartFlow, setTelegramRestartFlow] = useState<TelegramRestartFlowState>({
+    open: false,
+    phase: "confirm",
+    message: "",
+    tokenChanged: false,
+  });
 
   const [llm, setLlm] = useState<Record<string, string>>({
     provider: "openai",
@@ -316,6 +330,8 @@ export default function SettingsPage() {
   });
   const [dailyReports, setDailyReports] = useState({ enabled: true, time: "09:00", window_hours: "24" });
   const [telemetry, setTelemetry] = useState({ collector_enabled: true, collector_port: "4318", collector_image: "", endpoint: "" });
+  const [telegramTokenEdited, setTelegramTokenEdited] = useState(false);
+  const [telegramTokenEditing, setTelegramTokenEditing] = useState(false);
   const [telegram, setTelegram] = useState({
     gateway_enabled: true,
     bot_token: "",
@@ -369,7 +385,8 @@ export default function SettingsPage() {
       admin_user_ids: toListText(payload.sections.telegram.admin_user_ids),
       allow_unconfigured_admins: payload.sections.telegram.allow_unconfigured_admins,
     });
-    telegramTokenAutosaveRef.current = payload.sections.telegram.bot_token_configured ? "__configured__" : "";
+    setTelegramTokenEdited(false);
+    setTelegramTokenEditing(false);
     setSecurity({
       llm_guard_enabled: payload.sections.security.llm_guard_enabled,
       alerting_enabled: payload.sections.security.alerting_enabled,
@@ -436,34 +453,19 @@ export default function SettingsPage() {
     }
   }, [pollMs]);
 
-  useEffect(() => {
-    const trimmed = telegram.bot_token.trim();
-    if (!trimmed) return;
-    if (trimmed === telegramTokenAutosaveRef.current) return;
-    const timer = window.setTimeout(() => {
-      telegramTokenAutosaveRef.current = trimmed;
-      void saveSection("telegram", {
-        telegram: {
-          gateway_enabled: telegram.gateway_enabled,
-          bot_token: trimmed,
-          alert_chat_id: telegram.alert_chat_id,
-          admin_chat_ids: parseListText(telegram.admin_chat_ids),
-          admin_user_ids: parseListText(telegram.admin_user_ids),
-          allow_unconfigured_admins: telegram.allow_unconfigured_admins,
-        },
-      });
-    }, 700);
-    return () => window.clearTimeout(timer);
-  }, [
-    telegram.bot_token,
-    telegram.gateway_enabled,
-    telegram.alert_chat_id,
-    telegram.admin_chat_ids,
-    telegram.admin_user_ids,
-    telegram.allow_unconfigured_admins,
-  ]);
-
   const saveFeedback = (name: string) => saving[name] || { loading: false, error: "", success: "" };
+
+  const telegramSavePayload = () => ({
+    restartTelegramGateway: telegramRestartRequired,
+    telegram: {
+      gateway_enabled: telegram.gateway_enabled,
+      alert_chat_id: telegram.alert_chat_id,
+      admin_chat_ids: parseListText(telegram.admin_chat_ids),
+      admin_user_ids: parseListText(telegram.admin_user_ids),
+      allow_unconfigured_admins: telegram.allow_unconfigured_admins,
+      ...(telegram.bot_token.trim() ? { bot_token: telegram.bot_token } : {}),
+    },
+  });
 
   const saveSection = async (name: string, body: Record<string, unknown>) => {
     setSaving((prev) => ({ ...prev, [name]: { loading: true, error: "", success: "" } }));
@@ -485,16 +487,58 @@ export default function SettingsPage() {
         throw new Error(payload.message || "Failed to save settings.");
       }
       applySettings(payload);
-      setSaving((prev) => ({ ...prev, [name]: { loading: false, error: "", success: "Saved." } }));
-    } catch (err: unknown) {
       setSaving((prev) => ({
         ...prev,
         [name]: {
           loading: false,
-          error: err instanceof Error ? err.message : "Failed to save settings.",
+          error: "",
+          success: payload.message || "Saved.",
+        },
+      }));
+      return payload;
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : "Failed to save settings.";
+      setSaving((prev) => ({
+        ...prev,
+        [name]: {
+          loading: false,
+          error: message,
           success: "",
         },
       }));
+      throw new Error(message);
+    }
+  };
+
+  const saveTelegramSettings = async () => {
+    const tokenChanged = telegramTokenEdited && Boolean(telegram.bot_token.trim());
+    if (telegramRestartRequired) {
+      setTelegramRestartFlow({
+        open: true,
+        phase: "working",
+        message: "Verifying the bot, saving the new Telegram setup, and restarting the gateway.",
+        tokenChanged,
+      });
+    }
+    try {
+      const payload = await saveSection("telegram", telegramSavePayload());
+      if (telegramRestartRequired) {
+        setTelegramRestartFlow({
+          open: true,
+          phase: "success",
+          message: payload.message || "Telegram settings were applied successfully.",
+          tokenChanged,
+        });
+      }
+    } catch (err: unknown) {
+      if (telegramRestartRequired) {
+        setTelegramRestartFlow({
+          open: true,
+          phase: "error",
+          message: err instanceof Error ? err.message : "Telegram setup could not be completed.",
+          tokenChanged,
+        });
+      }
     }
   };
 
@@ -571,13 +615,17 @@ export default function SettingsPage() {
   };
 
   const providerChoices = ["openai", "anthropic", "gemini", "openrouter", "bedrock", "ollama"];
+  const activeProviderChoices = settings?.sections.llm.provider_model_choices?.[llm.provider] || [];
+  const activeProviderDefaultModel = settings?.sections.llm.provider_default_models?.[llm.provider] || "";
   const modelChoices = useMemo(
-    () => Array.from(new Set([...(settings?.sections.llm.model_choices || []), llm.model].filter(Boolean))),
-    [settings, llm.model],
+    () => Array.from(new Set([...activeProviderChoices, activeProviderDefaultModel, llm.model].filter(Boolean))),
+    [activeProviderChoices, activeProviderDefaultModel, llm.model],
   );
   const activeCredentialKey = PROVIDER_KEY_MAP[llm.provider] ?? null;
-  const llmWarning = settings?.sections.llm.required_key && !settings.sections.llm.credential_present;
+  const activeCredentialPresent = activeCredentialKey ? Boolean(settings?.sections.llm.credentials[activeCredentialKey]) : true;
+  const llmWarning = activeCredentialKey && !activeCredentialPresent;
   const telegramTokenConfigured = Boolean(settings?.sections.telegram.bot_token_configured || telegram.bot_token.trim());
+  const telegramTokenLocked = Boolean(settings?.sections.telegram.bot_token_configured) && !telegramTokenEditing && !telegramTokenEdited;
   const telegramIdentityConfigured = Boolean(
     settings?.sections.telegram.alert_chat_id ||
       settings?.sections.telegram.admin_chat_ids.length ||
@@ -587,6 +635,9 @@ export default function SettingsPage() {
       telegram.admin_user_ids.trim(),
   );
   const telegramWaitingForFirstMessage = telegram.gateway_enabled && telegramTokenConfigured && !telegramIdentityConfigured;
+  const telegramRestartRequired =
+    (telegramTokenEdited && Boolean(telegram.bot_token.trim())) ||
+    (settings ? telegram.gateway_enabled !== settings.sections.telegram.gateway_enabled : false);
 
   const serializeScannerConfig = (scanners: Record<string, { enabled: boolean; kwargs: string }>) => {
     const next: Record<string, { enabled: boolean; kwargs: Record<string, unknown> }> = {};
@@ -700,7 +751,7 @@ export default function SettingsPage() {
                     <div>
                       <div className="font-medium">The active provider is missing a required credential.</div>
                       <div className="mt-1 text-amber-100/80">
-                        Armorer is set to <code>{settings?.sections.llm.provider}</code>, but <code>{settings?.sections.llm.required_key}</code> is not configured.
+                        Armorer is set to <code>{llm.provider}</code>, but <code>{activeCredentialKey}</code> is not configured.
                       </div>
                     </div>
                   </div>
@@ -714,7 +765,17 @@ export default function SettingsPage() {
                     <button
                       key={provider}
                       type="button"
-                      onClick={() => setLlm((prev) => ({ ...prev, provider }))}
+                      onClick={() =>
+                        setLlm((prev) => {
+                          const nextChoices = settings?.sections.llm.provider_model_choices?.[provider] || [];
+                          const nextDefault = settings?.sections.llm.provider_default_models?.[provider] || "";
+                          const nextModel =
+                            prev.model && nextChoices.includes(prev.model)
+                              ? prev.model
+                              : nextDefault || nextChoices[0] || prev.model;
+                          return { ...prev, provider, model: nextModel };
+                        })
+                      }
                       className={`rounded-3xl border p-4 text-left transition ${
                         active
                           ? "border-emerald-500/40 bg-emerald-500/12 shadow-[0_10px_24px_rgba(16,185,129,0.08)]"
@@ -771,9 +832,9 @@ export default function SettingsPage() {
                   <div className="rounded-3xl border border-zinc-800/80 bg-zinc-950/55 p-5">
                     <div className="text-[15px] font-medium text-zinc-100">Active requirement</div>
                     <div className="mt-2 text-sm leading-6 text-zinc-400">
-                      {settings?.sections.llm.required_key ? (
+                      {activeCredentialKey ? (
                         <>
-                          This provider expects <code>{settings.sections.llm.required_key}</code>.
+                          This provider expects <code>{activeCredentialKey}</code>.
                         </>
                       ) : (
                         "This provider does not require a stored API key."
@@ -854,16 +915,16 @@ export default function SettingsPage() {
             className="space-y-5"
             onSubmit={(e) => {
               e.preventDefault();
-              void saveSection("telegram", {
-                telegram: {
-                  gateway_enabled: telegram.gateway_enabled,
-                  alert_chat_id: telegram.alert_chat_id,
-                  admin_chat_ids: parseListText(telegram.admin_chat_ids),
-                  admin_user_ids: parseListText(telegram.admin_user_ids),
-                  allow_unconfigured_admins: telegram.allow_unconfigured_admins,
-                  ...(telegram.bot_token.trim() ? { bot_token: telegram.bot_token } : {}),
-                },
-              });
+              if (telegramRestartRequired) {
+                setTelegramRestartFlow({
+                  open: true,
+                  phase: "confirm",
+                  message: "",
+                  tokenChanged: telegramTokenEdited && Boolean(telegram.bot_token.trim()),
+                });
+                return;
+              }
+              void saveTelegramSettings();
             }}
           >
             <div className="rounded-3xl border border-zinc-800/80 bg-zinc-950/55 p-5">
@@ -972,37 +1033,89 @@ export default function SettingsPage() {
                 <div>
                   <div className="text-[15px] font-medium text-zinc-100">Step 1: Add your bot token</div>
                   <div className="mt-2 text-sm leading-6 text-zinc-400">
-                    Paste the BotFather token here. Armorer saves it automatically and then uses recent Telegram updates to learn your user ID and private chat ID after you message the bot.
+                    Paste the BotFather token here, then save. If you change the token or gateway state, Armorer will ask for confirmation and restart the Telegram gateway so the change takes effect immediately.
                   </div>
                 </div>
                 <StatusBadge configured={settings?.sections.telegram.bot_token_configured || false} />
               </div>
               <div className="mt-4">
-                <input
-                  type={secretReveal.TELEGRAM_BOT_TOKEN?.visible ? "text" : "password"}
-                  className={inputClass()}
-                  value={telegram.bot_token}
-                  placeholder={(settings?.sections.telegram.bot_token_configured || false) ? "••••••••••••••••" : "123456:ABC-DEF..."}
-                  onChange={(e) => setTelegram((prev) => ({ ...prev, bot_token: e.target.value }))}
-                />
+                {telegramTokenLocked ? (
+                  <div className="rounded-2xl border border-zinc-800 bg-zinc-950/80 px-4 py-3 text-sm text-zinc-300">
+                    ••••••••••••••••
+                  </div>
+                ) : (
+                  <input
+                    type={secretReveal.TELEGRAM_BOT_TOKEN?.visible ? "text" : "password"}
+                    className={inputClass()}
+                    value={telegram.bot_token}
+                    placeholder={(settings?.sections.telegram.bot_token_configured || false) ? "••••••••••••••••" : "123456:ABC-DEF..."}
+                    onChange={(e) => {
+                      setTelegramTokenEdited(true);
+                      setTelegram((prev) => ({ ...prev, bot_token: e.target.value }));
+                    }}
+                  />
+                )}
               </div>
               <div className="mt-3 flex flex-wrap items-center gap-3 text-xs">
+                {telegramTokenLocked ? (
+                  <button
+                    type="button"
+                    className="rounded-full border border-zinc-700 px-3 py-1.5 text-zinc-300 hover:bg-zinc-800"
+                    onClick={() => {
+                      setTelegramTokenEditing(true);
+                      setTelegramTokenEdited(false);
+                      setTelegram((prev) => ({ ...prev, bot_token: "" }));
+                      setSecretReveal((prev) => ({
+                        ...prev,
+                        TELEGRAM_BOT_TOKEN: { visible: false, loading: false, error: "" },
+                      }));
+                    }}
+                  >
+                    Change token
+                  </button>
+                ) : null}
+                {!telegramTokenLocked && settings?.sections.telegram.bot_token_configured ? (
+                  <button
+                    type="button"
+                    className="rounded-full border border-zinc-700 px-3 py-1.5 text-zinc-300 hover:bg-zinc-800"
+                    onClick={() => {
+                      setTelegramTokenEditing(false);
+                      setTelegramTokenEdited(false);
+                      setTelegram((prev) => ({ ...prev, bot_token: "" }));
+                      setSecretReveal((prev) => ({
+                        ...prev,
+                        TELEGRAM_BOT_TOKEN: { visible: false, loading: false, error: "" },
+                      }));
+                    }}
+                  >
+                    Keep current token
+                  </button>
+                ) : null}
                 <button
                   type="button"
                   className="rounded-full border border-zinc-700 px-3 py-1.5 text-zinc-300 hover:bg-zinc-800"
+                  disabled={telegramTokenLocked}
                   onClick={() =>
                     revealSecret("TELEGRAM_BOT_TOKEN", (value) =>
-                      setTelegram((prev) => ({ ...prev, bot_token: value })),
+                      {
+                        setTelegramTokenEdited(false);
+                        setTelegramTokenEditing(true);
+                        setTelegram((prev) => ({ ...prev, bot_token: value }));
+                      },
                     )
                   }
                 >
                   {secretReveal.TELEGRAM_BOT_TOKEN?.visible ? "Hide token" : "Reveal saved token"}
                 </button>
                 <span className="text-zinc-500">
-                  {saveFeedback("telegram").loading && telegram.bot_token.trim()
-                    ? "Saving token..."
-                    : settings?.sections.telegram.bot_token_configured || telegram.bot_token.trim()
-                      ? "Saved automatically"
+                  {saveFeedback("telegram").loading
+                    ? "Saving Telegram settings..."
+                    : telegramTokenLocked
+                      ? "Configured"
+                      : settings?.sections.telegram.bot_token_configured || telegram.bot_token.trim()
+                      ? telegramRestartRequired
+                        ? "Save to apply and restart"
+                        : "Configured"
                       : "Waiting for token"}
                 </span>
               </div>
@@ -1100,6 +1213,145 @@ export default function SettingsPage() {
             <SaveBar state={saveFeedback("telegram")} label="Save Telegram settings" />
           </form>
         </SectionShell>
+      ) : null}
+
+      {telegramRestartFlow.open ? (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 px-4 backdrop-blur-sm">
+          <div className="w-full max-w-lg overflow-hidden rounded-[30px] border border-zinc-800 bg-[linear-gradient(180deg,rgba(24,24,27,0.97),rgba(9,9,11,0.98))] shadow-[0_30px_120px_rgba(0,0,0,0.45)]">
+            <div className="border-b border-white/5 px-6 py-5">
+              <div className="flex items-start gap-4">
+                <div
+                  className={`rounded-2xl p-3 ${
+                    telegramRestartFlow.phase === "success"
+                      ? "border border-emerald-500/30 bg-emerald-500/12"
+                      : telegramRestartFlow.phase === "error"
+                        ? "border border-rose-500/30 bg-rose-500/12"
+                        : "border border-amber-500/30 bg-amber-500/12"
+                  }`}
+                >
+                  {telegramRestartFlow.phase === "success" ? (
+                    <CheckCircle2 className="h-5 w-5 text-emerald-200" />
+                  ) : (
+                    <TriangleAlert className={`h-5 w-5 ${telegramRestartFlow.phase === "error" ? "text-rose-200" : "text-amber-200"}`} />
+                  )}
+                </div>
+                <div>
+                  <div className="text-[11px] uppercase tracking-[0.22em] text-zinc-500">
+                    {telegramRestartFlow.phase === "confirm"
+                      ? "Restart required"
+                      : telegramRestartFlow.phase === "working"
+                        ? "Setup in progress"
+                        : telegramRestartFlow.phase === "success"
+                          ? "Telegram updated"
+                          : "Setup failed"}
+                  </div>
+                  <h3 className="mt-2 text-xl font-semibold tracking-tight text-zinc-50">
+                    {telegramRestartFlow.phase === "confirm"
+                      ? "Apply Telegram changes now?"
+                      : telegramRestartFlow.phase === "working"
+                        ? "Refreshing Telegram access"
+                        : telegramRestartFlow.phase === "success"
+                          ? "Telegram setup refreshed"
+                          : "Telegram setup could not finish"}
+                  </h3>
+                  <p className="mt-2 text-sm leading-7 text-zinc-400">
+                    {telegramRestartFlow.phase === "confirm"
+                      ? "Changing the Telegram token or gateway state requires restarting the Telegram gateway. Armorer will save your settings first, then restart the gateway so the new configuration takes effect immediately."
+                      : telegramRestartFlow.message}
+                  </p>
+                </div>
+              </div>
+            </div>
+            <div className="px-6 py-5">
+              <div className="rounded-2xl border border-zinc-800/80 bg-zinc-950/60 p-4 text-sm leading-7 text-zinc-300">
+                <div className="font-medium text-zinc-100">
+                  {telegramRestartFlow.phase === "working" ? "Current progress" : "What happens next"}
+                </div>
+                <div className="mt-3 space-y-3">
+                  {[
+                    "Verify the Telegram bot token",
+                    "Save the updated Telegram settings",
+                    "Restart the Telegram gateway",
+                  ].map((step, index) => (
+                    <div key={step} className="flex items-center gap-3">
+                      <span
+                        className={`inline-flex h-6 w-6 items-center justify-center rounded-full text-[11px] font-medium ${
+                          telegramRestartFlow.phase === "working"
+                            ? "border border-emerald-500/30 bg-emerald-500/10 text-emerald-200"
+                            : telegramRestartFlow.phase === "success"
+                              ? "border border-emerald-500/30 bg-emerald-500/10 text-emerald-200"
+                              : telegramRestartFlow.phase === "error"
+                                ? index === 0
+                                  ? "border border-rose-500/30 bg-rose-500/10 text-rose-200"
+                                  : "border border-zinc-700 bg-zinc-900 text-zinc-500"
+                                : "border border-zinc-700 bg-zinc-900 text-zinc-300"
+                        }`}
+                      >
+                        {telegramRestartFlow.phase === "working" ? (index === 0 ? "…" : index + 1) : index + 1}
+                      </span>
+                      <div className="text-sm text-zinc-300">{step}</div>
+                    </div>
+                  ))}
+                </div>
+                {telegramRestartFlow.phase === "success" && telegramRestartFlow.tokenChanged ? (
+                  <div className="mt-4 rounded-2xl border border-amber-500/20 bg-amber-500/10 p-3 text-sm text-amber-100">
+                    Send a message to the newly connected bot, then use <code>Sync now</code> so Armorer can confirm your Telegram identity against this bot.
+                  </div>
+                ) : null}
+              </div>
+            </div>
+            <div className="flex flex-col-reverse gap-3 border-t border-white/5 px-6 py-5 sm:flex-row sm:items-center sm:justify-end">
+              {telegramRestartFlow.phase === "confirm" ? (
+                <>
+                  <button
+                    type="button"
+                    className="rounded-2xl border border-zinc-700 bg-zinc-900 px-4 py-3 text-sm font-medium text-zinc-300 transition hover:border-zinc-600 hover:bg-zinc-800"
+                    onClick={() =>
+                      setTelegramRestartFlow((prev) => ({
+                        ...prev,
+                        open: false,
+                      }))
+                    }
+                    disabled={saveFeedback("telegram").loading}
+                  >
+                    Not now
+                  </button>
+                  <button
+                    type="button"
+                    className="rounded-2xl bg-emerald-400 px-4 py-3 text-sm font-semibold text-zinc-950 shadow-[0_12px_32px_rgba(16,185,129,0.28)] transition hover:bg-emerald-300 disabled:cursor-not-allowed disabled:opacity-60"
+                    onClick={() => {
+                      void saveTelegramSettings();
+                    }}
+                    disabled={saveFeedback("telegram").loading}
+                  >
+                    Save and restart
+                  </button>
+                </>
+              ) : telegramRestartFlow.phase === "working" ? (
+                <button
+                  type="button"
+                  className="rounded-2xl bg-emerald-400 px-4 py-3 text-sm font-semibold text-zinc-950 shadow-[0_12px_32px_rgba(16,185,129,0.28)] disabled:cursor-not-allowed disabled:opacity-60"
+                  disabled
+                >
+                  Saving and restarting...
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="rounded-2xl bg-zinc-100 px-4 py-3 text-sm font-semibold text-zinc-950 transition hover:bg-white"
+                  onClick={() =>
+                    setTelegramRestartFlow((prev) => ({
+                      ...prev,
+                      open: false,
+                    }))
+                  }
+                >
+                  Close
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
       ) : null}
 
       {activeTab === "security" ? (

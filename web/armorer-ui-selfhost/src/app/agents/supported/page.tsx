@@ -1,5 +1,6 @@
 "use client";
 
+import { useRouter } from "next/navigation";
 import { useEffect, useMemo, useState } from "react";
 import { ArrowRight, Bot, Lock, Search, ShieldCheck, Sparkles } from "lucide-react";
 import { authorizedFetch } from "@/lib/authed-fetch";
@@ -24,6 +25,7 @@ function pillClass(active = false) {
 }
 
 export default function SupportedAgentsPage() {
+  const router = useRouter();
   const [agents, setAgents] = useState<SupportedAgent[]>([]);
   const [query, setQuery] = useState("");
   const [token, setToken] = useState("");
@@ -83,6 +85,16 @@ export default function SupportedAgentsPage() {
       }
       if (data?.job_id) {
         localStorage.setItem("armorer.activeJobId", data.job_id);
+        localStorage.setItem(
+          "armorer.pendingInstall",
+          JSON.stringify({
+            jobId: data.job_id,
+            agentId: id,
+            alias: (aliasMap[id] || id).trim() || id,
+          }),
+        );
+        router.push(`/agents/installed/${encodeURIComponent((aliasMap[id] || id).trim() || id)}?job=${encodeURIComponent(data.job_id)}&flow=install`);
+        return;
       }
       setMessage(data?.detail || data?.message || (data?.job_id ? `Install started. Tracking job ${String(data.job_id).slice(0, 8)}.` : "Install requested."));
     } catch (installError) {

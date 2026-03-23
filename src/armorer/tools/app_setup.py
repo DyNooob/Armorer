@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict
+import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -18,6 +19,8 @@ from armorer.apps.openclaw import (
     runtime_openclaw_bin_exists,
     verify_openclaw_channels,
 )
+from armorer.apps.openclaw.config_adapter import OPENCLAW_PROVIDER_ENV_KEYS
+from armorer.apps.openclaw.discovery import openclaw_discovered_catalog, openclaw_discovered_providers, normalize_openclaw_provider_id
 from armorer.compose_runtime import (
     load_compose_services,
     recreate_compose_service,
@@ -25,21 +28,19 @@ from armorer.compose_runtime import (
 )
 from armorer.apps.openclaw.credential_help import CREDENTIAL_HELP
 from armorer.config import ConfigManager
-from armorer.openclaw_config import resolve_openclaw_registered_install_path
+from armorer.openclaw_config import (
+    ensure_openclaw_runtime_bootstrap,
+    resolve_openclaw_registered_install_path,
+)
 from armorer.registry import AppRegistry
+from dotenv import dotenv_values
 
 
 _PROVIDER_CHOICES = ["openai", "anthropic", "gemini", "openrouter", "ollama"]
 _WEB_CHOICES = ["disabled", "brave", "perplexity", "gemini", "grok", "kimi"]
 _CHANNEL_CHOICES = ["telegram", "discord", "slack"]
 
-_PROVIDER_ENV_KEYS = {
-    "openai": "OPENAI_API_KEY",
-    "anthropic": "ANTHROPIC_API_KEY",
-    "gemini": "GEMINI_API_KEY",
-    "openrouter": "OPENROUTER_API_KEY",
-    "ollama": "OLLAMA_BASE_URL",
-}
+_PROVIDER_ENV_KEYS = dict(OPENCLAW_PROVIDER_ENV_KEYS)
 
 _CHANNEL_ENV_KEYS = {
     "telegram": ["TELEGRAM_BOT_TOKEN"],
@@ -87,9 +88,97 @@ def _default_model(provider: str) -> str:
         "openai": "gpt-4o",
         "anthropic": "claude-sonnet-4-20250514",
         "gemini": "gemini-2.0-flash",
+        "google": "gemini-2.0-flash",
+        "groq": "llama-3.3-70b-versatile",
+        "xai": "grok-3-mini",
+        "moonshot": "kimi-k2-0711-preview",
+        "kimi": "kimi-k2-0711-preview",
+        "mistral": "mistral-large-latest",
+        "together": "meta-llama/Meta-Llama-3.1-70B-Instruct-Turbo",
+        "cerebras": "llama3.1-70b",
         "openrouter": "qwen/qwen-2.5-coder-32b-instruct",
         "ollama": "llama3",
     }.get(provider, "gpt-4o")
+
+
+def _build_openclaw_runtime_env(install_dir: Path) -> Dict[str, str]:
+    run_env = os.environ.copy()
+    getuid = getattr(os, "getuid", None)
+    getgid = getattr(os, "getgid", None)
+    if callable(getuid):
+        run_env.setdefault("UID", str(getuid()))
+    if callable(getgid):
+        run_env.setdefault("GID", str(getgid()))
+    env_vars = dotenv_values(install_dir / ".env")
+    for key in ("OPENCLAW_CONFIG_DIR", "OPENCLAW_WORKSPACE_DIR"):
+        raw = str(env_vars.get(key) or "").strip()
+        if not raw:
+            continue
+        abs_p = Path(raw).expanduser()
+        if not abs_p.is_absolute():
+            abs_p = (install_dir / abs_p).resolve()
+        run_env[key] = str(abs_p)
+    for key, val in env_vars.items():
+        if key in {"OPENCLAW_CONFIG_DIR", "OPENCLAW_WORKSPACE_DIR"}:
+            continue
+        sval = str(val or "").strip()
+        if not sval:
+            continue
+        if sval.startswith("/") or sval.startswith("./") or sval.startswith("../"):
+            run_env[key] = str((install_dir / sval).resolve())
+    return run_env
+
+
+def _openclaw_provider_catalog(agent: str, install_dir: Path) -> Dict[str, Any]:
+    fallback_providers = list(_PROVIDER_CHOICES)
+    fallback_models = {provider: [_default_model(provider)] for provider in fallback_providers}
+    models, discovery_error = openclaw_discovered_catalog(
+        agent,
+        resolve_install_dir=lambda candidate: install_dir if candidate == agent else None,
+        build_runtime_env=_build_openclaw_runtime_env,
+    )
+    if not models:
+        return {
+            "providers": fallback_providers,
+            "provider_default_models": {provider: _default_model(provider) for provider in fallback_providers},
+            "provider_models": fallback_models,
+            "discovery_error": discovery_error or "",
+        }
+
+    discovered_providers: List[str] = []
+    seen_providers: set[str] = set()
+    provider_models: Dict[str, List[str]] = {}
+    for provider in openclaw_discovered_providers(models):
+        normalized_provider = normalize_openclaw_provider_id(provider)
+        if normalized_provider in seen_providers:
+            continue
+        seen_providers.add(normalized_provider)
+        discovered_providers.append(normalized_provider)
+    for entry in models:
+        key = str(entry.get("key") or "").strip()
+        if "/" not in key:
+            continue
+        raw_provider, raw_model = key.split("/", 1)
+        provider = normalize_openclaw_provider_id(raw_provider)
+        model = str(raw_model or "").strip()
+        if not provider or not model:
+            continue
+        bucket = provider_models.setdefault(provider, [])
+        if model not in bucket:
+            bucket.append(model)
+    providers = discovered_providers or fallback_providers
+    default_models = {
+        provider: (provider_models.get(provider, []) or [_default_model(provider)])[0]
+        for provider in providers
+    }
+    for provider in providers:
+        provider_models.setdefault(provider, [_default_model(provider)])
+    return {
+        "providers": providers,
+        "provider_default_models": default_models,
+        "provider_models": provider_models,
+        "discovery_error": discovery_error or "",
+    }
 
 
 def _normalize_csv_list(raw: Any) -> List[str]:
@@ -265,6 +354,7 @@ def get_openclaw_setup_context(agent: str) -> Dict[str, Any]:
         install_dir,
         app_meta.app_config_state if isinstance(app_meta.app_config_state, dict) else {},
     )
+    provider_catalog = _openclaw_provider_catalog(agent, install_dir)
 
     required_credentials: Dict[str, Dict[str, Any]] = {}
     for provider, env_key in _PROVIDER_ENV_KEYS.items():
@@ -313,10 +403,10 @@ def get_openclaw_setup_context(agent: str) -> Dict[str, Any]:
     next_questions: List[str] = []
     if current.primary_provider:
         next_questions.append(
-            f"Confirm whether to keep provider '{current.primary_provider}' or switch to one of: {', '.join(_PROVIDER_CHOICES)}."
+            f"Confirm whether to keep provider '{current.primary_provider}' or switch to one of: {', '.join(provider_catalog.get('providers') or _PROVIDER_CHOICES)}."
         )
     else:
-        next_questions.append(f"Ask which provider to use: {', '.join(_PROVIDER_CHOICES)}.")
+        next_questions.append(f"Ask which provider to use: {', '.join(provider_catalog.get('providers') or _PROVIDER_CHOICES)}.")
     if current.default_model:
         next_questions.append(
             f"Confirm whether to keep model '{current.default_model}' or replace it with an exact model id."
@@ -367,8 +457,21 @@ def get_openclaw_setup_context(agent: str) -> Dict[str, Any]:
             "enabled_skills": list(current.enabled_skills),
         },
         "options": {
-            "providers": list(_PROVIDER_CHOICES),
-            "provider_default_models": {provider: _default_model(provider) for provider in _PROVIDER_CHOICES},
+            "providers": list(provider_catalog.get("providers") or _PROVIDER_CHOICES),
+            "provider_credential_keys": {
+                provider: env_key
+                for provider, env_key in _PROVIDER_ENV_KEYS.items()
+                if env_key
+            },
+            "provider_default_models": dict(
+                provider_catalog.get("provider_default_models")
+                or {provider: _default_model(provider) for provider in _PROVIDER_CHOICES}
+            ),
+            "provider_models": dict(
+                provider_catalog.get("provider_models")
+                or {provider: [_default_model(provider)] for provider in _PROVIDER_CHOICES}
+            ),
+            "provider_discovery_error": str(provider_catalog.get("discovery_error") or ""),
             "web_search_providers": list(_WEB_CHOICES),
             "channels": list(_CHANNEL_CHOICES),
             "skills": _list_skill_metadata(install_dir, cfg),
@@ -410,6 +513,7 @@ def validate_openclaw_selection(
         install_dir,
         app_meta.app_config_state if isinstance(app_meta.app_config_state, dict) else {},
     )
+    provider_catalog = _openclaw_provider_catalog(agent, install_dir)
     proposed = _merge_config(current, config_patch or {})
     staged_secrets = dict(secrets or {})
 
@@ -417,7 +521,9 @@ def validate_openclaw_selection(
     warnings: List[str] = []
     missing_credentials: List[Dict[str, Any]] = []
 
-    if proposed.primary_provider not in _PROVIDER_CHOICES:
+    supported_providers = set(provider_catalog.get("providers") or [])
+    supported_providers.update(_PROVIDER_ENV_KEYS.keys())
+    if proposed.primary_provider not in supported_providers:
         errors.append(f"Unsupported provider '{proposed.primary_provider}'.")
 
     provider_env = _PROVIDER_ENV_KEYS.get(proposed.primary_provider)
@@ -562,6 +668,17 @@ def apply_openclaw_config(
 
     runtime_restart = {"restarted": False, "warnings": []}
     if result.get("runtime_env_changed") or result.get("bootstrap_config_changed"):
+        try:
+            ensure_openclaw_runtime_bootstrap(install_dir)
+        except Exception as exc:
+            return {
+                "ok": False,
+                "message": "OpenClaw runtime changed, but Armorer could not prepare the gateway runtime for restart.",
+                "errors": [str(exc)],
+                "warnings": list(validation.get("warnings") or []),
+                "missing_credentials": [],
+                "prepared_skills": prepared_skills,
+            }
         services = load_compose_services(install_dir)
         if "openclaw-gateway" in services:
             restart_result = recreate_compose_service(install_dir, "openclaw-gateway")

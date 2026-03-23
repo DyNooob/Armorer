@@ -181,22 +181,28 @@ export default function HomePage() {
   const telegramReady = Boolean(status?.telegram?.setup_complete);
   const telegramProcessRunning = Boolean(status?.telegram_gateway_running);
   const telegramTone: "good" | "warn" =
-    telegramProcessRunning && telegramReady ? "good" : "warn";
+    telegramReady || !status?.telegram?.enabled ? "good" : "warn";
   const telegramValue = telegramProcessRunning && telegramReady
     ? "Telegram online"
-    : status?.telegram?.enabled
-      ? "Setup required"
-      : "Gateway disabled";
+    : telegramReady
+      ? "Configured"
+      : status?.telegram?.enabled
+        ? "Setup required"
+        : "Gateway disabled";
   const telegramDetail = telegramProcessRunning && telegramReady
     ? "Inbound channel is available for remote control."
-    : status?.telegram?.enabled
-      ? "Telegram is enabled, but the bot token or routing is still missing. Finish setup in Channels."
-      : "Telegram access is disabled in settings.";
+    : telegramReady
+      ? "Telegram is fully configured. Start the gateway to receive live messages."
+      : status?.telegram?.enabled
+        ? "Telegram is enabled, but the bot token or routing is still missing. Finish setup in Channels."
+        : "Telegram access is disabled in settings.";
   const telegramStatusLabel = telegramProcessRunning && telegramReady
     ? "Connected"
-    : status?.telegram?.enabled
-      ? "Set up Telegram"
-      : "Disabled";
+    : telegramReady
+      ? "Configured"
+      : status?.telegram?.enabled
+        ? "Set up Telegram"
+        : "Disabled";
 
   return (
     <div className="space-y-8">

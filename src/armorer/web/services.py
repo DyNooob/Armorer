@@ -11,7 +11,11 @@ from typing import Any
 
 from armorer.catalog import all_known_agents
 from armorer.cli import common as cli_common
-from armorer.cli.core_lifecycle import list_running_host_core_pids, list_running_telegram_gateway_pids
+from armorer.cli.core_lifecycle import (
+    list_running_host_core_pids,
+    list_running_telegram_gateway_pids,
+    restart_telegram_gateway_process,
+)
 from armorer.cli.model_catalog import CURATED_MODELS, DEFAULT_MODELS
 from armorer.cli.telegram_admin import load_recent_telegram_targets_cache
 from armorer.config import ConfigManager
@@ -19,6 +23,16 @@ from armorer.core.telegram_setup import _discover_targets_from_updates, _recomme
 from armorer.messaging.telegram import TelegramGateway
 from armorer.registry import AppRegistry
 from armorer.security.conversation_guard import ConversationGuard
+from armorer.tools.app_setup import apply_openclaw_config, get_openclaw_setup_context
+from armorer.apps.openclaw import (
+    discover_openclaw_pairing_requests,
+    load_openclaw_instance_config,
+    seed_openclaw_telegram_allowlist,
+    verify_openclaw_channels,
+)
+from armorer.apps.openclaw.config_adapter import OPENCLAW_PROVIDER_ENV_KEYS
+from armorer.openclaw_config import resolve_openclaw_registered_install_path
+from armorer.tools.orchestrator import list_agents_structured
 
 
 _SECRET_PATTERNS = (
@@ -222,6 +236,24 @@ def _autoconfigure_telegram_from_recent_updates(
     return True
 
 
+def _validate_telegram_bot_token(token: str) -> tuple[bool, str, dict[str, Any]]:
+    token = str(token or "").strip()
+    if not token:
+        return False, "Telegram bot token is missing.", {}
+    try:
+        bot = TelegramGateway(bot_token=token).get_me()
+    except Exception as exc:
+        return False, f"Armorer could not verify that Telegram bot token. {exc}", {}
+    if not isinstance(bot, dict) or not bot.get("id"):
+        return False, "Telegram accepted the request, but did not return valid bot details.", {}
+    username = str(bot.get("username") or "").strip()
+    display_name = str(bot.get("first_name") or username or "Telegram bot").strip()
+    message = f"Connected to Telegram bot {display_name}."
+    if username:
+        message = f"Connected to Telegram bot @{username}."
+    return True, message, bot
+
+
 def alerts_summary() -> dict[str, Any]:
     config_dir = cli_common.armorer_config_dir()
     settings_path = config_dir / "guard_settings.json"
@@ -323,6 +355,15 @@ def _structured_settings_payload(cm: ConfigManager, non_secret: list[dict[str, A
         model_choices.insert(0, model)
     if default_model and default_model not in model_choices:
         model_choices.append(default_model)
+    provider_model_choices = {
+        provider_name: list(CURATED_MODELS.get(provider_name, []))
+        for provider_name in provider_key_map
+    }
+    provider_model_choices["ollama"] = list(CURATED_MODELS.get("ollama", []))
+    provider_default_models = {
+        provider_name: str(DEFAULT_MODELS.get(provider_name) or "").strip()
+        for provider_name in {**provider_key_map, "ollama": None}
+    }
     telegram_alert_chat_id = str(guard_settings.get("telegram_alert_chat_id") or cm.get_key("TELEGRAM_ALERT_CHAT_ID") or "").strip()
     telegram_admin_chat_ids = list(guard_settings.get("telegram_admin_chat_ids", []) or _split_list(cm.get_key("ARMORER_TELEGRAM_ADMIN_CHAT_IDS")))
     telegram_admin_user_ids = list(guard_settings.get("telegram_admin_user_ids", []) or _split_list(cm.get_key("ARMORER_TELEGRAM_ADMIN_USER_IDS")))
@@ -340,6 +381,8 @@ def _structured_settings_payload(cm: ConfigManager, non_secret: list[dict[str, A
             "required_key": required_key,
             "credential_present": bool(cm.get_key(required_key)) if required_key else True,
             "model_choices": model_choices,
+            "provider_model_choices": provider_model_choices,
+            "provider_default_models": provider_default_models,
             "credentials": {
                 "OPENAI_API_KEY": bool(cm.get_key("OPENAI_API_KEY")),
                 "ANTHROPIC_API_KEY": bool(cm.get_key("ANTHROPIC_API_KEY")),
@@ -510,13 +553,26 @@ def update_settings(payload: dict[str, Any]) -> dict[str, Any]:
         if "endpoint" in telemetry:
             cm.set_key("ARMORER_OTEL_ENDPOINT", str(telemetry.get("endpoint") or "").strip())
 
+    restart_gateway_requested = bool(payload.get("restartTelegramGateway"))
+    telegram_restart_required = False
+    validated_telegram_message = ""
+    previous_telegram_enabled = _bool_setting(cm.get_key("ARMORER_GATEWAY_TELEGRAM_ENABLED"), default=True)
+    previous_telegram_token = str(cm.get_key("TELEGRAM_BOT_TOKEN") or "").strip()
     telegram = payload.get("telegram")
     if isinstance(telegram, dict):
         bot_token = ""
         if "gateway_enabled" in telegram:
-            cm.set_key("ARMORER_GATEWAY_TELEGRAM_ENABLED", "true" if bool(telegram.get("gateway_enabled")) else "false")
+            next_enabled = bool(telegram.get("gateway_enabled"))
+            if next_enabled != previous_telegram_enabled:
+                telegram_restart_required = True
+            cm.set_key("ARMORER_GATEWAY_TELEGRAM_ENABLED", "true" if next_enabled else "false")
         if "bot_token" in telegram:
             bot_token = str(telegram.get("bot_token") or "").strip()
+            if bot_token and bot_token != previous_telegram_token:
+                valid_token, validated_telegram_message, _bot = _validate_telegram_bot_token(bot_token)
+                if not valid_token:
+                    return {"ok": False, "message": validated_telegram_message}
+                telegram_restart_required = True
             cm.set_key("TELEGRAM_BOT_TOKEN", bot_token)
         if "alert_chat_id" in telegram:
             alert_chat_id = str(telegram.get("alert_chat_id") or "").strip()
@@ -555,7 +611,23 @@ def update_settings(payload: dict[str, Any]) -> dict[str, Any]:
                 guard_settings[key_name] = security.get(key_name)
 
     guard.save_guard_settings(guard_settings)
-    return settings_summary()
+    payload_out = settings_summary()
+    if restart_gateway_requested and telegram_restart_required:
+        restarted, message = restart_telegram_gateway_process()
+        refreshed = settings_summary()
+        if validated_telegram_message:
+            refreshed["message"] = f"{validated_telegram_message} {message}"
+        else:
+            refreshed["message"] = message
+        if not restarted:
+            refreshed["ok"] = False
+        return refreshed
+    if telegram_restart_required:
+        if validated_telegram_message:
+            payload_out["message"] = f"{validated_telegram_message} Restart the Telegram gateway for the change to take effect."
+        else:
+            payload_out["message"] = "Telegram settings were saved. Restart the Telegram gateway for the change to take effect."
+    return payload_out
 
 
 def sync_telegram_setup() -> dict[str, Any]:
@@ -627,6 +699,17 @@ def _openclaw_dashboard_url(install_path: str) -> str:
 def installed_agents_summary() -> dict[str, Any]:
     reg = AppRegistry()
     apps = reg.list_apps()
+    status_map: dict[str, dict[str, Any]] = {}
+    try:
+        structured = list_agents_structured()
+        for item in structured.get("agents", []) or []:
+            if not isinstance(item, dict):
+                continue
+            alias = str(item.get("alias") or "").strip()
+            if alias:
+                status_map[alias] = dict(item.get("status") or {})
+    except Exception:
+        status_map = {}
     return {
         "ok": True,
         "count": len(apps),
@@ -639,11 +722,264 @@ def installed_agents_summary() -> dict[str, Any]:
                 "run_commands": list(a.run_commands or []),
                 "channels_enabled": list(a.channels_enabled or []),
                 "skills_enabled": list(a.skills_enabled or []),
+                "status": status_map.get(a.name, {}),
                 "dashboard_url": _openclaw_dashboard_url(a.install_path) if str(a.agent_id or a.name).strip().lower() == "openclaw" else "",
+                "setup": _openclaw_setup_snapshot(a.name) if str(a.agent_id or a.name).strip().lower() == "openclaw" else {},
             }
             for a in apps
         ],
     }
+
+
+def _armorer_telegram_identity() -> dict[str, Any]:
+    cm = ConfigManager()
+    guard_settings = _load_guard_settings(Path(cm.CONFIG_DIR))
+    alert_chat_id = str(guard_settings.get("telegram_alert_chat_id") or cm.get_key("TELEGRAM_ALERT_CHAT_ID") or "").strip()
+    admin_chat_ids = list(guard_settings.get("telegram_admin_chat_ids", []) or _split_list(cm.get_key("ARMORER_TELEGRAM_ADMIN_CHAT_IDS")))
+    admin_user_ids = list(guard_settings.get("telegram_admin_user_ids", []) or _split_list(cm.get_key("ARMORER_TELEGRAM_ADMIN_USER_IDS")))
+    available = bool(alert_chat_id or admin_chat_ids or admin_user_ids)
+    return {
+        "available": available,
+        "alert_chat_id": alert_chat_id,
+        "admin_chat_ids": admin_chat_ids,
+        "admin_user_ids": admin_user_ids,
+    }
+
+
+def _openclaw_setup_state_from_context(context: dict[str, Any]) -> dict[str, Any]:
+    current = dict(context.get("current_config") or {})
+    state_summary = dict(context.get("state_summary") or {})
+    channel_state = dict(state_summary.get("channel_state") or {})
+    enabled_channels = list(current.get("enabled_channels") or [])
+    enabled_skills = list(current.get("enabled_skills") or [])
+    provider = str(current.get("primary_provider") or state_summary.get("provider") or "").strip()
+    model = str(current.get("default_model") or state_summary.get("model") or "").strip()
+    provider_credential_present = bool(state_summary.get("provider_credential_present"))
+    telegram_enabled = "telegram" in enabled_channels
+    telegram_channel = dict(channel_state.get("telegram") or {})
+    telegram_ready = (not telegram_enabled) or not list(telegram_channel.get("missing_keys") or [])
+    requires_setup = bool((not enabled_channels) or (not provider_credential_present) or (telegram_enabled and not telegram_ready))
+    return {
+        "requires_setup": requires_setup,
+        "provider": provider,
+        "model": model,
+        "provider_credential_present": provider_credential_present,
+        "enabled_channels": enabled_channels,
+        "enabled_skills": enabled_skills,
+        "telegram_ready": telegram_ready,
+    }
+
+
+def _openclaw_setup_snapshot(agent: str) -> dict[str, Any]:
+    registry = AppRegistry()
+    app = registry.get_app(agent)
+    if not app or str(app.agent_id or app.name).strip().lower() != "openclaw":
+        return {}
+    try:
+        install_dir = resolve_openclaw_registered_install_path(app.install_path)
+        cfg = ConfigManager(env_path=str(install_dir / ".env"))
+        current = load_openclaw_instance_config(
+            install_dir,
+            app.app_config_state if isinstance(app.app_config_state, dict) else {},
+        )
+    except Exception:
+        return {}
+
+    provider_env_map = {
+        "openai": "OPENAI_API_KEY",
+        "anthropic": "ANTHROPIC_API_KEY",
+        "gemini": "GEMINI_API_KEY",
+        "openrouter": "OPENROUTER_API_KEY",
+        "ollama": "OLLAMA_BASE_URL",
+    }
+    channel_env_keys = {
+        "telegram": ["TELEGRAM_BOT_TOKEN"],
+        "discord": ["DISCORD_BOT_TOKEN"],
+        "slack": ["SLACK_BOT_TOKEN", "SLACK_APP_TOKEN"],
+    }
+    provider_env = provider_env_map.get(str(current.primary_provider or "").strip().lower(), "")
+    provider_credential_present = bool(provider_env and (cfg.find_vault_key(provider_env) or cfg.get_key(provider_env)))
+    channel_state = {
+        channel: {
+            "missing_keys": [
+                key_name
+                for key_name in channel_env_keys.get(channel, [])
+                if not (cfg.find_vault_key(key_name) or cfg.get_key(key_name))
+            ],
+        }
+        for channel in channel_env_keys
+    }
+    context = {
+        "current_config": {
+            "primary_provider": current.primary_provider,
+            "default_model": current.default_model,
+            "enabled_channels": list(current.enabled_channels or []),
+            "enabled_skills": list(current.enabled_skills or []),
+        },
+        "state_summary": {
+            "provider": current.primary_provider,
+            "model": current.default_model,
+            "provider_credential_present": provider_credential_present,
+            "channel_state": channel_state,
+        },
+    }
+    return _openclaw_setup_state_from_context(context)
+
+
+def openclaw_setup_summary(agent: str) -> dict[str, Any]:
+    context = get_openclaw_setup_context(agent)
+    if not context.get("ok"):
+        return context
+    registry = AppRegistry()
+    app = registry.get_app(agent)
+    pending_pairings: list[dict[str, Any]] = []
+    setup = _openclaw_setup_state_from_context(context)
+    if app:
+        install_dir = resolve_openclaw_registered_install_path(app.install_path)
+        try:
+            pending_pairings = discover_openclaw_pairing_requests(install_dir, "telegram")
+        except Exception:
+            pending_pairings = []
+        try:
+            if "telegram" in list(setup.get("enabled_channels") or []):
+                telegram_status = (verify_openclaw_channels(install_dir, ["telegram"]).get("statuses") or {}).get("telegram") or {}
+                setup["telegram_configured"] = bool(telegram_status.get("configured"))
+                setup["telegram_verified"] = bool(telegram_status.get("verified"))
+                setup["telegram_linked"] = bool(telegram_status.get("linked"))
+                setup["telegram_detail"] = str(telegram_status.get("detail") or "").strip()
+        except Exception:
+            pass
+    return {
+        "ok": True,
+        "agent": agent,
+        "setup": setup,
+        "context": context,
+        "armorer_telegram_identity": _armorer_telegram_identity(),
+        "pending_pairings": pending_pairings,
+    }
+
+
+def apply_openclaw_setup(agent: str, payload: dict[str, Any]) -> dict[str, Any]:
+    provider = str(payload.get("provider") or "").strip().lower()
+    model = str(payload.get("model") or "").strip()
+    telegram_enabled = bool(payload.get("telegramEnabled", True))
+    reuse_identity = bool(payload.get("reuseArmorerTelegramIdentity"))
+    enabled_skills = [str(item or "").strip() for item in (payload.get("enabledSkills") or []) if str(item or "").strip()]
+    web_search_provider = str(payload.get("webSearchProvider") or "disabled").strip() or "disabled"
+    pairing_code = str(payload.get("pairingCode") or "").strip()
+
+    provider_key_map = dict(OPENCLAW_PROVIDER_ENV_KEYS)
+    web_key_map = {
+        "brave": "BRAVE_API_KEY",
+        "perplexity": "PERPLEXITY_API_KEY",
+        "gemini": "GEMINI_API_KEY",
+        "grok": "XAI_API_KEY",
+        "kimi": "MOONSHOT_API_KEY",
+    }
+
+    config_patch: dict[str, Any] = {
+        "primary_provider": provider,
+        "default_model": model,
+        "enabled_channels": ["telegram"] if telegram_enabled else [],
+        "enabled_skills": enabled_skills,
+        "web_search_provider": web_search_provider,
+    }
+    secrets: dict[str, str] = {}
+
+    provider_key = provider_key_map.get(provider, "")
+    provider_secret = str(payload.get("providerApiKey") or "").strip()
+    if provider_key and provider_secret:
+        secrets[provider_key] = provider_secret
+
+    telegram_bot_token = str(payload.get("telegramBotToken") or "").strip()
+    if telegram_enabled and telegram_bot_token:
+        secrets["TELEGRAM_BOT_TOKEN"] = telegram_bot_token
+
+    web_key = web_key_map.get(web_search_provider, "")
+    web_secret = str(payload.get("webSearchApiKey") or "").strip()
+    if web_key and web_secret:
+        secrets[web_key] = web_secret
+
+    matched_pairing_request: dict[str, Any] | None = None
+    pairing_codes = {"telegram": pairing_code} if pairing_code and telegram_enabled else None
+    if telegram_enabled and not pairing_codes:
+        registry = AppRegistry()
+        app = registry.get_app(agent)
+        if app:
+            install_dir = resolve_openclaw_registered_install_path(app.install_path)
+            try:
+                pending_pairings = discover_openclaw_pairing_requests(install_dir, "telegram")
+            except Exception:
+                pending_pairings = []
+            if len(pending_pairings) == 1:
+                detected_code = str(pending_pairings[0].get("code") or "").strip()
+                if detected_code:
+                    matched_pairing_request = pending_pairings[0]
+                    pairing_codes = {"telegram": detected_code}
+    elif pairing_codes and telegram_enabled:
+        registry = AppRegistry()
+        app = registry.get_app(agent)
+        if app:
+            install_dir = resolve_openclaw_registered_install_path(app.install_path)
+            try:
+                pending_pairings = discover_openclaw_pairing_requests(install_dir, "telegram")
+            except Exception:
+                pending_pairings = []
+            wanted = str((pairing_codes or {}).get("telegram") or "").strip().upper()
+            for item in pending_pairings:
+                if str(item.get("code") or "").strip().upper() == wanted:
+                    matched_pairing_request = item
+                    break
+    result = apply_openclaw_config(
+        agent,
+        config_patch=config_patch,
+        secrets=secrets,
+        bind_channels=True,
+        pairing_codes=pairing_codes,
+    )
+    if result.get("ok") and telegram_enabled and reuse_identity:
+        identity = _armorer_telegram_identity()
+        preferred_account = (
+            (identity.get("admin_user_ids") or [None])[0]
+            or (identity.get("admin_chat_ids") or [None])[0]
+            or identity.get("alert_chat_id")
+            or ""
+        )
+        extra_ids = list(dict.fromkeys([
+            *list(identity.get("admin_user_ids") or []),
+            *list(identity.get("admin_chat_ids") or []),
+            str(identity.get("alert_chat_id") or "").strip(),
+        ]))
+        extra_ids = [item for item in extra_ids if item]
+        if preferred_account:
+            registry = AppRegistry()
+            app = registry.get_app(agent)
+            if app:
+                install_dir = resolve_openclaw_registered_install_path(app.install_path)
+                allowlist_result = seed_openclaw_telegram_allowlist(
+                    install_dir,
+                    account_id=str(preferred_account),
+                    extra_ids=extra_ids,
+                )
+                result["allowlist_seed"] = allowlist_result
+                result["warnings"] = list(result.get("warnings") or []) + list(allowlist_result.get("warnings") or [])
+    pairing_status = ((result.get("pairing_approval") or {}).get("statuses") or {}).get("telegram") or {}
+    if result.get("ok") and pairing_status.get("approved") and matched_pairing_request:
+        detected_account_id = str(matched_pairing_request.get("account_id") or "").strip()
+        if detected_account_id:
+            registry = AppRegistry()
+            app = registry.get_app(agent)
+            if app:
+                install_dir = resolve_openclaw_registered_install_path(app.install_path)
+                allowlist_result = seed_openclaw_telegram_allowlist(
+                    install_dir,
+                    account_id=detected_account_id,
+                    extra_ids=[],
+                )
+                result["pairing_allowlist_seed"] = allowlist_result
+                result["warnings"] = list(result.get("warnings") or []) + list(allowlist_result.get("warnings") or [])
+    result["setup"] = openclaw_setup_summary(agent).get("setup", {})
+    return result
 
 
 def _openclaw_install_dir() -> Path:

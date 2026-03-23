@@ -124,6 +124,60 @@ def test_settings_telegram_sync_accepts_valid_token(monkeypatch):
     assert resp.json()["sections"]["telegram"]["bot_token_configured"] is True
 
 
+def test_openclaw_setup_get_requires_token(monkeypatch):
+    monkeypatch.setenv("ARMORER_UI_API_TOKEN", "secret-token")
+    resp = client.get("/api/openclaw/setup", params={"agent": "openclaw"})
+    assert resp.status_code == 401
+
+
+def test_openclaw_setup_get_accepts_valid_token(monkeypatch):
+    monkeypatch.setenv("ARMORER_UI_API_TOKEN", "secret-token")
+    monkeypatch.setattr(
+        "armorer.web.api.openclaw_setup_summary",
+        lambda agent: {
+            "ok": True,
+            "agent": agent,
+            "setup": {"requires_setup": True},
+            "context": {"current_config": {}, "options": {"providers": ["gemini"], "provider_default_models": {}, "skills": []}},
+            "armorer_telegram_identity": {"available": True, "alert_chat_id": "123", "admin_chat_ids": ["123"], "admin_user_ids": ["123"]},
+            "pending_pairings": [],
+        },
+    )
+    resp = client.get(
+        "/api/openclaw/setup",
+        headers={"X-ARMORER-UI-TOKEN": "secret-token"},
+        params={"agent": "openclaw"},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["setup"]["requires_setup"] is True
+
+
+def test_openclaw_setup_post_accepts_valid_token(monkeypatch):
+    monkeypatch.setenv("ARMORER_UI_API_TOKEN", "secret-token")
+    monkeypatch.setattr(
+        "armorer.web.api.apply_openclaw_setup",
+        lambda agent, payload: {
+            "ok": True,
+            "message": f"Applied setup for {agent}",
+            "setup": {"requires_setup": False},
+        },
+    )
+    resp = client.post(
+        "/api/openclaw/setup?agent=openclaw",
+        headers={"X-ARMORER-UI-TOKEN": "secret-token"},
+        json={
+            "provider": "gemini",
+            "model": "google/gemini-3.1-flash-lite-preview",
+            "telegramEnabled": True,
+            "reuseArmorerTelegramIdentity": True,
+            "enabledSkills": ["blogwatcher"],
+            "webSearchProvider": "disabled",
+        },
+    )
+    assert resp.status_code == 200
+    assert resp.json()["setup"]["requires_setup"] is False
+
+
 def test_core_service_running_detects_docker_container(monkeypatch):
     monkeypatch.setattr("armorer.web.services.list_running_host_core_pids", lambda: [])
     monkeypatch.setattr(
@@ -168,6 +222,7 @@ def test_update_settings_telegram_autoconfigures_from_recent_updates(monkeypatch
     monkeypatch.setattr(services, "_discover_targets_from_updates", lambda _gateway: [{"chat_id": "12345", "chat_type": "private", "user_id": "67890"}])
     monkeypatch.setattr(services, "_recommended_ids_from_targets", lambda _targets: (["12345", "67890"], "12345"))
     monkeypatch.setattr(services, "TelegramGateway", lambda bot_token: SimpleNamespace(bot_token=bot_token))
+    monkeypatch.setattr(services, "_validate_telegram_bot_token", lambda _token: (True, "Connected to Telegram bot @demo_bot.", {"username": "demo_bot"}))
     monkeypatch.setattr(services, "settings_summary", lambda: {"ok": True})
 
     payload = {
@@ -178,13 +233,116 @@ def test_update_settings_telegram_autoconfigures_from_recent_updates(monkeypatch
     }
     response = services.update_settings(payload)
 
-    assert response == {"ok": True}
+    assert response["ok"] is True
+    assert "Restart the Telegram gateway" in response["message"]
     assert cfg.values["TELEGRAM_BOT_TOKEN"] == "123456:ABC"
     assert cfg.values["ARMORER_TELEGRAM_ADMIN_CHAT_IDS"] == "12345,67890"
     assert cfg.values["ARMORER_TELEGRAM_ADMIN_USER_IDS"] == "12345,67890"
     assert cfg.values["TELEGRAM_ALERT_CHAT_ID"] == "12345"
     assert guard.saved["telegram_alert_chat_id"] == "12345"
     assert guard.saved["telegram_allow_unconfigured_admins"] is False
+
+
+def test_update_settings_telegram_restart_on_confirm(monkeypatch):
+    from armorer.web import services
+
+    class DummyConfigManager:
+        CONFIG_DIR = "/tmp/.armorer"
+
+        def __init__(self):
+            self.values = {
+                "ARMORER_GATEWAY_TELEGRAM_ENABLED": "true",
+                "TELEGRAM_BOT_TOKEN": "old-token",
+            }
+
+        def get_key(self, key):
+            return self.values.get(key, "")
+
+        def set_key(self, key, value):
+            self.values[key] = value
+
+    class DummyGuard:
+        def __init__(self, _config_dir):
+            self.saved = None
+
+        def get_guard_settings(self):
+            return {}
+
+        def save_guard_settings(self, settings):
+            self.saved = settings
+
+    cfg = DummyConfigManager()
+    guard = DummyGuard("/tmp/.armorer")
+    summary_calls = iter(
+        [
+            {"ok": True, "sections": {"telegram": {"gateway_enabled": True, "bot_token_configured": True}}},
+            {"ok": True, "sections": {"telegram": {"gateway_enabled": True, "bot_token_configured": True}}},
+        ]
+    )
+
+    monkeypatch.setattr(services, "ConfigManager", lambda: cfg)
+    monkeypatch.setattr(services, "ConversationGuard", lambda _config_dir: guard)
+    monkeypatch.setattr(services, "_validate_telegram_bot_token", lambda _token: (True, "Connected to Telegram bot @demo_bot.", {"username": "demo_bot"}))
+    monkeypatch.setattr(services, "_autoconfigure_telegram_from_recent_updates", lambda **_kwargs: True)
+    monkeypatch.setattr(services, "restart_telegram_gateway_process", lambda: (True, "Telegram gateway restarted."))
+    monkeypatch.setattr(services, "settings_summary", lambda: next(summary_calls))
+
+    response = services.update_settings(
+        {
+            "restartTelegramGateway": True,
+            "telegram": {
+                "gateway_enabled": True,
+                "bot_token": "new-token",
+            },
+        }
+    )
+
+    assert response["ok"] is True
+    assert response["message"] == "Connected to Telegram bot @demo_bot. Telegram gateway restarted."
+    assert cfg.values["TELEGRAM_BOT_TOKEN"] == "new-token"
+
+
+def test_update_settings_rejects_invalid_telegram_token(monkeypatch):
+    from armorer.web import services
+
+    class DummyConfigManager:
+        CONFIG_DIR = "/tmp/.armorer"
+
+        def __init__(self):
+            self.values = {}
+
+        def get_key(self, key):
+            return self.values.get(key, "")
+
+        def set_key(self, key, value):
+            self.values[key] = value
+
+    class DummyGuard:
+        def __init__(self, _config_dir):
+            self.saved = None
+
+        def get_guard_settings(self):
+            return {}
+
+        def save_guard_settings(self, settings):
+            self.saved = settings
+
+    cfg = DummyConfigManager()
+    monkeypatch.setattr(services, "ConfigManager", lambda: cfg)
+    monkeypatch.setattr(services, "ConversationGuard", lambda _config_dir: DummyGuard("/tmp/.armorer"))
+    monkeypatch.setattr(services, "_validate_telegram_bot_token", lambda _token: (False, "Invalid Telegram bot token.", {}))
+
+    response = services.update_settings(
+        {
+            "telegram": {
+                "gateway_enabled": True,
+                "bot_token": "bad-token",
+            }
+        }
+    )
+
+    assert response["ok"] is False
+    assert response["message"] == "Invalid Telegram bot token."
 
 
 def test_get_job_not_found(monkeypatch):

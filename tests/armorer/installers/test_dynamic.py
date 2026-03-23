@@ -316,6 +316,35 @@ def test_execute_setup_sequence_reuses_existing_built_image_on_failure(mock_prof
     )
 
 
+def test_execute_setup_sequence_resolves_relative_cwd_against_install_dir(mock_profile, tmp_path, monkeypatch):
+    installer = DynamicInstaller("openclaw", mock_profile, [], options={"confirm": False})
+    installer.install_dir = tmp_path / "installed" / "openclaw"
+    installer.install_dir.mkdir(parents=True)
+
+    seen = {}
+
+    def _run_with_live_logs(cmd, *, cwd=None, **kwargs):
+        seen["cmd"] = cmd
+        seen["cwd"] = cwd
+        return MagicMock(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(installer, "_run_with_live_logs", _run_with_live_logs)
+
+    installer._execute_setup_sequence(
+        [
+            {
+                "type": "command",
+                "label": "Set secure OpenClaw defaults in .env",
+                "command": "bash -lc 'pwd'",
+                "cwd": ".",
+                "required": True,
+            }
+        ]
+    )
+
+    assert seen["cwd"] == installer.install_dir
+
+
 def test_ensure_local_compose_images_raises_when_build_still_missing(mock_profile, tmp_path, monkeypatch):
     installer = DynamicInstaller("openclaw", mock_profile, [], options={"confirm": False})
     installer._compose_dir = tmp_path
