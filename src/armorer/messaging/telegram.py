@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+import threading
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
@@ -32,17 +33,43 @@ class TelegramGateway(MessagingGateway):
         self.api_base = api_base.rstrip("/")
         self.timeout = timeout
         self._bot = Bot(token=self.bot_token, base_url=f"{self.api_base}/bot")
+        self._loop = asyncio.new_event_loop()
+        self._loop_ready = threading.Event()
+        self._loop_thread = threading.Thread(target=self._loop_worker, name="armorer-telegram-loop", daemon=True)
+        self._loop_thread.start()
+        self._loop_ready.wait(timeout=2.0)
+
+    def _loop_worker(self) -> None:
+        asyncio.set_event_loop(self._loop)
+        self._loop_ready.set()
+        self._loop.run_forever()
 
     def _run(self, awaitable: Any) -> Any:
+        future = asyncio.run_coroutine_threadsafe(awaitable, self._loop)
+        return future.result()
+
+    def close(self) -> None:
         try:
-            return asyncio.run(awaitable)
-        except RuntimeError:
-            # Fallback when a loop is already running in current thread.
-            loop = asyncio.new_event_loop()
+            self._run(self._bot.shutdown())
+        except Exception:
+            pass
+        try:
+            self._loop.call_soon_threadsafe(self._loop.stop)
+        except Exception:
+            pass
+        if self._loop_thread.is_alive():
+            self._loop_thread.join(timeout=2.0)
+        if not self._loop.is_closed():
             try:
-                return loop.run_until_complete(awaitable)
-            finally:
-                loop.close()
+                self._loop.close()
+            except Exception:
+                pass
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def _to_result_dict(self, value: Any) -> Any:
         if hasattr(value, "to_dict"):

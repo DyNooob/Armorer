@@ -1,5 +1,6 @@
 from unittest.mock import patch
 from pathlib import Path
+import asyncio
 
 import pytest
 
@@ -163,6 +164,18 @@ def test_telegram_api_post_converts_tuple_updates_to_dicts():
     assert payload["ok"] is True
     assert isinstance(payload["result"], list)
     assert payload["result"][0]["update_id"] == 1001
+
+
+def test_telegram_run_reuses_persistent_loop():
+    gw = TelegramGateway(bot_token="test-token")
+    try:
+        first = gw._run(asyncio.sleep(0, result="first"))
+        second = gw._run(asyncio.sleep(0, result="second"))
+    finally:
+        gw.close()
+
+    assert first == "first"
+    assert second == "second"
 
 
 def test_telegram_send_chat_action():

@@ -1094,16 +1094,15 @@ export default function SettingsPage() {
                 <button
                   type="button"
                   className="rounded-full border border-zinc-700 px-3 py-1.5 text-zinc-300 hover:bg-zinc-800"
-                  disabled={telegramTokenLocked}
-                  onClick={() =>
-                    revealSecret("TELEGRAM_BOT_TOKEN", (value) =>
-                      {
-                        setTelegramTokenEdited(false);
-                        setTelegramTokenEditing(true);
-                        setTelegram((prev) => ({ ...prev, bot_token: value }));
-                      },
-                    )
-                  }
+                  onClick={() => {
+                    setTelegramTokenEdited(false);
+                    setTelegramTokenEditing(true);
+                    void revealSecret("TELEGRAM_BOT_TOKEN", (value) => {
+                      setTelegramTokenEdited(false);
+                      setTelegramTokenEditing(true);
+                      setTelegram((prev) => ({ ...prev, bot_token: value }));
+                    });
+                  }}
                 >
                   {secretReveal.TELEGRAM_BOT_TOKEN?.visible ? "Hide token" : "Reveal saved token"}
                 </button>

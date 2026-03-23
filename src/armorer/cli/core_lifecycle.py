@@ -63,7 +63,7 @@ _UI_API_REBUILD_PATHS: tuple[str, ...] = (
     "src/armorer/tools/orchestrator.py",
 )
 _LOCAL_UI_API_HOSTS = {"127.0.0.1", "localhost", "0.0.0.0", "::1", "::"}
-_HOST_MANAGED_COMMANDS = {"install", "uninstall", "rebuild", "ui-api"}
+_HOST_MANAGED_COMMANDS = {"install", "uninstall", "rebuild", "ui-api", "gateway"}
 
 
 @dataclass
@@ -105,6 +105,43 @@ def should_skip_self_dockerize(argv: Optional[List[str]] = None) -> bool:
     if not args:
         return False
     return args[0] in _HOST_MANAGED_COMMANDS
+
+
+def ensure_task_signing_key(config_manager: Optional[ConfigManager] = None) -> tuple[str, bool]:
+    cm = config_manager or ConfigManager()
+    current = str(cm.get_key("ARMORER_TASK_SIGNING_KEY") or "").strip()
+    if current:
+        os.environ["ARMORER_TASK_SIGNING_KEY"] = current
+        return current, False
+    generated = secrets.token_hex(32)
+    cm.set_key("ARMORER_TASK_SIGNING_KEY", generated)
+    os.environ["ARMORER_TASK_SIGNING_KEY"] = generated
+    return generated, True
+
+
+def _container_env_value(container_name: str, env_name: str) -> str:
+    try:
+        result = subprocess.run(
+            [
+                "docker",
+                "inspect",
+                container_name,
+                "--format",
+                "{{range .Config.Env}}{{println .}}{{end}}",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except Exception:
+        return ""
+    if result.returncode != 0:
+        return ""
+    prefix = f"{env_name}="
+    for line in (result.stdout or "").splitlines():
+        if line.startswith(prefix):
+            return line[len(prefix):].strip()
+    return ""
 
 
 def _project_watch_paths(project_root: Path, rel_paths: tuple[str, ...]) -> list[Path]:
@@ -561,7 +598,7 @@ def list_running_telegram_gateway_pids(exclude_pid: Optional[int] = None, config
         except Exception:
             continue
         normalized_args = " ".join(args.split())
-        if "-m armorer.main gateway telegram" not in normalized_args:
+        if "-m armorer.main gateway telegram" not in normalized_args and "src/armorer/main.py gateway telegram" not in normalized_args:
             continue
         if current_pid and pid == current_pid:
             continue
@@ -729,6 +766,34 @@ def ensure_host_core_process() -> bool:
     return True
 
 
+def stop_host_core_process(config_dir: Optional[Path] = None) -> bool:
+    target_config_dir = Path(config_dir or armorer_config_dir())
+    pid_file = target_config_dir / "core-host.pid"
+    lock_file = target_config_dir / "core-host.lock"
+
+    stopped = False
+    with advisory_lock(lock_file):
+        known_pids: list[int] = []
+        try:
+            pid = int(_read_text_file(pid_file) or "0")
+        except Exception:
+            pid = 0
+        if pid:
+            known_pids.append(pid)
+        for running_pid in list_running_host_core_pids(exclude_pid=pid):
+            if running_pid not in known_pids:
+                known_pids.append(running_pid)
+        for running_pid in known_pids:
+            if is_pid_alive(running_pid):
+                stopped = True
+            _terminate_pid(running_pid)
+        try:
+            pid_file.unlink()
+        except Exception:
+            pass
+    return stopped
+
+
 def _proactive_settings() -> Dict[str, Any]:
     from armorer.cli import telegram_admin as telegram_admin_cli
 
@@ -741,6 +806,7 @@ def ensure_telegram_gateway_autostart() -> None:
     if os.getenv("ARMORER_DISABLE_GATEWAY_AUTOSTART") == "1":
         return
     cm = ConfigManager()
+    signing_key, _ = ensure_task_signing_key(cm)
     enabled = (cm.get_key("ARMORER_GATEWAY_TELEGRAM_ENABLED") or "true").strip().lower()
     if enabled in {"0", "false", "off", "no"}:
         return
@@ -781,6 +847,7 @@ def ensure_telegram_gateway_autostart() -> None:
         env = os.environ.copy()
         env["ARMORER_DISABLE_GATEWAY_AUTOSTART"] = "1"
         env["TELEGRAM_BOT_TOKEN"] = token
+        env["ARMORER_TASK_SIGNING_KEY"] = signing_key
         env.setdefault("PYTHONPATH", str(Path.cwd() / "src"))
         try:
             with open(log_file, "a") as logh:
@@ -830,8 +897,29 @@ def stop_telegram_gateway_process(config_dir: Optional[Path] = None) -> bool:
 
 def restart_telegram_gateway_process() -> tuple[bool, str]:
     cm = ConfigManager()
+    signing_key, generated_signing_key = ensure_task_signing_key(cm)
     enabled = (cm.get_key("ARMORER_GATEWAY_TELEGRAM_ENABLED") or "true").strip().lower()
     token = str(cm.get_key("TELEGRAM_BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN") or "").strip()
+
+    core_state = inspect_named_container("armorer-core")
+    core_needs_restart = False
+    if core_state.get("running"):
+        if _container_env_value("armorer-core", "ARMORER_TASK_SIGNING_KEY") != signing_key:
+            core_needs_restart = True
+    else:
+        host_pid_file = armorer_config_dir() / "core-host.pid"
+        try:
+            host_pid = int(host_pid_file.read_text().strip() or "0")
+        except Exception:
+            host_pid = 0
+        if host_pid and generated_signing_key:
+            core_needs_restart = True
+
+    if core_needs_restart:
+        stop_host_core_process()
+        if core_state.get("exists"):
+            docker_runner.docker_rm(["armorer-core"])
+        ensure_armorer_core()
 
     stop_telegram_gateway_process()
 
@@ -985,6 +1073,8 @@ def ensure_armorer_core() -> None:
 
     core_name = "armorer-core"
     is_dev = os.getenv("ARMORER_DEV") == "1"
+    config_manager = ConfigManager()
+    task_signing_key, generated_signing_key = ensure_task_signing_key(config_manager)
 
     host_pid = armorer_config_dir() / "core-host.pid"
     if host_pid.exists():
@@ -993,14 +1083,18 @@ def ensure_armorer_core() -> None:
         except Exception:
             host_core_pid = 0
         if is_pid_alive(host_core_pid):
-            best_effort_core_autostarts()
-            return
+            if generated_signing_key:
+                stop_host_core_process()
+            else:
+                best_effort_core_autostarts()
+                return
 
     core_state = inspect_named_container(core_name)
     image_status = docker_image_status(Path.cwd(), _SELF_DOCKER_IMAGE)
     if core_state.get("running") and not is_dev and not image_status.needs_rebuild:
-        best_effort_core_autostarts()
-        return
+        if _container_env_value(core_name, "ARMORER_TASK_SIGNING_KEY") == task_signing_key:
+            best_effort_core_autostarts()
+            return
     if core_state.get("exists"):
         remove_result = docker_runner.docker_rm([core_name])
         if not remove_result.ok:
@@ -1035,7 +1129,6 @@ def ensure_armorer_core() -> None:
     except Exception:
         pass
 
-    config_manager = ConfigManager()
     provider_env = core_provider_env(config_manager)
     proactive = _proactive_settings()
 
@@ -1055,6 +1148,7 @@ def ensure_armorer_core() -> None:
             "-e", f"LANGFUSE_PUBLIC_KEY={config_manager.find_vault_key('LANGFUSE_PUBLIC_KEY') or ''}",
             "-e", f"LANGFUSE_SECRET_KEY={config_manager.find_vault_key('LANGFUSE_SECRET_KEY') or ''}",
             "-e", f"TELEGRAM_BOT_TOKEN={config_manager.find_vault_key('TELEGRAM_BOT_TOKEN') or ''}",
+            "-e", f"ARMORER_TASK_SIGNING_KEY={task_signing_key}",
             "-e", f"TELEGRAM_ALERT_CHAT_ID={proactive.get('telegram_alert_chat_id') or config_manager.get_key('TELEGRAM_ALERT_CHAT_ID') or ''}",
             "-e", f"ARMORER_TELEGRAM_ADMIN_CHAT_IDS={','.join(proactive.get('telegram_admin_chat_ids', []) or [])}",
             "-e", f"ARMORER_TELEGRAM_ADMIN_USER_IDS={','.join(proactive.get('telegram_admin_user_ids', []) or [])}",
