@@ -17,6 +17,7 @@ from pathlib import Path
 
 from watchdog.events import FileSystemEventHandler
 
+from armorer import db as armorer_db
 from armorer.agent import BaseAgent
 from armorer.config import ConfigManager
 from armorer.registry import AppRegistry
@@ -121,6 +122,46 @@ class ArmorerCoreHandler(FileSystemEventHandler):
             return
         try:
             Path(path_like).unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    def _record_runtime_event(
+        self,
+        *,
+        agent_alias: str,
+        agent_id: str = "",
+        event_type: str,
+        subtype: str = "",
+        severity: str = "info",
+        path: str = "",
+        dst_host: str = "",
+        dst_ip: str = "",
+        dst_port: int | None = None,
+        verdict: str = "",
+        process_name: str = "",
+        container_id: str = "",
+        raw: dict[str, object] | None = None,
+    ) -> None:
+        try:
+            armorer_db.insert_runtime_event(
+                self.config_dir,
+                {
+                    "ts": time.time(),
+                    "agent_alias": agent_alias,
+                    "agent_id": agent_id,
+                    "event_type": event_type,
+                    "subtype": subtype,
+                    "severity": severity,
+                    "path": path,
+                    "dst_host": dst_host,
+                    "dst_ip": dst_ip,
+                    "dst_port": dst_port,
+                    "verdict": verdict,
+                    "process_name": process_name,
+                    "container_id": container_id,
+                    "raw": raw or {},
+                },
+            )
         except Exception:
             pass
 
@@ -1211,6 +1252,20 @@ class ArmorerCoreHandler(FileSystemEventHandler):
 
             logger.info(f"🛡️  CORE: Oversighting {app.name} -> {Path(file_path).name}")
             scan = self.guard.inspect_input(content)
+            self._record_runtime_event(
+                agent_alias=str(app.name),
+                agent_id=str(getattr(app, "agent_id", "") or ""),
+                event_type="file",
+                subtype="modified",
+                severity="warn" if scan.suspicious else "info",
+                path=file_path,
+                verdict="suspicious" if scan.suspicious else "observed",
+                raw={
+                    "reasons": list(scan.reasons or []),
+                    "confidence": scan.confidence,
+                    "sanitized_changed": str(scan.sanitized_text or "") != content,
+                },
+            )
             self.guard.append_history(
                 conversation_id=f"agent:{app.name}",
                 role="agent_runtime",
@@ -1242,6 +1297,19 @@ class ArmorerCoreHandler(FileSystemEventHandler):
             redacted = str(scan.sanitized_text or "")
             if redacted and redacted != content:
                 Path(file_path).write_text(redacted)
+                self._record_runtime_event(
+                    agent_alias=str(app.name),
+                    agent_id=str(getattr(app, "agent_id", "") or ""),
+                    event_type="file",
+                    subtype="redaction_overwrite",
+                    severity="warn",
+                    path=file_path,
+                    verdict="rewritten",
+                    raw={
+                        "original_len": len(content),
+                        "redacted_len": len(redacted),
+                    },
+                )
                 self._audit(
                     "file_redaction_overwrite",
                     app_name=app.name,
@@ -1255,6 +1323,14 @@ class ArmorerCoreHandler(FileSystemEventHandler):
     def _add_event(self, app_name: str, event_type: str, description: str):
         events_file = self.config_dir / "events.json"
         try:
+            self._record_runtime_event(
+                agent_alias=str(app_name or "").strip(),
+                event_type="armorer_event",
+                subtype=str(event_type or "").strip(),
+                severity="info",
+                verdict="observed",
+                raw={"description": description},
+            )
             events = []
             if events_file.exists():
                 with open(events_file, "r") as f:

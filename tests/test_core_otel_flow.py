@@ -3,6 +3,7 @@ from pathlib import Path
 
 from armorer.config import ConfigManager
 from armorer.core import ArmorerCoreHandler
+from armorer import db as armorer_db
 from armorer.registry import AppMetadata, AppRegistry
 
 
@@ -70,6 +71,9 @@ def test_file_monitor_overwrites_redacted_content(tmp_path: Path, monkeypatch):
     redacted = session_file.read_text()
     assert "[REDACTED_OPENAI_KEY]" in redacted
     assert "sk-abcdefghijklmnopqrstuvwxyz123456" not in redacted
+    events = armorer_db.list_runtime_events(handler.config_dir, agent="demo")
+    assert len(events) >= 2
+    assert events[0]["event_type"] == "file"
 
 
 def test_file_monitor_overwrites_redacted_sk_proj_content(tmp_path: Path, monkeypatch):
@@ -158,3 +162,6 @@ def test_otel_event_maps_generic_agent_by_agent_id(tmp_path: Path, monkeypatch):
     state = controls.get("agent:autogpt-main", {})
     assert isinstance(state, dict)
     assert bool(str(state.get("steer", "")).strip())
+    events = armorer_db.list_runtime_events(handler.config_dir, agent="autogpt-main")
+    assert len(events) >= 1
+    assert events[0]["event_type"] == "otel"

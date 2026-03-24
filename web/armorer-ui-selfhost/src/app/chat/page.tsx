@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Clock3, MessageSquareText, Plus, Search, Wand2 } from "lucide-react";
+import { Brain, Clock3, MessageSquareText, Plus, Wand2 } from "lucide-react";
 import { authorizedFetch } from "@/lib/authed-fetch";
 import { loadInitialUiToken } from "@/lib/ui-token";
 
@@ -133,6 +133,55 @@ function historyButtonClass(active: boolean) {
   }`;
 }
 
+function extractThinkingSegments(text: string): { thinking: string[]; reply: string } {
+  const source = String(text || "");
+  const thinking: string[] = [];
+  const thinkPattern = /<think>([\s\S]*?)<\/think>/gi;
+  let reply = source.replace(thinkPattern, (_, segment: string) => {
+    const trimmed = String(segment || "").trim();
+    if (trimmed) thinking.push(trimmed);
+    return "";
+  });
+  reply = reply.replace(/\n{3,}/g, "\n\n").trim();
+  return { thinking, reply };
+}
+
+function MessageBubble({
+  role,
+  speaker,
+  text,
+}: {
+  role: ChatMessage["role"];
+  speaker: string;
+  text: string;
+}) {
+  const { thinking, reply } = extractThinkingSegments(text);
+  const showMainBubble = Boolean(reply) || !thinking.length;
+
+  return (
+    <div className={`flex flex-col gap-2 ${role === "user" ? "items-end" : "items-start"}`}>
+      {thinking.map((segment, index) => (
+        <div
+          key={`${speaker}-thinking-${index}`}
+          className="max-w-[86%] rounded-[20px] border border-sky-500/20 bg-sky-950/20 px-4 py-3 text-sm text-sky-50 shadow-lg shadow-sky-950/10"
+        >
+          <div className="mb-2 inline-flex items-center gap-2 text-[10px] font-semibold uppercase tracking-[0.24em] text-sky-200/80">
+            <Brain className="h-3.5 w-3.5" />
+            Thinking
+          </div>
+          <div className="whitespace-pre-wrap leading-6 text-sky-50/90">{segment}</div>
+        </div>
+      ))}
+      {showMainBubble ? (
+        <div className={bubbleClass(role)}>
+          <div className="mb-1 text-[10px] font-semibold uppercase tracking-[0.24em] text-zinc-400/80">{speaker}</div>
+          <div className="whitespace-pre-wrap leading-6">{reply || text}</div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 export default function ChatPage() {
   const [token, setToken] = useState("");
   const [sessionId, setSessionId] = useState("");
@@ -251,7 +300,7 @@ export default function ChatPage() {
     const node = feedRef.current;
     if (!node) return;
     node.scrollTo({ top: node.scrollHeight, behavior: "smooth" });
-  }, [selectedSurface, managerMessages, pendingAction, managerBusy, agentThreads]);
+  }, [selectedSurface, managerMessages, pendingAction, managerBusy, openclawMessages, openclawBusy, agentThreads]);
 
   useEffect(() => {
     if (!copied) return;
@@ -480,6 +529,18 @@ export default function ChatPage() {
     }
   };
 
+  const startFreshOpenClawSession = () => {
+    setOpenclawSessionId(`openclaw-${makeSessionId()}`);
+    setOpenclawMessages([
+      {
+        role: "system",
+        text: "Started a new OpenClaw chat. The previous transcript remains available in recent sessions.",
+      },
+    ]);
+    setOpenclawError("");
+    setOpenclawPrompt("");
+  };
+
   useEffect(() => {
     if (!token.trim()) return;
     if (selectedSurface !== "agent:openclaw") return;
@@ -674,9 +735,19 @@ export default function ChatPage() {
                 <h2 className="mt-1 text-xl font-semibold text-white">Armorer Manager</h2>
                 <p className="mt-1 text-sm text-zinc-300">Armorer coordinates the system and routes you toward the right agent or action.</p>
               </div>
-              <div className="flex items-center gap-2 text-xs text-zinc-400">
-                <span className={`h-2.5 w-2.5 rounded-full ${managerBusy ? "bg-amber-400" : "bg-emerald-400"}`} />
-                {managerBusy ? "Replying" : "Ready"}
+              <div className="flex items-center gap-3">
+                <button
+                  type="button"
+                  onClick={startFresh}
+                  className="inline-flex items-center gap-2 rounded-full border border-zinc-700 bg-zinc-950/70 px-3 py-2 text-xs font-medium text-zinc-100 hover:bg-zinc-800"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  New Chat
+                </button>
+                <div className="flex items-center gap-2 text-xs text-zinc-400">
+                  <span className={`h-2.5 w-2.5 rounded-full ${managerBusy ? "bg-amber-400" : "bg-emerald-400"}`} />
+                  {managerBusy ? "Replying" : "Ready"}
+                </div>
               </div>
             </div>
             <div className="mt-4 flex flex-wrap items-center gap-2 text-xs text-zinc-400">
@@ -694,12 +765,11 @@ export default function ChatPage() {
           <div ref={feedRef} className="flex-1 space-y-4 overflow-y-auto bg-[linear-gradient(180deg,rgba(10,10,10,0.15),rgba(10,10,10,0.35))] px-5 py-5">
             {managerMessages.map((message, index) => (
               <div key={`${message.role}-${index}`} className={message.role === "user" ? "flex justify-end" : "flex justify-start"}>
-                <div className={bubbleClass(message.role)}>
-                  <div className="mb-1 text-[10px] font-semibold uppercase tracking-[0.24em] text-zinc-400/80">
-                    {message.role === "user" ? "You" : message.role === "assistant" ? "Armorer" : "System"}
-                  </div>
-                  <div className="whitespace-pre-wrap leading-6">{message.text}</div>
-                </div>
+                <MessageBubble
+                  role={message.role}
+                  speaker={message.role === "user" ? "You" : message.role === "assistant" ? "Armorer" : "System"}
+                  text={message.text}
+                />
               </div>
             ))}
 
@@ -819,9 +889,19 @@ export default function ChatPage() {
                   <h2 className="mt-1 text-xl font-semibold text-white">OpenClaw</h2>
                   <p className="mt-1 text-sm text-zinc-300">Real conversation turns executed through OpenClaw’s gateway-backed agent command, with transcript history loaded from the mounted session store.</p>
                 </div>
-                <div className="flex items-center gap-2 text-xs text-zinc-400">
-                  <span className={`h-2.5 w-2.5 rounded-full ${openclawBusy ? "bg-amber-400" : "bg-emerald-400"}`} />
-                  {openclawBusy ? "Replying" : "Ready"}
+                <div className="flex items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={startFreshOpenClawSession}
+                    className="inline-flex items-center gap-2 rounded-full border border-zinc-700 bg-zinc-950/70 px-3 py-2 text-xs font-medium text-zinc-100 hover:bg-zinc-800"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    New Chat
+                  </button>
+                  <div className="flex items-center gap-2 text-xs text-zinc-400">
+                    <span className={`h-2.5 w-2.5 rounded-full ${openclawBusy ? "bg-amber-400" : "bg-emerald-400"}`} />
+                    {openclawBusy ? "Replying" : "Ready"}
+                  </div>
                 </div>
               </div>
             </div>
@@ -829,12 +909,11 @@ export default function ChatPage() {
             <div ref={feedRef} className="flex-1 space-y-4 overflow-y-auto bg-[linear-gradient(180deg,rgba(10,10,10,0.15),rgba(10,10,10,0.35))] px-5 py-5">
               {openclawMessages.map((message, index) => (
                 <div key={`openclaw-${message.role}-${index}`} className={message.role === "user" ? "flex justify-end" : "flex justify-start"}>
-                  <div className={bubbleClass(message.role)}>
-                    <div className="mb-1 text-[10px] font-semibold uppercase tracking-[0.24em] text-zinc-400/80">
-                      {message.role === "user" ? "You" : message.role === "assistant" ? "OpenClaw" : "System"}
-                    </div>
-                    <div className="whitespace-pre-wrap leading-6">{message.text}</div>
-                  </div>
+                  <MessageBubble
+                    role={message.role}
+                    speaker={message.role === "user" ? "You" : message.role === "assistant" ? "OpenClaw" : "System"}
+                    text={message.text}
+                  />
                 </div>
               ))}
               {openclawBusy ? (
@@ -931,7 +1010,7 @@ export default function ChatPage() {
               </div>
               <button
                 type="button"
-                onClick={() => setOpenclawSessionId(`openclaw-${makeSessionId()}`)}
+                onClick={startFreshOpenClawSession}
                 className="mt-3 inline-flex items-center gap-2 rounded-full border border-zinc-700 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800"
               >
                 <Plus className="h-3.5 w-3.5" />

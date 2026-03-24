@@ -28,6 +28,7 @@ from armorer.web.services import (
     openclaw_chat_history,
     read_recent_jobs,
     reveal_secret_value,
+    runtime_events_summary,
     run_openclaw_chat_turn,
     sanitize_job_payload,
     settings_summary,
@@ -47,8 +48,22 @@ def get_status() -> dict:
 
 
 @app.get("/api/alerts")
-def get_alerts() -> dict:
-    return alerts_summary()
+def get_alerts(
+    limit: int = Query(default=50, ge=1, le=200),
+    sort: str = Query(default="criticality"),
+    status: str = Query(default=""),
+    agent: str = Query(default=""),
+) -> dict:
+    return alerts_summary(limit=limit, sort=sort, status=status, agent=agent)
+
+
+@app.get("/api/runtime-events")
+def get_runtime_events(
+    limit: int = Query(default=100, ge=1, le=500),
+    agent: str = Query(default=""),
+    event_type: str = Query(default=""),
+) -> dict:
+    return runtime_events_summary(limit=limit, agent=agent, event_type=event_type)
 
 
 @app.get("/api/settings")

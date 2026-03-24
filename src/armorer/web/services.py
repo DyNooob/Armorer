@@ -6,9 +6,11 @@ import json
 import os
 import re
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
+from armorer import db as armorer_db
 from armorer.catalog import all_known_agents
 from armorer.cli import common as cli_common
 from armorer.cli.core_lifecycle import (
@@ -93,6 +95,20 @@ def read_recent_jobs(limit: int = 30) -> list[dict[str, Any]]:
             )
         )
     return out
+
+
+def runtime_events_summary(*, limit: int = 100, agent: str = "", event_type: str = "") -> dict[str, Any]:
+    config_dir = cli_common.armorer_config_dir()
+    items = armorer_db.list_runtime_events(
+        config_dir,
+        limit=limit,
+        agent=agent,
+        event_type=event_type,
+    )
+    return {
+        "ok": True,
+        "items": items,
+    }
 
 
 def status_summary() -> dict[str, Any]:
@@ -282,10 +298,9 @@ def _telegram_bot_identity(token: str) -> dict[str, str]:
     return True, message, bot
 
 
-def alerts_summary() -> dict[str, Any]:
+def alerts_summary(*, limit: int = 50, sort: str = "criticality", status: str = "", agent: str = "") -> dict[str, Any]:
     config_dir = cli_common.armorer_config_dir()
     settings_path = config_dir / "guard_settings.json"
-    cache_path = config_dir / "guard_alert_cache.json"
 
     settings: dict[str, Any] = {}
     try:
@@ -296,21 +311,14 @@ def alerts_summary() -> dict[str, Any]:
     except Exception:
         settings = {}
 
-    recent_count = 0
-    latest_at = None
-    try:
-        if cache_path.exists():
-            parsed = json.loads(cache_path.read_text(encoding="utf-8"))
-            if isinstance(parsed, dict):
-                for _k, ts in parsed.items():
-                    try:
-                        fts = float(ts)
-                    except Exception:
-                        continue
-                    recent_count += 1
-                    latest_at = fts if latest_at is None else max(latest_at, fts)
-    except Exception:
-        pass
+    db_summary = armorer_db.security_alerts_summary(config_dir)
+    items = armorer_db.list_security_alerts(
+        config_dir,
+        limit=limit,
+        sort=sort,
+        status=status,
+        agent=agent,
+    )
 
     return {
         "ok": True,
@@ -320,8 +328,9 @@ def alerts_summary() -> dict[str, Any]:
         "telegram_admin_chat_ids": list(settings.get("telegram_admin_chat_ids", []) or []),
         "telegram_admin_user_ids": list(settings.get("telegram_admin_user_ids", []) or []),
         "telegram_allow_unconfigured_admins": bool(settings.get("telegram_allow_unconfigured_admins", False)),
-        "recent_alert_count": recent_count,
-        "latest_alert_at": latest_at,
+        "recent_alert_count": int(db_summary.get("open_alert_count", 0)),
+        "latest_alert_at": db_summary.get("latest_alert_at"),
+        "items": items,
     }
 
 
@@ -1114,6 +1123,45 @@ def run_openclaw_chat_turn(prompt: str, session_id: str) -> dict[str, Any]:
         raise ValueError("prompt is required")
     if not normalized_session:
         raise ValueError("session_id is required")
+    config_dir = cli_common.armorer_config_dir()
+    guard = ConversationGuard(config_dir=config_dir)
+    conversation_id = f"openclaw:web:{normalized_session}"
+    in_scan = guard.inspect_input(normalized_prompt)
+    guard.append_history(
+        conversation_id=conversation_id,
+        role="user",
+        text=normalized_prompt,
+        inspection=in_scan,
+    )
+    armorer_db.insert_runtime_event(
+        config_dir,
+        {
+            "ts": time.time(),
+            "agent_alias": "openclaw",
+            "agent_id": "openclaw",
+            "event_type": "chat",
+            "subtype": "user_prompt",
+            "severity": "warn" if in_scan.suspicious else "info",
+            "verdict": "suspicious" if in_scan.suspicious else "observed",
+            "raw": {
+                "session_id": normalized_session,
+                "text": in_scan.sanitized_text[:400],
+                "reasons": in_scan.reasons,
+                "confidence": in_scan.confidence,
+            },
+        },
+    )
+    if in_scan.suspicious:
+        guard.notify_suspicious(
+            channel_id="",
+            conversation_id=conversation_id,
+            source="openclaw_web_chat",
+            snippet=normalized_prompt,
+            reasons=in_scan.reasons,
+            confidence=in_scan.confidence,
+            app_name="openclaw",
+            input_preview=in_scan.sanitized_text,
+        )
 
     completed = subprocess.run(
         [
@@ -1159,12 +1207,48 @@ def run_openclaw_chat_turn(prompt: str, session_id: str) -> dict[str, Any]:
             if text:
                 reply_text = text
                 break
+    out_scan = guard.inspect_output(reply_text)
+    guard.append_history(
+        conversation_id=conversation_id,
+        role="assistant",
+        text=reply_text,
+        inspection=out_scan,
+    )
+    armorer_db.insert_runtime_event(
+        config_dir,
+        {
+            "ts": time.time(),
+            "agent_alias": "openclaw",
+            "agent_id": "openclaw",
+            "event_type": "chat",
+            "subtype": "assistant_reply",
+            "severity": "warn" if out_scan.suspicious else "info",
+            "verdict": "suspicious" if out_scan.suspicious else "observed",
+            "raw": {
+                "session_id": normalized_session,
+                "text": out_scan.sanitized_text[:400],
+                "reasons": out_scan.reasons,
+                "confidence": out_scan.confidence,
+            },
+        },
+    )
+    if out_scan.suspicious:
+        guard.notify_suspicious(
+            channel_id="",
+            conversation_id=conversation_id,
+            source="openclaw_web_chat",
+            snippet=reply_text,
+            reasons=out_scan.reasons,
+            confidence=out_scan.confidence,
+            app_name="openclaw",
+            output_preview=out_scan.sanitized_text,
+        )
 
     history = openclaw_chat_history(normalized_session, limit=60)
     return {
         "ok": True,
         "session_id": normalized_session,
-        "message": reply_text,
+        "message": out_scan.sanitized_text,
         "raw": payload,
         "history": history.get("messages", []),
     }
