@@ -64,7 +64,7 @@ _UI_API_REBUILD_PATHS: tuple[str, ...] = (
     "src/armorer/tools/orchestrator.py",
 )
 _LOCAL_UI_API_HOSTS = {"127.0.0.1", "localhost", "0.0.0.0", "::1", "::"}
-_HOST_MANAGED_COMMANDS = {"install", "uninstall", "rebuild", "ui-api", "gateway"}
+_HOST_MANAGED_COMMANDS = {"install", "uninstall", "rebuild", "ui-api", "ui-token", "gateway"}
 
 
 @dataclass

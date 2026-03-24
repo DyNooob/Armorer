@@ -139,6 +139,8 @@ _resolve_setup_cmd = cli_run.resolve_setup_cmd
 _auto_remap_conflicting_ports = cli_run.auto_remap_conflicting_ports
 
 app = typer.Typer(help="🛡️ Armorer: Secure AI Agent Orchestrator", no_args_is_help=False)
+ui_token_app = typer.Typer(help="Show or manage the Armorer UI token.", no_args_is_help=True)
+app.add_typer(ui_token_app, name="ui-token")
 
 _CORE_PROVIDER_ENV_KEYS = {
     "openai": "OPENAI_API_KEY",
@@ -146,6 +148,24 @@ _CORE_PROVIDER_ENV_KEYS = {
     "gemini": "GEMINI_API_KEY",
     "openrouter": "OPENROUTER_API_KEY",
 }
+
+
+def _print_ui_token_access_hint(*, reveal: bool = False) -> None:
+    token_path = _armorer_config_dir() / "ui-api-token"
+    token = _resolve_ui_api_token()
+    if reveal:
+        console.print(
+            Panel.fit(
+                f"[bold]Armorer UI token[/bold]\n\n{token}\n\n"
+                f"[dim]Saved at {token_path}[/dim]",
+                title="UI Access",
+                border_style="green",
+            )
+        )
+        return
+
+    console.print(f"[dim]Armorer UI token is stored at {token_path}[/dim]")
+    console.print("[dim]Run `armorer ui-token show` to print it for headless access.[/dim]")
 
 
 def _user_guard() -> Any:
@@ -3039,6 +3059,8 @@ def rebuild(
 
     label = "all managed images" if target_value == "all" else f"{target_value} image"
     console.print(f"[green]Rebuild complete for {label}.[/green]")
+    if target_value in {"all", "ui"}:
+        _print_ui_token_access_hint()
 
 
 @app.command("ui-api")
@@ -3049,8 +3071,17 @@ def ui_api(
     """Run the self-hosted Armorer UI API service."""
     import uvicorn
 
+    token_path = _armorer_config_dir() / "ui-api-token"
+    created_now = not token_path.exists()
     _resolve_ui_api_token()
+    _print_ui_token_access_hint(reveal=created_now)
     uvicorn.run("armorer.web.api:app", host=host, port=port, reload=False)
+
+
+@ui_token_app.command("show")
+def ui_token_show():
+    """Print the Armorer UI token for headless access."""
+    _print_ui_token_access_hint(reveal=True)
 
 
 app_cli = typer.Typer(help="Configure installed applications")

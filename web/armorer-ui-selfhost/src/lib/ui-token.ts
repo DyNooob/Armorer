@@ -1,5 +1,6 @@
 export const UI_TOKEN_KEY = "armorer.uiToken";
 export const UI_TOKEN_OVERRIDE_KEY = "armorer.uiToken.manualOverride";
+export const UI_TOKEN_EVENT = "armorer:ui-token-change";
 
 type PersistUiTokenOptions = {
   manual?: boolean;
@@ -9,6 +10,15 @@ type BootstrapPayload = {
   defaultUiToken?: string;
   configured?: boolean;
 };
+
+function emitUiTokenChange(token: string): void {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(
+    new CustomEvent(UI_TOKEN_EVENT, {
+      detail: { token: String(token || "").trim() },
+    }),
+  );
+}
 
 function readStoredUiToken(): string {
   try {
@@ -79,6 +89,7 @@ export function persistUiToken(token: string, options?: PersistUiTokenOptions): 
   } catch {
     // Ignore storage errors and keep the in-memory value.
   }
+  emitUiTokenChange(normalized);
 }
 
 export function clearPersistedUiToken(): void {
@@ -88,4 +99,5 @@ export function clearPersistedUiToken(): void {
   } catch {
     // Ignore storage errors and keep the in-memory value.
   }
+  emitUiTokenChange("");
 }
