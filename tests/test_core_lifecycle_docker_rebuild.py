@@ -62,21 +62,36 @@ def test_ensure_self_docker_image_reuses_existing_image_when_fingerprint_matches
 @patch("armorer.cli.core_lifecycle.subprocess.run")
 def test_ensure_self_docker_image_rebuilds_when_fingerprint_drifts(mock_run, mock_confirm, tmp_path):
     with patch("armorer.cli.core_lifecycle._docker_build_fingerprint", return_value="fp-new"):
-        with patch("armorer.cli.core_lifecycle.sys.stdin.isatty", return_value=True):
-            with patch("armorer.cli.core_lifecycle.sys.stdout.isatty", return_value=True):
-                mock_run.side_effect = [
-                    SimpleNamespace(returncode=0, stdout="[]", stderr=""),
-                    SimpleNamespace(returncode=0, stdout="fp-old\n", stderr=""),
-                    SimpleNamespace(returncode=0, stdout="", stderr=""),
-                ]
+        with patch("armorer.cli.core_lifecycle.device_supports_llm_guard", return_value=False):
+            with patch("armorer.cli.core_lifecycle.sys.stdin.isatty", return_value=True):
+                with patch("armorer.cli.core_lifecycle.sys.stdout.isatty", return_value=True):
+                    mock_run.side_effect = [
+                        SimpleNamespace(returncode=0, stdout="[]", stderr=""),
+                        SimpleNamespace(returncode=0, stdout="fp-old\n", stderr=""),
+                        SimpleNamespace(returncode=0, stdout="", stderr=""),
+                    ]
 
-                assert ensure_self_docker_image(tmp_path) is True
+                    assert ensure_self_docker_image(tmp_path) is True
 
     build_cmd = mock_run.call_args_list[-1].args[0]
     assert build_cmd[:3] == ["docker", "build", "-t"]
+    assert "ARMORER_ENABLE_LLM_GUARD=0" in build_cmd
     assert "--label" in build_cmd
     assert any("armorer.build_fingerprint=fp-new" in str(part) for part in build_cmd)
     mock_confirm.assert_called_once()
+
+
+@patch("armorer.cli.core_lifecycle.subprocess.run")
+def test_ensure_self_docker_image_enables_llm_guard_build_arg_on_supported_device(mock_run, tmp_path):
+    with patch("armorer.cli.core_lifecycle.device_supports_llm_guard", return_value=True):
+        mock_run.side_effect = [
+            SimpleNamespace(returncode=1, stdout="", stderr=""),
+            SimpleNamespace(returncode=0, stdout="", stderr=""),
+        ]
+        assert ensure_self_docker_image(tmp_path, force_rebuild=True) is True
+
+    build_cmd = mock_run.call_args_list[-1].args[0]
+    assert "ARMORER_ENABLE_LLM_GUARD=1" in build_cmd
 
 
 @patch("armorer.cli.core_lifecycle.ui_confirm", return_value=False)

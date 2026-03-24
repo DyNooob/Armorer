@@ -25,6 +25,7 @@ from urllib.error import URLError, HTTPError
 
 from armorer.config import ConfigManager
 from armorer import docker_runner
+from armorer.runtime_capabilities import device_supports_llm_guard
 
 from armorer.cli.common import armorer_config_dir, console, docker_daemon_unavailable, probe_docker_daemon, ui_confirm
 
@@ -1040,7 +1041,14 @@ def ensure_self_docker_image(project_root: Optional[Path] = None, *, force_rebui
         else:
             rebuild = True
 
-    build_cmd = ["docker", "build", "-t", _SELF_DOCKER_IMAGE]
+    build_cmd = [
+        "docker",
+        "build",
+        "-t",
+        _SELF_DOCKER_IMAGE,
+        "--build-arg",
+        f"ARMORER_ENABLE_LLM_GUARD={'1' if device_supports_llm_guard() else '0'}",
+    ]
     fingerprint = _docker_build_fingerprint(root, _SELF_DOCKER_IMAGE)
     if fingerprint:
         build_cmd.extend(["--label", f"{_DOCKER_FINGERPRINT_LABEL}={fingerprint}"])

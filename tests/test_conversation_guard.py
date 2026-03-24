@@ -68,6 +68,15 @@ def test_guard_creates_default_settings_file(tmp_path: Path):
     assert isinstance(settings.get("output_scanners"), dict)
 
 
+def test_guard_defaults_llm_guard_disabled_when_device_support_is_disabled(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("ARMORER_DISABLE_LLM_GUARD", "1")
+
+    guard = ConversationGuard(config_dir=tmp_path)
+    settings = guard.get_guard_settings()
+
+    assert settings["llm_guard_enabled"] is False
+
+
 def test_guard_settings_persist_scanner_changes(tmp_path: Path):
     guard = ConversationGuard(config_dir=tmp_path)
     settings = guard.get_guard_settings()

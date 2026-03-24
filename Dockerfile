@@ -1,6 +1,7 @@
 FROM python:3.12
 
 WORKDIR /app
+ARG ARMORER_ENABLE_LLM_GUARD=0
 
 # Install system dependencies
 RUN set -eux; \
@@ -59,8 +60,13 @@ COPY pyproject.toml /app/
 COPY README.md /app/
 ENV PYTHONPATH=/app/src
 
-# Install the project itself to get the 'armorer' command
-RUN pip install -e .
+# Install the project itself to get the 'armorer' command.
+# LLM Guard is optional and only installed on capable hosts (GPU / Apple Silicon).
+RUN if [ "$ARMORER_ENABLE_LLM_GUARD" = "1" ]; then \
+        pip install -e ".[llm-guard]"; \
+    else \
+        pip install -e .; \
+    fi
 
 # Set up persistent config directory
 RUN mkdir -p /root/.armorer

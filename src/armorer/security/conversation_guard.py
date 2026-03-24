@@ -14,6 +14,7 @@ from threading import Lock, Thread
 from typing import Any, Callable, Dict, Optional
 
 from armorer import db as armorer_db
+from armorer.runtime_capabilities import ensure_llm_guard_runtime_dependency
 
 _DEFAULT_ENABLED_INPUT = {"Secrets", "PromptInjection"}
 _DEFAULT_ENABLED_OUTPUT = {"Sensitive"}
@@ -79,6 +80,9 @@ class ConversationGuard:
         self._load_alert_cache()
 
     def _setup_llm_guard(self) -> None:
+        if not ensure_llm_guard_runtime_dependency():
+            self._llm_guard_available = False
+            return
         try:
             from llm_guard import scan_output, scan_prompt
 
@@ -116,7 +120,7 @@ class ConversationGuard:
 
     def _default_guard_settings(self) -> dict[str, Any]:
         return {
-            "llm_guard_enabled": True,
+            "llm_guard_enabled": bool(self._llm_guard_available),
             "alerting_enabled": True,
             "proactive_security_enabled": False,
             "proactive_security_prompted": False,
@@ -152,7 +156,7 @@ class ConversationGuard:
 
     def _normalize_guard_settings(self, raw: Any, existing_file: bool) -> dict[str, Any]:
         base = raw if isinstance(raw, dict) else {}
-        llm_guard_enabled = bool(base.get("llm_guard_enabled", True))
+        llm_guard_enabled = bool(base.get("llm_guard_enabled", self._llm_guard_available))
         alerting_enabled = bool(base.get("alerting_enabled", True))
         proactive_security_enabled = bool(base.get("proactive_security_enabled", False))
         proactive_security_prompted = bool(base.get("proactive_security_prompted", False))
