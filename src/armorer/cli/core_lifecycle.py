@@ -289,6 +289,15 @@ def _parse_ui_api_base(api_base: str) -> tuple[bool, str, str, int, str]:
     return is_local, bind_host, connect_host, port, normalized
 
 
+def _effective_ui_api_bind_host(bind_host: str) -> str:
+    normalized = str(bind_host or "").strip() or "127.0.0.1"
+    if normalized in _LOCAL_UI_API_HOSTS and sys.platform.startswith("linux"):
+        # The Dockerized self-hosted UI reaches the host ui-api over the bridge on Linux.
+        # Binding only to 127.0.0.1 makes that unreachable from the container.
+        return "0.0.0.0"
+    return normalized
+
+
 def list_running_host_ui_api_pids(exclude_pid: Optional[int] = None) -> List[int]:
     current_pid = int(exclude_pid or 0)
     try:
@@ -451,6 +460,7 @@ def _ensure_host_ui_api_process(api_base: str, *, force_restart: bool = False, p
     log_dir.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
     env["ARMORER_UI_API_TOKEN"] = _resolve_ui_api_token()
+    spawn_bind_host = _effective_ui_api_bind_host(bind_host)
 
     with advisory_lock(lock_file):
         existing_fingerprint = _read_text_file(fp_file)
@@ -489,7 +499,7 @@ def _ensure_host_ui_api_process(api_base: str, *, force_restart: bool = False, p
                         "uvicorn",
                         "armorer.web.api:app",
                         "--host",
-                        bind_host,
+                        spawn_bind_host,
                         "--port",
                         str(port),
                     ],
