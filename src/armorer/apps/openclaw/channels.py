@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import time
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -68,6 +69,36 @@ def _normalize_pairing_requests(payload: Dict[str, Any]) -> List[Dict[str, Any]]
     return results
 
 
+def _normalize_device_requests(payload: Dict[str, Any]) -> Dict[str, List[Dict[str, Any]]]:
+    def _coerce(items: Any) -> List[Dict[str, Any]]:
+        results: List[Dict[str, Any]] = []
+        if not isinstance(items, list):
+            return results
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            results.append(
+                {
+                    "request_id": str(item.get("requestId") or "").strip(),
+                    "device_id": str(item.get("deviceId") or "").strip(),
+                    "platform": str(item.get("platform") or "").strip(),
+                    "client_id": str(item.get("clientId") or "").strip(),
+                    "client_mode": str(item.get("clientMode") or "").strip(),
+                    "role": str(item.get("role") or "").strip(),
+                    "remote_ip": str(item.get("remoteIp") or "").strip(),
+                    "public_key": str(item.get("publicKey") or "").strip(),
+                    "ts": int(item.get("ts") or 0),
+                    "approved_at_ms": int(item.get("approvedAtMs") or 0),
+                }
+            )
+        return results
+
+    return {
+        "pending": _coerce(payload.get("pending")),
+        "paired": _coerce(payload.get("paired")),
+    }
+
+
 def _normalize_allowlist_values(raw: str) -> List[str]:
     text = str(raw or "").strip()
     if not text or "config path not found" in text.lower():
@@ -107,6 +138,120 @@ def discover_openclaw_pairing_requests(install_dir: Path, channel: str) -> List[
     except Exception:
         return []
     return _normalize_pairing_requests(payload)
+
+
+def discover_openclaw_device_pairings(install_dir: Path) -> Dict[str, List[Dict[str, Any]]]:
+    compose_file = install_dir / "docker-compose.yml"
+    if not compose_file.exists():
+        return {"pending": [], "paired": []}
+    result = _run_openclaw_cli(
+        install_dir,
+        ["devices", "list", "--json"],
+        timeout=_CHANNEL_PAIR_TIMEOUT_SECONDS,
+        allow_exec_delegate=True,
+    )
+    if result.returncode != 0:
+        return {"pending": [], "paired": []}
+    payload = _extract_json(result.stdout)
+    return _normalize_device_requests(payload)
+
+
+def approve_openclaw_browser_device_pairing(
+    install_dir: Path,
+    *,
+    opened_at_ms: int = 0,
+    max_age_ms: int = 120_000,
+) -> Dict[str, Any]:
+    pairs = discover_openclaw_device_pairings(install_dir)
+    pending = list(pairs.get("pending", []))
+    paired = list(pairs.get("paired", []))
+
+    eligible_paired = [
+        item
+        for item in paired
+        if str(item.get("client_id") or "").strip() == "openclaw-control-ui"
+        and str(item.get("client_mode") or "").strip() == "webchat"
+    ]
+    if eligible_paired:
+        return {
+            "ok": True,
+            "status": "already_paired",
+            "approved": False,
+            "request_id": "",
+            "device_id": str(eligible_paired[-1].get("device_id") or "").strip(),
+            "message": "Browser access was already approved for this OpenClaw dashboard.",
+        }
+
+    candidates = [
+        item
+        for item in pending
+        if str(item.get("client_id") or "").strip() == "openclaw-control-ui"
+        and str(item.get("client_mode") or "").strip() == "webchat"
+    ]
+    now_ms = int(time.time() * 1000)
+    fresh: List[Dict[str, Any]] = []
+    for item in candidates:
+        ts = int(item.get("ts") or 0)
+        if opened_at_ms and ts and ts + 1_000 < opened_at_ms:
+            continue
+        if ts and now_ms - ts > max_age_ms:
+            continue
+        fresh.append(item)
+    if not fresh:
+        return {
+            "ok": True,
+            "status": "waiting",
+            "approved": False,
+            "request_id": "",
+            "device_id": "",
+            "message": "Waiting for OpenClaw to create the browser pairing request.",
+        }
+    fresh.sort(key=lambda item: int(item.get("ts") or 0))
+    if len(fresh) > 1:
+        return {
+            "ok": False,
+            "status": "ambiguous",
+            "approved": False,
+            "request_id": "",
+            "device_id": "",
+            "message": "OpenClaw found multiple pending browser pairing requests. Approve the correct device from the CLI.",
+            "pending_count": len(fresh),
+        }
+    request = fresh[-1]
+    request_id = str(request.get("request_id") or "").strip()
+    if not request_id:
+        return {
+            "ok": False,
+            "status": "invalid_request",
+            "approved": False,
+            "request_id": "",
+            "device_id": "",
+            "message": "OpenClaw reported a browser pairing request without a request ID.",
+        }
+    result = _run_openclaw_cli(
+        install_dir,
+        ["devices", "approve", request_id],
+        timeout=_CHANNEL_PAIR_TIMEOUT_SECONDS,
+        allow_exec_delegate=True,
+    )
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        return {
+            "ok": False,
+            "status": "approve_failed",
+            "approved": False,
+            "request_id": request_id,
+            "device_id": str(request.get("device_id") or "").strip(),
+            "message": detail.splitlines()[-1] if detail else "OpenClaw could not approve the browser device.",
+        }
+    return {
+        "ok": True,
+        "status": "approved",
+        "approved": True,
+        "request_id": request_id,
+        "device_id": str(request.get("device_id") or "").strip(),
+        "message": "OpenClaw approved browser access for the native UI.",
+    }
 
 
 def _run_openclaw_cli(

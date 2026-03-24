@@ -242,6 +242,36 @@ def test_openclaw_setup_post_accepts_valid_token(monkeypatch):
     assert resp.json()["setup"]["requires_setup"] is False
 
 
+def test_openclaw_native_ui_approve_requires_token(monkeypatch):
+    monkeypatch.setenv("ARMORER_UI_API_TOKEN", "secret-token")
+    resp = client.post("/api/openclaw/native-ui/approve", params={"agent": "openclaw", "openedAtMs": 123})
+    assert resp.status_code == 401
+
+
+def test_openclaw_native_ui_approve_accepts_valid_token(monkeypatch):
+    monkeypatch.setenv("ARMORER_UI_API_TOKEN", "secret-token")
+    monkeypatch.setattr(
+        "armorer.web.api.approve_openclaw_native_ui_browser",
+        lambda agent, opened_at_ms=0: {
+            "ok": True,
+            "agent": agent,
+            "status": "approved",
+            "approved": True,
+            "request_id": "req-1",
+            "message": f"Approved at {opened_at_ms}",
+        },
+    )
+    resp = client.post(
+        "/api/openclaw/native-ui/approve",
+        headers={"X-ARMORER-UI-TOKEN": "secret-token"},
+        params={"agent": "openclaw", "openedAtMs": 123},
+    )
+    assert resp.status_code == 200
+    payload = resp.json()
+    assert payload["status"] == "approved"
+    assert payload["message"] == "Approved at 123"
+
+
 def test_core_service_running_detects_docker_container(monkeypatch):
     monkeypatch.setattr("armorer.web.services.list_running_host_core_pids", lambda: [])
     monkeypatch.setattr(

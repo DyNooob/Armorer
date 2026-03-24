@@ -397,7 +397,7 @@ def apply_openclaw_instance_config(
         env["OPENCLAW_GATEWAY_TOKEN"] = gateway_token
 
     bind_by_mode = {
-        "local": "loopback",
+        "local": "lan",
         "lan": "lan",
         "reverse_proxy": "lan",
     }

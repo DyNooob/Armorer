@@ -9,6 +9,7 @@ import subprocess
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from armorer import db as armorer_db
 from armorer.catalog import all_known_agents
@@ -27,6 +28,7 @@ from armorer.registry import AppRegistry
 from armorer.security.conversation_guard import ConversationGuard
 from armorer.tools.app_setup import apply_openclaw_config, get_openclaw_setup_context
 from armorer.apps.openclaw import (
+    approve_openclaw_browser_device_pairing,
     discover_openclaw_pairing_requests,
     load_openclaw_instance_config,
     seed_openclaw_telegram_allowlist,
@@ -717,7 +719,8 @@ def supported_agents_summary() -> dict[str, Any]:
 
 
 def _openclaw_dashboard_url(install_path: str) -> str:
-    env_path = Path(str(install_path or "").strip()) / ".env"
+    root = Path(str(install_path or "").strip())
+    env_path = root / ".env"
     if not env_path.exists():
         return ""
     try:
@@ -734,7 +737,53 @@ def _openclaw_dashboard_url(install_path: str) -> str:
     port = str(values.get("OPENCLAW_GATEWAY_PORT") or "").strip()
     if not port.isdigit():
         return ""
-    return f"http://127.0.0.1:{port}/"
+    base_url = f"http://127.0.0.1:{port}/"
+
+    config_path = root / ".openclaw" / "openclaw.json"
+    if not config_path.exists():
+        return base_url
+    try:
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+    except Exception:
+        return base_url
+    gateway = config.get("gateway") if isinstance(config, dict) else {}
+    if not isinstance(gateway, dict):
+        return base_url
+    auth = gateway.get("auth")
+    if not isinstance(auth, dict):
+        return base_url
+    mode = str(auth.get("mode") or "").strip().lower()
+    token = str(auth.get("token") or "").strip()
+    if mode == "token" and token:
+        return f"{base_url}#token={token}"
+    return base_url
+
+
+def openclaw_native_ui_upstream(agent: str) -> dict[str, Any]:
+    alias = str(agent or "").strip()
+    if not alias:
+        return {"ok": False, "message": "OpenClaw agent alias is required."}
+    reg = AppRegistry()
+    app = reg.get_app(alias)
+    if not app:
+        return {"ok": False, "message": f"OpenClaw agent '{alias}' is not installed."}
+    agent_id = str(app.agent_id or app.name or "").strip().lower()
+    if agent_id != "openclaw":
+        return {"ok": False, "message": f"Agent '{alias}' does not expose an OpenClaw native UI."}
+    install_dir = resolve_openclaw_registered_install_path(str(app.install_path or ""))
+    dashboard_url = _openclaw_dashboard_url(str(install_dir))
+    if not dashboard_url:
+        return {"ok": False, "message": f"OpenClaw native UI is unavailable for '{alias}'."}
+    parsed = urlparse(dashboard_url)
+    port = parsed.port
+    if not port:
+        return {"ok": False, "message": f"OpenClaw native UI port is unavailable for '{alias}'."}
+    return {
+        "ok": True,
+        "agent": alias,
+        "http_base": f"http://127.0.0.1:{port}",
+        "ws_base": f"ws://127.0.0.1:{port}",
+    }
 
 
 def installed_agents_summary() -> dict[str, Any]:
@@ -770,6 +819,24 @@ def installed_agents_summary() -> dict[str, Any]:
             for a in apps
         ],
     }
+
+
+def approve_openclaw_native_ui_browser(agent: str, *, opened_at_ms: int = 0) -> dict[str, Any]:
+    alias = str(agent or "").strip()
+    if not alias:
+        return {"ok": False, "message": "OpenClaw agent alias is required."}
+    reg = AppRegistry()
+    app = reg.get_app(alias)
+    if not app:
+        return {"ok": False, "message": f"OpenClaw agent '{alias}' is not installed."}
+    agent_id = str(app.agent_id or app.name or "").strip().lower()
+    if agent_id != "openclaw":
+        return {"ok": False, "message": f"Agent '{alias}' does not expose an OpenClaw native UI."}
+    install_dir = resolve_openclaw_registered_install_path(str(app.install_path or ""))
+    result = approve_openclaw_browser_device_pairing(install_dir, opened_at_ms=int(opened_at_ms or 0))
+    result["agent"] = alias
+    result["dashboard_url"] = _openclaw_dashboard_url(str(install_dir))
+    return result
 
 
 def _armorer_telegram_identity() -> dict[str, Any]:

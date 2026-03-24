@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
-from fastapi import Depends, FastAPI, HTTPException, Query
+import asyncio
+
+import httpx
+import websockets
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
+from websockets.exceptions import ConnectionClosed
 
 from armorer.cli.core_lifecycle import ensure_armorer_core
 from armorer.config import ConfigManager, resolve_armorer_config_dir
@@ -21,9 +26,11 @@ from armorer.web.schemas import (
     UninstallActionRequest,
 )
 from armorer.web.services import (
+    approve_openclaw_native_ui_browser,
     alerts_summary,
     apply_openclaw_setup,
     installed_agents_summary,
+    openclaw_native_ui_upstream,
     openclaw_setup_summary,
     openclaw_chat_history,
     read_recent_jobs,
@@ -40,6 +47,19 @@ from armorer.web.services import (
 
 
 app = FastAPI(title="Armorer UI API", version="0.1.0")
+
+_HOP_BY_HOP_HEADERS = {
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailers",
+    "transfer-encoding",
+    "upgrade",
+    "host",
+    "content-length",
+}
 
 
 @app.get("/api/status")
@@ -113,6 +133,98 @@ def post_openclaw_setup(req: OpenClawSetupApplyRequest, agent: str = Query(min_l
     if payload.get("ok") is False:
         raise HTTPException(status_code=400, detail=payload.get("message", "Failed to apply OpenClaw setup"))
     return payload
+
+
+@app.post("/api/openclaw/native-ui/approve", dependencies=[Depends(require_ui_token)])
+def post_openclaw_native_ui_approve(
+    agent: str = Query(min_length=1),
+    openedAtMs: int = Query(default=0, ge=0),
+) -> dict:
+    payload = approve_openclaw_native_ui_browser(agent, opened_at_ms=openedAtMs)
+    if payload.get("ok") is False:
+        raise HTTPException(status_code=400, detail=payload.get("message", "Failed to approve OpenClaw browser access"))
+    return payload
+
+
+def _openclaw_proxy_headers(source_headers) -> dict[str, str]:
+    headers: dict[str, str] = {}
+    for key, value in source_headers.items():
+        lower = key.lower()
+        if lower in _HOP_BY_HOP_HEADERS:
+            continue
+        headers[key] = value
+    return headers
+
+
+async def _proxy_openclaw_http(request: Request, agent: str, rest: str) -> Response:
+    target = openclaw_native_ui_upstream(agent)
+    if not target.get("ok"):
+        raise HTTPException(status_code=404, detail=target.get("message", "OpenClaw native UI is unavailable"))
+    suffix = f"/{rest or ''}".replace("//", "/")
+    query = f"?{request.url.query}" if request.url.query else ""
+    upstream_url = f"{target['http_base']}{suffix}{query}"
+    headers = _openclaw_proxy_headers(request.headers)
+    body = await request.body()
+    timeout = httpx.Timeout(30.0, connect=10.0)
+    async with httpx.AsyncClient(follow_redirects=False, timeout=timeout) as client:
+        upstream = await client.request(
+            request.method,
+            upstream_url,
+            headers=headers,
+            content=body,
+        )
+    response_headers = {
+        key: value
+        for key, value in upstream.headers.items()
+        if key.lower() not in _HOP_BY_HOP_HEADERS
+    }
+    return Response(content=upstream.content, status_code=upstream.status_code, headers=response_headers)
+
+
+@app.api_route("/api/openclaw/native-ui/{agent}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"])
+@app.api_route("/api/openclaw/native-ui/{agent}/{rest:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"])
+async def proxy_openclaw_native_ui_http(request: Request, agent: str, rest: str = "") -> Response:
+    return await _proxy_openclaw_http(request, agent, rest)
+
+
+@app.websocket("/api/openclaw/native-ui/{agent}")
+@app.websocket("/api/openclaw/native-ui/{agent}/{rest:path}")
+async def proxy_openclaw_native_ui_ws(websocket: WebSocket, agent: str, rest: str = "") -> None:
+    target = openclaw_native_ui_upstream(agent)
+    if not target.get("ok"):
+        await websocket.close(code=4404)
+        return
+    suffix = f"/{rest or ''}".replace("//", "/")
+    query = f"?{websocket.url.query}" if websocket.url.query else ""
+    upstream_url = f"{target['ws_base']}{suffix}{query}"
+    subprotocols = list(websocket.scope.get("subprotocols") or [])
+    await websocket.accept()
+    try:
+        async with websockets.connect(upstream_url, subprotocols=subprotocols or None) as upstream:
+            async def client_to_upstream() -> None:
+                while True:
+                    message = await websocket.receive()
+                    if message["type"] == "websocket.disconnect":
+                        break
+                    if message.get("text") is not None:
+                        await upstream.send(message["text"])
+                    elif message.get("bytes") is not None:
+                        await upstream.send(message["bytes"])
+
+            async def upstream_to_client() -> None:
+                async for message in upstream:
+                    if isinstance(message, bytes):
+                        await websocket.send_bytes(message)
+                    else:
+                        await websocket.send_text(message)
+
+            await asyncio.gather(client_to_upstream(), upstream_to_client())
+    except WebSocketDisconnect:
+        return
+    except ConnectionClosed:
+        await websocket.close()
+    except Exception:
+        await websocket.close(code=1011)
 
 
 @app.get("/api/jobs")

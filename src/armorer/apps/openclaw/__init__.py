@@ -4,7 +4,9 @@ from .config_adapter import (
     load_openclaw_instance_config,
 )
 from .channels import (
+    approve_openclaw_browser_device_pairing,
     approve_openclaw_pairings,
+    discover_openclaw_device_pairings,
     bind_openclaw_channels,
     discover_openclaw_pairing_requests,
     seed_openclaw_telegram_allowlist,
@@ -26,7 +28,9 @@ __all__ = [
     "bind_openclaw_channels",
     "verify_openclaw_channels",
     "approve_openclaw_pairings",
+    "approve_openclaw_browser_device_pairing",
     "discover_openclaw_pairing_requests",
+    "discover_openclaw_device_pairings",
     "seed_openclaw_telegram_allowlist",
     "OpenClawSkill",
     "OpenClawSkillCheck",

@@ -140,8 +140,8 @@ setup:
           echo "[Armorer] Defaulted OPENCLAW_IMAGE=${IMG}.";
         fi;
         if ! grep -qE "^[[:space:]]*OPENCLAW_GATEWAY_BIND=" .env; then
-          echo "OPENCLAW_GATEWAY_BIND=loopback" >> .env;
-          echo "[Armorer] Defaulted OPENCLAW_GATEWAY_BIND=loopback.";
+          echo "OPENCLAW_GATEWAY_BIND=lan" >> .env;
+          echo "[Armorer] Defaulted OPENCLAW_GATEWAY_BIND=lan for Docker host access.";
         fi;
         if ! grep -qE "^[[:space:]]*OPENCLAW_GATEWAY_TOKEN=" .env || grep -qE "^[[:space:]]*OPENCLAW_GATEWAY_TOKEN=change-me-to-a-long-random-token([[:space:]]*)$" .env; then
           TOKEN="$(generate_token)";

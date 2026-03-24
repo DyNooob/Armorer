@@ -1300,6 +1300,8 @@ def ensure_armorer_ui_container(
             ui_name,
             "-p",
             f"{int(host_port)}:3000",
+            "--add-host",
+            "host.docker.internal:host-gateway",
             "-e",
             f"ARMORER_API_BASE={api_base or 'http://host.docker.internal:8788'}",
             "-e",

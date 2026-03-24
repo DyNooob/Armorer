@@ -250,6 +250,7 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
   const [setupForm, setSetupForm] = useState<OpenClawSetupForm | null>(null);
   const [setupBusy, setSetupBusy] = useState(false);
   const [setupMessage, setSetupMessage] = useState("");
+  const [openingNativeUiAlias, setOpeningNativeUiAlias] = useState("");
 
   const fetchInstalled = async () => {
     try {
@@ -536,6 +537,54 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
     }
   };
 
+  const openNativeUi = async (agent: InstalledAgent) => {
+    const dashboardUrl = String(agent.dashboard_url || "").trim();
+    if (!dashboardUrl) return;
+    const alias = String(agent.alias || "").trim();
+    const openedAtMs = Date.now();
+    setOpeningNativeUiAlias(alias);
+    setMessage("Opening OpenClaw native UI and preparing browser access.");
+    try {
+      const popup = window.open(dashboardUrl, "_blank", "noopener,noreferrer");
+      if (!popup) {
+        setMessage("Browser popup was blocked. Allow popups for Armorer and try Open native UI again.");
+        return;
+      }
+      for (let attempt = 0; attempt < 12; attempt += 1) {
+        await new Promise((resolve) => window.setTimeout(resolve, attempt === 0 ? 800 : 1200));
+        const res = await authorizedFetch(
+          `/api/openclaw/native-ui/approve?agent=${encodeURIComponent(alias)}&openedAtMs=${openedAtMs}`,
+          {
+            method: "POST",
+          },
+          {
+            token,
+            onTokenChange: setToken,
+          },
+        );
+        const data = await res.json();
+        if (!res.ok) {
+          setMessage(data?.detail || data?.message || "Armorer could not prepare OpenClaw browser access.");
+          return;
+        }
+        const status = String(data?.status || "").toLowerCase();
+        if (status === "approved") {
+          setMessage("OpenClaw approved browser access. The native UI should connect now.");
+          return;
+        }
+        if (status === "already_paired") {
+          setMessage("OpenClaw browser access was already approved for this machine.");
+          return;
+        }
+      }
+      setMessage("OpenClaw is still waiting for the browser pairing request. Keep the native UI tab open and try again in a moment.");
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "Armorer could not open the native UI.");
+    } finally {
+      setOpeningNativeUiAlias("");
+    }
+  };
+
   const selectedProviderDefaultModel =
     setupForm && setupPayload
       ? (setupPayload.context.options.provider_default_models?.[setupForm.provider] || "")
@@ -759,13 +808,21 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
                   Run
                 </button>
                 {agent.dashboard_url ? (
-                  <Link
-                    href={agent.dashboard_url}
-                    target="_blank"
-                    className="rounded-2xl border border-zinc-700 px-4 py-2 text-sm text-zinc-200 hover:bg-zinc-800"
+                  <button
+                    type="button"
+                    disabled={openingNativeUiAlias === agent.alias}
+                    onClick={() => void openNativeUi(agent)}
+                    className="inline-flex items-center gap-2 rounded-2xl border border-zinc-700 px-4 py-2 text-sm text-zinc-200 hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-60"
                   >
-                    Open native UI
-                  </Link>
+                    {openingNativeUiAlias === agent.alias ? (
+                      <>
+                        <LoaderCircle className="h-4 w-4 animate-spin" />
+                        Preparing native UI
+                      </>
+                    ) : (
+                      "Open native UI"
+                    )}
+                  </button>
                 ) : null}
                 {isUninstalling ? (
                   <div className="inline-flex items-center gap-2 rounded-2xl border border-rose-500/20 bg-rose-500/10 px-4 py-2 text-sm text-rose-200">
