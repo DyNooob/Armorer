@@ -70,7 +70,9 @@ def sanitize_job_payload(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def read_recent_jobs(limit: int = 30) -> list[dict[str, Any]]:
-    jobs_dir = Path.home() / ".armorer" / "jobs"
+    primary = Path.home() / ".armorer" / "jobs"
+    fallback = Path.home() / ".armorer" / "jobs-local"
+    jobs_dir = primary if primary.exists() and os.access(primary, os.R_OK | os.X_OK) else fallback
     if not jobs_dir.exists():
         return []
     out: list[dict[str, Any]] = []

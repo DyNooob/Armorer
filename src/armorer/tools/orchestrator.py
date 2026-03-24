@@ -266,9 +266,17 @@ def clear_job_records(include_finished: bool = True, include_failed: bool = True
     }
 
 def _jobs_dir() -> Path:
-    root = Path.home() / ".armorer" / "jobs"
-    root.mkdir(parents=True, exist_ok=True)
-    return root
+    primary = Path.home() / ".armorer" / "jobs"
+    try:
+        primary.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        pass
+    if primary.exists() and os.access(primary, os.W_OK | os.X_OK):
+        return primary
+
+    fallback = Path.home() / ".armorer" / "jobs-local"
+    fallback.mkdir(parents=True, exist_ok=True)
+    return fallback
 
 
 def _job_path(job_id: str) -> Path:
