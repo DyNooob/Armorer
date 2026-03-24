@@ -58,6 +58,9 @@ type SettingsPayload = {
     telegram: {
       gateway_enabled: boolean;
       bot_token_configured: boolean;
+      bot_handle: string;
+      bot_username: string;
+      bot_name: string;
       alert_chat_id: string;
       admin_chat_ids: string[];
       admin_user_ids: string[];
@@ -1039,6 +1042,15 @@ export default function SettingsPage() {
                 <StatusBadge configured={settings?.sections.telegram.bot_token_configured || false} />
               </div>
               <div className="mt-4">
+                {settings?.sections.telegram.bot_handle ? (
+                  <div className="mb-4 rounded-2xl border border-emerald-500/20 bg-emerald-500/10 px-4 py-3">
+                    <div className="text-[11px] uppercase tracking-[0.2em] text-emerald-200/80">Connected bot</div>
+                    <div className="mt-2 text-sm font-medium text-emerald-50">{settings.sections.telegram.bot_handle}</div>
+                    {settings.sections.telegram.bot_name ? (
+                      <div className="mt-1 text-xs leading-6 text-emerald-100/70">{settings.sections.telegram.bot_name}</div>
+                    ) : null}
+                  </div>
+                ) : null}
                 {telegramTokenLocked ? (
                   <div className="rounded-2xl border border-zinc-800 bg-zinc-950/80 px-4 py-3 text-sm text-zinc-300">
                     ••••••••••••••••

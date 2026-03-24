@@ -25,6 +25,9 @@ type OpenClawSetupState = {
   enabled_channels: string[];
   enabled_skills: string[];
   telegram_ready: boolean;
+  telegram_bot_handle?: string;
+  telegram_bot_username?: string;
+  telegram_bot_name?: string;
 };
 
 type InstalledAgent = {
@@ -711,6 +714,12 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
                       <dt className="text-[11px] uppercase tracking-[0.24em] text-zinc-500">Model</dt>
                       <dd className="mt-1 break-all">{setup.model || "not configured"}</dd>
                     </div>
+                    {setup.telegram_bot_handle ? (
+                      <div>
+                        <dt className="text-[11px] uppercase tracking-[0.24em] text-zinc-500">Telegram bot</dt>
+                        <dd className="mt-1">{setup.telegram_bot_handle}</dd>
+                      </div>
+                    ) : null}
                   </>
                 ) : null}
                 {isOpenClaw && setupRequired && !isInstalling && !isUninstalling ? (

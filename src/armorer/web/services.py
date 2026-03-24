@@ -139,6 +139,7 @@ def status_summary() -> dict[str, Any]:
     tg_running = bool(list_running_telegram_gateway_pids())
     telegram_enabled = _bool_setting(cm.get_key("ARMORER_GATEWAY_TELEGRAM_ENABLED"), default=True)
     telegram_bot_token = bool((cm.get_key("TELEGRAM_BOT_TOKEN") or "").strip())
+    telegram_bot_identity = _telegram_bot_identity(str(cm.get_key("TELEGRAM_BOT_TOKEN") or "").strip())
     telegram_alert_chat_id = str(guard_settings.get("telegram_alert_chat_id") or cm.get_key("TELEGRAM_ALERT_CHAT_ID") or "").strip()
     telegram_admin_chat_ids = list(guard_settings.get("telegram_admin_chat_ids", []) or _split_list(cm.get_key("ARMORER_TELEGRAM_ADMIN_CHAT_IDS")))
     telegram_admin_user_ids = list(guard_settings.get("telegram_admin_user_ids", []) or _split_list(cm.get_key("ARMORER_TELEGRAM_ADMIN_USER_IDS")))
@@ -160,6 +161,9 @@ def status_summary() -> dict[str, Any]:
         "telegram": {
             "enabled": telegram_enabled,
             "bot_token_configured": telegram_bot_token,
+            "bot_handle": telegram_bot_identity.get("handle", ""),
+            "bot_username": telegram_bot_identity.get("username", ""),
+            "bot_name": telegram_bot_identity.get("name", ""),
             "routing_configured": telegram_has_routing,
             "setup_complete": telegram_setup_complete,
         },
@@ -244,6 +248,30 @@ def _validate_telegram_bot_token(token: str) -> tuple[bool, str, dict[str, Any]]
         bot = TelegramGateway(bot_token=token).get_me()
     except Exception as exc:
         return False, f"Armorer could not verify that Telegram bot token. {exc}", {}
+
+
+def _telegram_bot_identity(token: str) -> dict[str, str]:
+    raw_token = str(token or "").strip()
+    if not raw_token:
+        return {}
+    try:
+        gateway = TelegramGateway(bot_token=raw_token)
+        bot = gateway.get_me() or {}
+        username = str(bot.get("username") or "").strip()
+        first_name = str(bot.get("first_name") or "").strip()
+        try:
+            gateway.close()
+        except Exception:
+            pass
+        payload: dict[str, str] = {}
+        if username:
+            payload["username"] = username
+            payload["handle"] = f"@{username}"
+        if first_name:
+            payload["name"] = first_name
+        return payload
+    except Exception:
+        return {}
     if not isinstance(bot, dict) or not bot.get("id"):
         return False, "Telegram accepted the request, but did not return valid bot details.", {}
     username = str(bot.get("username") or "").strip()
@@ -373,6 +401,7 @@ def _structured_settings_payload(cm: ConfigManager, non_secret: list[dict[str, A
             _bool_setting(cm.get_key("ARMORER_TELEGRAM_ALLOW_UNCONFIGURED_ADMINS"), default=False),
         )
     )
+    telegram_bot_identity = _telegram_bot_identity(str(cm.get_key("TELEGRAM_BOT_TOKEN") or "").strip())
     return {
         "llm": {
             "provider": provider,
@@ -405,6 +434,9 @@ def _structured_settings_payload(cm: ConfigManager, non_secret: list[dict[str, A
         "telegram": {
             "gateway_enabled": _bool_setting(cm.get_key("ARMORER_GATEWAY_TELEGRAM_ENABLED"), default=True),
             "bot_token_configured": bool(cm.get_key("TELEGRAM_BOT_TOKEN")),
+            "bot_handle": telegram_bot_identity.get("handle", ""),
+            "bot_username": telegram_bot_identity.get("username", ""),
+            "bot_name": telegram_bot_identity.get("name", ""),
             "alert_chat_id": telegram_alert_chat_id,
             "admin_chat_ids": telegram_admin_chat_ids,
             "admin_user_ids": telegram_admin_user_ids,
@@ -836,6 +868,14 @@ def openclaw_setup_summary(agent: str) -> dict[str, Any]:
     setup = _openclaw_setup_state_from_context(context)
     if app:
         install_dir = resolve_openclaw_registered_install_path(app.install_path)
+        cfg = ConfigManager()
+        telegram_bot_identity = _telegram_bot_identity(
+            str(cfg.get_scoped_secret(agent, "TELEGRAM_BOT_TOKEN", fallback_to_global=False) or "").strip()
+        )
+        if telegram_bot_identity:
+            setup["telegram_bot_handle"] = telegram_bot_identity.get("handle", "")
+            setup["telegram_bot_username"] = telegram_bot_identity.get("username", "")
+            setup["telegram_bot_name"] = telegram_bot_identity.get("name", "")
         try:
             pending_pairings = discover_openclaw_pairing_requests(install_dir, "telegram")
         except Exception:
@@ -899,6 +939,20 @@ def apply_openclaw_setup(agent: str, payload: dict[str, Any]) -> dict[str, Any]:
     web_secret = str(payload.get("webSearchApiKey") or "").strip()
     if web_key and web_secret:
         secrets[web_key] = web_secret
+
+    cfg = ConfigManager()
+    armorer_telegram_token = str(cfg.get_armorer_telegram_bot_token() or cfg.get_key("TELEGRAM_BOT_TOKEN") or "").strip()
+    effective_openclaw_telegram_token = telegram_bot_token or str(
+        cfg.get_scoped_secret(agent, "TELEGRAM_BOT_TOKEN", fallback_to_global=False) or ""
+    ).strip()
+    if telegram_enabled and effective_openclaw_telegram_token and armorer_telegram_token and effective_openclaw_telegram_token == armorer_telegram_token:
+        return {
+            "ok": False,
+            "message": "OpenClaw cannot use the same Telegram bot token as Armorer. Add a dedicated bot token for this agent.",
+            "errors": [
+                "The OpenClaw Telegram bot token matches Armorer's Telegram bot token. Use a different bot token so the two runtimes do not fight over the same Telegram updates.",
+            ],
+        }
 
     matched_pairing_request: dict[str, Any] | None = None
     pairing_codes = {"telegram": pairing_code} if pairing_code and telegram_enabled else None

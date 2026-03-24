@@ -168,6 +168,13 @@ function newSetupForm(payload: OpenClawSetupPayload): OpenClawSetupForm {
   };
 }
 
+function sameStringList(left: string[], right: string[]) {
+  const a = [...left].map((item) => item.trim()).filter(Boolean).sort();
+  const b = [...right].map((item) => item.trim()).filter(Boolean).sort();
+  if (a.length !== b.length) return false;
+  return a.every((item, index) => item === b[index]);
+}
+
 export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
   const router = useRouter();
   const [token, setToken] = useState("");
@@ -336,7 +343,21 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
     { title: "Starting OpenClaw", detail: "Armorer is bringing the OpenClaw runtime up with the new configuration." },
     { title: "Refreshing status", detail: "Armorer is checking the resulting setup state and loading the next step." },
   ];
-  const setupApplied = Boolean(payload && !payload.setup.requires_setup);
+  const hasPendingConfigChanges = useMemo(() => {
+    if (!payload || !form) return false;
+    const current = payload.context.current_config;
+    const currentTelegramEnabled = (current.enabled_channels || []).includes("telegram");
+    if ((current.primary_provider || "") !== (form.provider || "")) return true;
+    if ((current.default_model || "") !== (form.model || "")) return true;
+    if ((current.web_search_provider || "disabled") !== (form.webSearchProvider || "disabled")) return true;
+    if (currentTelegramEnabled !== Boolean(form.telegramEnabled)) return true;
+    if (!sameStringList(current.enabled_skills || [], form.enabledSkills || [])) return true;
+    if (form.providerApiKey.trim()) return true;
+    if (form.telegramBotToken.trim()) return true;
+    if (form.webSearchApiKey.trim()) return true;
+    return false;
+  }, [form, payload]);
+  const setupApplied = Boolean(payload && !payload.setup.requires_setup && !hasPendingConfigChanges);
   const showPairStep = Boolean(form?.telegramEnabled);
   const modelStepComplete = Boolean(form?.provider && form?.model && (!providerCredentialMeta || providerCredentialMeta.present || form.providerApiKey.trim()));
   const skillsStepComplete = true;
@@ -413,7 +434,10 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
     if (currentStep === 6 && !showPairStep) {
       setCurrentStep(5);
     }
-  }, [currentStep, setupApplied, showPairStep]);
+    if (currentStep === 6 && hasPendingConfigChanges) {
+      setCurrentStep(5);
+    }
+  }, [currentStep, hasPendingConfigChanges, setupApplied, showPairStep]);
 
   const applySetup = async () => {
     if (!form) return;
@@ -1095,7 +1119,7 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
             <div className="text-[11px] uppercase tracking-[0.24em] text-zinc-500">Step 6</div>
             <h2 className="mt-2 text-[1.2rem] font-semibold tracking-tight text-zinc-50">Finish Telegram pairing</h2>
             <p className="mt-2 text-sm leading-7 text-zinc-400">
-              Now that OpenClaw has been configured and started, you can complete Telegram pairing if the gateway is asking for a code.
+              Now that OpenClaw has been configured and started, you can finish Telegram access. If OpenClaw already recognizes your Telegram identity, no pairing code is needed.
             </p>
             <div className="mt-5 rounded-[22px] border border-zinc-800/80 bg-zinc-950/55 p-4">
               <div className="text-sm font-medium text-zinc-100">Current status</div>
@@ -1135,6 +1159,15 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
               </div>
             ) : null}
 
+            {telegramPairingConnected && !pairingPending ? (
+              <div className="mt-5 rounded-[22px] border border-emerald-500/20 bg-emerald-500/10 p-4">
+                <div className="text-sm font-medium text-emerald-100">Telegram is already authorized</div>
+                <p className="mt-1 text-sm leading-7 text-emerald-100/80">
+                  This OpenClaw agent already recognizes your Telegram identity, so a pairing code is optional. You can keep chatting with the bot normally unless you want to force a fresh pairing flow.
+                </p>
+              </div>
+            ) : null}
+
             {!runtimeReadyForPairing ? (
               <div className="mt-5 rounded-[24px] border border-amber-500/20 bg-[linear-gradient(180deg,rgba(245,158,11,0.10),rgba(9,9,11,0.78))] p-5">
                 <div className="flex items-start justify-between gap-4">
@@ -1167,15 +1200,23 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
             <div className="mt-5 rounded-[22px] border border-zinc-800/80 bg-zinc-950/55 p-4">
               <div className="text-sm font-medium text-zinc-100">Pairing code</div>
               <p className="mt-1 text-sm leading-7 text-zinc-400">
-                {pairingPending
-                  ? "You can paste the code manually, or just approve the detected request directly."
-                  : "Send a message to the Telegram bot now. When OpenClaw replies with a pairing code, paste it here so Armorer can approve it and verify the channel."}
+                {telegramPairingConnected && !pairingPending
+                  ? "A pairing code is optional because this Telegram identity is already authorized. Only use it if OpenClaw creates a fresh pairing request and asks for one."
+                  : pairingPending
+                    ? "You can paste the code manually, or just approve the detected request directly."
+                    : "Send a message to the Telegram bot now. When OpenClaw replies with a pairing code, paste it here so Armorer can approve it and verify the channel."}
               </p>
               <input
                 value={form.pairingCode}
                 onChange={(event) => setForm((current) => current ? { ...current, pairingCode: event.target.value } : current)}
                 className="mt-4 w-full rounded-2xl border border-zinc-800 bg-zinc-900/80 px-4 py-3 text-sm uppercase tracking-[0.2em] text-zinc-100"
-                placeholder={pairingPending ? "Optional when a request is already detected" : "Paste the Telegram pairing code"}
+                placeholder={
+                  telegramPairingConnected && !pairingPending
+                    ? "Optional when Telegram is already authorized"
+                    : pairingPending
+                      ? "Optional when a request is already detected"
+                      : "Paste the Telegram pairing code"
+                }
               />
               {pairingPending ? (
                 <div className="mt-4 inline-flex items-center gap-2 rounded-2xl border border-amber-500/20 bg-amber-500/10 px-4 py-3 text-sm text-amber-200">
@@ -1186,6 +1227,11 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
               {!pairingPending && !telegramPairingConnected ? (
                 <div className="mt-4 rounded-2xl border border-zinc-800 bg-zinc-950/60 px-4 py-3 text-sm text-zinc-400">
                   No pending pairing request is visible yet. Send the bot a message first, then come back and paste the code it returns.
+                </div>
+              ) : null}
+              {telegramPairingConnected && !pairingPending ? (
+                <div className="mt-4 rounded-2xl border border-zinc-800 bg-zinc-950/60 px-4 py-3 text-sm text-zinc-400">
+                  OpenClaw already sees this Telegram identity as allowed. You can continue chatting without waiting for a code.
                 </div>
               ) : null}
             </div>
@@ -1243,6 +1289,9 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
               {currentStep === 6 && !runtimeReadyForPairing ? (
                 <p className="mt-1 text-xs text-zinc-400">Wait for OpenClaw to be running before sending Telegram messages or approving pairing.</p>
               ) : null}
+              {currentStep === 6 && runtimeReadyForPairing && telegramPairingConnected && !pairingPending ? (
+                <p className="mt-1 text-xs text-zinc-400">Telegram is already authorized for this agent. A pairing code is optional unless you trigger a fresh pairing request.</p>
+              ) : null}
               {currentStep === 6 && runtimeReadyForPairing && !pairingActionReady && !telegramPairingConnected ? (
                 <p className="mt-1 text-xs text-zinc-400">Send a Telegram message to the bot first, then paste the returned pairing code or approve the detected request.</p>
               ) : null}
@@ -1283,7 +1332,7 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
                   className="inline-flex items-center gap-2 rounded-2xl bg-emerald-400 px-5 py-3 text-sm font-semibold text-zinc-950 disabled:cursor-not-allowed disabled:opacity-60"
                 >
                   {busy ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <CheckCircle2 className="h-4 w-4" />}
-                  {telegramPairingConnected ? "Refresh pairing" : pairingPending ? "Approve detected request" : "Approve pairing"}
+                  {telegramPairingConnected ? "Refresh Telegram status" : pairingPending ? "Approve detected request" : "Approve pairing"}
                 </button>
               )}
             </div>

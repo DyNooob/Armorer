@@ -61,6 +61,16 @@ def _is_channel_secret(key_name: str) -> bool:
     return any(key_name in values for values in _CHANNEL_ENV_KEYS.values())
 
 
+def _channel_secret_value(cfg: ConfigManager, agent: str, key_name: str) -> Optional[str]:
+    return cfg.get_scoped_secret(agent, key_name, fallback_to_global=False)
+
+
+def _secret_value(cfg: ConfigManager, agent: str, key_name: str) -> Optional[str]:
+    if _is_channel_secret(key_name):
+        return _channel_secret_value(cfg, agent, key_name)
+    return cfg.find_vault_key(key_name) or cfg.get_key(key_name)
+
+
 def _resolve_app(agent: str):
     registry = AppRegistry()
     app = registry.get_app(agent)
@@ -314,10 +324,7 @@ def _collect_effective_secrets(
         current = str(effective.get(key_name) or "").strip()
         if current:
             return
-        if _is_channel_secret(key_name):
-            value = staged_secrets.get(key_name) or cfg.get_scoped_secret(agent, key_name)
-        else:
-            value = staged_secrets.get(key_name) or cfg.find_vault_key(key_name) or cfg.get_key(key_name)
+        value = staged_secrets.get(key_name) or _secret_value(cfg, agent, key_name)
         if value:
             effective[key_name] = value
 
@@ -361,26 +368,26 @@ def get_openclaw_setup_context(agent: str) -> Dict[str, Any]:
         required_credentials[env_key] = {
             "kind": "provider",
             "provider": provider,
-            "present": bool(cfg.find_vault_key(env_key) or cfg.get_key(env_key)),
+            "present": bool(_secret_value(cfg, agent, env_key)),
             "help": _credential_hint(env_key),
         }
     for keys in _CHANNEL_ENV_KEYS.values():
         for env_key in keys:
             required_credentials[env_key] = {
                 "kind": "channel",
-                "present": bool(cfg.find_vault_key(env_key) or cfg.get_key(env_key)),
+                "present": bool(_secret_value(cfg, agent, env_key)),
                 "help": _credential_hint(env_key),
             }
     for provider, env_key in _WEB_ENV_KEYS.items():
         required_credentials[env_key] = {
             "kind": "web",
             "provider": provider,
-            "present": bool(cfg.find_vault_key(env_key) or cfg.get_key(env_key)),
+            "present": bool(_secret_value(cfg, agent, env_key)),
             "help": _credential_hint(env_key),
         }
 
     provider_env = _PROVIDER_ENV_KEYS.get(current.primary_provider, "")
-    current_provider_key_present = bool(provider_env and (cfg.find_vault_key(provider_env) or cfg.get_key(provider_env)))
+    current_provider_key_present = bool(provider_env and _secret_value(cfg, agent, provider_env))
     channel_state = {
         channel: {
             "enabled": channel in current.enabled_channels,
@@ -388,18 +395,18 @@ def get_openclaw_setup_context(agent: str) -> Dict[str, Any]:
             "present_keys": [
                 key_name
                 for key_name in _CHANNEL_ENV_KEYS.get(channel, [])
-                if cfg.find_vault_key(key_name) or cfg.get_key(key_name)
+                if _secret_value(cfg, agent, key_name)
             ],
             "missing_keys": [
                 key_name
                 for key_name in _CHANNEL_ENV_KEYS.get(channel, [])
-                if not (cfg.find_vault_key(key_name) or cfg.get_key(key_name))
+                if not _secret_value(cfg, agent, key_name)
             ],
         }
         for channel in _CHANNEL_CHOICES
     }
     web_env = _WEB_ENV_KEYS.get(current.web_search_provider, "")
-    web_key_present = bool(web_env and (cfg.find_vault_key(web_env) or cfg.get_key(web_env)))
+    web_key_present = bool(web_env and _secret_value(cfg, agent, web_env))
     next_questions: List[str] = []
     if current.primary_provider:
         next_questions.append(
@@ -527,7 +534,7 @@ def validate_openclaw_selection(
         errors.append(f"Unsupported provider '{proposed.primary_provider}'.")
 
     provider_env = _PROVIDER_ENV_KEYS.get(proposed.primary_provider)
-    if provider_env and not (staged_secrets.get(provider_env) or cfg.find_vault_key(provider_env) or cfg.get_key(provider_env)):
+    if provider_env and not (staged_secrets.get(provider_env) or _secret_value(cfg, agent, provider_env)):
         missing_credentials.append({"key": provider_env, "reason": f"Required for provider '{proposed.primary_provider}'.", "help": _credential_hint(provider_env)})
 
     invalid_channels = [channel for channel in proposed.enabled_channels if channel not in _CHANNEL_CHOICES]
@@ -535,13 +542,13 @@ def validate_openclaw_selection(
         errors.append(f"Unsupported channels: {', '.join(invalid_channels)}.")
     for channel in proposed.enabled_channels:
         for env_key in _CHANNEL_ENV_KEYS.get(channel, []):
-            if not (staged_secrets.get(env_key) or cfg.find_vault_key(env_key) or cfg.get_key(env_key)):
+            if not (staged_secrets.get(env_key) or _secret_value(cfg, agent, env_key)):
                 missing_credentials.append({"key": env_key, "reason": f"Required for channel '{channel}'.", "help": _credential_hint(env_key)})
 
     if proposed.web_search_provider not in _WEB_CHOICES:
         errors.append(f"Unsupported web search provider '{proposed.web_search_provider}'.")
     web_env = _WEB_ENV_KEYS.get(proposed.web_search_provider)
-    if web_env and not (staged_secrets.get(web_env) or cfg.find_vault_key(web_env) or cfg.get_key(web_env)):
+    if web_env and not (staged_secrets.get(web_env) or _secret_value(cfg, agent, web_env)):
         missing_credentials.append({"key": web_env, "reason": f"Required for web search provider '{proposed.web_search_provider}'.", "help": _credential_hint(web_env)})
 
     available_skills = {skill.key for skill in discover_openclaw_skills(install_dir)}
