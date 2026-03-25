@@ -233,6 +233,30 @@ def test_openclaw_playbook_defaults_new_env_to_ghcr_main(tmp_path):
     assert "OPENCLAW_IMAGE=openclaw:local" not in env_text
 
 
+def test_openclaw_optional_scanner_hook_stays_optional_through_loader_and_detection(tmp_path):
+    playbook = resolve_playbook("openclaw")
+    assert playbook is not None
+
+    optional_step = next(
+        cmd for cmd in (playbook.commands or [])
+        if cmd.label == "Security preflight: optional external skill scanner hook"
+    )
+    assert optional_step.required is False
+
+    installer = _make_installer_for_env(tmp_path)
+    installer.app_name = "openclaw"
+    installer.install_dir = tmp_path
+    installer._compose_dir = tmp_path
+    (tmp_path / ".env.example").write_text("# example\n")
+
+    detected = installer._detect_setup_sequence()
+    detected_optional = next(
+        step for step in detected
+        if step["label"] == "Security preflight: optional external skill scanner hook"
+    )
+    assert detected_optional["required"] is False
+
+
 @patch("armorer.docker_runner.compose_run")
 def test_openclaw_security_gate_uses_resolved_runtime_env(mock_compose_run, tmp_path, monkeypatch):
     installer = _make_installer_for_env(tmp_path)

@@ -1322,6 +1322,7 @@ class DynamicInstaller(BaseInstaller):
                     "label": cmd.label,
                     "command": cmd.command,
                     "cwd": str(cmd_cwd.resolve()),
+                    "required": bool(getattr(cmd, "required", True)),
                 })
 
         # 1. Find .env.default / .env.example files that need copying
@@ -1618,13 +1619,13 @@ class DynamicInstaller(BaseInstaller):
             cmd_cwd = self._host_visible_path(raw_cmd_cwd)
             if not Path(cmd_cwd).exists():
                 continue
-            steps.append({
-                "type": "command",
-                "label": cmd.label,
-                "command": cmd.command,
-                "cwd": str(cmd_cwd),
-                "required": True,
-            })
+                steps.append({
+                    "type": "command",
+                    "label": cmd.label,
+                    "command": cmd.command,
+                    "cwd": str(cmd_cwd),
+                    "required": bool(getattr(cmd, "required", True)),
+                })
 
         if steps:
             console.print(f"  [dim]Preparing known repo for {self.app_name} before plan inference.[/dim]")

@@ -23,6 +23,7 @@ class PlaybookCommand:
     label: str
     command: str
     cwd: str = "."
+    required: bool = True
 
 
 @dataclass
@@ -102,6 +103,7 @@ def _load_playbook(name: str) -> Optional[AgentPlaybook]:
                 label=str(c.get("label", "setup")).strip(),
                 command=str(c.get("command")).strip(),
                 cwd=str(c.get("cwd", ".")).strip() or ".",
+                required=bool(c.get("required", True)),
             )
         )
     post_cmd_objs: List[PlaybookCommand] = []
@@ -113,6 +115,7 @@ def _load_playbook(name: str) -> Optional[AgentPlaybook]:
                 label=str(c.get("label", "post-setup")).strip(),
                 command=str(c.get("command")).strip(),
                 cwd=str(c.get("cwd", ".")).strip() or ".",
+                required=bool(c.get("required", True)),
             )
         )
     run_cmd_objs: List[PlaybookRunCommand] = []
