@@ -91,6 +91,7 @@ setup:
         fi'
       cwd: .
     - label: "Security preflight: optional external skill scanner hook"
+      required: false
       command: >-
         bash -lc 'set -euo pipefail;
         if [ -z "${ARMORER_SKILL_SCANNER_CMD:-}" ]; then
