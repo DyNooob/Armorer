@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 from threading import Lock, Thread
 from collections import deque
@@ -20,6 +21,27 @@ _JOB_LOCK = Lock()
 _JOB_THREADS: dict[str, Thread] = {}
 _STALE_JOB_AFTER_S = 120.0
 _HEARTBEAT_INTERVAL_S = 5.0
+
+
+def _project_root() -> Path:
+    return Path(__file__).resolve().parents[3]
+
+
+def _resolve_armorer_invocation() -> tuple[list[str], Path | None]:
+    root = _project_root()
+    candidates = [
+        root / ".venv" / "bin" / "armorer",
+        root / ".venv" / "Scripts" / "armorer.exe",
+        root / ".venv" / "Scripts" / "armorer",
+    ]
+    for candidate in candidates:
+        if candidate.exists():
+            return [str(candidate)], root
+
+    if shutil.which("uv"):
+        return ["uv", "run", "armorer"], root
+
+    return ["armorer"], None
 
 
 
@@ -333,7 +355,8 @@ def reconcile_job_state(job_id: str, data: Optional[Dict[str, Any]] = None, pers
 
 def _start_background_job(job_type: str, args: List[str], description: str) -> Dict[str, Any]:
     job_id = str(uuid.uuid4())
-    command = ["armorer"] + args
+    command_prefix, command_cwd = _resolve_armorer_invocation()
+    command = command_prefix + args
     initial = {
         "job_id": job_id,
         "type": job_type,
@@ -366,6 +389,7 @@ def _start_background_job(job_type: str, args: List[str], description: str) -> D
         try:
             proc = subprocess.Popen(
                 command,
+                cwd=str(command_cwd) if command_cwd is not None else None,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
@@ -495,9 +519,12 @@ def _start_background_job(job_type: str, args: List[str], description: str) -> D
 
 def _run_armorer(args: List[str], timeout: Optional[int] = None) -> Dict[str, Any]:
     """Run an armorer CLI command non-interactively and capture output."""
-    cmd = ["armorer"] + args
+    command_prefix, command_cwd = _resolve_armorer_invocation()
+    cmd = command_prefix + args
     try:
         run_kwargs = {"capture_output": True, "text": True}
+        if command_cwd is not None:
+            run_kwargs["cwd"] = str(command_cwd)
         if timeout is not None and timeout > 0:
             run_kwargs["timeout"] = timeout
         res = subprocess.run(cmd, **run_kwargs)

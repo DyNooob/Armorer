@@ -2,7 +2,12 @@ import json
 import time
 from pathlib import Path
 
-from armorer.tools.orchestrator import get_job_status, reconcile_job_state, start_install_agent_job
+from armorer.tools.orchestrator import (
+    _resolve_armorer_invocation,
+    get_job_status,
+    reconcile_job_state,
+    start_install_agent_job,
+)
 
 
 class _FakeStdout:
@@ -40,6 +45,21 @@ def test_start_install_agent_job_writes_and_completes(monkeypatch, tmp_path):
     assert status["ok"] is True
     assert status["status"] == "completed"
     assert "Provisioning complete" in "\n".join(status.get("recent_output") or [])
+
+
+def test_resolve_armorer_invocation_prefers_repo_local_venv(monkeypatch, tmp_path):
+    repo = tmp_path / "repo"
+    cli = repo / ".venv" / "bin" / "armorer"
+    cli.parent.mkdir(parents=True, exist_ok=True)
+    cli.write_text("#!/bin/sh\n")
+
+    monkeypatch.setattr("armorer.tools.orchestrator._project_root", lambda: repo)
+    monkeypatch.setattr("armorer.tools.orchestrator.shutil.which", lambda name: None)
+
+    command, cwd = _resolve_armorer_invocation()
+
+    assert command == [str(cli)]
+    assert cwd == repo
 
 
 def test_reconcile_job_state_marks_old_running_job_stale(monkeypatch, tmp_path):
