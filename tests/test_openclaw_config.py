@@ -3,8 +3,10 @@ import socket
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+import os
 
 from armorer.apps.openclaw import OpenClawInstanceConfig, apply_openclaw_instance_config
+from armorer.apps.openclaw.config_adapter import _repair_openclaw_runtime_access
 from armorer.main import _build_runtime_env
 from armorer.openclaw_config import (
     canonicalize_openclaw_mount_env_paths,
@@ -246,6 +248,33 @@ services:
     assert len(data["gateway"]["auth"]["token"]) >= 16
     assert data["gateway"]["remote"]["token"] == data["gateway"]["auth"]["token"]
     assert data["gateway"]["controlUi"]["allowedOrigins"]
+
+
+def test_repair_openclaw_runtime_access_ignores_stale_nested_workspace(tmp_path, monkeypatch):
+    config_dir = tmp_path / ".openclaw"
+    workspace_dir = tmp_path / "workspace"
+    stale_workspace = config_dir / "workspace"
+    config_dir.mkdir(parents=True)
+    workspace_dir.mkdir(parents=True)
+    stale_workspace.mkdir(parents=True)
+    config_path = config_dir / "openclaw.json"
+    runtime_env_path = config_dir / ".env"
+    config_path.write_text("{}\n")
+    runtime_env_path.write_text("TELEGRAM_BOT_TOKEN=test\n")
+
+    real_chmod = Path.chmod
+
+    def fake_chmod(self, mode):
+        if Path(self) == stale_workspace:
+            raise PermissionError(1, "Operation not permitted", str(self))
+        return real_chmod(self, mode)
+
+    monkeypatch.setattr(Path, "chmod", fake_chmod)
+    monkeypatch.setattr(os, "chown", lambda *args, **kwargs: None)
+
+    issues = _repair_openclaw_runtime_access(tmp_path, config_path, runtime_env_path)
+
+    assert issues == []
 
 
 def test_canonicalize_openclaw_mount_env_paths_uses_host_visible_runtime_dir(tmp_path, monkeypatch):

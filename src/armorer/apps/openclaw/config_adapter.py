@@ -258,11 +258,15 @@ def _repair_openclaw_runtime_access(install_dir: Path, config_path: Path, runtim
         except Exception as exc:
             issues.append(f"Could not set permissions on {path.name}: {exc}")
 
+    stale_config_workspace = config_dir / "workspace"
+
     for root_dir in (config_dir, workspace_dir):
         if root_dir.exists():
             _touch_permissions(root_dir, 0o755)
         for dirpath, dirnames, filenames in os.walk(root_dir):
             current_dir = Path(dirpath)
+            if current_dir == config_dir and "workspace" in dirnames and stale_config_workspace != workspace_dir:
+                dirnames[:] = [name for name in dirnames if name != "workspace"]
             _touch_permissions(current_dir, 0o755)
             for dirname in dirnames:
                 _touch_permissions(current_dir / dirname, 0o755)
