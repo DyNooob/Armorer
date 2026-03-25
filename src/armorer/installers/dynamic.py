@@ -85,6 +85,19 @@ _OPENCLAW_MIN_DOCKER_MEMORY_GIB = 12.0
 _OPENCLAW_MIN_FREE_DISK_GIB = 10.0
 
 
+def _pick_writable_lock_dir() -> Path:
+    repo_dir = Path.cwd() / ".armorer" / "locks"
+    fallback_dir = Path.home() / ".armorer" / "locks-local"
+    for candidate in (repo_dir, fallback_dir):
+        try:
+            candidate.mkdir(parents=True, exist_ok=True)
+            if os.access(candidate, os.R_OK | os.W_OK | os.X_OK):
+                return candidate
+        except Exception:
+            continue
+    return fallback_dir
+
+
 def _normalized_architecture(info: Optional[dict[str, Any]]) -> str:
     if not isinstance(info, dict):
         return ""
@@ -445,7 +458,7 @@ class DynamicInstaller(BaseInstaller):
             session_id=self.session_id,
             agent_name=f"armorer:{safe_app_name}"
         )
-        self._lock_dir = Path.cwd() / ".armorer" / "locks"
+        self._lock_dir = _pick_writable_lock_dir()
         self._install_lock_path = self._lock_dir / f"{self._safe_app_name}.lock"
         self._install_lock_fd = None
         self._image_policy_failures: list[str] = []
@@ -923,10 +936,22 @@ class DynamicInstaller(BaseInstaller):
         self._lock_dir.mkdir(parents=True, exist_ok=True)
         # Use r+ / w+ without truncating existing content before lock acquisition.
         # Opening with plain "w+" would erase the owner PID even on lock contention.
-        if self._install_lock_path.exists():
-            lock_fd = open(self._install_lock_path, "r+")
-        else:
-            lock_fd = open(self._install_lock_path, "w+")
+        try:
+            if self._install_lock_path.exists():
+                lock_fd = open(self._install_lock_path, "r+")
+            else:
+                lock_fd = open(self._install_lock_path, "w+")
+        except PermissionError:
+            fallback_dir = Path.home() / ".armorer" / "locks-local"
+            try:
+                fallback_dir.mkdir(parents=True, exist_ok=True)
+            except Exception:
+                pass
+            if self._lock_dir != fallback_dir:
+                self._lock_dir = fallback_dir
+                self._install_lock_path = self._lock_dir / f"{self._safe_app_name}.lock"
+                return self._acquire_install_lock()
+            raise
         try:
             fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
