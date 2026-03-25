@@ -59,6 +59,9 @@ type JobPayload = {
   phase: string;
   message: string;
   recent_output?: string[];
+  result?: {
+    stdout_tail?: string;
+  };
 };
 
 type PendingInstall = {
@@ -190,11 +193,71 @@ function installHeadline(job?: JobPayload | null, agentId?: string): string {
 }
 
 function installSummary(job?: JobPayload | null, alias?: string): string {
+  const failure = installFailureSummary(job);
+  if (failure) return failure;
   const phase = installPhaseKey(job);
   if (phase === "install") return `${alias || "This agent"} is being installed by Armorer. You can keep browsing while this runs in the background.`;
   if (phase === "verify") return "Armorer is verifying that the install completed cleanly before it appears as ready.";
   if (phase === "setup") return "Install is almost done. Armorer will bring you into setup automatically when it is ready.";
   return "Armorer is preparing the environment and starting the install job.";
+}
+
+function installFailureSummary(job?: JobPayload | null): string {
+  const status = String(job?.status || "").toLowerCase();
+  if (status !== "failed") return "";
+
+  const lines = [
+    ...(job?.recent_output || []),
+    String(job?.result?.stdout_tail || ""),
+    String(job?.message || ""),
+  ]
+    .flatMap((entry) => String(entry || "").split("\n"))
+    .map((line) => line.trim())
+    .filter(Boolean);
+
+  const memoryLine = lines.find((line) => /memory is too low/i.test(line));
+  if (memoryLine) {
+    return memoryLine.replace(/^[\u2502\s]+|[\u2502\s]+$/g, "");
+  }
+
+  const diskLine = lines.find((line) => /free disk/i.test(line) && /required/i.test(line));
+  if (diskLine) {
+    return diskLine.replace(/^[\u2502\s]+|[\u2502\s]+$/g, "");
+  }
+
+  const preflightIndex = lines.findIndex((line) => /openclaw preflight/i.test(line));
+  if (preflightIndex >= 0) {
+    const detail = lines
+      .slice(preflightIndex + 1)
+      .map((line) => line.replace(/^[\u2502\s]+|[\u2502\s]+$/g, ""))
+      .find((line) => line && !/^fix:/i.test(line) && !/^override thresholds/i.test(line));
+    if (detail) return detail;
+  }
+
+  return "";
+}
+
+function installFailureDetails(job?: JobPayload | null): string[] {
+  const status = String(job?.status || "").toLowerCase();
+  if (status !== "failed") return [];
+  const lines = [
+    ...(job?.recent_output || []),
+    String(job?.result?.stdout_tail || ""),
+  ]
+    .flatMap((entry) => String(entry || "").split("\n"))
+    .map((line) => line.replace(/^[\u2502\s]+|[\u2502\s]+$/g, "").trim())
+    .filter(Boolean);
+
+  const picked = lines.filter(
+    (line) =>
+      /detected memory:/i.test(line) ||
+      /detected free disk:/i.test(line) ||
+      /memory is too low/i.test(line) ||
+      /free disk/i.test(line) && /required/i.test(line) ||
+      /increase docker memory/i.test(line) ||
+      /retry the install/i.test(line),
+  );
+  return [...new Set(picked)].slice(0, 5);
 }
 
 function installStepPill(label: string, state: "done" | "current" | "pending") {
@@ -319,8 +382,8 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
           } catch {
             // Ignore storage errors.
           }
+          setMessage(installFailureSummary(job) || job.message || "Install failed.");
           setPendingInstall(null);
-          setMessage(job.message || "Install failed.");
         }
       } catch {
         window.setTimeout(poll, 2000);
@@ -642,21 +705,23 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
         <section className={`${panelClass()} p-6`}>
           {(() => {
             const activePhase = installPhaseKey(pendingInstallJob);
+            const failureDetails = installFailureDetails(pendingInstallJob);
+            const failed = String(pendingInstallJob?.status || "").toLowerCase() === "failed";
             return (
               <>
           <div className="flex items-start justify-between gap-4">
             <div>
-              <div className="text-[11px] uppercase tracking-[0.24em] text-zinc-500">Installing now</div>
+              <div className="text-[11px] uppercase tracking-[0.24em] text-zinc-500">{failed ? "Install failed" : "Installing now"}</div>
               <h2 className="mt-2 text-[1.35rem] font-semibold tracking-tight text-zinc-50">{pendingInstall.alias}</h2>
               <p className="mt-2 text-sm leading-7 text-zinc-400">
                 {installSummary(pendingInstallJob, pendingInstall.alias)}
               </p>
             </div>
-            <div className="rounded-2xl border border-emerald-500/20 bg-emerald-500/10 p-3">
-              <LoaderCircle className="h-5 w-5 animate-spin text-emerald-200" />
+            <div className={`rounded-2xl border p-3 ${failed ? "border-amber-500/20 bg-amber-500/10" : "border-emerald-500/20 bg-emerald-500/10"}`}>
+              <LoaderCircle className={`h-5 w-5 ${failed ? "text-amber-200" : "animate-spin text-emerald-200"}`} />
             </div>
           </div>
-          <div className="mt-5 rounded-[24px] border border-zinc-800/80 bg-zinc-950/55 p-5">
+          <div className={`mt-5 rounded-[24px] border p-5 ${failed ? "border-amber-500/20 bg-amber-500/5" : "border-zinc-800/80 bg-zinc-950/55"}`}>
             <div className="text-sm font-medium text-zinc-100">
               {installHeadline(pendingInstallJob, pendingInstall.agentId)}
             </div>
@@ -669,6 +734,16 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
               {installStepPill("Verify", installStepState(activePhase, "verify"))}
               {installStepPill("Setup", installStepState(activePhase, "setup"))}
             </div>
+            {failureDetails.length ? (
+              <div className="mt-4 rounded-2xl border border-amber-500/20 bg-black/20 p-4">
+                <div className="text-[11px] uppercase tracking-[0.24em] text-amber-200/80">Why it failed</div>
+                <div className="mt-2 space-y-1 text-sm text-amber-100/90">
+                  {failureDetails.map((line) => (
+                    <div key={line}>{line}</div>
+                  ))}
+                </div>
+              </div>
+            ) : null}
             {pendingInstall.jobId ? (
               <div className="mt-4">
                 <Link

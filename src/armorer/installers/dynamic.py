@@ -83,6 +83,25 @@ _DOCKER_STORAGE_IO_PATTERNS = (
 
 _OPENCLAW_MIN_DOCKER_MEMORY_GIB = 12.0
 _OPENCLAW_MIN_FREE_DISK_GIB = 10.0
+
+
+def _normalized_architecture(info: Optional[dict[str, Any]]) -> str:
+    if not isinstance(info, dict):
+        return ""
+    value = str(info.get("Architecture") or info.get("OSType") or "").strip().lower()
+    return value
+
+
+def _openclaw_default_memory_threshold_gib(info: Optional[dict[str, Any]]) -> float:
+    arch = _normalized_architecture(info)
+    os_name = str((info or {}).get("OperatingSystem") or "").strip().lower() if isinstance(info, dict) else ""
+    # Docker-backed OpenClaw on Linux ARM machines such as Raspberry Pi commonly reports ~8 GiB.
+    # The generic 12 GiB floor is too conservative there and blocks installs before Docker even runs.
+    if arch in {"arm64", "aarch64"} and ("linux" in os_name or "debian" in os_name or "ubuntu" in os_name):
+        return 7.5
+    return _OPENCLAW_MIN_DOCKER_MEMORY_GIB
+
+
 def _looks_like_host_disk_full(err_text: str) -> bool:
     t = " ".join(str(err_text or "").lower().split())
     return any(p in t for p in _DISK_FULL_PATTERNS)
@@ -1107,9 +1126,10 @@ class DynamicInstaller(BaseInstaller):
     def _ensure_openclaw_build_prerequisites(self):
         label = "Checking OpenClaw build prerequisites"
         info = self._docker_info_json()
+        default_min_memory_gib = _openclaw_default_memory_threshold_gib(info)
         min_memory = self._env_gib_threshold(
             "ARMORER_OPENCLAW_MIN_DOCKER_MEMORY_GIB",
-            _OPENCLAW_MIN_DOCKER_MEMORY_GIB,
+            default_min_memory_gib,
         )
         min_disk = self._env_gib_threshold(
             "ARMORER_OPENCLAW_MIN_FREE_DISK_GIB",
