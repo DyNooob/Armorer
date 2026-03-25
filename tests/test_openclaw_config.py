@@ -92,6 +92,11 @@ services:
         "http://localhost:18789",
         "http://[::1]:18789",
     ]
+    assert data["gateway"]["auth"]["mode"] == "token"
+    assert len(data["gateway"]["auth"]["token"]) >= 16
+    assert data["gateway"]["remote"]["token"] == data["gateway"]["auth"]["token"]
+    env_text = (tmp_path / ".env").read_text()
+    assert "OPENCLAW_GATEWAY_TOKEN=" in env_text
 
 
 def test_ensure_openclaw_bootstrap_config_is_idempotent(tmp_path):
@@ -237,6 +242,9 @@ services:
 
     data = json.loads(runtime["config_path"].read_text())
     assert data["gateway"]["mode"] == "local"
+    assert data["gateway"]["auth"]["mode"] == "token"
+    assert len(data["gateway"]["auth"]["token"]) >= 16
+    assert data["gateway"]["remote"]["token"] == data["gateway"]["auth"]["token"]
     assert data["gateway"]["controlUi"]["allowedOrigins"]
 
 

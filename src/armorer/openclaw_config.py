@@ -377,6 +377,14 @@ def derive_openclaw_control_ui_origins(compose_dir: Path) -> List[str]:
 
 
 def ensure_openclaw_bootstrap_config(config_path: Path, compose_dir: Path) -> bool:
+    env_path = compose_dir / ".env"
+    env = _load_env_map(env_path)
+    gateway_token = str(env.get("OPENCLAW_GATEWAY_TOKEN") or "").strip()
+    if len(gateway_token) < 16:
+        gateway_token = secrets.token_hex(32)
+        env["OPENCLAW_GATEWAY_TOKEN"] = gateway_token
+        _save_env_map(env_path, env)
+
     try:
         if config_path.exists():
             raw = json.loads(config_path.read_text())
@@ -391,6 +399,19 @@ def ensure_openclaw_bootstrap_config(config_path: Path, compose_dir: Path) -> bo
         gateway = {}
         data["gateway"] = gateway
     gateway.setdefault("mode", "local")
+
+    auth = gateway.setdefault("auth", {})
+    if not isinstance(auth, dict):
+        auth = {}
+        gateway["auth"] = auth
+    auth["mode"] = "token"
+    auth["token"] = gateway_token
+
+    remote = gateway.setdefault("remote", {})
+    if not isinstance(remote, dict):
+        remote = {}
+        gateway["remote"] = remote
+    remote["token"] = gateway_token
 
     control_ui = gateway.setdefault("controlUi", {})
     if not isinstance(control_ui, dict):
