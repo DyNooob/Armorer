@@ -157,7 +157,7 @@ setup:
     - label: "Security hardening: force loopback port publishing and restricted runtime in compose"
       command: |
         set -eu
-        python - <<'PY'
+        "${ARMORER_PYTHON:-python3}" - <<'PY'
         from pathlib import Path
         import yaml
 

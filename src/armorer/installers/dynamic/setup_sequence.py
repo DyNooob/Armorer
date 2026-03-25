@@ -6,6 +6,8 @@ reduce monolith size while preserving behavior.
 
 from __future__ import annotations
 
+import os
+import sys
 import shutil
 from pathlib import Path
 from typing import Any, Callable, Dict, List
@@ -74,11 +76,17 @@ def execute_setup_sequence_impl(
             cwd = raw_cwd if raw_cwd.is_absolute() else Path(installer.install_dir) / raw_cwd
             required = bool(step.get("required", True))
             if cmd:
+                effective_env = os.environ.copy()
+                effective_env.update({
+                    "ARMORER_PYTHON": sys.executable,
+                    "ARMORER_REPO_ROOT": str(Path(__file__).resolve().parents[3]),
+                })
                 res = installer._run_with_live_logs(
                     cmd,
                     cwd=cwd,
                     shell=True,
                     label=step_label,
+                    env=effective_env,
                     check=False,
                 )
                 if res.returncode == 0:

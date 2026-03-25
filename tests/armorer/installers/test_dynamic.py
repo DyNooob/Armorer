@@ -345,6 +345,38 @@ def test_execute_setup_sequence_resolves_relative_cwd_against_install_dir(mock_p
     assert seen["cwd"] == installer.install_dir
 
 
+def test_execute_setup_sequence_injects_armorer_runtime_env(mock_profile, tmp_path, monkeypatch):
+    installer = DynamicInstaller("openclaw", mock_profile, [], options={"confirm": False})
+    installer.install_dir = tmp_path / "installed" / "openclaw"
+    installer.install_dir.mkdir(parents=True)
+
+    seen = {}
+
+    def _run_with_live_logs(cmd, *, cwd=None, env=None, **kwargs):
+        seen["cmd"] = cmd
+        seen["cwd"] = cwd
+        seen["env"] = env or {}
+        return MagicMock(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(installer, "_run_with_live_logs", _run_with_live_logs)
+
+    installer._execute_setup_sequence(
+        [
+            {
+                "type": "command",
+                "label": "Harden compose",
+                "command": '"${ARMORER_PYTHON:-python3}" - <<\'PY\'\nprint("ok")\nPY',
+                "cwd": ".",
+                "required": True,
+            }
+        ]
+    )
+
+    assert seen["cwd"] == installer.install_dir
+    assert seen["env"]["ARMORER_PYTHON"]
+    assert Path(seen["env"]["ARMORER_REPO_ROOT"]).name == "Armorer"
+
+
 def test_ensure_local_compose_images_raises_when_build_still_missing(mock_profile, tmp_path, monkeypatch):
     installer = DynamicInstaller("openclaw", mock_profile, [], options={"confirm": False})
     installer._compose_dir = tmp_path
