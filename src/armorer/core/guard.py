@@ -27,7 +27,7 @@ def _resolve_telegram_gateway():
 
 def _send_guard_notification(handler, chat_id: str, text: str, reply_markup: dict | None = None) -> None:
     try:
-        token = handler.config_manager.get_key("TELEGRAM_BOT_TOKEN")
+        token = handler.config_manager.get_armorer_telegram_bot_token()
         if not token:
             return
         TelegramGateway = _resolve_telegram_gateway()
@@ -39,7 +39,7 @@ def _send_guard_notification(handler, chat_id: str, text: str, reply_markup: dic
 
 def _send_guard_document(handler, chat_id: str, file_path: Path, caption: str | None = None) -> None:
     try:
-        token = handler.config_manager.get_key("TELEGRAM_BOT_TOKEN")
+        token = handler.config_manager.get_armorer_telegram_bot_token()
         if not token:
             return
         TelegramGateway = _resolve_telegram_gateway()

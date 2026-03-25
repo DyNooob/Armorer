@@ -821,7 +821,7 @@ def ensure_telegram_gateway_autostart() -> None:
     enabled = (cm.get_key("ARMORER_GATEWAY_TELEGRAM_ENABLED") or "true").strip().lower()
     if enabled in {"0", "false", "off", "no"}:
         return
-    token = cm.get_key("TELEGRAM_BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
+    token = cm.get_armorer_telegram_bot_token() or os.getenv("ARMORER_TELEGRAM_BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
     if not token:
         return
     config_dir = armorer_config_dir()
@@ -857,6 +857,7 @@ def ensure_telegram_gateway_autostart() -> None:
 
         env = os.environ.copy()
         env["ARMORER_DISABLE_GATEWAY_AUTOSTART"] = "1"
+        env["ARMORER_TELEGRAM_BOT_TOKEN"] = token
         env["TELEGRAM_BOT_TOKEN"] = token
         env["ARMORER_TASK_SIGNING_KEY"] = signing_key
         env.setdefault("PYTHONPATH", str(Path.cwd() / "src"))
@@ -910,7 +911,12 @@ def restart_telegram_gateway_process() -> tuple[bool, str]:
     cm = ConfigManager()
     signing_key, generated_signing_key = ensure_task_signing_key(cm)
     enabled = (cm.get_key("ARMORER_GATEWAY_TELEGRAM_ENABLED") or "true").strip().lower()
-    token = str(cm.get_key("TELEGRAM_BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN") or "").strip()
+    token = str(
+        cm.get_armorer_telegram_bot_token()
+        or os.getenv("ARMORER_TELEGRAM_BOT_TOKEN")
+        or os.getenv("TELEGRAM_BOT_TOKEN")
+        or ""
+    ).strip()
 
     core_state = inspect_named_container("armorer-core")
     core_needs_restart = False

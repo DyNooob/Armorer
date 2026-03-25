@@ -34,7 +34,11 @@ def get_gateway_app() -> typer.Typer:
         pid_file = config_dir / "gateway-telegram.pid"
         cm = ConfigManager()
         signing_key = cm.get_key("ARMORER_TASK_SIGNING_KEY")
-        bot_token = cm.get_key("TELEGRAM_BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
+        bot_token = (
+            cm.get_armorer_telegram_bot_token()
+            or os.getenv("ARMORER_TELEGRAM_BOT_TOKEN")
+            or os.getenv("TELEGRAM_BOT_TOKEN")
+        )
         if not bot_token:
             cli_common.console.print(
                 "[red]Missing Telegram bot token.[/red] Set `TELEGRAM_BOT_TOKEN` via `armorer setup` "

@@ -249,7 +249,14 @@ class ConfigManager:
         description = str(legacy_meta.get("description") or "").strip().lower()
         aliases = [str(alias or "").strip().upper() for alias in legacy_meta.get("aliases", [])]
         if "armorer telegram bot token" not in description and self.ARMORER_TELEGRAM_BOT_TOKEN_KEY not in aliases:
-            return None
+            scoped_values = {
+                str(value or "").strip()
+                for key, value in (vault.get("secrets", {}) or {}).items()
+                if str(key or "").strip().upper().endswith("__TELEGRAM_BOT_TOKEN")
+                and str(value or "").strip()
+            }
+            if legacy in scoped_values:
+                return None
 
         self.save_to_vault(
             self.ARMORER_TELEGRAM_BOT_TOKEN_KEY,
@@ -258,6 +265,19 @@ class ConfigManager:
             aliases=[self.LEGACY_TELEGRAM_BOT_TOKEN_KEY],
         )
         return legacy
+
+    def set_armorer_telegram_bot_token(self, value: str) -> None:
+        token = str(value or "").strip()
+        if token:
+            self.save_to_vault(
+                self.ARMORER_TELEGRAM_BOT_TOKEN_KEY,
+                token,
+                description="Armorer Telegram Bot Token",
+                aliases=[self.LEGACY_TELEGRAM_BOT_TOKEN_KEY],
+            )
+        else:
+            self.set_key(self.ARMORER_TELEGRAM_BOT_TOKEN_KEY, "")
+        os.environ[self.ARMORER_TELEGRAM_BOT_TOKEN_KEY] = token
 
     def get_key(self, key: str) -> Optional[str]:
         """Get secret from keyring/vault; non-secrets from .env/environment."""

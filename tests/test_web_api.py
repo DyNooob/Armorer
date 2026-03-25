@@ -291,12 +291,20 @@ def test_update_settings_telegram_autoconfigures_from_recent_updates(monkeypatch
 
         def __init__(self):
             self.values = {}
+            self.armorer_token = ""
 
         def get_key(self, key):
             return self.values.get(key, "")
 
         def set_key(self, key, value):
             self.values[key] = value
+
+        def get_armorer_telegram_bot_token(self):
+            return self.armorer_token
+
+        def set_armorer_telegram_bot_token(self, value):
+            self.armorer_token = value
+            self.values["ARMORER_TELEGRAM_BOT_TOKEN"] = value
 
     class DummyGuard:
         def __init__(self, _config_dir):
@@ -329,7 +337,7 @@ def test_update_settings_telegram_autoconfigures_from_recent_updates(monkeypatch
 
     assert response["ok"] is True
     assert "Restart the Telegram gateway" in response["message"]
-    assert cfg.values["TELEGRAM_BOT_TOKEN"] == "123456:ABC"
+    assert cfg.values["ARMORER_TELEGRAM_BOT_TOKEN"] == "123456:ABC"
     assert cfg.values["ARMORER_TELEGRAM_ADMIN_CHAT_IDS"] == "12345,67890"
     assert cfg.values["ARMORER_TELEGRAM_ADMIN_USER_IDS"] == "12345,67890"
     assert cfg.values["TELEGRAM_ALERT_CHAT_ID"] == "12345"
@@ -346,14 +354,22 @@ def test_update_settings_telegram_restart_on_confirm(monkeypatch):
         def __init__(self):
             self.values = {
                 "ARMORER_GATEWAY_TELEGRAM_ENABLED": "true",
-                "TELEGRAM_BOT_TOKEN": "old-token",
+                "ARMORER_TELEGRAM_BOT_TOKEN": "old-token",
             }
+            self.armorer_token = "old-token"
 
         def get_key(self, key):
             return self.values.get(key, "")
 
         def set_key(self, key, value):
             self.values[key] = value
+
+        def get_armorer_telegram_bot_token(self):
+            return self.armorer_token
+
+        def set_armorer_telegram_bot_token(self, value):
+            self.armorer_token = value
+            self.values["ARMORER_TELEGRAM_BOT_TOKEN"] = value
 
     class DummyGuard:
         def __init__(self, _config_dir):
@@ -393,7 +409,7 @@ def test_update_settings_telegram_restart_on_confirm(monkeypatch):
 
     assert response["ok"] is True
     assert response["message"] == "Connected to Telegram bot @demo_bot. Telegram gateway restarted."
-    assert cfg.values["TELEGRAM_BOT_TOKEN"] == "new-token"
+    assert cfg.values["ARMORER_TELEGRAM_BOT_TOKEN"] == "new-token"
 
 
 def test_update_settings_rejects_invalid_telegram_token(monkeypatch):
@@ -410,6 +426,12 @@ def test_update_settings_rejects_invalid_telegram_token(monkeypatch):
 
         def set_key(self, key, value):
             self.values[key] = value
+
+        def get_armorer_telegram_bot_token(self):
+            return self.values.get("ARMORER_TELEGRAM_BOT_TOKEN", "")
+
+        def set_armorer_telegram_bot_token(self, value):
+            self.values["ARMORER_TELEGRAM_BOT_TOKEN"] = value
 
     class DummyGuard:
         def __init__(self, _config_dir):

@@ -158,8 +158,9 @@ def status_summary() -> dict[str, Any]:
     core_running = core_service_running()
     tg_running = bool(list_running_telegram_gateway_pids())
     telegram_enabled = _bool_setting(cm.get_key("ARMORER_GATEWAY_TELEGRAM_ENABLED"), default=True)
-    telegram_bot_token = bool((cm.get_key("TELEGRAM_BOT_TOKEN") or "").strip())
-    telegram_bot_identity = _telegram_bot_identity(str(cm.get_key("TELEGRAM_BOT_TOKEN") or "").strip())
+    armorer_telegram_token = str(cm.get_armorer_telegram_bot_token() or "").strip()
+    telegram_bot_token = bool(armorer_telegram_token)
+    telegram_bot_identity = _telegram_bot_identity(armorer_telegram_token)
     telegram_alert_chat_id = str(guard_settings.get("telegram_alert_chat_id") or cm.get_key("TELEGRAM_ALERT_CHAT_ID") or "").strip()
     telegram_admin_chat_ids = list(guard_settings.get("telegram_admin_chat_ids", []) or _split_list(cm.get_key("ARMORER_TELEGRAM_ADMIN_CHAT_IDS")))
     telegram_admin_user_ids = list(guard_settings.get("telegram_admin_user_ids", []) or _split_list(cm.get_key("ARMORER_TELEGRAM_ADMIN_USER_IDS")))
@@ -414,7 +415,7 @@ def _structured_settings_payload(cm: ConfigManager, non_secret: list[dict[str, A
             _bool_setting(cm.get_key("ARMORER_TELEGRAM_ALLOW_UNCONFIGURED_ADMINS"), default=False),
         )
     )
-    telegram_bot_identity = _telegram_bot_identity(str(cm.get_key("TELEGRAM_BOT_TOKEN") or "").strip())
+    telegram_bot_identity = _telegram_bot_identity(str(cm.get_armorer_telegram_bot_token() or "").strip())
     return {
         "llm": {
             "provider": provider,
@@ -446,7 +447,7 @@ def _structured_settings_payload(cm: ConfigManager, non_secret: list[dict[str, A
         },
         "telegram": {
             "gateway_enabled": _bool_setting(cm.get_key("ARMORER_GATEWAY_TELEGRAM_ENABLED"), default=True),
-            "bot_token_configured": bool(cm.get_key("TELEGRAM_BOT_TOKEN")),
+            "bot_token_configured": bool(cm.get_armorer_telegram_bot_token()),
             "bot_handle": telegram_bot_identity.get("handle", ""),
             "bot_username": telegram_bot_identity.get("username", ""),
             "bot_name": telegram_bot_identity.get("name", ""),
@@ -602,7 +603,7 @@ def update_settings(payload: dict[str, Any]) -> dict[str, Any]:
     telegram_restart_required = False
     validated_telegram_message = ""
     previous_telegram_enabled = _bool_setting(cm.get_key("ARMORER_GATEWAY_TELEGRAM_ENABLED"), default=True)
-    previous_telegram_token = str(cm.get_key("TELEGRAM_BOT_TOKEN") or "").strip()
+    previous_telegram_token = str(cm.get_armorer_telegram_bot_token() or "").strip()
     telegram = payload.get("telegram")
     if isinstance(telegram, dict):
         bot_token = ""
@@ -618,7 +619,7 @@ def update_settings(payload: dict[str, Any]) -> dict[str, Any]:
                 if not valid_token:
                     return {"ok": False, "message": validated_telegram_message}
                 telegram_restart_required = True
-            cm.set_key("TELEGRAM_BOT_TOKEN", bot_token)
+            cm.set_armorer_telegram_bot_token(bot_token)
         if "alert_chat_id" in telegram:
             alert_chat_id = str(telegram.get("alert_chat_id") or "").strip()
             cm.set_key("TELEGRAM_ALERT_CHAT_ID", alert_chat_id)
@@ -679,7 +680,7 @@ def sync_telegram_setup() -> dict[str, Any]:
     cm = ConfigManager()
     guard = ConversationGuard(Path(cm.CONFIG_DIR))
     guard_settings = guard.get_guard_settings()
-    token = str(cm.get_key("TELEGRAM_BOT_TOKEN") or "").strip()
+    token = str(cm.get_armorer_telegram_bot_token() or "").strip()
     if not token:
         return {
             "ok": False,

@@ -159,7 +159,7 @@ def _is_truthy(text: str) -> bool:
 
 
 def _apply_token_and_autoconfigure(handler, source: str, conversation_id: str, token: str) -> tuple[str, dict]:
-    handler.config_manager.set_key("TELEGRAM_BOT_TOKEN", token)
+    handler.config_manager.set_armorer_telegram_bot_token(token)
     # Official Bot API can't create bots, but once token is present we can
     # bootstrap IDs from recent updates and reduce manual setup prompts.
     try:
@@ -231,7 +231,7 @@ def _handle_telegram_setup_flow(handler, source: str, conversation_id: str, prom
     if pending_type != "openclaw_setup" and not pending_type.startswith("telegram_setup_") and is_openclaw_specific:
         return raw_prompt, None
 
-    token = str(handler.config_manager.get_key("TELEGRAM_BOT_TOKEN") or "").strip()
+    token = str(handler.config_manager.get_armorer_telegram_bot_token() or "").strip()
     admins_users = str(handler.config_manager.get_key("ARMORER_TELEGRAM_ADMIN_USER_IDS") or "").strip()
     admins_chats = str(handler.config_manager.get_key("ARMORER_TELEGRAM_ADMIN_CHAT_IDS") or "").strip()
     allow_unconfigured = str(

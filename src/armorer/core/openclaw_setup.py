@@ -852,7 +852,9 @@ def _allow_pending_openclaw_reply_through_focus_gate(handler, pending: dict, res
 
 
 def _existing_openclaw_telegram_state(handler, app_name: str = "openclaw") -> dict[str, str]:
-    config_token = str(handler.config_manager.get_key("TELEGRAM_BOT_TOKEN") or "").strip()
+    config_token = str(
+        handler.config_manager.get_scoped_secret(app_name, "TELEGRAM_BOT_TOKEN", fallback_to_global=False) or ""
+    ).strip()
     config_open_mode = str(
         handler.config_manager.get_key("ARMORER_TELEGRAM_ALLOW_UNCONFIGURED_ADMINS") or ""
     ).strip().lower() in {"1", "true", "on", "yes"}
