@@ -3,9 +3,35 @@ from types import SimpleNamespace
 import json
 
 from armorer.web.api import app
+from armorer.web.api import _header_origin
 
 
 client = TestClient(app)
+
+
+def test_header_origin_prefers_explicit_origin():
+    assert (
+        _header_origin(
+            {
+                "origin": "http://192.168.1.180:3000",
+                "x-forwarded-proto": "https",
+                "x-forwarded-host": "armorer.local:8443",
+            }
+        )
+        == "http://192.168.1.180:3000"
+    )
+
+
+def test_header_origin_falls_back_to_forwarded_host():
+    assert (
+        _header_origin(
+            {
+                "x-forwarded-proto": "https",
+                "x-forwarded-host": "armorer.local:8443",
+            }
+        )
+        == "https://armorer.local:8443"
+    )
 
 
 def test_status_endpoint_shape(monkeypatch):

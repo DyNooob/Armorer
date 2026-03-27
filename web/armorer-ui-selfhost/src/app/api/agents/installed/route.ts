@@ -14,6 +14,9 @@ function rewriteDashboardUrl(origin: string, alias: string, value: string): stri
   if (!raw) return raw;
   try {
     const parsed = new URL(raw);
+    if (!["127.0.0.1", "localhost", "[::1]"].includes(parsed.hostname)) {
+      return raw;
+    }
     const originUrl = new URL(origin);
     originUrl.pathname = `/native/openclaw/${encodeURIComponent(alias)}/`;
     originUrl.search = parsed.search;

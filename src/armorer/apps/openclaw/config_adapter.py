@@ -108,6 +108,8 @@ def _valid_gateway_token(value: str) -> bool:
 @dataclass
 class OpenClawInstanceConfig:
     access_mode: str = "local"
+    remote_host: str = ""
+    remote_magicdns_name: str = ""
     primary_provider: str = "openai"
     default_model: str = "gpt-4o"
     enabled_channels: List[str] = field(default_factory=list)
@@ -300,14 +302,13 @@ def load_openclaw_instance_config(install_dir: Path, app_state: Dict[str, Any] |
     data = _load_json_dict(install_dir / ".openclaw" / "openclaw.json")
     state = app_state or {}
 
-    access_mode = str(state.get("access_mode") or "local")
+    access_mode = str(state.get("access_mode") or "local").strip().lower()
+    if access_mode not in {"local", "remote_tailscale"}:
+        access_mode = "local"
     gateway = data.get("gateway", {}) if isinstance(data.get("gateway"), dict) else {}
     trusted_proxies = gateway.get("trustedProxies", [])
-    if trusted_proxies and access_mode == "local":
-        access_mode = "reverse_proxy"
-    elif env.get("OPENCLAW_GATEWAY_BIND", "").strip().lower() not in {"", "local", "loopback", "127.0.0.1"}:
-        if access_mode == "local":
-            access_mode = "lan"
+    remote_host = str(state.get("remote_host") or "").strip()
+    remote_magicdns_name = str(state.get("remote_magicdns_name") or "").strip()
 
     primary_provider = str(state.get("primary_provider") or "openai")
     default_model = str(state.get("default_model") or "gpt-4o")
@@ -371,6 +372,8 @@ def load_openclaw_instance_config(install_dir: Path, app_state: Dict[str, Any] |
 
     return OpenClawInstanceConfig(
         access_mode=access_mode,
+        remote_host=remote_host,
+        remote_magicdns_name=remote_magicdns_name,
         primary_provider=primary_provider,
         default_model=default_model,
         enabled_channels=enabled_channels,
@@ -400,12 +403,7 @@ def apply_openclaw_instance_config(
         gateway_token = secrets.token_hex(32)
         env["OPENCLAW_GATEWAY_TOKEN"] = gateway_token
 
-    bind_by_mode = {
-        "local": "lan",
-        "lan": "lan",
-        "reverse_proxy": "lan",
-    }
-    env["OPENCLAW_GATEWAY_BIND"] = bind_by_mode.get(config.access_mode, "loopback")
+    env["OPENCLAW_GATEWAY_BIND"] = "lan"
 
     provider_key = OPENCLAW_PROVIDER_ENV_KEYS.get(config.primary_provider)
     if provider_key and secrets_map.get(provider_key):
@@ -475,11 +473,14 @@ def apply_openclaw_instance_config(
     remote_cfg["token"] = gateway_token
     gateway["remote"] = remote_cfg
     control_ui = gateway.setdefault("controlUi", {})
-    control_ui["allowedOrigins"] = derive_openclaw_control_ui_origins(install_dir)
-    if config.access_mode == "reverse_proxy" and config.trusted_proxies:
-        gateway["trustedProxies"] = config.trusted_proxies
-    else:
-        gateway.pop("trustedProxies", None)
+    allowed_origins = list(derive_openclaw_control_ui_origins(install_dir))
+    remote_magicdns_name = str(config.remote_magicdns_name or "").strip()
+    if config.access_mode == "remote_tailscale" and remote_magicdns_name:
+        secure_origin = f"https://{remote_magicdns_name}"
+        if secure_origin not in allowed_origins:
+            allowed_origins.append(secure_origin)
+    control_ui["allowedOrigins"] = allowed_origins
+    gateway.pop("trustedProxies", None)
 
     data.pop("agent", None)
     agents = data.setdefault("agents", {})

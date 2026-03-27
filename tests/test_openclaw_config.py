@@ -389,3 +389,29 @@ def test_resolve_openclaw_runtime_image_uses_legacy_and_custom_fallbacks():
     assert resolve_openclaw_runtime_image({"OPENCLAW_IMAGE": "ghcr.io/openclaw/openclaw:edge"}) == "ghcr.io/openclaw/openclaw:edge"
     with patch("armorer.openclaw_config._openclaw_local_image_exists", return_value=True):
         assert resolve_openclaw_runtime_image({"OPENCLAW_IMAGE": ""}) == "openclaw:local"
+
+
+@patch("armorer.apps.openclaw.config_adapter.ensure_openclaw_instance_ports")
+def test_apply_openclaw_instance_config_adds_tailscale_origin_for_remote_access(mock_ports, tmp_path):
+    (tmp_path / ".env").write_text("OPENCLAW_CONFIG_DIR=./.openclaw\nOPENCLAW_WORKSPACE_DIR=./workspace\n")
+    cfg = OpenClawInstanceConfig(
+        access_mode="remote_tailscale",
+        remote_host="raspberrypi.tailnet.ts.net",
+        remote_magicdns_name="raspberrypi.tailnet.ts.net",
+        primary_provider="openai",
+        default_model="gpt-4o",
+        enabled_channels=[],
+        enabled_skills=[],
+        trusted_proxies=[],
+        skill_settings={},
+        web_search_provider="disabled",
+    )
+
+    apply_openclaw_instance_config(
+        tmp_path,
+        cfg,
+        secrets_map={"OPENAI_API_KEY": "sk-test"},
+    )
+
+    data = json.loads((tmp_path / ".openclaw" / "openclaw.json").read_text())
+    assert "https://raspberrypi.tailnet.ts.net" in data["gateway"]["controlUi"]["allowedOrigins"]

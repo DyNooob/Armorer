@@ -18,11 +18,28 @@ import {
 import { authorizedFetch } from "@/lib/authed-fetch";
 import { loadInitialUiToken } from "@/lib/ui-token";
 
+type TailscaleState = {
+  configured: boolean;
+  local_available: boolean;
+  local_logged_in: boolean;
+  remote_available: boolean;
+  remote_logged_in: boolean;
+  remote_magicdns_name: string;
+  tailnet_name: string;
+  reachable: boolean;
+  last_check_error: string;
+};
+
 type InstalledAgent = {
   alias: string;
   agent_id: string;
   description: string;
   dashboard_url?: string;
+  dashboard_ready?: boolean;
+  access_mode?: "local" | "remote_tailscale";
+  remote_host?: string;
+  remote_magicdns_name?: string;
+  tailscale?: TailscaleState | null;
   status?: {
     state?: string;
     summary?: string;
@@ -51,9 +68,13 @@ type OpenClawSetupContext = {
     enabled_channels: string[];
     enabled_skills: string[];
     web_search_provider: string;
+    access_mode?: "local" | "remote_tailscale";
+    remote_host?: string;
+    remote_magicdns_name?: string;
   };
   options: {
     providers: string[];
+    access_modes?: Array<"local" | "remote_tailscale">;
     web_search_providers?: string[];
     provider_credential_keys: Record<string, string>;
     provider_default_models: Record<string, string>;
@@ -95,6 +116,11 @@ type OpenClawSetupPayload = {
     telegram_verified?: boolean;
     telegram_linked?: boolean;
     telegram_detail?: string;
+    access_mode?: "local" | "remote_tailscale";
+    remote_host?: string;
+    remote_magicdns_name?: string;
+    dashboard_ready?: boolean;
+    tailscale?: TailscaleState;
   };
   context: OpenClawSetupContext;
   armorer_telegram_identity: {
@@ -109,6 +135,7 @@ type OpenClawSetupPayload = {
     first_name?: string;
     account_id?: string;
   }>;
+  tailscale?: TailscaleState;
 };
 
 type OpenClawSetupForm = {
@@ -122,6 +149,8 @@ type OpenClawSetupForm = {
   webSearchProvider: string;
   webSearchApiKey: string;
   pairingCode: string;
+  accessMode: "local" | "remote_tailscale";
+  remoteHost: string;
 };
 
 type WizardStep = 1 | 2 | 3 | 4 | 5 | 6;
@@ -165,6 +194,8 @@ function newSetupForm(payload: OpenClawSetupPayload): OpenClawSetupForm {
     webSearchProvider: current.web_search_provider || "disabled",
     webSearchApiKey: "",
     pairingCode: String(payload.pending_pairings?.[0]?.code || ""),
+    accessMode: current.access_mode === "remote_tailscale" ? "remote_tailscale" : "local",
+    remoteHost: String(current.remote_host || ""),
   };
 }
 
@@ -173,6 +204,16 @@ function sameStringList(left: string[], right: string[]) {
   const b = [...right].map((item) => item.trim()).filter(Boolean).sort();
   if (a.length !== b.length) return false;
   return a.every((item, index) => item === b[index]);
+}
+
+function tailscaleChecklist(state?: TailscaleState | null): string[] {
+  const items: string[] = [];
+  if (!state?.local_available) items.push("Install Tailscale on this machine.");
+  if (state?.local_available && !state.local_logged_in) items.push("Sign in to Tailscale on this machine.");
+  if (state?.local_available && state.local_logged_in && !state.remote_magicdns_name) {
+    items.push("Finish Tailscale setup on the remote OpenClaw host.");
+  }
+  return items;
 }
 
 export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
@@ -347,6 +388,8 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
     if (!payload || !form) return false;
     const current = payload.context.current_config;
     const currentTelegramEnabled = (current.enabled_channels || []).includes("telegram");
+    if ((current.access_mode || "local") !== (form.accessMode || "local")) return true;
+    if (String(current.remote_host || "") !== String(form.remoteHost || "")) return true;
     if ((current.primary_provider || "") !== (form.provider || "")) return true;
     if ((current.default_model || "") !== (form.model || "")) return true;
     if ((current.web_search_provider || "disabled") !== (form.webSearchProvider || "disabled")) return true;
@@ -358,6 +401,9 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
     return false;
   }, [form, payload]);
   const setupApplied = Boolean(payload && !payload.setup.requires_setup && !hasPendingConfigChanges);
+  const tailscaleState = payload?.tailscale || payload?.setup?.tailscale || null;
+  const remoteChecklist = tailscaleChecklist(tailscaleState);
+  const remoteMode = form?.accessMode === "remote_tailscale";
   const showPairStep = Boolean(form?.telegramEnabled);
   const modelStepComplete = Boolean(form?.provider && form?.model && (!providerCredentialMeta || providerCredentialMeta.present || form.providerApiKey.trim()));
   const skillsStepComplete = true;
@@ -390,7 +436,11 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
 
   const canContinueFromStep = useMemo(() => {
     if (!form) return false;
-    if (currentStep === 1) return Boolean(form.provider && form.model);
+    if (currentStep === 1) {
+      if (!form.provider || !form.model) return false;
+      if (form.accessMode === "remote_tailscale") return remoteChecklist.length === 0;
+      return true;
+    }
     if (currentStep === 2) return true;
     if (currentStep === 3) {
       if (form.webSearchProvider === "disabled") return true;
@@ -399,7 +449,7 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
     if (currentStep === 4) return !form.telegramEnabled || Boolean(telegramBotMeta?.present || form.telegramBotToken.trim());
     if (currentStep === 5) return setupApplied || !showPairStep;
     return true;
-  }, [currentStep, form, setupApplied, showPairStep, telegramBotMeta, webSearchMeta]);
+  }, [currentStep, form, remoteChecklist.length, setupApplied, showPairStep, telegramBotMeta, webSearchMeta]);
 
   const goNext = () => {
     if (!canContinueFromStep) return;
@@ -444,7 +494,7 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
     setBusy(true);
     setMessage("");
     try {
-      const applyBody = { ...form, pairingCode: "" };
+      const applyBody = { ...form, pairingCode: "", accessMode: form.accessMode, remoteHost: form.remoteHost };
       const res = await authorizedFetch(`/api/openclaw/setup?agent=${encodeURIComponent(alias)}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -650,6 +700,69 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
             </div>
 
             <div className="mt-5 grid gap-4 lg:grid-cols-2">
+              <div className="lg:col-span-2 rounded-[22px] border border-zinc-800/80 bg-zinc-950/55 p-4">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <div className="text-sm font-medium text-zinc-100">Access mode</div>
+                    <p className="mt-1 text-sm leading-7 text-zinc-400">
+                      Local is the default. Choose Remote via Tailscale only when this OpenClaw dashboard should stay on another machine and remain reachable from your tailnet devices.
+                    </p>
+                  </div>
+                  {tonePill(remoteMode ? "Remote via Tailscale" : "Local", remoteMode ? "warn" : "good")}
+                </div>
+                <div className="mt-4 grid gap-3 md:grid-cols-2">
+                  <button
+                    type="button"
+                    onClick={() => setForm((current) => current ? { ...current, accessMode: "local", remoteHost: "" } : current)}
+                    className={`rounded-2xl border px-4 py-3 text-left text-sm transition ${
+                      !remoteMode
+                        ? "border-emerald-500/30 bg-emerald-500/12 text-emerald-100"
+                        : "border-zinc-800 bg-zinc-950/70 text-zinc-300 hover:border-zinc-700"
+                    }`}
+                  >
+                    <div className="font-medium">Local</div>
+                    <div className="mt-1 text-xs leading-6 text-zinc-400">Use Armorer’s local dashboard flow on this machine.</div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setForm((current) => current ? { ...current, accessMode: "remote_tailscale", remoteHost: current.remoteHost || String(tailscaleState?.remote_magicdns_name || "") } : current)}
+                    className={`rounded-2xl border px-4 py-3 text-left text-sm transition ${
+                      remoteMode
+                        ? "border-amber-500/30 bg-amber-500/10 text-amber-100"
+                        : "border-zinc-800 bg-zinc-950/70 text-zinc-300 hover:border-zinc-700"
+                    }`}
+                  >
+                    <div className="font-medium">Remote via Tailscale</div>
+                    <div className="mt-1 text-xs leading-6 text-zinc-400">Accessible from any of your tailnet devices. Private access, not public internet exposure.</div>
+                  </button>
+                </div>
+                {remoteMode ? (
+                  <div className="mt-4 rounded-2xl border border-amber-500/20 bg-amber-500/10 p-4">
+                    <div className="text-sm font-medium text-amber-100">
+                      This makes the OpenClaw dashboard reachable from other devices on your tailnet.
+                    </div>
+                    <div className="mt-1 text-sm leading-7 text-amber-100/80">
+                      Only use this if you trust your tailnet membership.
+                    </div>
+                    {tailscaleState?.remote_magicdns_name ? (
+                      <div className="mt-3 text-xs text-amber-100/80">
+                        Detected MagicDNS name: {tailscaleState.remote_magicdns_name}
+                      </div>
+                    ) : null}
+                    {remoteChecklist.length ? (
+                      <div className="mt-3 space-y-1 text-xs text-amber-100/80">
+                        {remoteChecklist.map((line) => (
+                          <div key={line}>{line}</div>
+                        ))}
+                      </div>
+                    ) : (
+                      <div className="mt-3 text-xs text-emerald-200">
+                        Tailscale is ready on this machine. Armorer will use the detected tailnet address for the remote dashboard.
+                      </div>
+                    )}
+                  </div>
+                ) : null}
+              </div>
               <div>
                 <label className="text-sm font-medium text-zinc-100">Provider</label>
                 <select
@@ -1257,12 +1370,13 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
               </div>
             </div>
             <div className="mt-4 space-y-2 text-sm text-zinc-400">
-              <div>1. Choose provider and model.</div>
-              <div>2. Enable only the skills that are ready.</div>
-              <div>3. Add a dedicated Telegram bot token for this agent.</div>
-              <div>4. Optionally reuse your Armorer Telegram identity for allowlists.</div>
-              <div>5. Apply setup so OpenClaw can start.</div>
-              <div>6. Pair last if OpenClaw shows a pairing request.</div>
+              <div>1. Keep OpenClaw local, or switch to Remote via Tailscale.</div>
+              <div>2. Choose provider and model.</div>
+              <div>3. Enable only the skills that are ready.</div>
+              <div>4. Add a dedicated Telegram bot token for this agent.</div>
+              <div>5. Optionally reuse your Armorer Telegram identity for allowlists.</div>
+              <div>6. Apply setup so OpenClaw can start.</div>
+              <div>7. Pair last if OpenClaw shows a pairing request.</div>
             </div>
           </section>
 
@@ -1275,7 +1389,11 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
             <div className="min-w-0">
               <div className="text-[11px] uppercase tracking-[0.24em] text-zinc-500">Step {currentStep} of {wizardSteps.length}</div>
               {currentStep === 1 && !canContinueFromStep ? (
-                <p className="mt-1 text-xs text-amber-300">Choose a provider and model before continuing.</p>
+                <p className="mt-1 text-xs text-amber-300">
+                  {remoteMode && remoteChecklist.length > 0
+                    ? remoteChecklist[0]
+                    : "Choose a provider and model before continuing."}
+                </p>
               ) : null}
               {currentStep === 3 && !canContinueFromStep ? (
                 <p className="mt-1 text-xs text-amber-300">Choose a web search provider with its matching credential, or leave web search disabled.</p>
@@ -1309,7 +1427,7 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
                 <button
                   type="button"
                   onClick={currentStep === 5 ? () => void applySetup() : goNext}
-                  disabled={currentStep === 5 ? busy : !canContinueFromStep}
+                  disabled={currentStep === 5 ? busy || (remoteMode && remoteChecklist.length > 0) : !canContinueFromStep}
                   className="inline-flex items-center gap-2 rounded-2xl bg-emerald-400 px-5 py-3 text-sm font-semibold text-zinc-950 disabled:cursor-not-allowed disabled:opacity-60"
                 >
                   {currentStep === 5 ? (

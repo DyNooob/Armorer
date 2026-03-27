@@ -33,6 +33,7 @@ from armorer.openclaw_config import (
     resolve_openclaw_registered_install_path,
 )
 from armorer.registry import AppRegistry
+from armorer.tailscale import tailscale_status_summary
 from dotenv import dotenv_values
 
 
@@ -55,6 +56,38 @@ _WEB_ENV_KEYS = {
     "grok": "XAI_API_KEY",
     "kimi": "MOONSHOT_API_KEY",
 }
+
+
+def _normalize_openclaw_access_mode(value: Any) -> str:
+    mode = str(value or "").strip().lower()
+    if mode == "remote_tailscale":
+        return "remote_tailscale"
+    return "local"
+
+
+def _openclaw_tailscale_state(current: OpenClawInstanceConfig) -> Dict[str, Any]:
+    status = tailscale_status_summary()
+    magicdns_name = str(current.remote_magicdns_name or status.get("magicdns_name") or "").strip()
+    configured = bool(
+        current.access_mode == "remote_tailscale"
+        and status.get("available")
+        and status.get("logged_in")
+        and magicdns_name
+    )
+    last_check_error = str(status.get("last_check_error") or "").strip()
+    if current.access_mode == "remote_tailscale" and not magicdns_name and not last_check_error:
+        last_check_error = "Tailscale is signed in, but no MagicDNS name is available on this host."
+    return {
+        "configured": configured,
+        "local_available": bool(status.get("available")),
+        "local_logged_in": bool(status.get("logged_in")),
+        "remote_available": bool(status.get("available")),
+        "remote_logged_in": bool(status.get("logged_in")),
+        "remote_magicdns_name": magicdns_name,
+        "tailnet_name": str(status.get("tailnet_name") or "").strip(),
+        "reachable": bool(status.get("reachable") and magicdns_name),
+        "last_check_error": last_check_error,
+    }
 
 
 def _is_channel_secret(key_name: str) -> bool:
@@ -250,6 +283,11 @@ def _merge_config(current: OpenClawInstanceConfig, config_patch: Dict[str, Any])
         elif value is not None:
             merged[key] = value
 
+    merged["access_mode"] = _normalize_openclaw_access_mode(merged.get("access_mode"))
+    if merged["access_mode"] != "remote_tailscale":
+        merged["remote_host"] = ""
+        merged["remote_magicdns_name"] = ""
+
     provider = str(merged.get("primary_provider") or current.primary_provider)
     if not merged.get("default_model"):
         merged["default_model"] = _default_model(provider)
@@ -361,6 +399,7 @@ def get_openclaw_setup_context(agent: str) -> Dict[str, Any]:
         install_dir,
         app_meta.app_config_state if isinstance(app_meta.app_config_state, dict) else {},
     )
+    tailscale = _openclaw_tailscale_state(current)
     provider_catalog = _openclaw_provider_catalog(agent, install_dir)
 
     required_credentials: Dict[str, Dict[str, Any]] = {}
@@ -453,6 +492,9 @@ def get_openclaw_setup_context(agent: str) -> Dict[str, Any]:
         "state_summary": {
             "provider": current.primary_provider,
             "model": current.default_model,
+            "access_mode": current.access_mode,
+            "remote_host": current.remote_host,
+            "remote_magicdns_name": tailscale.get("remote_magicdns_name") or current.remote_magicdns_name,
             "provider_credential_key": provider_env,
             "provider_credential_present": current_provider_key_present,
             "provider_recommended_default_model": _default_model(current.primary_provider),
@@ -462,6 +504,7 @@ def get_openclaw_setup_context(agent: str) -> Dict[str, Any]:
             "web_search_credential_key": web_env,
             "web_search_credential_present": web_key_present,
             "enabled_skills": list(current.enabled_skills),
+            "tailscale": tailscale,
         },
         "options": {
             "providers": list(provider_catalog.get("providers") or _PROVIDER_CHOICES),
@@ -481,8 +524,10 @@ def get_openclaw_setup_context(agent: str) -> Dict[str, Any]:
             "provider_discovery_error": str(provider_catalog.get("discovery_error") or ""),
             "web_search_providers": list(_WEB_CHOICES),
             "channels": list(_CHANNEL_CHOICES),
+            "access_modes": ["local", "remote_tailscale"],
             "skills": _list_skill_metadata(install_dir, cfg),
         },
+        "tailscale": tailscale,
         "credentials": required_credentials,
         "setup_kb": {
             "model_setup_requires": ["primary_provider", "default_model", provider_env or "provider_api_key"],
@@ -523,6 +568,7 @@ def validate_openclaw_selection(
     provider_catalog = _openclaw_provider_catalog(agent, install_dir)
     proposed = _merge_config(current, config_patch or {})
     staged_secrets = dict(secrets or {})
+    tailscale = _openclaw_tailscale_state(proposed)
 
     errors: List[str] = []
     warnings: List[str] = []
@@ -568,12 +614,24 @@ def validate_openclaw_selection(
         if blocked:
             warnings.append(f"Some selected skills are not ready and would be skipped: {', '.join(blocked)}.")
 
+    if proposed.access_mode == "remote_tailscale":
+        if not tailscale.get("local_available"):
+            errors.append("Tailscale CLI is not installed on this host.")
+        elif not tailscale.get("local_logged_in"):
+            errors.append("Sign in to Tailscale on this host before enabling remote OpenClaw access.")
+        elif not tailscale.get("remote_magicdns_name"):
+            errors.append("Tailscale did not report a MagicDNS name for this host.")
+        proposed.remote_magicdns_name = str(tailscale.get("remote_magicdns_name") or "").strip()
+        if not proposed.remote_host:
+            proposed.remote_host = proposed.remote_magicdns_name
+
     return {
         "ok": not errors,
         "current_config": asdict(current),
         "proposed_config": asdict(proposed),
         "errors": errors,
         "warnings": warnings,
+        "tailscale": tailscale,
         "missing_credentials": missing_credentials,
         "prepared_skills": ready_skills,
         "skill_settings": skill_settings,
@@ -644,6 +702,10 @@ def apply_openclaw_config(
             "missing_credentials": list(validation.get("missing_credentials") or []),
             "prepared_skills": list(validation.get("prepared_skills") or []),
         }
+
+    validated_proposed = validation.get("proposed_config")
+    if isinstance(validated_proposed, dict):
+        proposed = OpenClawInstanceConfig(**validated_proposed)
 
     prepared_skills = list(validation.get("prepared_skills") or [])
     proposed.enabled_skills = prepared_skills

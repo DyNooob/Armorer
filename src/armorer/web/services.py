@@ -36,6 +36,7 @@ from armorer.apps.openclaw import (
 )
 from armorer.apps.openclaw.config_adapter import OPENCLAW_PROVIDER_ENV_KEYS
 from armorer.openclaw_config import resolve_openclaw_registered_install_path
+from armorer.tailscale import tailscale_status_summary
 from armorer.tools.orchestrator import list_agents_structured
 
 
@@ -416,6 +417,25 @@ def _structured_settings_payload(cm: ConfigManager, non_secret: list[dict[str, A
         )
     )
     telegram_bot_identity = _telegram_bot_identity(str(cm.get_armorer_telegram_bot_token() or "").strip())
+    openclaw_apps = [
+        app
+        for app in AppRegistry().list_apps()
+        if str(app.agent_id or app.name or "").strip().lower() == "openclaw"
+    ]
+    tailscale_section = None
+    for app in openclaw_apps:
+        install_dir = resolve_openclaw_registered_install_path(str(app.install_path or ""))
+        current = load_openclaw_instance_config(
+            install_dir,
+            app.app_config_state if isinstance(app.app_config_state, dict) else {},
+        )
+        if str(current.access_mode or "local").strip().lower() == "remote_tailscale":
+            tailscale_section = {
+                "visible": True,
+                **_openclaw_tailscale_state(current),
+            }
+            break
+
     return {
         "llm": {
             "provider": provider,
@@ -472,6 +492,7 @@ def _structured_settings_payload(cm: ConfigManager, non_secret: list[dict[str, A
             "non_secret_settings": non_secret,
             "secret_settings": secrets,
         },
+        "tailscale": tailscale_section,
     }
 
 
@@ -762,6 +783,88 @@ def _openclaw_dashboard_url(install_path: str) -> str:
     return base_url
 
 
+def _openclaw_tailscale_state(current: Any) -> dict[str, Any]:
+    status = tailscale_status_summary()
+    magicdns_name = str(getattr(current, "remote_magicdns_name", "") or status.get("magicdns_name") or "").strip()
+    access_mode = str(getattr(current, "access_mode", "local") or "local").strip().lower()
+    configured = bool(
+        access_mode == "remote_tailscale"
+        and status.get("available")
+        and status.get("logged_in")
+        and magicdns_name
+    )
+    last_check_error = str(status.get("last_check_error") or "").strip()
+    if access_mode == "remote_tailscale" and not magicdns_name and not last_check_error:
+        last_check_error = "Tailscale is signed in, but no MagicDNS name is available on this host."
+    return {
+        "configured": configured,
+        "local_available": bool(status.get("available")),
+        "local_logged_in": bool(status.get("logged_in")),
+        "remote_available": bool(status.get("available")),
+        "remote_logged_in": bool(status.get("logged_in")),
+        "remote_magicdns_name": magicdns_name,
+        "tailnet_name": str(status.get("tailnet_name") or "").strip(),
+        "reachable": bool(status.get("reachable") and magicdns_name),
+        "last_check_error": last_check_error,
+    }
+
+
+def _openclaw_dashboard_state(app: Any) -> dict[str, Any]:
+    install_dir = resolve_openclaw_registered_install_path(str(app.install_path or ""))
+    current = load_openclaw_instance_config(
+        install_dir,
+        app.app_config_state if isinstance(app.app_config_state, dict) else {},
+    )
+    tailscale = _openclaw_tailscale_state(current)
+    access_mode = str(current.access_mode or "local").strip().lower()
+    local_dashboard_url = _openclaw_dashboard_url(str(install_dir))
+    remote_magicdns_name = str(current.remote_magicdns_name or tailscale.get("remote_magicdns_name") or "").strip()
+    remote_host = str(current.remote_host or remote_magicdns_name or "").strip()
+
+    if access_mode == "remote_tailscale":
+        secure_dashboard_url = ""
+        if remote_magicdns_name:
+            parsed = urlparse(local_dashboard_url)
+            token = parsed.fragment if parsed.scheme else ""
+            secure_dashboard_url = f"https://{remote_magicdns_name}/"
+            if token:
+                secure_dashboard_url = f"{secure_dashboard_url}#{token}"
+        dashboard_ready = bool(tailscale.get("configured") and secure_dashboard_url)
+        return {
+            "dashboard_url": secure_dashboard_url,
+            "dashboard_ready": dashboard_ready,
+            "dashboard_secure": dashboard_ready,
+            "dashboard_requires_secure_context": True,
+            "dashboard_block_reason": "" if dashboard_ready else "tailscale_not_configured",
+            "access_mode": "remote_tailscale",
+            "remote_host": remote_host,
+            "remote_magicdns_name": remote_magicdns_name,
+            "tailscale": tailscale,
+        }
+
+    return {
+        "dashboard_url": local_dashboard_url,
+        "dashboard_ready": bool(local_dashboard_url),
+        "dashboard_secure": True,
+        "dashboard_requires_secure_context": False,
+        "dashboard_block_reason": "",
+        "access_mode": "local",
+        "remote_host": "",
+        "remote_magicdns_name": "",
+        "tailscale": {
+            "configured": False,
+            "local_available": bool(tailscale.get("local_available")),
+            "local_logged_in": bool(tailscale.get("local_logged_in")),
+            "remote_available": False,
+            "remote_logged_in": False,
+            "remote_magicdns_name": "",
+            "tailnet_name": str(tailscale.get("tailnet_name") or "").strip(),
+            "reachable": False,
+            "last_check_error": "",
+        },
+    }
+
+
 def _sync_openclaw_control_ui_origin(install_dir: Path, ui_origin: str) -> bool:
     origin = str(ui_origin or "").strip()
     if not origin:
@@ -864,7 +967,21 @@ def installed_agents_summary() -> dict[str, Any]:
                 "channels_enabled": list(a.channels_enabled or []),
                 "skills_enabled": list(a.skills_enabled or []),
                 "status": status_map.get(a.name, {}),
-                "dashboard_url": _openclaw_dashboard_url(a.install_path) if str(a.agent_id or a.name).strip().lower() == "openclaw" else "",
+                **(
+                    _openclaw_dashboard_state(a)
+                    if str(a.agent_id or a.name).strip().lower() == "openclaw"
+                    else {
+                        "dashboard_url": "",
+                        "dashboard_ready": False,
+                        "dashboard_secure": False,
+                        "dashboard_requires_secure_context": False,
+                        "dashboard_block_reason": "",
+                        "access_mode": "local",
+                        "remote_host": "",
+                        "remote_magicdns_name": "",
+                        "tailscale": None,
+                    }
+                ),
                 "setup": _openclaw_setup_snapshot(a.name) if str(a.agent_id or a.name).strip().lower() == "openclaw" else {},
             }
             for a in apps
@@ -910,6 +1027,7 @@ def _openclaw_setup_state_from_context(context: dict[str, Any]) -> dict[str, Any
     current = dict(context.get("current_config") or {})
     state_summary = dict(context.get("state_summary") or {})
     channel_state = dict(state_summary.get("channel_state") or {})
+    tailscale = dict(context.get("tailscale") or {})
     enabled_channels = list(current.get("enabled_channels") or [])
     enabled_skills = list(current.get("enabled_skills") or [])
     provider = str(current.get("primary_provider") or state_summary.get("provider") or "").strip()
@@ -927,6 +1045,13 @@ def _openclaw_setup_state_from_context(context: dict[str, Any]) -> dict[str, Any
         "enabled_channels": enabled_channels,
         "enabled_skills": enabled_skills,
         "telegram_ready": telegram_ready,
+        "access_mode": str(current.get("access_mode") or "local").strip() or "local",
+        "remote_host": str(current.get("remote_host") or "").strip(),
+        "remote_magicdns_name": str(current.get("remote_magicdns_name") or tailscale.get("remote_magicdns_name") or "").strip(),
+        "dashboard_ready": bool(
+            str(current.get("access_mode") or "local").strip() != "remote_tailscale"
+            or tailscale.get("configured")
+        ),
     }
 
 
@@ -1017,6 +1142,14 @@ def openclaw_setup_summary(agent: str) -> dict[str, Any]:
                 setup["telegram_detail"] = str(telegram_status.get("detail") or "").strip()
         except Exception:
             pass
+        try:
+            current = load_openclaw_instance_config(
+                install_dir,
+                app.app_config_state if isinstance(app.app_config_state, dict) else {},
+            )
+            setup["tailscale"] = _openclaw_tailscale_state(current)
+        except Exception:
+            pass
     return {
         "ok": True,
         "agent": agent,
@@ -1028,6 +1161,10 @@ def openclaw_setup_summary(agent: str) -> dict[str, Any]:
 
 
 def apply_openclaw_setup(agent: str, payload: dict[str, Any]) -> dict[str, Any]:
+    access_mode = str(payload.get("accessMode") or "local").strip().lower()
+    if access_mode != "remote_tailscale":
+        access_mode = "local"
+    remote_host = str(payload.get("remoteHost") or "").strip()
     provider = str(payload.get("provider") or "").strip().lower()
     model = str(payload.get("model") or "").strip()
     telegram_enabled = bool(payload.get("telegramEnabled", True))
@@ -1046,6 +1183,8 @@ def apply_openclaw_setup(agent: str, payload: dict[str, Any]) -> dict[str, Any]:
     }
 
     config_patch: dict[str, Any] = {
+        "access_mode": access_mode,
+        "remote_host": remote_host,
         "primary_provider": provider,
         "default_model": model,
         "enabled_channels": ["telegram"] if telegram_enabled else [],

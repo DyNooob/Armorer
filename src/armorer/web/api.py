@@ -70,6 +70,17 @@ def _request_origin(request: Request) -> str:
     return f"{proto}://{host}"
 
 
+def _header_origin(headers, *, fallback_scheme: str = "http") -> str:
+    origin = str(headers.get("origin") or "").strip()
+    if origin:
+        return origin
+    forwarded_proto = str(headers.get("x-forwarded-proto") or "").strip()
+    forwarded_host = str(headers.get("x-forwarded-host") or headers.get("host") or "").strip()
+    if forwarded_host:
+        return f"{forwarded_proto or fallback_scheme}://{forwarded_host}"
+    return ""
+
+
 @app.get("/api/status")
 def get_status() -> dict:
     return status_summary()
@@ -211,9 +222,14 @@ async def proxy_openclaw_native_ui_ws(websocket: WebSocket, agent: str, rest: st
     query = f"?{websocket.url.query}" if websocket.url.query else ""
     upstream_url = f"{target['ws_base']}{suffix}{query}"
     subprotocols = list(websocket.scope.get("subprotocols") or [])
+    upstream_origin = _header_origin(websocket.headers, fallback_scheme="http")
     await websocket.accept()
     try:
-        async with websockets.connect(upstream_url, subprotocols=subprotocols or None) as upstream:
+        async with websockets.connect(
+            upstream_url,
+            subprotocols=subprotocols or None,
+            origin=upstream_origin or None,
+        ) as upstream:
             async def client_to_upstream() -> None:
                 while True:
                     message = await websocket.receive()

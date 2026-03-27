@@ -28,6 +28,23 @@ type OpenClawSetupState = {
   telegram_bot_handle?: string;
   telegram_bot_username?: string;
   telegram_bot_name?: string;
+  access_mode?: "local" | "remote_tailscale";
+  remote_host?: string;
+  remote_magicdns_name?: string;
+  dashboard_ready?: boolean;
+  tailscale?: TailscaleState;
+};
+
+type TailscaleState = {
+  configured: boolean;
+  local_available: boolean;
+  local_logged_in: boolean;
+  remote_available: boolean;
+  remote_logged_in: boolean;
+  remote_magicdns_name: string;
+  tailnet_name: string;
+  reachable: boolean;
+  last_check_error: string;
 };
 
 type InstalledAgent = {
@@ -45,6 +62,14 @@ type InstalledAgent = {
     container_statuses?: string[];
   };
   dashboard_url?: string;
+  dashboard_ready?: boolean;
+  dashboard_secure?: boolean;
+  dashboard_requires_secure_context?: boolean;
+  dashboard_block_reason?: string;
+  access_mode?: "local" | "remote_tailscale";
+  remote_host?: string;
+  remote_magicdns_name?: string;
+  tailscale?: TailscaleState | null;
   setup?: OpenClawSetupState;
 };
 
@@ -82,6 +107,9 @@ type OpenClawSetupContext = {
     enabled_channels: string[];
     enabled_skills: string[];
     web_search_provider: string;
+    access_mode?: "local" | "remote_tailscale";
+    remote_host?: string;
+    remote_magicdns_name?: string;
   };
   options: {
     providers: string[];
@@ -97,6 +125,7 @@ type OpenClawSetupContext = {
       missing_bins: string[];
       install_help: string[];
     }>;
+    access_modes?: Array<"local" | "remote_tailscale">;
   };
 };
 
@@ -113,6 +142,7 @@ type OpenClawSetupPayload = {
   pending_pairings: Array<{
     code?: string;
   }>;
+  tailscale?: TailscaleState;
 };
 
 type OpenClawSetupForm = {
@@ -126,6 +156,8 @@ type OpenClawSetupForm = {
   webSearchProvider: string;
   webSearchApiKey: string;
   pairingCode: string;
+  accessMode: "local" | "remote_tailscale";
+  remoteHost: string;
 };
 
 type InstalledAgentsWorkspaceProps = {
@@ -294,7 +326,23 @@ function newSetupForm(payload: OpenClawSetupPayload): OpenClawSetupForm {
     webSearchProvider: current.web_search_provider || "disabled",
     webSearchApiKey: "",
     pairingCode: String(payload.pending_pairings?.[0]?.code || ""),
+    accessMode: current.access_mode === "remote_tailscale" ? "remote_tailscale" : "local",
+    remoteHost: String(current.remote_host || ""),
   };
+}
+
+function dashboardAccessLabel(agent: InstalledAgent): string {
+  return agent.access_mode === "remote_tailscale" ? "Remote via Tailscale" : "Local";
+}
+
+function tailscaleChecklist(state?: TailscaleState | null): string[] {
+  const items: string[] = [];
+  if (!state?.local_available) items.push("Install Tailscale on this machine.");
+  if (state?.local_available && !state.local_logged_in) items.push("Sign in to Tailscale on this machine.");
+  if (state?.local_available && state.local_logged_in && !state.remote_magicdns_name) {
+    items.push("Finish Tailscale setup on the remote OpenClaw host.");
+  }
+  return items;
 }
 
 export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWorkspaceProps) {
@@ -604,6 +652,21 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
     const dashboardUrl = String(agent.dashboard_url || "").trim();
     if (!dashboardUrl) return;
     const alias = String(agent.alias || "").trim();
+    if (agent.access_mode === "remote_tailscale") {
+      if (!agent.dashboard_ready) {
+        const blockers = tailscaleChecklist(agent.tailscale);
+        setMessage(blockers[0] || agent.tailscale?.last_check_error || "Remote OpenClaw needs Tailscale before the dashboard can open.");
+        router.push(`/agents/installed/${encodeURIComponent(alias)}/setup`);
+        return;
+      }
+      const popup = window.open(dashboardUrl, "_blank", "noopener,noreferrer");
+      if (!popup) {
+        setMessage("Browser popup was blocked. Allow popups for Armorer and try Open dashboard again.");
+        return;
+      }
+      setMessage("Opening the private OpenClaw dashboard through Tailscale.");
+      return;
+    }
     const openedAtMs = Date.now();
     setOpeningNativeUiAlias(alias);
     setMessage("Opening OpenClaw native UI and preparing browser access.");
@@ -797,6 +860,9 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
           );
           const runBlockedBySetup = isOpenClaw && setupRequired;
           const isExpanded = setupAgentAlias === agent.alias && isOpenClaw;
+          const accessLabel = dashboardAccessLabel(agent);
+          const remoteTailscale = isOpenClaw && agent.access_mode === "remote_tailscale";
+          const remoteChecklist = tailscaleChecklist(agent.tailscale);
           const statusTone = isInstalling || isUninstalling ? "warn" : agentStatusTone(agent.status);
           const statusLabel = isUninstalling ? "Uninstalling" : isInstalling ? "Installing" : agentStatusLabel(agent.status);
           const statusSummary = isUninstalling
@@ -835,6 +901,12 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
                   <dt className="text-[11px] uppercase tracking-[0.24em] text-zinc-500">Health</dt>
                   <dd className="mt-1">{statusLabel}</dd>
                 </div>
+                {isOpenClaw ? (
+                  <div>
+                    <dt className="text-[11px] uppercase tracking-[0.24em] text-zinc-500">Dashboard access</dt>
+                    <dd className="mt-1">{accessLabel}</dd>
+                  </div>
+                ) : null}
                 <div>
                   <dt className="text-[11px] uppercase tracking-[0.24em] text-zinc-500">Channels</dt>
                   <dd className="mt-1">{agent.channels_enabled?.length ? agent.channels_enabled.join(", ") : "none"}</dd>
@@ -859,7 +931,21 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
                         <dd className="mt-1">{setup.telegram_bot_handle}</dd>
                       </div>
                     ) : null}
+                    {remoteTailscale && agent.remote_magicdns_name ? (
+                      <div>
+                        <dt className="text-[11px] uppercase tracking-[0.24em] text-zinc-500">Tailnet address</dt>
+                        <dd className="mt-1 break-all">{agent.remote_magicdns_name}</dd>
+                      </div>
+                    ) : null}
                   </>
+                ) : null}
+                {remoteTailscale ? (
+                  <div className="sm:col-span-2">
+                    <dt className="text-[11px] uppercase tracking-[0.24em] text-zinc-500">Remote access</dt>
+                    <dd className="mt-1 text-zinc-300">
+                      Accessible from any of your tailnet devices. Private access, not public internet exposure.
+                    </dd>
+                  </div>
                 ) : null}
                 {isOpenClaw && setupRequired && !isInstalling && !isUninstalling ? (
                   <div className="sm:col-span-2">
@@ -910,7 +996,7 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
                         Preparing native UI
                       </>
                     ) : (
-                      "Open native UI"
+                      remoteTailscale && !agent.dashboard_ready ? "Set up Tailscale" : remoteTailscale ? "Open dashboard" : "Open native UI"
                     )}
                   </button>
                 ) : null}

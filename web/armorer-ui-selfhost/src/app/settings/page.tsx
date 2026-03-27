@@ -78,6 +78,18 @@ type SettingsPayload = {
       input_scanners: Record<string, { enabled: boolean; kwargs: Record<string, unknown> }>;
       output_scanners: Record<string, { enabled: boolean; kwargs: Record<string, unknown> }>;
     };
+    tailscale?: {
+      visible?: boolean;
+      configured: boolean;
+      local_available: boolean;
+      local_logged_in: boolean;
+      remote_available: boolean;
+      remote_logged_in: boolean;
+      remote_magicdns_name: string;
+      tailnet_name: string;
+      reachable: boolean;
+      last_check_error: string;
+    } | null;
   };
   message?: string;
 };
@@ -641,6 +653,7 @@ export default function SettingsPage() {
   const telegramRestartRequired =
     (telegramTokenEdited && Boolean(telegram.bot_token.trim())) ||
     (settings ? telegram.gateway_enabled !== settings.sections.telegram.gateway_enabled : false);
+  const tailscaleSection = settings?.sections.tailscale || null;
 
   const serializeScannerConfig = (scanners: Record<string, { enabled: boolean; kwargs: string }>) => {
     const next: Record<string, { enabled: boolean; kwargs: Record<string, unknown> }> = {};
@@ -913,23 +926,77 @@ export default function SettingsPage() {
       ) : null}
 
       {activeTab === "channels" ? (
-        <SectionShell icon={ChevronRight} title="Telegram access" description="Start with a simple personal bot setup, then open advanced routing only if you need it.">
-          <form
-            className="space-y-5"
-            onSubmit={(e) => {
-              e.preventDefault();
-              if (telegramRestartRequired) {
-                setTelegramRestartFlow({
-                  open: true,
-                  phase: "confirm",
-                  message: "",
-                  tokenChanged: telegramTokenEdited && Boolean(telegram.bot_token.trim()),
-                });
-                return;
-              }
-              void saveTelegramSettings();
-            }}
-          >
+        <div className="space-y-6">
+          {tailscaleSection?.visible ? (
+            <SectionShell
+              icon={ChevronRight}
+              title="Remote via Tailscale"
+              description="Remote OpenClaw dashboards use Tailscale so the browser gets a secure context without exposing the dashboard publicly."
+            >
+              <div className="space-y-5">
+                <div className="rounded-3xl border border-zinc-800/80 bg-zinc-950/55 p-5">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div>
+                      <div className="text-[15px] font-medium text-zinc-100">Private remote access</div>
+                      <div className="mt-2 text-sm leading-6 text-zinc-400">
+                        Accessible from any of your tailnet devices. Private access, not public internet exposure.
+                      </div>
+                    </div>
+                    <span className={`rounded-full px-3 py-1 text-xs font-medium ${tailscaleSection.configured ? "bg-emerald-500/15 text-emerald-200" : "bg-amber-500/10 text-amber-100"}`}>
+                      {tailscaleSection.configured ? "Configured" : "Needs setup"}
+                    </span>
+                  </div>
+                  <div className="mt-4 grid gap-3 md:grid-cols-2">
+                    <div className="rounded-2xl border border-zinc-800/80 bg-zinc-900/60 p-4">
+                      <div className="text-[11px] uppercase tracking-[0.2em] text-zinc-500">This machine</div>
+                      <div className="mt-3 text-sm text-zinc-300">
+                        {tailscaleSection.local_available
+                          ? tailscaleSection.local_logged_in
+                            ? "Signed in to Tailscale"
+                            : "Tailscale installed, sign-in needed"
+                          : "Tailscale not installed"}
+                      </div>
+                    </div>
+                    <div className="rounded-2xl border border-zinc-800/80 bg-zinc-900/60 p-4">
+                      <div className="text-[11px] uppercase tracking-[0.2em] text-zinc-500">Remote OpenClaw host</div>
+                      <div className="mt-3 text-sm text-zinc-300">
+                        {tailscaleSection.remote_magicdns_name || "MagicDNS name not detected yet"}
+                      </div>
+                    </div>
+                  </div>
+                  {tailscaleSection.tailnet_name ? (
+                    <div className="mt-4 text-xs text-zinc-500">Tailnet: {tailscaleSection.tailnet_name}</div>
+                  ) : null}
+                  <div className="mt-4 rounded-2xl border border-amber-500/20 bg-amber-500/10 p-4 text-sm text-amber-100">
+                    This makes the OpenClaw dashboard reachable from other devices on your tailnet. Only use this if you trust your tailnet membership.
+                  </div>
+                  {tailscaleSection.last_check_error ? (
+                    <div className="mt-4 rounded-2xl border border-zinc-800 bg-zinc-900/60 p-4 text-sm text-zinc-300">
+                      {tailscaleSection.last_check_error}
+                    </div>
+                  ) : null}
+                </div>
+              </div>
+            </SectionShell>
+          ) : null}
+
+          <SectionShell icon={ChevronRight} title="Telegram access" description="Start with a simple personal bot setup, then open advanced routing only if you need it.">
+            <form
+              className="space-y-5"
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (telegramRestartRequired) {
+                  setTelegramRestartFlow({
+                    open: true,
+                    phase: "confirm",
+                    message: "",
+                    tokenChanged: telegramTokenEdited && Boolean(telegram.bot_token.trim()),
+                  });
+                  return;
+                }
+                void saveTelegramSettings();
+              }}
+            >
             <div className="rounded-3xl border border-zinc-800/80 bg-zinc-950/55 p-5">
               <div className="flex items-center justify-between gap-3">
                 <div>
@@ -1221,9 +1288,10 @@ export default function SettingsPage() {
               </div>
             </details>
 
-            <SaveBar state={saveFeedback("telegram")} label="Save Telegram settings" />
-          </form>
-        </SectionShell>
+              <SaveBar state={saveFeedback("telegram")} label="Save Telegram settings" />
+            </form>
+          </SectionShell>
+        </div>
       ) : null}
 
       {telegramRestartFlow.open ? (

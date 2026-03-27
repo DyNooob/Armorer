@@ -37,11 +37,14 @@ class SettingsUpdateRequest(BaseModel):
     daily_reports: dict | None = None
     telemetry: dict | None = None
     telegram: dict | None = None
+    tailscale: dict | None = None
     security: dict | None = None
     restartTelegramGateway: bool | None = None
 
 
 class OpenClawSetupApplyRequest(BaseModel):
+    accessMode: str | None = None
+    remoteHost: str | None = None
     provider: str = Field(min_length=1)
     model: str = Field(min_length=1)
     providerApiKey: str | None = None

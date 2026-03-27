@@ -1,6 +1,8 @@
 import json
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
-from armorer.web.services import _sync_openclaw_control_ui_origin
+from armorer.web.services import _openclaw_dashboard_state, _structured_settings_payload, _sync_openclaw_control_ui_origin
 
 
 def test_sync_openclaw_control_ui_origin_appends_new_origin(tmp_path):
@@ -30,3 +32,86 @@ def test_sync_openclaw_control_ui_origin_appends_new_origin(tmp_path):
         "http://127.0.0.1:18789",
         "https://armorer.local:8443",
     ]
+
+
+def test_openclaw_dashboard_state_uses_tailscale_https_for_remote_mode(monkeypatch):
+    app = SimpleNamespace(
+        alias="openclaw",
+        install_path="/tmp/openclaw",
+        dashboard_url="http://127.0.0.1:18789/#token=abc123",
+        app_config_state={},
+    )
+    monkeypatch.setattr(
+        "armorer.web.services.load_openclaw_instance_config",
+        lambda install_dir, state: SimpleNamespace(
+            access_mode="remote_tailscale",
+            remote_host="raspberrypi.tailnet.ts.net",
+            remote_magicdns_name="raspberrypi.tailnet.ts.net",
+        ),
+    )
+    monkeypatch.setattr(
+        "armorer.web.services._openclaw_dashboard_url",
+        lambda install_path: "http://127.0.0.1:18789/#token=abc123",
+    )
+    monkeypatch.setattr(
+        "armorer.web.services._openclaw_tailscale_state",
+        lambda current: {
+            "configured": True,
+            "local_available": True,
+            "local_logged_in": True,
+            "remote_available": True,
+            "remote_logged_in": True,
+            "remote_magicdns_name": "raspberrypi.tailnet.ts.net",
+            "tailnet_name": "tailnet.ts.net",
+            "reachable": True,
+            "last_check_error": "",
+        },
+    )
+
+    state = _openclaw_dashboard_state(app)
+
+    assert state["access_mode"] == "remote_tailscale"
+    assert state["dashboard_ready"] is True
+    assert state["dashboard_url"] == "https://raspberrypi.tailnet.ts.net/#token=abc123"
+
+
+@patch("armorer.web.services.load_openclaw_instance_config")
+@patch("armorer.web.services.resolve_openclaw_registered_install_path")
+@patch("armorer.web.services.AppRegistry")
+def test_structured_settings_payload_shows_tailscale_only_for_remote_openclaw(
+    mock_registry_cls,
+    mock_resolve_install,
+    mock_load_config,
+):
+    cm = MagicMock()
+    cm.get_key.return_value = ""
+    cm.get_armorer_telegram_bot_token.return_value = ""
+    app = SimpleNamespace(agent_id="openclaw", name="openclaw", install_path="/tmp/openclaw", app_config_state={})
+    registry = MagicMock()
+    registry.list_apps.return_value = [app]
+    mock_registry_cls.return_value = registry
+    mock_resolve_install.return_value = "/tmp/openclaw"
+    mock_load_config.return_value = SimpleNamespace(
+        access_mode="remote_tailscale",
+        remote_host="raspberrypi.tailnet.ts.net",
+        remote_magicdns_name="raspberrypi.tailnet.ts.net",
+    )
+
+    with patch(
+        "armorer.web.services._openclaw_tailscale_state",
+        return_value={
+            "configured": True,
+            "local_available": True,
+            "local_logged_in": True,
+            "remote_available": True,
+            "remote_logged_in": True,
+            "remote_magicdns_name": "raspberrypi.tailnet.ts.net",
+            "tailnet_name": "tailnet.ts.net",
+            "reachable": True,
+            "last_check_error": "",
+        },
+    ):
+        sections = _structured_settings_payload(cm, [], [], {})
+
+    assert sections["tailscale"]["visible"] is True
+    assert sections["tailscale"]["remote_magicdns_name"] == "raspberrypi.tailnet.ts.net"

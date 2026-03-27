@@ -132,7 +132,7 @@ def test_apply_openclaw_instance_config_writes_env_and_json(mock_ports, tmp_path
     assert "MODEL_PROVIDER=openai" in env_text
     assert "Armorer_MODEL=gpt-4o" in env_text
     assert data["gateway"]["controlUi"]["allowedOrigins"]
-    assert data["gateway"]["trustedProxies"] == ["10.0.0.2"]
+    assert "trustedProxies" not in data["gateway"]
     assert data["agents"]["defaults"]["model"]["primary"] == "openai/gpt-4o"
     assert data["channels"]["telegram"]["enabled"] is True
     assert data["tools"]["web"]["search"]["enabled"] is True
@@ -528,11 +528,29 @@ def test_app_configure_supports_skip_bind(
 
 
 @patch("armorer.apps.openclaw.config_adapter.ensure_openclaw_instance_ports")
+@patch("armorer.tools.app_setup.discover_openclaw_skills")
+@patch("armorer.tools.app_setup._openclaw_provider_catalog")
+@patch("armorer.tools.app_setup.approve_openclaw_pairings")
+@patch("armorer.tools.app_setup.verify_openclaw_channels")
+@patch("armorer.tools.app_setup.bind_openclaw_channels")
+@patch("armorer.tools.app_setup.wait_for_compose_service_ready")
+@patch("armorer.tools.app_setup.recreate_compose_service")
+@patch("armorer.tools.app_setup.load_compose_services")
+@patch("armorer.tools.app_setup.tailscale_status_summary")
 @patch("armorer.tools.app_setup.ConfigManager")
 @patch("armorer.tools.app_setup.AppRegistry")
 def test_openclaw_chat_tools_context_validate_apply(
     mock_registry_cls,
     mock_cfg_cls,
+    mock_tailscale,
+    mock_load_compose_services,
+    mock_recreate_compose_service,
+    mock_wait_ready,
+    mock_bind_channels,
+    mock_verify_channels,
+    mock_approve_pairings,
+    mock_provider_catalog,
+    mock_discover_skills,
     mock_ports,
     tmp_path,
 ):
@@ -545,6 +563,27 @@ def test_openclaw_chat_tools_context_validate_apply(
     cfg.find_vault_key.return_value = None
     cfg.get_key.return_value = None
     mock_cfg_cls.return_value = cfg
+    mock_provider_catalog.return_value = {
+        "providers": ["openai"],
+        "provider_default_models": {"openai": "gpt-4o"},
+        "provider_models": {"openai": ["gpt-4o"]},
+        "discovery_error": "",
+    }
+    mock_discover_skills.return_value = []
+    mock_load_compose_services.return_value = []
+    mock_recreate_compose_service.return_value = {"restarted": False}
+    mock_wait_ready.return_value = {"ready": False}
+    mock_bind_channels.return_value = {"bound": [], "warnings": []}
+    mock_verify_channels.return_value = {"statuses": {}, "warnings": []}
+    mock_approve_pairings.return_value = {"statuses": {}, "warnings": []}
+    mock_tailscale.return_value = {
+        "available": False,
+        "logged_in": False,
+        "magicdns_name": "",
+        "tailnet_name": "",
+        "reachable": False,
+        "last_check_error": "Tailscale CLI is not installed on this host.",
+    }
     mock_ports.return_value = {
         "OPENCLAW_GATEWAY_PORT": "18789",
         "OPENCLAW_BRIDGE_PORT": "18790",
@@ -601,7 +640,7 @@ def test_openclaw_chat_tools_context_validate_apply(
 
     env_text = (install_dir / ".env").read_text()
     data = json.loads((install_dir / ".openclaw" / "openclaw.json").read_text())
-    assert "OPENCLAW_GATEWAY_BIND=loopback" in env_text
+    assert "OPENCLAW_GATEWAY_BIND=lan" in env_text
     assert "armorer" not in data
     registry.add_app.assert_called_once()
 
@@ -653,7 +692,7 @@ def test_apply_openclaw_config_reuses_existing_credentials_in_runtime_apply(
         "GEMINI_API_KEY": "gm-existing",
         "TELEGRAM_BOT_TOKEN": "tg-existing",
     }.get(key)
-    cfg.get_scoped_secret.side_effect = lambda agent, key: {
+    cfg.get_scoped_secret.side_effect = lambda agent, key, fallback_to_global=False: {
         ("openclaw", "TELEGRAM_BOT_TOKEN"): "tg-existing",
     }.get((agent, key))
     cfg.get_key.return_value = None
@@ -773,3 +812,145 @@ def test_apply_openclaw_config_pairing_only_skips_validation(
     mock_validate.assert_not_called()
     mock_approve_pairings.assert_called_once_with(install_dir, {"telegram": "PAIRME12"})
     assert result["pairing_approval"]["statuses"]["telegram"]["approved"] is True
+
+
+@patch("armorer.tools.app_setup.discover_openclaw_skills")
+@patch("armorer.tools.app_setup._openclaw_provider_catalog")
+@patch("armorer.tools.app_setup.tailscale_status_summary")
+@patch("armorer.tools.app_setup.ConfigManager")
+@patch("armorer.tools.app_setup.AppRegistry")
+def test_validate_openclaw_selection_blocks_remote_tailscale_without_local_cli(
+    mock_registry_cls,
+    mock_cfg_cls,
+    mock_tailscale,
+    mock_provider_catalog,
+    mock_discover_skills,
+    tmp_path,
+):
+    install_dir = tmp_path / "openclaw"
+    install_dir.mkdir()
+    (install_dir / ".env").write_text("OPENCLAW_CONFIG_DIR=./.openclaw\nOPENCLAW_WORKSPACE_DIR=./workspace\n")
+    (install_dir / ".openclaw").mkdir()
+    (install_dir / ".openclaw" / "openclaw.json").write_text("{}\n")
+
+    app_meta = SimpleNamespace(
+        name="openclaw",
+        install_path=str(install_dir),
+        agent_id="openclaw",
+        app_config_state={},
+        managed_files=[],
+        channels_enabled=[],
+        skills_enabled=[],
+        injected_skills=[],
+    )
+    registry = MagicMock()
+    registry.get_app.return_value = app_meta
+    mock_registry_cls.return_value = registry
+
+    cfg = MagicMock()
+    cfg.find_vault_key.return_value = None
+    cfg.get_key.return_value = None
+    mock_cfg_cls.return_value = cfg
+    mock_provider_catalog.return_value = {
+        "providers": ["openai"],
+        "provider_default_models": {"openai": "gpt-4o"},
+        "provider_models": {"openai": ["gpt-4o"]},
+        "discovery_error": "",
+    }
+    mock_discover_skills.return_value = []
+    mock_tailscale.return_value = {
+        "available": False,
+        "logged_in": False,
+        "magicdns_name": "",
+        "tailnet_name": "",
+        "reachable": False,
+        "last_check_error": "Tailscale CLI is not installed on this host.",
+    }
+
+    validation = validate_openclaw_selection(
+        "openclaw",
+        config_patch={
+            "access_mode": "remote_tailscale",
+            "primary_provider": "openai",
+            "default_model": "gpt-4o",
+            "enabled_channels": [],
+            "enabled_skills": [],
+            "web_search_provider": "disabled",
+        },
+        secrets={"OPENAI_API_KEY": "sk-test"},
+    )
+
+    assert validation["ok"] is False
+    assert "Tailscale CLI is not installed on this host." in validation["errors"]
+
+
+@patch("armorer.tools.app_setup.discover_openclaw_skills")
+@patch("armorer.tools.app_setup._openclaw_provider_catalog")
+@patch("armorer.tools.app_setup.tailscale_status_summary")
+@patch("armorer.tools.app_setup.ConfigManager")
+@patch("armorer.tools.app_setup.AppRegistry")
+def test_validate_openclaw_selection_sets_remote_tailscale_magicdns(
+    mock_registry_cls,
+    mock_cfg_cls,
+    mock_tailscale,
+    mock_provider_catalog,
+    mock_discover_skills,
+    tmp_path,
+):
+    install_dir = tmp_path / "openclaw"
+    install_dir.mkdir()
+    (install_dir / ".env").write_text("OPENCLAW_CONFIG_DIR=./.openclaw\nOPENCLAW_WORKSPACE_DIR=./workspace\n")
+    (install_dir / ".openclaw").mkdir()
+    (install_dir / ".openclaw" / "openclaw.json").write_text("{}\n")
+
+    app_meta = SimpleNamespace(
+        name="openclaw",
+        install_path=str(install_dir),
+        agent_id="openclaw",
+        app_config_state={},
+        managed_files=[],
+        channels_enabled=[],
+        skills_enabled=[],
+        injected_skills=[],
+    )
+    registry = MagicMock()
+    registry.get_app.return_value = app_meta
+    mock_registry_cls.return_value = registry
+
+    cfg = MagicMock()
+    cfg.find_vault_key.return_value = None
+    cfg.get_key.return_value = None
+    mock_cfg_cls.return_value = cfg
+    mock_provider_catalog.return_value = {
+        "providers": ["openai"],
+        "provider_default_models": {"openai": "gpt-4o"},
+        "provider_models": {"openai": ["gpt-4o"]},
+        "discovery_error": "",
+    }
+    mock_discover_skills.return_value = []
+    mock_tailscale.return_value = {
+        "available": True,
+        "logged_in": True,
+        "magicdns_name": "raspberrypi.tailnet.ts.net",
+        "tailnet_name": "tailnet.ts.net",
+        "reachable": True,
+        "last_check_error": "",
+    }
+
+    validation = validate_openclaw_selection(
+        "openclaw",
+        config_patch={
+            "access_mode": "remote_tailscale",
+            "primary_provider": "openai",
+            "default_model": "gpt-4o",
+            "enabled_channels": [],
+            "enabled_skills": [],
+            "web_search_provider": "disabled",
+        },
+        secrets={"OPENAI_API_KEY": "sk-test"},
+    )
+
+    assert validation["ok"] is True
+    assert validation["proposed_config"]["access_mode"] == "remote_tailscale"
+    assert validation["proposed_config"]["remote_magicdns_name"] == "raspberrypi.tailnet.ts.net"
+    assert validation["proposed_config"]["remote_host"] == "raspberrypi.tailnet.ts.net"
