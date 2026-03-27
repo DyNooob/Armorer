@@ -741,10 +741,15 @@ def _load_app(agent: str):
     return app, None
 
 
-def _is_ignorable_cli_exit(name: str, status: str) -> bool:
+def _is_ignorable_cli_exit(agent_id: str, name: str, status: str) -> bool:
+    lower_agent_id = (agent_id or "").lower()
     lower_name = (name or "").lower()
     lower_status = (status or "").lower()
-    return "cli" in lower_name and "exited" in lower_status and "(0)" in lower_status
+    if "cli" not in lower_name or "exited" not in lower_status:
+        return False
+    if lower_agent_id == "openclaw":
+        return True
+    return "(0)" in lower_status
 
 
 @tool
@@ -818,11 +823,12 @@ def _collect_agent_statuses(apps: List[Any]) -> Dict[str, Dict[str, Any]]:
 
     out: Dict[str, Dict[str, Any]] = {}
     for app in apps:
+        app_agent_id = str(getattr(app, "agent_id", "") or getattr(app, "name", "") or "").strip()
         agent_statuses: List[str] = []
         agent_health: List[str] = []
         for cname, cstatus in container_statuses.items():
             if cname.startswith(f"{app.name}-") or cname == app.name:
-                if _is_ignorable_cli_exit(cname, cstatus):
+                if _is_ignorable_cli_exit(app_agent_id, cname, cstatus):
                     continue
                 agent_statuses.append(cstatus)
                 lower = cstatus.lower()
