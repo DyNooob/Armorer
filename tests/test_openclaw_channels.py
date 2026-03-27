@@ -3,6 +3,7 @@ import subprocess
 from unittest.mock import MagicMock, patch
 
 from armorer.apps.openclaw.channels import (
+    approve_openclaw_browser_device_pairing,
     approve_openclaw_pairings,
     bind_openclaw_channels,
     discover_openclaw_pairing_requests,
@@ -231,6 +232,37 @@ services:
     ]
     assert exec_calls
     assert exec_calls[0][5:] == ["node", "dist/index.js", "pairing", "approve", "telegram", "PAIRME12"]
+
+
+@patch("armorer.apps.openclaw.channels._run_openclaw_cli")
+@patch("armorer.apps.openclaw.channels.discover_openclaw_device_pairings")
+@patch("armorer.apps.openclaw.channels.time.time", return_value=10.0)
+def test_approve_openclaw_browser_device_pairing_falls_back_to_single_recent_request_when_clock_skewed(
+    _mock_time,
+    mock_discover_pairings,
+    mock_run_cli,
+    tmp_path,
+):
+    mock_discover_pairings.return_value = {
+        "pending": [
+            {
+                "client_id": "openclaw-control-ui",
+                "client_mode": "webchat",
+                "request_id": "req-123",
+                "device_id": "dev-123",
+                "ts": 1_000,
+            }
+        ],
+        "paired": [],
+    }
+    mock_run_cli.return_value = MagicMock(returncode=0, stdout="approved\n", stderr="")
+
+    result = approve_openclaw_browser_device_pairing(tmp_path, opened_at_ms=10_000, max_age_ms=60_000)
+
+    assert result["ok"] is True
+    assert result["status"] == "approved"
+    assert result["request_id"] == "req-123"
+    assert mock_run_cli.call_args.args[1] == ["devices", "approve", "req-123"]
 
 
 def test_discover_openclaw_pairing_requests_reads_pending_telegram_codes(tmp_path):

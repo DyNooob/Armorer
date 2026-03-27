@@ -190,13 +190,20 @@ def approve_openclaw_browser_device_pairing(
     ]
     now_ms = int(time.time() * 1000)
     fresh: List[Dict[str, Any]] = []
+    recent: List[Dict[str, Any]] = []
     for item in candidates:
         ts = int(item.get("ts") or 0)
-        if opened_at_ms and ts and ts + 1_000 < opened_at_ms:
-            continue
         if ts and now_ms - ts > max_age_ms:
             continue
+        recent.append(item)
+        if opened_at_ms and ts and ts + 1_000 < opened_at_ms:
+            continue
         fresh.append(item)
+    if not fresh and len(recent) == 1:
+        # Remote dashboard approval can arrive from a host with slight clock skew.
+        # If there is exactly one recent browser pairing request, approve it rather
+        # than treating it as missing solely because its timestamp predates opened_at_ms.
+        fresh = list(recent)
     if not fresh:
         return {
             "ok": True,
