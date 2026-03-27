@@ -648,6 +648,7 @@ def test_openclaw_chat_tools_context_validate_apply(
 @patch("armorer.tools.app_setup.approve_openclaw_pairings")
 @patch("armorer.tools.app_setup.verify_openclaw_channels")
 @patch("armorer.tools.app_setup.bind_openclaw_channels")
+@patch("armorer.tools.app_setup.ensure_tailscale_serve")
 @patch("armorer.tools.app_setup.wait_for_compose_service_ready")
 @patch("armorer.tools.app_setup.recreate_compose_service")
 @patch("armorer.tools.app_setup.load_compose_services")
@@ -665,6 +666,7 @@ def test_apply_openclaw_config_reuses_existing_credentials_in_runtime_apply(
     mock_load_compose_services,
     mock_recreate_compose_service,
     mock_wait_ready,
+    mock_ensure_tailscale_serve,
     mock_bind_channels,
     mock_verify_channels,
     mock_approve_pairings,
@@ -726,6 +728,13 @@ def test_apply_openclaw_config_reuses_existing_credentials_in_runtime_apply(
     mock_load_compose_services.return_value = {"openclaw-gateway": {}}
     mock_recreate_compose_service.return_value = SimpleNamespace(returncode=0, stdout="", stderr="")
     mock_wait_ready.return_value = {"ok": True, "status": "running", "health": "healthy"}
+    mock_ensure_tailscale_serve.return_value = {
+        "ok": True,
+        "configured": True,
+        "url": "https://raspberrypi.tailnet.ts.net",
+        "magicdns_name": "raspberrypi.tailnet.ts.net",
+        "message": "",
+    }
     mock_bind_channels.return_value = {"bound_channels": ["telegram"], "warnings": []}
     mock_verify_channels.return_value = {"statuses": {"telegram": {"verified": True}}, "warnings": []}
     mock_approve_pairings.return_value = {"statuses": {"telegram": {"approved": True}}, "warnings": []}
@@ -754,6 +763,135 @@ def test_apply_openclaw_config_reuses_existing_credentials_in_runtime_apply(
     mock_approve_pairings.assert_called_once_with(install_dir, {"telegram": "PAIRME12"})
     assert result["pairing_approval"]["statuses"]["telegram"]["approved"] is True
     assert result["runtime_restart"]["restarted"] is True
+    mock_ensure_tailscale_serve.assert_not_called()
+
+
+@patch("armorer.tools.app_setup.approve_openclaw_pairings")
+@patch("armorer.tools.app_setup.verify_openclaw_channels")
+@patch("armorer.tools.app_setup.bind_openclaw_channels")
+@patch("armorer.tools.app_setup.ensure_tailscale_serve")
+@patch("armorer.tools.app_setup.wait_for_compose_service_ready")
+@patch("armorer.tools.app_setup.recreate_compose_service")
+@patch("armorer.tools.app_setup.load_compose_services")
+@patch("armorer.tools.app_setup.apply_openclaw_instance_config")
+@patch("armorer.tools.app_setup.validate_openclaw_selection")
+@patch("armorer.tools.app_setup.load_openclaw_instance_config")
+@patch("armorer.tools.app_setup.ConfigManager")
+@patch("armorer.tools.app_setup.AppRegistry")
+def test_apply_openclaw_config_provisions_tailscale_serve_for_remote_mode(
+    mock_registry_cls,
+    mock_cfg_cls,
+    mock_load_config,
+    mock_validate,
+    mock_apply_instance,
+    mock_load_compose_services,
+    mock_recreate_compose_service,
+    mock_wait_ready,
+    mock_ensure_tailscale_serve,
+    mock_bind_channels,
+    mock_verify_channels,
+    mock_approve_pairings,
+    tmp_path,
+):
+    install_dir = tmp_path / "openclaw"
+    install_dir.mkdir()
+    (install_dir / ".env").write_text("")
+    app_meta = SimpleNamespace(
+        name="openclaw",
+        install_path=str(install_dir),
+        agent_id="openclaw",
+        app_config_state={},
+        managed_files=[],
+        channels_enabled=[],
+        skills_enabled=[],
+        injected_skills=[],
+    )
+    registry = MagicMock()
+    registry.get_app.return_value = app_meta
+    mock_registry_cls.return_value = registry
+
+    cfg = MagicMock()
+    cfg.find_vault_key.return_value = None
+    cfg.get_scoped_secret.return_value = None
+    cfg.get_key.return_value = None
+    mock_cfg_cls.return_value = cfg
+
+    mock_load_config.return_value = OpenClawInstanceConfig(
+        access_mode="local",
+        primary_provider="openai",
+        default_model="gpt-4o",
+        enabled_channels=[],
+        enabled_skills=[],
+        trusted_proxies=[],
+        skill_settings={},
+        web_search_provider="disabled",
+    )
+    mock_validate.return_value = {
+        "ok": True,
+        "warnings": [],
+        "errors": [],
+        "missing_credentials": [],
+        "prepared_skills": [],
+        "skill_settings": {},
+        "proposed_config": {
+            "access_mode": "remote_tailscale",
+            "remote_host": "raspberrypi.tailnet.ts.net",
+            "remote_magicdns_name": "raspberrypi.tailnet.ts.net",
+            "primary_provider": "openai",
+            "default_model": "gpt-4o",
+            "enabled_channels": [],
+            "enabled_skills": [],
+            "trusted_proxies": [],
+            "skill_settings": {},
+            "web_search_provider": "disabled",
+        },
+    }
+    mock_apply_instance.return_value = {
+        "app_config_state": {
+            "access_mode": "remote_tailscale",
+            "remote_host": "raspberrypi.tailnet.ts.net",
+            "remote_magicdns_name": "raspberrypi.tailnet.ts.net",
+        },
+        "managed_files": [".env", ".openclaw/openclaw.json"],
+        "channels_enabled": [],
+        "skills_enabled": [],
+        "runtime_env_changed": False,
+        "bootstrap_config_changed": False,
+    }
+    mock_load_compose_services.return_value = {"openclaw-gateway": {}}
+    mock_recreate_compose_service.return_value = SimpleNamespace(returncode=0, stdout="", stderr="")
+    mock_wait_ready.return_value = {"ok": True, "status": "running", "health": "healthy"}
+    mock_ensure_tailscale_serve.return_value = {
+        "ok": True,
+        "configured": True,
+        "url": "https://raspberrypi.tailnet.ts.net",
+        "magicdns_name": "raspberrypi.tailnet.ts.net",
+        "message": "",
+    }
+    mock_bind_channels.return_value = {"bound_channels": [], "warnings": []}
+    mock_verify_channels.return_value = {"statuses": {}, "warnings": []}
+    mock_approve_pairings.return_value = {"statuses": {}, "warnings": []}
+
+    result = apply_openclaw_config(
+        "openclaw",
+        config_patch={
+            "access_mode": "remote_tailscale",
+            "remote_host": "raspberrypi.tailnet.ts.net",
+            "primary_provider": "openai",
+            "default_model": "gpt-4o",
+            "enabled_channels": [],
+            "enabled_skills": [],
+            "web_search_provider": "disabled",
+        },
+        secrets={"OPENAI_API_KEY": "sk-test"},
+    )
+
+    assert result["ok"] is True
+    mock_ensure_tailscale_serve.assert_called_once_with(
+        "localhost:3000",
+        host="raspberrypi.tailnet.ts.net",
+    )
+    assert result["tailscale_publish"]["configured"] is True
 
 
 @patch("armorer.tools.app_setup.approve_openclaw_pairings")
@@ -953,4 +1091,4 @@ def test_validate_openclaw_selection_sets_remote_tailscale_magicdns(
     assert validation["ok"] is True
     assert validation["proposed_config"]["access_mode"] == "remote_tailscale"
     assert validation["proposed_config"]["remote_magicdns_name"] == "raspberrypi.tailnet.ts.net"
-    assert validation["proposed_config"]["remote_host"] == "raspberrypi.tailnet.ts.net"
+    assert validation["proposed_config"]["remote_host"] == ""

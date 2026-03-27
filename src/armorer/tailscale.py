@@ -3,14 +3,48 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
-from typing import Any, Dict
+from typing import Any, Dict, Sequence
 
 
 def tailscale_cli_available() -> bool:
     return shutil.which("tailscale") is not None
 
 
-def tailscale_status_summary() -> Dict[str, Any]:
+def ssh_cli_available() -> bool:
+    return shutil.which("ssh") is not None
+
+
+def _normalize_host(host: str | None) -> str:
+    value = str(host or "").strip()
+    if value in {"", "localhost", "127.0.0.1", "::1"}:
+        return ""
+    return value
+
+
+def _run_command(args: Sequence[str], *, host: str | None = None, timeout: int = 15) -> subprocess.CompletedProcess[str]:
+    target = _normalize_host(host)
+    command = list(args)
+    if target:
+        command = [
+            "ssh",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=10",
+            target,
+            *command,
+        ]
+    return subprocess.run(
+        command,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def tailscale_status_summary(host: str | None = None) -> Dict[str, Any]:
+    target = _normalize_host(host)
     summary: Dict[str, Any] = {
         "available": False,
         "logged_in": False,
@@ -18,26 +52,27 @@ def tailscale_status_summary() -> Dict[str, Any]:
         "tailnet_name": "",
         "reachable": False,
         "last_check_error": "",
+        "host": target,
     }
-    if not tailscale_cli_available():
+    if target:
+        if not ssh_cli_available():
+            summary["last_check_error"] = "SSH is not installed on this host."
+            return summary
+    elif not tailscale_cli_available():
         summary["last_check_error"] = "Tailscale CLI is not installed on this host."
         return summary
 
     summary["available"] = True
     try:
-        result = subprocess.run(
-            ["tailscale", "status", "--json"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
+        result = _run_command(["tailscale", "status", "--json"], host=target, timeout=15)
     except Exception as exc:
         summary["last_check_error"] = f"Armorer could not query Tailscale. {exc}"
         return summary
 
     if result.returncode != 0:
         detail = (result.stderr or result.stdout or "").strip()
+        if "command not found" in detail.lower():
+            summary["available"] = False
         summary["last_check_error"] = detail or "Tailscale status command failed."
         return summary
 
@@ -72,3 +107,71 @@ def tailscale_status_summary() -> Dict[str, Any]:
         }
     )
     return summary
+
+
+def ensure_tailscale_serve(target: str, *, host: str | None = None) -> Dict[str, Any]:
+    normalized_target = str(target or "").strip()
+    if not normalized_target:
+        return {
+            "ok": False,
+            "configured": False,
+            "url": "",
+            "magicdns_name": "",
+            "message": "No Tailscale serve target was provided.",
+        }
+
+    status = tailscale_status_summary(host)
+    if not status.get("available"):
+        return {
+            "ok": False,
+            "configured": False,
+            "url": "",
+            "magicdns_name": "",
+            "message": str(status.get("last_check_error") or "Tailscale is not available."),
+        }
+    if not status.get("logged_in"):
+        return {
+            "ok": False,
+            "configured": False,
+            "url": "",
+            "magicdns_name": "",
+            "message": str(status.get("last_check_error") or "Sign in to Tailscale before enabling remote access."),
+        }
+    magicdns_name = str(status.get("magicdns_name") or "").strip()
+    if not magicdns_name:
+        return {
+            "ok": False,
+            "configured": False,
+            "url": "",
+            "magicdns_name": "",
+            "message": "Tailscale did not report a MagicDNS name for this host.",
+        }
+
+    try:
+        result = _run_command(["tailscale", "serve", normalized_target], host=_normalize_host(host), timeout=20)
+    except Exception as exc:
+        return {
+            "ok": False,
+            "configured": False,
+            "url": "",
+            "magicdns_name": magicdns_name,
+            "message": f"Armorer could not configure Tailscale Serve. {exc}",
+        }
+
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        return {
+            "ok": False,
+            "configured": False,
+            "url": "",
+            "magicdns_name": magicdns_name,
+            "message": detail or "Tailscale Serve configuration failed.",
+        }
+
+    return {
+        "ok": True,
+        "configured": True,
+        "url": f"https://{magicdns_name}",
+        "magicdns_name": magicdns_name,
+        "message": "",
+    }

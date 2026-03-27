@@ -33,7 +33,7 @@ from armorer.openclaw_config import (
     resolve_openclaw_registered_install_path,
 )
 from armorer.registry import AppRegistry
-from armorer.tailscale import tailscale_status_summary
+from armorer.tailscale import ensure_tailscale_serve, tailscale_status_summary
 from dotenv import dotenv_values
 
 
@@ -66,26 +66,28 @@ def _normalize_openclaw_access_mode(value: Any) -> str:
 
 
 def _openclaw_tailscale_state(current: OpenClawInstanceConfig) -> Dict[str, Any]:
-    status = tailscale_status_summary()
-    magicdns_name = str(current.remote_magicdns_name or status.get("magicdns_name") or "").strip()
+    local_status = tailscale_status_summary()
+    remote_target = str(current.remote_host or "").strip() if current.access_mode == "remote_tailscale" else ""
+    remote_status = tailscale_status_summary(remote_target) if remote_target else local_status
+    magicdns_name = str(current.remote_magicdns_name or remote_status.get("magicdns_name") or "").strip()
     configured = bool(
         current.access_mode == "remote_tailscale"
-        and status.get("available")
-        and status.get("logged_in")
+        and remote_status.get("available")
+        and remote_status.get("logged_in")
         and magicdns_name
     )
-    last_check_error = str(status.get("last_check_error") or "").strip()
+    last_check_error = str(remote_status.get("last_check_error") or "").strip()
     if current.access_mode == "remote_tailscale" and not magicdns_name and not last_check_error:
-        last_check_error = "Tailscale is signed in, but no MagicDNS name is available on this host."
+        last_check_error = "Tailscale is signed in, but no MagicDNS name is available on the selected host."
     return {
         "configured": configured,
-        "local_available": bool(status.get("available")),
-        "local_logged_in": bool(status.get("logged_in")),
-        "remote_available": bool(status.get("available")),
-        "remote_logged_in": bool(status.get("logged_in")),
+        "local_available": bool(local_status.get("available")),
+        "local_logged_in": bool(local_status.get("logged_in")),
+        "remote_available": bool(remote_status.get("available")),
+        "remote_logged_in": bool(remote_status.get("logged_in")),
         "remote_magicdns_name": magicdns_name,
-        "tailnet_name": str(status.get("tailnet_name") or "").strip(),
-        "reachable": bool(status.get("reachable") and magicdns_name),
+        "tailnet_name": str(remote_status.get("tailnet_name") or local_status.get("tailnet_name") or "").strip(),
+        "reachable": bool(remote_status.get("reachable") and magicdns_name),
         "last_check_error": last_check_error,
     }
 
@@ -615,15 +617,19 @@ def validate_openclaw_selection(
             warnings.append(f"Some selected skills are not ready and would be skipped: {', '.join(blocked)}.")
 
     if proposed.access_mode == "remote_tailscale":
-        if not tailscale.get("local_available"):
-            errors.append("Tailscale CLI is not installed on this host.")
-        elif not tailscale.get("local_logged_in"):
-            errors.append("Sign in to Tailscale on this host before enabling remote OpenClaw access.")
+        if not tailscale.get("remote_available"):
+            if proposed.remote_host:
+                errors.append(f"Tailscale CLI is not installed or reachable on '{proposed.remote_host}'.")
+            else:
+                errors.append("Tailscale CLI is not installed on this host.")
+        elif not tailscale.get("remote_logged_in"):
+            if proposed.remote_host:
+                errors.append(f"Sign in to Tailscale on '{proposed.remote_host}' before enabling remote OpenClaw access.")
+            else:
+                errors.append("Sign in to Tailscale on this host before enabling remote OpenClaw access.")
         elif not tailscale.get("remote_magicdns_name"):
-            errors.append("Tailscale did not report a MagicDNS name for this host.")
+            errors.append("Tailscale did not report a MagicDNS name for the selected host.")
         proposed.remote_magicdns_name = str(tailscale.get("remote_magicdns_name") or "").strip()
-        if not proposed.remote_host:
-            proposed.remote_host = proposed.remote_magicdns_name
 
     return {
         "ok": not errors,
@@ -793,6 +799,18 @@ def apply_openclaw_config(
                     "missing_credentials": [],
                     "prepared_skills": prepared_skills,
                 }
+    tailscale_publish = {"configured": False, "message": ""}
+    if proposed.access_mode == "remote_tailscale":
+        tailscale_publish = ensure_tailscale_serve("localhost:3000", host=str(proposed.remote_host or "").strip() or None)
+        if not tailscale_publish.get("ok"):
+            return {
+                "ok": False,
+                "message": "OpenClaw settings were saved, but Armorer could not publish the dashboard over Tailscale HTTPS.",
+                "errors": [str(tailscale_publish.get("message") or "Tailscale Serve configuration failed.")],
+                "warnings": list(validation.get("warnings") or []),
+                "missing_credentials": [],
+                "prepared_skills": prepared_skills,
+            }
     if bind_channels:
         channel_bind = bind_openclaw_channels(install_dir, list(proposed.enabled_channels), effective_secrets)
         channels_to_verify = sorted(
@@ -831,5 +849,6 @@ def apply_openclaw_config(
         "channel_binding": channel_bind,
         "channel_verification": channel_verify,
         "pairing_approval": pairing_result,
+        "tailscale_publish": tailscale_publish,
         "result": result,
     }

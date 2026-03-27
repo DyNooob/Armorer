@@ -9,7 +9,7 @@ import subprocess
 import time
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 from armorer import db as armorer_db
 from armorer.catalog import all_known_agents
@@ -784,27 +784,33 @@ def _openclaw_dashboard_url(install_path: str) -> str:
 
 
 def _openclaw_tailscale_state(current: Any) -> dict[str, Any]:
-    status = tailscale_status_summary()
-    magicdns_name = str(getattr(current, "remote_magicdns_name", "") or status.get("magicdns_name") or "").strip()
+    local_status = tailscale_status_summary()
+    remote_target = (
+        str(getattr(current, "remote_host", "") or "").strip()
+        if str(getattr(current, "access_mode", "local") or "local").strip().lower() == "remote_tailscale"
+        else ""
+    )
+    remote_status = tailscale_status_summary(remote_target) if remote_target else local_status
+    magicdns_name = str(getattr(current, "remote_magicdns_name", "") or remote_status.get("magicdns_name") or "").strip()
     access_mode = str(getattr(current, "access_mode", "local") or "local").strip().lower()
     configured = bool(
         access_mode == "remote_tailscale"
-        and status.get("available")
-        and status.get("logged_in")
+        and remote_status.get("available")
+        and remote_status.get("logged_in")
         and magicdns_name
     )
-    last_check_error = str(status.get("last_check_error") or "").strip()
+    last_check_error = str(remote_status.get("last_check_error") or "").strip()
     if access_mode == "remote_tailscale" and not magicdns_name and not last_check_error:
-        last_check_error = "Tailscale is signed in, but no MagicDNS name is available on this host."
+        last_check_error = "Tailscale is signed in, but no MagicDNS name is available on the selected host."
     return {
         "configured": configured,
-        "local_available": bool(status.get("available")),
-        "local_logged_in": bool(status.get("logged_in")),
-        "remote_available": bool(status.get("available")),
-        "remote_logged_in": bool(status.get("logged_in")),
+        "local_available": bool(local_status.get("available")),
+        "local_logged_in": bool(local_status.get("logged_in")),
+        "remote_available": bool(remote_status.get("available")),
+        "remote_logged_in": bool(remote_status.get("logged_in")),
         "remote_magicdns_name": magicdns_name,
-        "tailnet_name": str(status.get("tailnet_name") or "").strip(),
-        "reachable": bool(status.get("reachable") and magicdns_name),
+        "tailnet_name": str(remote_status.get("tailnet_name") or local_status.get("tailnet_name") or "").strip(),
+        "reachable": bool(remote_status.get("reachable") and magicdns_name),
         "last_check_error": last_check_error,
     }
 
@@ -826,7 +832,8 @@ def _openclaw_dashboard_state(app: Any) -> dict[str, Any]:
         if remote_magicdns_name:
             parsed = urlparse(local_dashboard_url)
             token = parsed.fragment if parsed.scheme else ""
-            secure_dashboard_url = f"https://{remote_magicdns_name}/"
+            alias = quote(str(getattr(app, "alias", "") or "openclaw").strip() or "openclaw")
+            secure_dashboard_url = f"https://{remote_magicdns_name}/native/openclaw/{alias}/"
             if token:
                 secure_dashboard_url = f"{secure_dashboard_url}#{token}"
         dashboard_ready = bool(tailscale.get("configured") and secure_dashboard_url)

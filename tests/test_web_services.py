@@ -72,7 +72,7 @@ def test_openclaw_dashboard_state_uses_tailscale_https_for_remote_mode(monkeypat
 
     assert state["access_mode"] == "remote_tailscale"
     assert state["dashboard_ready"] is True
-    assert state["dashboard_url"] == "https://raspberrypi.tailnet.ts.net/#token=abc123"
+    assert state["dashboard_url"] == "https://raspberrypi.tailnet.ts.net/native/openclaw/openclaw/#token=abc123"
 
 
 @patch("armorer.web.services.load_openclaw_instance_config")
