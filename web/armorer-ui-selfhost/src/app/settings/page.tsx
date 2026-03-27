@@ -88,6 +88,9 @@ type SettingsPayload = {
       remote_magicdns_name: string;
       tailnet_name: string;
       reachable: boolean;
+      serve_enabled: boolean;
+      serve_configured: boolean;
+      serve_enable_url: string;
       last_check_error: string;
     } | null;
   };
@@ -966,6 +969,18 @@ export default function SettingsPage() {
                   </div>
                   {tailscaleSection.tailnet_name ? (
                     <div className="mt-4 text-xs text-zinc-500">Tailnet: {tailscaleSection.tailnet_name}</div>
+                  ) : null}
+                  {!tailscaleSection.serve_enabled && tailscaleSection.serve_enable_url ? (
+                    <div className="mt-4">
+                      <a
+                        href={tailscaleSection.serve_enable_url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center rounded-full border border-amber-400/30 bg-amber-500/10 px-3 py-2 text-xs font-medium text-amber-100 hover:bg-amber-500/15"
+                      >
+                        Enable Tailscale Serve
+                      </a>
+                    </div>
                   ) : null}
                   <div className="mt-4 rounded-2xl border border-amber-500/20 bg-amber-500/10 p-4 text-sm text-amber-100">
                     This makes the OpenClaw dashboard reachable from other devices on your tailnet. Only use this if you trust your tailnet membership.

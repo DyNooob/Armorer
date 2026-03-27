@@ -33,7 +33,7 @@ from armorer.openclaw_config import (
     resolve_openclaw_registered_install_path,
 )
 from armorer.registry import AppRegistry
-from armorer.tailscale import ensure_tailscale_serve, tailscale_status_summary
+from armorer.tailscale import ensure_tailscale_serve, tailscale_serve_status_summary, tailscale_status_summary
 from dotenv import dotenv_values
 
 
@@ -69,14 +69,17 @@ def _openclaw_tailscale_state(current: OpenClawInstanceConfig) -> Dict[str, Any]
     local_status = tailscale_status_summary()
     remote_target = str(current.remote_host or "").strip() if current.access_mode == "remote_tailscale" else ""
     remote_status = tailscale_status_summary(remote_target) if remote_target else local_status
+    local_serve_status = tailscale_serve_status_summary()
+    remote_serve_status = tailscale_serve_status_summary(remote_target) if remote_target else local_serve_status
     magicdns_name = str(current.remote_magicdns_name or remote_status.get("magicdns_name") or "").strip()
     configured = bool(
         current.access_mode == "remote_tailscale"
         and remote_status.get("available")
         and remote_status.get("logged_in")
         and magicdns_name
+        and remote_serve_status.get("enabled")
     )
-    last_check_error = str(remote_status.get("last_check_error") or "").strip()
+    last_check_error = str(remote_status.get("last_check_error") or remote_serve_status.get("last_check_error") or "").strip()
     if current.access_mode == "remote_tailscale" and not magicdns_name and not last_check_error:
         last_check_error = "Tailscale is signed in, but no MagicDNS name is available on the selected host."
     return {
@@ -87,7 +90,10 @@ def _openclaw_tailscale_state(current: OpenClawInstanceConfig) -> Dict[str, Any]
         "remote_logged_in": bool(remote_status.get("logged_in")),
         "remote_magicdns_name": magicdns_name,
         "tailnet_name": str(remote_status.get("tailnet_name") or local_status.get("tailnet_name") or "").strip(),
-        "reachable": bool(remote_status.get("reachable") and magicdns_name),
+        "reachable": bool(remote_status.get("reachable") and magicdns_name and remote_serve_status.get("enabled")),
+        "serve_enabled": bool(remote_serve_status.get("enabled")),
+        "serve_configured": bool(remote_serve_status.get("configured")),
+        "serve_enable_url": str(remote_serve_status.get("enable_url") or "").strip(),
         "last_check_error": last_check_error,
     }
 
@@ -627,6 +633,8 @@ def validate_openclaw_selection(
                 errors.append(f"Sign in to Tailscale on '{proposed.remote_host}' before enabling remote OpenClaw access.")
             else:
                 errors.append("Sign in to Tailscale on this host before enabling remote OpenClaw access.")
+        elif not tailscale.get("serve_enabled"):
+            errors.append("Enable Tailscale Serve in your tailnet before enabling remote OpenClaw access.")
         elif not tailscale.get("remote_magicdns_name"):
             errors.append("Tailscale did not report a MagicDNS name for the selected host.")
         proposed.remote_magicdns_name = str(tailscale.get("remote_magicdns_name") or "").strip()

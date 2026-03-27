@@ -536,6 +536,7 @@ def test_app_configure_supports_skip_bind(
 @patch("armorer.tools.app_setup.wait_for_compose_service_ready")
 @patch("armorer.tools.app_setup.recreate_compose_service")
 @patch("armorer.tools.app_setup.load_compose_services")
+@patch("armorer.tools.app_setup.tailscale_serve_status_summary")
 @patch("armorer.tools.app_setup.tailscale_status_summary")
 @patch("armorer.tools.app_setup.ConfigManager")
 @patch("armorer.tools.app_setup.AppRegistry")
@@ -543,6 +544,7 @@ def test_openclaw_chat_tools_context_validate_apply(
     mock_registry_cls,
     mock_cfg_cls,
     mock_tailscale,
+    mock_serve_status,
     mock_load_compose_services,
     mock_recreate_compose_service,
     mock_wait_ready,
@@ -582,6 +584,13 @@ def test_openclaw_chat_tools_context_validate_apply(
         "magicdns_name": "",
         "tailnet_name": "",
         "reachable": False,
+        "last_check_error": "Tailscale CLI is not installed on this host.",
+    }
+    mock_serve_status.return_value = {
+        "available": False,
+        "enabled": False,
+        "configured": False,
+        "enable_url": "",
         "last_check_error": "Tailscale CLI is not installed on this host.",
     }
     mock_ports.return_value = {
@@ -954,6 +963,7 @@ def test_apply_openclaw_config_pairing_only_skips_validation(
 
 @patch("armorer.tools.app_setup.discover_openclaw_skills")
 @patch("armorer.tools.app_setup._openclaw_provider_catalog")
+@patch("armorer.tools.app_setup.tailscale_serve_status_summary")
 @patch("armorer.tools.app_setup.tailscale_status_summary")
 @patch("armorer.tools.app_setup.ConfigManager")
 @patch("armorer.tools.app_setup.AppRegistry")
@@ -961,6 +971,7 @@ def test_validate_openclaw_selection_blocks_remote_tailscale_without_local_cli(
     mock_registry_cls,
     mock_cfg_cls,
     mock_tailscale,
+    mock_serve_status,
     mock_provider_catalog,
     mock_discover_skills,
     tmp_path,
@@ -1004,6 +1015,13 @@ def test_validate_openclaw_selection_blocks_remote_tailscale_without_local_cli(
         "reachable": False,
         "last_check_error": "Tailscale CLI is not installed on this host.",
     }
+    mock_serve_status.return_value = {
+        "available": False,
+        "enabled": False,
+        "configured": False,
+        "enable_url": "",
+        "last_check_error": "Tailscale CLI is not installed on this host.",
+    }
 
     validation = validate_openclaw_selection(
         "openclaw",
@@ -1024,6 +1042,7 @@ def test_validate_openclaw_selection_blocks_remote_tailscale_without_local_cli(
 
 @patch("armorer.tools.app_setup.discover_openclaw_skills")
 @patch("armorer.tools.app_setup._openclaw_provider_catalog")
+@patch("armorer.tools.app_setup.tailscale_serve_status_summary")
 @patch("armorer.tools.app_setup.tailscale_status_summary")
 @patch("armorer.tools.app_setup.ConfigManager")
 @patch("armorer.tools.app_setup.AppRegistry")
@@ -1031,6 +1050,7 @@ def test_validate_openclaw_selection_sets_remote_tailscale_magicdns(
     mock_registry_cls,
     mock_cfg_cls,
     mock_tailscale,
+    mock_serve_status,
     mock_provider_catalog,
     mock_discover_skills,
     tmp_path,
@@ -1074,6 +1094,13 @@ def test_validate_openclaw_selection_sets_remote_tailscale_magicdns(
         "reachable": True,
         "last_check_error": "",
     }
+    mock_serve_status.return_value = {
+        "available": True,
+        "enabled": True,
+        "configured": False,
+        "enable_url": "",
+        "last_check_error": "",
+    }
 
     validation = validate_openclaw_selection(
         "openclaw",
@@ -1092,3 +1119,83 @@ def test_validate_openclaw_selection_sets_remote_tailscale_magicdns(
     assert validation["proposed_config"]["access_mode"] == "remote_tailscale"
     assert validation["proposed_config"]["remote_magicdns_name"] == "raspberrypi.tailnet.ts.net"
     assert validation["proposed_config"]["remote_host"] == ""
+
+
+@patch("armorer.tools.app_setup.discover_openclaw_skills")
+@patch("armorer.tools.app_setup._openclaw_provider_catalog")
+@patch("armorer.tools.app_setup.tailscale_serve_status_summary")
+@patch("armorer.tools.app_setup.tailscale_status_summary")
+@patch("armorer.tools.app_setup.ConfigManager")
+@patch("armorer.tools.app_setup.AppRegistry")
+def test_validate_openclaw_selection_blocks_remote_tailscale_when_serve_disabled(
+    mock_registry_cls,
+    mock_cfg_cls,
+    mock_tailscale,
+    mock_serve_status,
+    mock_provider_catalog,
+    mock_discover_skills,
+    tmp_path,
+):
+    install_dir = tmp_path / "openclaw"
+    install_dir.mkdir()
+    (install_dir / ".env").write_text("OPENCLAW_CONFIG_DIR=./.openclaw\nOPENCLAW_WORKSPACE_DIR=./workspace\n")
+    (install_dir / ".openclaw").mkdir()
+    (install_dir / ".openclaw" / "openclaw.json").write_text("{}\n")
+
+    app_meta = SimpleNamespace(
+        name="openclaw",
+        install_path=str(install_dir),
+        agent_id="openclaw",
+        app_config_state={},
+        managed_files=[],
+        channels_enabled=[],
+        skills_enabled=[],
+        injected_skills=[],
+    )
+    registry = MagicMock()
+    registry.get_app.return_value = app_meta
+    mock_registry_cls.return_value = registry
+
+    cfg = MagicMock()
+    cfg.find_vault_key.return_value = None
+    cfg.get_key.return_value = None
+    mock_cfg_cls.return_value = cfg
+    mock_provider_catalog.return_value = {
+        "providers": ["openai"],
+        "provider_default_models": {"openai": "gpt-4o"},
+        "provider_models": {"openai": ["gpt-4o"]},
+        "discovery_error": "",
+    }
+    mock_discover_skills.return_value = []
+    mock_tailscale.return_value = {
+        "available": True,
+        "logged_in": True,
+        "magicdns_name": "raspberrypi.tailnet.ts.net",
+        "tailnet_name": "tailnet.ts.net",
+        "reachable": True,
+        "last_check_error": "",
+    }
+    mock_serve_status.return_value = {
+        "available": True,
+        "enabled": False,
+        "configured": False,
+        "enable_url": "https://login.tailscale.com/f/serve?node=abc123",
+        "last_check_error": "Enable Tailscale Serve in your tailnet before using remote OpenClaw access.",
+    }
+
+    validation = validate_openclaw_selection(
+        "openclaw",
+        config_patch={
+            "access_mode": "remote_tailscale",
+            "primary_provider": "openai",
+            "default_model": "gpt-4o",
+            "enabled_channels": [],
+            "enabled_skills": [],
+            "web_search_provider": "disabled",
+        },
+        secrets={"OPENAI_API_KEY": "sk-test"},
+    )
+
+    assert validation["ok"] is False
+    assert "Enable Tailscale Serve in your tailnet before enabling remote OpenClaw access." in validation["errors"]
+    assert validation["tailscale"]["serve_enable_url"] == "https://login.tailscale.com/f/serve?node=abc123"

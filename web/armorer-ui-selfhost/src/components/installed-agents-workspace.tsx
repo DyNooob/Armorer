@@ -44,6 +44,9 @@ type TailscaleState = {
   remote_magicdns_name: string;
   tailnet_name: string;
   reachable: boolean;
+  serve_enabled: boolean;
+  serve_configured: boolean;
+  serve_enable_url: string;
   last_check_error: string;
 };
 
@@ -339,6 +342,9 @@ function tailscaleChecklist(state?: TailscaleState | null): string[] {
   const items: string[] = [];
   if (!state?.local_available) items.push("Install Tailscale on this machine.");
   if (state?.local_available && !state.local_logged_in) items.push("Sign in to Tailscale on this machine.");
+  if (state?.local_available && state.local_logged_in && !state.serve_enabled) {
+    items.push("Enable Tailscale Serve for this tailnet before using remote OpenClaw access.");
+  }
   if (state?.local_available && state.local_logged_in && !state.remote_magicdns_name) {
     items.push("Finish Tailscale setup on the remote OpenClaw host.");
   }
@@ -945,6 +951,18 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
                     <dd className="mt-1 text-zinc-300">
                       Accessible from any of your tailnet devices. Private access, not public internet exposure.
                     </dd>
+                    {!agent.tailscale?.serve_enabled && agent.tailscale?.serve_enable_url ? (
+                      <div className="mt-3">
+                        <a
+                          href={agent.tailscale.serve_enable_url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center rounded-full border border-amber-400/30 bg-amber-500/10 px-3 py-2 text-xs font-medium text-amber-100 hover:bg-amber-500/15"
+                        >
+                          Enable Tailscale Serve
+                        </a>
+                      </div>
+                    ) : null}
                   </div>
                 ) : null}
                 {isOpenClaw && setupRequired && !isInstalling && !isUninstalling ? (

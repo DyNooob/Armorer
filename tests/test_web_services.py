@@ -64,6 +64,9 @@ def test_openclaw_dashboard_state_uses_tailscale_https_for_remote_mode(monkeypat
             "remote_magicdns_name": "raspberrypi.tailnet.ts.net",
             "tailnet_name": "tailnet.ts.net",
             "reachable": True,
+            "serve_enabled": True,
+            "serve_configured": True,
+            "serve_enable_url": "",
             "last_check_error": "",
         },
     )
@@ -108,6 +111,9 @@ def test_structured_settings_payload_shows_tailscale_only_for_remote_openclaw(
             "remote_magicdns_name": "raspberrypi.tailnet.ts.net",
             "tailnet_name": "tailnet.ts.net",
             "reachable": True,
+            "serve_enabled": True,
+            "serve_configured": True,
+            "serve_enable_url": "",
             "last_check_error": "",
         },
     ):
@@ -115,3 +121,4 @@ def test_structured_settings_payload_shows_tailscale_only_for_remote_openclaw(
 
     assert sections["tailscale"]["visible"] is True
     assert sections["tailscale"]["remote_magicdns_name"] == "raspberrypi.tailnet.ts.net"
+    assert sections["tailscale"]["serve_enabled"] is True

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 from typing import Any, Dict, Sequence
@@ -109,6 +110,68 @@ def tailscale_status_summary(host: str | None = None) -> Dict[str, Any]:
     return summary
 
 
+def tailscale_serve_status_summary(host: str | None = None) -> Dict[str, Any]:
+    target = _normalize_host(host)
+    summary: Dict[str, Any] = {
+        "available": False,
+        "enabled": False,
+        "configured": False,
+        "enable_url": "",
+        "last_check_error": "",
+        "host": target,
+    }
+    if target:
+        if not ssh_cli_available():
+            summary["last_check_error"] = "SSH is not installed on this host."
+            return summary
+    elif not tailscale_cli_available():
+        summary["last_check_error"] = "Tailscale CLI is not installed on this host."
+        return summary
+
+    summary["available"] = True
+    try:
+        result = _run_command(["tailscale", "serve", "status"], host=target, timeout=15)
+    except Exception as exc:
+        summary["last_check_error"] = f"Armorer could not query Tailscale Serve. {exc}"
+        return summary
+
+    combined_output = "\n".join(
+        part.strip() for part in [result.stdout or "", result.stderr or ""] if part.strip()
+    ).strip()
+    enable_url_match = re.search(r"https://\S+", combined_output)
+    enable_url = enable_url_match.group(0) if enable_url_match else ""
+
+    if result.returncode == 0:
+        configured = "no serve config" not in combined_output.lower()
+        summary.update(
+            {
+                "enabled": True,
+                "configured": configured,
+                "enable_url": "",
+                "last_check_error": "",
+            }
+        )
+        return summary
+
+    detail = combined_output or "Tailscale Serve status command failed."
+    if "serve is not enabled on your tailnet" in detail.lower():
+        summary.update(
+            {
+                "enabled": False,
+                "configured": False,
+                "enable_url": enable_url,
+                "last_check_error": "Enable Tailscale Serve in your tailnet before using remote OpenClaw access.",
+            }
+        )
+        return summary
+
+    if "command not found" in detail.lower():
+        summary["available"] = False
+    summary["enable_url"] = enable_url
+    summary["last_check_error"] = detail
+    return summary
+
+
 def ensure_tailscale_serve(target: str, *, host: str | None = None) -> Dict[str, Any]:
     normalized_target = str(target or "").strip()
     if not normalized_target:
@@ -136,6 +199,16 @@ def ensure_tailscale_serve(target: str, *, host: str | None = None) -> Dict[str,
             "url": "",
             "magicdns_name": "",
             "message": str(status.get("last_check_error") or "Sign in to Tailscale before enabling remote access."),
+        }
+    serve_status = tailscale_serve_status_summary(host)
+    if serve_status.get("available") and not serve_status.get("enabled"):
+        return {
+            "ok": False,
+            "configured": False,
+            "url": "",
+            "magicdns_name": str(status.get("magicdns_name") or "").strip(),
+            "message": str(serve_status.get("last_check_error") or "Enable Tailscale Serve before enabling remote access."),
+            "enable_url": str(serve_status.get("enable_url") or "").strip(),
         }
     magicdns_name = str(status.get("magicdns_name") or "").strip()
     if not magicdns_name:
@@ -166,6 +239,7 @@ def ensure_tailscale_serve(target: str, *, host: str | None = None) -> Dict[str,
             "url": "",
             "magicdns_name": magicdns_name,
             "message": detail or "Tailscale Serve configuration failed.",
+            "enable_url": str(tailscale_serve_status_summary(host).get("enable_url") or "").strip(),
         }
 
     return {
