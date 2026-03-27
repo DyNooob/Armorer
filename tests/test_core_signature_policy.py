@@ -70,3 +70,46 @@ def test_local_unsigned_cli_task_allowed_by_default(tmp_path: Path, monkeypatch)
     out = json.loads((config_dir / "outbox" / "t2.json").read_text())
     payload = json.loads(out["response"])
     assert payload.get("message") == "ok"
+
+
+def test_urls_command_returns_built_in_url_summary(tmp_path: Path, monkeypatch):
+    config_dir = _setup(tmp_path, monkeypatch)
+    handler = ArmorerCoreHandler(config_dir=config_dir)
+    monkeypatch.setattr(
+        "armorer.web.services.urls_summary",
+        lambda agent="": {
+            "ok": True,
+            "items": [
+                {
+                    "label": "Armorer",
+                    "url": "https://raspberrypi.tailnet.ts.net",
+                    "note": "Private via Tailscale",
+                },
+                {
+                    "label": "openclaw dashboard",
+                    "url": "https://raspberrypi.tailnet.ts.net/native/openclaw/openclaw/#token=abc123",
+                    "note": "Ready",
+                },
+            ],
+            "notes": [],
+        },
+    )
+
+    inbox = config_dir / "inbox"
+    task_path = inbox / "t3.json"
+    task_path.write_text(
+        json.dumps(
+            {
+                "id": "t3",
+                "prompt": "/urls openclaw",
+                "source": "cli",
+                "timestamp": 0,
+                "metadata": {"channel_id": "1", "user_id": "1"},
+            }
+        )
+    )
+    handler._process_inbox_task(str(task_path))
+    out = json.loads((config_dir / "outbox" / "t3.json").read_text())
+    payload = json.loads(out["response"])
+    assert "Armorer URLs" in payload.get("message", "")
+    assert "openclaw dashboard" in payload.get("message", "")

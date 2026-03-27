@@ -199,6 +199,33 @@ def test_telegram_answer_callback_query():
     )
 
 
+def test_telegram_set_my_commands():
+    gw = TelegramGateway(bot_token="test-token")
+    commands = [{"command": "urls", "description": "Show URLs"}]
+    with patch.object(gw, "_api_post", return_value={"ok": True, "result": True}) as mock_post:
+        out = gw.set_my_commands(commands)
+
+    assert out["ok"] is True
+    mock_post.assert_called_once()
+    method, payload = mock_post.call_args.args
+    assert method == "setMyCommands"
+    assert payload["commands"][0].command == "urls"
+    assert payload["commands"][0].description == "Show URLs"
+
+
+def test_telegram_get_my_commands():
+    gw = TelegramGateway(bot_token="test-token")
+    with patch.object(
+        gw,
+        "_api_post",
+        return_value={"ok": True, "result": [{"command": "urls", "description": "Show URLs"}]},
+    ) as mock_post:
+        commands = gw.get_my_commands()
+
+    assert commands == [{"command": "urls", "description": "Show URLs"}]
+    mock_post.assert_called_once_with("getMyCommands", {})
+
+
 def test_telegram_send_document(tmp_path: Path):
     gw = TelegramGateway(bot_token="test-token")
     doc = tmp_path / "report.pdf"

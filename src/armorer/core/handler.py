@@ -593,6 +593,70 @@ class ArmorerCoreHandler(FileSystemEventHandler):
     def _handle_guard_command(self, prompt: str) -> str:
         return guard_mod._handle_guard_command(self, prompt)
 
+    def _handle_urls_command(self, prompt: str) -> str:
+        from armorer.web.services import urls_summary
+
+        parts = [part for part in str(prompt or "").strip().split() if part]
+        target = parts[1] if len(parts) > 1 else ""
+        payload = urls_summary(target)
+        if not payload.get("ok"):
+            return str(payload.get("message") or "Armorer could not build the URL list.")
+
+        lines = ["Armorer URLs"]
+        for item in payload.get("items", []) or []:
+            if not isinstance(item, dict):
+                continue
+            label = str(item.get("label") or "Link").strip()
+            url = str(item.get("url") or "").strip()
+            note = str(item.get("note") or "").strip()
+            if not url:
+                continue
+            line = f"- {label}: {url}"
+            if note:
+                line += f" ({note})"
+            lines.append(line)
+        for note in payload.get("notes", []) or []:
+            text = str(note or "").strip()
+            if text:
+                lines.append(f"- Note: {text}")
+        if len(lines) == 1:
+            lines.append("- No URLs are available yet.")
+        return "\n".join(lines)
+
+    def _handle_status_command(self) -> str:
+        from armorer.web.services import installed_agents_summary, status_summary
+
+        status = status_summary()
+        installed = installed_agents_summary()
+        lines = ["Armorer status"]
+        llm = status.get("llm", {}) if isinstance(status, dict) else {}
+        provider = str(llm.get("provider") or "not configured").strip() or "not configured"
+        model = str(llm.get("model") or "").strip()
+        lines.append(f"- Core: {'running' if status.get('core_running') else 'stopped'}")
+        lines.append(f"- Telegram gateway: {'running' if status.get('telegram_gateway_running') else 'stopped'}")
+        lines.append(f"- Model: {provider}{f' / {model}' if model else ''}")
+        for item in installed.get("agents", []) or []:
+            if not isinstance(item, dict):
+                continue
+            alias = str(item.get("alias") or item.get("agent_id") or "agent").strip()
+            summary = str(((item.get("status") or {}) if isinstance(item.get("status"), dict) else {}).get("summary") or "").strip()
+            state = str(((item.get("status") or {}) if isinstance(item.get("status"), dict) else {}).get("state") or "").strip()
+            detail = summary or state or "status unavailable"
+            lines.append(f"- {alias}: {detail}")
+        return "\n".join(lines)
+
+    @staticmethod
+    def _handle_help_command() -> str:
+        return "\n".join(
+            [
+                "Armorer Telegram commands",
+                "- /urls: show Armorer and agent URLs",
+                "- /urls openclaw: show URLs for a specific agent",
+                "- /status: show Armorer and agent health",
+                "- /help: show this command list",
+            ]
+        )
+
     def _build_agent_guard_context(self) -> str:
         return guard_mod._build_agent_guard_context(self)
 
@@ -941,6 +1005,37 @@ class ArmorerCoreHandler(FileSystemEventHandler):
                 self._unlink_if_exists(task_path)
                 logger.info(f"✅ CORE: Guard command processed for task '{task_id}'.")
                 self._audit("task_completed_guard_command", task_id=task_id, source=source)
+                return
+
+            normalized_prompt = prompt.strip()
+            if normalized_prompt == "/urls" or normalized_prompt.startswith("/urls "):
+                cmd_result = self._handle_urls_command(prompt)
+                result_path = self.outbox / f"{task_id}.json"
+                with open(result_path, "w") as f:
+                    json.dump({"id": task_id, "response": json.dumps({"message": cmd_result}), "timestamp": time.time()}, f, indent=4)
+                self.last_processed[str(task_path)] = time.time()
+                self._unlink_if_exists(task_path)
+                self._audit("task_completed_urls_command", task_id=task_id, source=source)
+                return
+
+            if normalized_prompt == "/status":
+                cmd_result = self._handle_status_command()
+                result_path = self.outbox / f"{task_id}.json"
+                with open(result_path, "w") as f:
+                    json.dump({"id": task_id, "response": json.dumps({"message": cmd_result}), "timestamp": time.time()}, f, indent=4)
+                self.last_processed[str(task_path)] = time.time()
+                self._unlink_if_exists(task_path)
+                self._audit("task_completed_status_command", task_id=task_id, source=source)
+                return
+
+            if normalized_prompt == "/help" or normalized_prompt == "/start":
+                cmd_result = self._handle_help_command()
+                result_path = self.outbox / f"{task_id}.json"
+                with open(result_path, "w") as f:
+                    json.dump({"id": task_id, "response": json.dumps({"message": cmd_result}), "timestamp": time.time()}, f, indent=4)
+                self.last_processed[str(task_path)] = time.time()
+                self._unlink_if_exists(task_path)
+                self._audit("task_completed_help_command", task_id=task_id, source=source)
                 return
 
             focus_prompt, focus_payload = self._focus_mode_preflight(

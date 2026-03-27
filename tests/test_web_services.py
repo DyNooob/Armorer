@@ -2,7 +2,12 @@ import json
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from armorer.web.services import _openclaw_dashboard_state, _structured_settings_payload, _sync_openclaw_control_ui_origin
+from armorer.web.services import (
+    _openclaw_dashboard_state,
+    _structured_settings_payload,
+    _sync_openclaw_control_ui_origin,
+    urls_summary,
+)
 
 
 def test_sync_openclaw_control_ui_origin_appends_new_origin(tmp_path):
@@ -122,3 +127,36 @@ def test_structured_settings_payload_shows_tailscale_only_for_remote_openclaw(
     assert sections["tailscale"]["visible"] is True
     assert sections["tailscale"]["remote_magicdns_name"] == "raspberrypi.tailnet.ts.net"
     assert sections["tailscale"]["serve_enabled"] is True
+
+
+def test_urls_summary_includes_armorer_and_openclaw(monkeypatch):
+    monkeypatch.setattr(
+        "armorer.web.services.installed_agents_summary",
+        lambda: {
+            "ok": True,
+            "agents": [
+                {
+                    "alias": "openclaw",
+                    "agent_id": "openclaw",
+                    "dashboard_url": "https://raspberrypi.tailnet.ts.net/native/openclaw/openclaw/#token=abc123",
+                    "dashboard_ready": True,
+                    "access_mode": "remote_tailscale",
+                    "setup": {"requires_setup": False},
+                    "tailscale": {"serve_enable_url": ""},
+                }
+            ],
+        },
+    )
+    monkeypatch.setattr(
+        "armorer.web.services._armorer_base_urls",
+        lambda: {
+            "local_url": "http://127.0.0.1:3000",
+            "secure_url": "https://raspberrypi.tailnet.ts.net",
+        },
+    )
+
+    payload = urls_summary()
+
+    assert payload["ok"] is True
+    assert payload["items"][0]["url"] == "https://raspberrypi.tailnet.ts.net"
+    assert any(item["label"] == "openclaw dashboard" for item in payload["items"])

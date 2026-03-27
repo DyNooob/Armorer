@@ -65,6 +65,9 @@ type SettingsPayload = {
       admin_chat_ids: string[];
       admin_user_ids: string[];
       allow_unconfigured_admins: boolean;
+      shortcut_commands: Array<{ command: string; description: string }>;
+      shortcuts_synced: boolean;
+      shortcuts_error: string;
     };
     security: {
       llm_guard_enabled: boolean;
@@ -592,6 +595,43 @@ export default function SettingsPage() {
         telegramSync: {
           loading: false,
           error: err instanceof Error ? err.message : "Could not sync Telegram setup.",
+          success: "",
+        },
+      }));
+    }
+  };
+
+  const syncTelegramCommands = async () => {
+    setSaving((prev) => ({ ...prev, telegramCommands: { loading: true, error: "", success: "" } }));
+    try {
+      const res = await authorizedFetch(
+        "/api/settings/telegram/commands/sync",
+        { method: "POST" },
+        {
+          token,
+          onTokenChange: (value) => setToken(value),
+        },
+      );
+      const payload = (await res.json()) as SettingsPayload;
+      if (!res.ok || payload.ok === false) {
+        throw new Error(payload.message || "Failed to sync Telegram command shortcuts.");
+      }
+      applySettings(payload);
+      setSaving((prev) => ({
+        ...prev,
+        telegramCommands: {
+          loading: false,
+          error: "",
+          success: payload.message || "Telegram command shortcuts synced.",
+        },
+      }));
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : "Failed to sync Telegram command shortcuts.";
+      setSaving((prev) => ({
+        ...prev,
+        telegramCommands: {
+          loading: false,
+          error: message,
           success: "",
         },
       }));
@@ -1220,6 +1260,48 @@ export default function SettingsPage() {
                 <p>After the token is saved, open your bot in Telegram and send it a message from the account you want to use.</p>
                 <p>Armorer can then read the recent bot updates and auto-discover your <code>from.id</code> and private <code>chat.id</code> from Telegram.</p>
                 <p>If no recent updates are available yet, the advanced routing section is still there as a fallback for manual IDs.</p>
+              </div>
+            </div>
+
+            <div className="rounded-3xl border border-zinc-800/80 bg-zinc-950/55 p-5">
+              <div className="flex flex-wrap items-start justify-between gap-4">
+                <div>
+                  <div className="text-[15px] font-medium text-zinc-100">Telegram command shortcuts</div>
+                  <div className="mt-2 text-sm leading-6 text-zinc-400">
+                    Sync native Telegram menu commands so the bot shows shortcuts like BotFather-managed commands.
+                  </div>
+                  <div className="mt-3 space-y-1 text-sm text-zinc-300">
+                    {(settings?.sections.telegram.shortcut_commands || []).map((item) => (
+                      <div key={item.command}>
+                        <code>/{item.command}</code> {item.description}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+                <div className="min-w-56">
+                  <div className={`text-sm ${settings?.sections.telegram.shortcuts_synced ? "text-emerald-300" : "text-amber-200"}`}>
+                    {settings?.sections.telegram.shortcuts_synced ? "Shortcuts synced" : "Shortcuts not synced yet"}
+                  </div>
+                  {settings?.sections.telegram.shortcuts_error ? (
+                    <div className="mt-2 text-sm text-rose-300">{settings.sections.telegram.shortcuts_error}</div>
+                  ) : null}
+                  <div className="mt-4 flex flex-wrap items-center gap-3">
+                    <button
+                      type="button"
+                      onClick={() => void syncTelegramCommands()}
+                      disabled={!settings?.sections.telegram.bot_token_configured || saveFeedback("telegramCommands").loading}
+                      className="rounded-full border border-zinc-700 px-4 py-2 text-sm font-medium text-zinc-100 hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-60"
+                    >
+                      {saveFeedback("telegramCommands").loading ? "Syncing..." : "Sync command shortcuts"}
+                    </button>
+                    {saveFeedback("telegramCommands").success ? (
+                      <span className="text-sm text-emerald-200">{saveFeedback("telegramCommands").success}</span>
+                    ) : null}
+                    {saveFeedback("telegramCommands").error ? (
+                      <span className="text-sm text-rose-200">{saveFeedback("telegramCommands").error}</span>
+                    ) : null}
+                  </div>
+                </div>
               </div>
             </div>
 

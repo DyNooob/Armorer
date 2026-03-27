@@ -214,6 +214,37 @@ def test_settings_telegram_sync_accepts_valid_token(monkeypatch):
     assert resp.json()["sections"]["telegram"]["bot_token_configured"] is True
 
 
+def test_settings_telegram_commands_sync_accepts_valid_token(monkeypatch):
+    monkeypatch.setenv("ARMORER_UI_API_TOKEN", "secret-token")
+    monkeypatch.setattr(
+        "armorer.web.api.sync_telegram_shortcuts",
+        lambda: {
+            "ok": True,
+            "config_dir": "/tmp/.armorer",
+            "env_path": ".env",
+            "vault_path": "/tmp/.armorer/vault.json",
+            "non_secret_settings": [],
+            "secret_settings": [],
+            "guard_settings": {},
+            "sections": {
+                "telegram": {
+                    "gateway_enabled": True,
+                    "bot_token_configured": True,
+                    "shortcut_commands": [{"command": "urls", "description": "Show URLs"}],
+                    "shortcuts_synced": True,
+                    "shortcuts_error": "",
+                }
+            },
+        },
+    )
+    resp = client.post(
+        "/api/settings/telegram/commands/sync",
+        headers={"X-ARMORER-UI-TOKEN": "secret-token"},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["sections"]["telegram"]["shortcuts_synced"] is True
+
+
 def test_openclaw_setup_get_requires_token(monkeypatch):
     monkeypatch.setenv("ARMORER_UI_API_TOKEN", "secret-token")
     resp = client.get("/api/openclaw/setup", params={"agent": "openclaw"})

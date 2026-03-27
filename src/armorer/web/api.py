@@ -40,6 +40,7 @@ from armorer.web.services import (
     sanitize_job_payload,
     settings_summary,
     sync_telegram_setup,
+    sync_telegram_shortcuts,
     update_settings,
     status_summary,
     supported_agents_summary,
@@ -125,6 +126,14 @@ def post_settings_telegram_sync() -> dict:
     payload = sync_telegram_setup()
     if payload.get("ok") is False:
         raise HTTPException(status_code=400, detail=payload.get("message", "Failed to sync Telegram setup."))
+    return payload
+
+
+@app.post("/api/settings/telegram/commands/sync", dependencies=[Depends(require_ui_token)])
+def post_settings_telegram_commands_sync() -> dict:
+    payload = sync_telegram_shortcuts()
+    if payload.get("ok") is False:
+        raise HTTPException(status_code=400, detail=payload.get("message", "Failed to sync Telegram command shortcuts."))
     return payload
 
 

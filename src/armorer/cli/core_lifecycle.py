@@ -879,6 +879,23 @@ def ensure_telegram_gateway_autostart() -> None:
     console.print("[dim]📡 Telegram gateway auto-started.[/dim]")
 
 
+def ensure_telegram_gateway_restarted() -> bool:
+    stop_telegram_gateway_process()
+    ensure_telegram_gateway_autostart()
+    pids = list_running_telegram_gateway_pids()
+    if not pids:
+        return False
+    config_dir = armorer_config_dir()
+    pid_file = config_dir / "gateway-telegram.pid"
+    try:
+        pid_file.write_text(str(pids[0]))
+    except Exception:
+        pass
+    for extra_pid in pids[1:]:
+        _terminate_pid(extra_pid)
+    return True
+
+
 def stop_telegram_gateway_process(config_dir: Optional[Path] = None) -> bool:
     target_config_dir = Path(config_dir or armorer_config_dir())
     pid_file = target_config_dir / "gateway-telegram.pid"
@@ -938,16 +955,13 @@ def restart_telegram_gateway_process() -> tuple[bool, str]:
             docker_runner.docker_rm(["armorer-core"])
         ensure_armorer_core()
 
-    stop_telegram_gateway_process()
-
     if enabled in {"0", "false", "off", "no"}:
+        stop_telegram_gateway_process()
         return True, "Telegram gateway stopped."
     if not token:
         return False, "Telegram bot token is missing, so Armorer could not restart the Telegram gateway."
 
-    ensure_telegram_gateway_autostart()
-    running_pids = list_running_telegram_gateway_pids()
-    if running_pids:
+    if ensure_telegram_gateway_restarted():
         return True, "Telegram gateway restarted."
     return False, "Armorer saved the Telegram settings, but could not restart the Telegram gateway."
 

@@ -77,6 +77,8 @@ def test_ensure_telegram_gateway_autostart_reuses_live_gateway_without_spawning(
     assert all("auto-started" not in entry for entry in printed)
 
 
+
+
 def test_gateway_telegram_claims_and_releases_pid_file(tmp_path: Path, monkeypatch):
     config_dir = tmp_path / "armorer-config"
     config_dir.mkdir(parents=True)

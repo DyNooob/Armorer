@@ -417,6 +417,7 @@ def _structured_settings_payload(cm: ConfigManager, non_secret: list[dict[str, A
         )
     )
     telegram_bot_identity = _telegram_bot_identity(str(cm.get_armorer_telegram_bot_token() or "").strip())
+    telegram_shortcuts = _telegram_shortcuts_state(str(cm.get_armorer_telegram_bot_token() or "").strip())
     openclaw_apps = [
         app
         for app in AppRegistry().list_apps()
@@ -475,6 +476,9 @@ def _structured_settings_payload(cm: ConfigManager, non_secret: list[dict[str, A
             "admin_chat_ids": telegram_admin_chat_ids,
             "admin_user_ids": telegram_admin_user_ids,
             "allow_unconfigured_admins": telegram_allow_unconfigured_admins,
+            "shortcut_commands": list(telegram_shortcuts.get("commands") or []),
+            "shortcuts_synced": bool(telegram_shortcuts.get("synced")),
+            "shortcuts_error": str(telegram_shortcuts.get("last_error") or "").strip(),
         },
         "security": {
             "llm_guard_enabled": bool(guard_settings.get("llm_guard_enabled", True)),
@@ -723,6 +727,95 @@ def sync_telegram_setup() -> dict[str, Any]:
     return payload
 
 
+def _telegram_shortcut_commands() -> list[dict[str, str]]:
+    return [
+        {"command": "urls", "description": "Show Armorer and agent URLs"},
+        {"command": "status", "description": "Show Armorer and agent health"},
+        {"command": "help", "description": "Show supported Telegram commands"},
+    ]
+
+
+def _telegram_shortcuts_state(token: str) -> dict[str, Any]:
+    commands = _telegram_shortcut_commands()
+    token = str(token or "").strip()
+    if not token:
+        return {
+            "supported": True,
+            "synced": False,
+            "commands": commands,
+            "last_error": "",
+        }
+    gateway = None
+    try:
+        gateway = TelegramGateway(bot_token=token)
+        configured = gateway.get_my_commands()
+        normalized = sorted(
+            (
+                {
+                    "command": str(item.get("command") or "").strip(),
+                    "description": str(item.get("description") or "").strip(),
+                }
+                for item in configured
+            ),
+            key=lambda item: item["command"],
+        )
+        expected = sorted(commands, key=lambda item: item["command"])
+        return {
+            "supported": True,
+            "synced": normalized == expected,
+            "commands": commands,
+            "last_error": "",
+        }
+    except Exception as exc:
+        return {
+            "supported": True,
+            "synced": False,
+            "commands": commands,
+            "last_error": f"Armorer could not check Telegram command shortcuts. {exc}",
+        }
+    finally:
+        try:
+            if gateway:
+                gateway.close()
+        except Exception:
+            pass
+
+
+def sync_telegram_shortcuts() -> dict[str, Any]:
+    cm = ConfigManager()
+    token = str(cm.get_armorer_telegram_bot_token() or "").strip()
+    if not token:
+        return {
+            "ok": False,
+            "message": "Telegram bot token is not configured yet.",
+        }
+
+    gateway = None
+    try:
+        gateway = TelegramGateway(bot_token=token)
+        result = gateway.set_my_commands(_telegram_shortcut_commands())
+        if not result.get("ok"):
+            return {
+                "ok": False,
+                "message": "Armorer could not sync Telegram command shortcuts.",
+            }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "message": f"Armorer could not sync Telegram command shortcuts. {exc}",
+        }
+    finally:
+        try:
+            if gateway:
+                gateway.close()
+        except Exception:
+            pass
+
+    payload = settings_summary()
+    payload["message"] = "Telegram command shortcuts synced."
+    return payload
+
+
 def supported_agents_summary() -> dict[str, Any]:
     agents = all_known_agents()
     return {
@@ -878,6 +971,103 @@ def _openclaw_dashboard_state(app: Any) -> dict[str, Any]:
             "serve_enable_url": str(tailscale.get("serve_enable_url") or "").strip(),
             "last_check_error": "",
         },
+    }
+
+
+def _armorer_base_urls() -> dict[str, str]:
+    local_url = "http://127.0.0.1:3000"
+    local_status = tailscale_status_summary()
+    local_serve_status = tailscale_serve_status_summary()
+    magicdns_name = str(local_status.get("magicdns_name") or "").strip()
+    secure_url = ""
+    if magicdns_name and local_serve_status.get("enabled"):
+        secure_url = f"https://{magicdns_name}"
+    return {
+        "local_url": local_url,
+        "secure_url": secure_url,
+    }
+
+
+def urls_summary(agent: str = "") -> dict[str, Any]:
+    requested = str(agent or "").strip().lower()
+    installed = installed_agents_summary()
+    if not installed.get("ok"):
+        return {"ok": False, "message": "Armorer could not read installed agents."}
+
+    base_urls = _armorer_base_urls()
+    items: list[dict[str, Any]] = []
+    notes: list[str] = []
+
+    if not requested:
+        items.append(
+            {
+                "label": "Armorer",
+                "kind": "armorer",
+                "url": str(base_urls.get("secure_url") or base_urls.get("local_url") or "").strip(),
+                "access": "private_tailscale" if base_urls.get("secure_url") else "local",
+                "ready": True,
+                "note": "Private via Tailscale" if base_urls.get("secure_url") else "Local web UI",
+            }
+        )
+        if base_urls.get("secure_url"):
+            items.append(
+                {
+                    "label": "Armorer (local fallback)",
+                    "kind": "armorer_local",
+                    "url": str(base_urls.get("local_url") or "").strip(),
+                    "access": "local",
+                    "ready": True,
+                    "note": "Works on the host machine",
+                }
+            )
+
+    matched_any = False
+    for entry in installed.get("agents", []) or []:
+        if not isinstance(entry, dict):
+            continue
+        alias = str(entry.get("alias") or "").strip()
+        if requested and requested not in {alias.lower(), str(entry.get("agent_id") or "").strip().lower()}:
+            continue
+        matched_any = True
+        dashboard_url = str(entry.get("dashboard_url") or "").strip()
+        dashboard_ready = bool(entry.get("dashboard_ready"))
+        if dashboard_url:
+            items.append(
+                {
+                    "label": f"{alias} dashboard",
+                    "kind": "dashboard",
+                    "url": dashboard_url,
+                    "access": str(entry.get("access_mode") or "local").strip() or "local",
+                    "ready": dashboard_ready,
+                    "note": "Ready" if dashboard_ready else str(entry.get("dashboard_block_reason") or "").strip(),
+                }
+            )
+        setup = entry.get("setup")
+        if isinstance(setup, dict) and setup.get("requires_setup"):
+            items.append(
+                {
+                    "label": f"{alias} setup",
+                    "kind": "setup",
+                    "url": f"{str(base_urls.get('secure_url') or base_urls.get('local_url') or '').rstrip('/')}/agents/installed/{quote(alias)}?setup=1",
+                    "access": str(entry.get("access_mode") or "local").strip() or "local",
+                    "ready": True,
+                    "note": "Setup required",
+                }
+            )
+        tailscale = entry.get("tailscale")
+        if isinstance(tailscale, dict):
+            enable_url = str(tailscale.get("serve_enable_url") or "").strip()
+            if enable_url:
+                notes.append(f"{alias}: enable Tailscale Serve at {enable_url}")
+
+    if requested and not matched_any:
+        return {"ok": False, "message": f"No installed agent matched '{requested}'."}
+
+    return {
+        "ok": True,
+        "requested_agent": requested,
+        "items": items,
+        "notes": notes,
     }
 
 

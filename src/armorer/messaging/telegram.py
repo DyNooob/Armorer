@@ -7,7 +7,7 @@ import threading
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
-from telegram import Bot
+from telegram import Bot, BotCommand
 
 from armorer.messaging.gateway import MessagingGateway
 from armorer.messaging.models import MessagingEvent, UserMapping
@@ -100,6 +100,10 @@ class TelegramGateway(MessagingGateway):
             result = self._run(self._bot.get_chat(**p))
         elif method == "answerCallbackQuery":
             result = self._run(self._bot.answer_callback_query(**p))
+        elif method == "setMyCommands":
+            result = self._run(self._bot.set_my_commands(**p))
+        elif method == "getMyCommands":
+            result = self._run(self._bot.get_my_commands(**p))
         else:
             raise RuntimeError(f"Unsupported Telegram API method: {method}")
         return {"ok": True, "result": self._to_result_dict(result)}
@@ -220,6 +224,33 @@ class TelegramGateway(MessagingGateway):
             payload["text"] = text
         data = self._api_post("answerCallbackQuery", payload)
         return {"ok": bool(data.get("ok")), "provider": self.provider, "raw": data}
+
+    def set_my_commands(self, commands: list[dict[str, str]]) -> dict[str, Any]:
+        payload = {
+            "commands": [
+                BotCommand(command=str(item.get("command") or "").strip(), description=str(item.get("description") or "").strip())
+                for item in (commands or [])
+                if str(item.get("command") or "").strip() and str(item.get("description") or "").strip()
+            ]
+        }
+        data = self._api_post("setMyCommands", payload)
+        return {"ok": bool(data.get("ok")), "provider": self.provider, "raw": data}
+
+    def get_my_commands(self) -> list[dict[str, str]]:
+        data = self._api_post("getMyCommands", {})
+        result = data.get("result", []) if isinstance(data, dict) else []
+        if not isinstance(result, list):
+            return []
+        out: list[dict[str, str]] = []
+        for item in result:
+            if hasattr(item, "to_dict"):
+                item = item.to_dict()
+            if isinstance(item, dict):
+                command = str(item.get("command") or "").strip()
+                description = str(item.get("description") or "").strip()
+                if command and description:
+                    out.append({"command": command, "description": description})
+        return out
 
     def normalize_event(self, payload: Mapping[str, Any]) -> Optional[MessagingEvent]:
         update = dict(payload)
