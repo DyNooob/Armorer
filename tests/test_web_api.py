@@ -250,9 +250,12 @@ def test_openclaw_native_ui_approve_requires_token(monkeypatch):
 
 def test_openclaw_native_ui_approve_accepts_valid_token(monkeypatch):
     monkeypatch.setenv("ARMORER_UI_API_TOKEN", "secret-token")
+    seen = {}
     monkeypatch.setattr(
         "armorer.web.api.approve_openclaw_native_ui_browser",
-        lambda agent, opened_at_ms=0: {
+        lambda agent, opened_at_ms=0, ui_origin="": seen.update(
+            {"agent": agent, "opened_at_ms": opened_at_ms, "ui_origin": ui_origin}
+        ) or {
             "ok": True,
             "agent": agent,
             "status": "approved",
@@ -263,13 +266,22 @@ def test_openclaw_native_ui_approve_accepts_valid_token(monkeypatch):
     )
     resp = client.post(
         "/api/openclaw/native-ui/approve",
-        headers={"X-ARMORER-UI-TOKEN": "secret-token"},
+        headers={
+            "X-ARMORER-UI-TOKEN": "secret-token",
+            "host": "armorer.local:8443",
+            "x-forwarded-proto": "https",
+        },
         params={"agent": "openclaw", "openedAtMs": 123},
     )
     assert resp.status_code == 200
     payload = resp.json()
     assert payload["status"] == "approved"
     assert payload["message"] == "Approved at 123"
+    assert seen == {
+        "agent": "openclaw",
+        "opened_at_ms": 123,
+        "ui_origin": "https://armorer.local:8443",
+    }
 
 
 def test_core_service_running_detects_docker_container(monkeypatch):

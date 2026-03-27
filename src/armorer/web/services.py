@@ -762,6 +762,54 @@ def _openclaw_dashboard_url(install_path: str) -> str:
     return base_url
 
 
+def _sync_openclaw_control_ui_origin(install_dir: Path, ui_origin: str) -> bool:
+    origin = str(ui_origin or "").strip()
+    if not origin:
+        return False
+    parsed = urlparse(origin)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        return False
+
+    config_path = install_dir / ".openclaw" / "openclaw.json"
+    if not config_path.exists():
+        return False
+    try:
+        data = json.loads(config_path.read_text(encoding="utf-8") or "{}")
+    except Exception:
+        return False
+    if not isinstance(data, dict):
+        return False
+
+    gateway = data.setdefault("gateway", {})
+    if not isinstance(gateway, dict):
+        gateway = {}
+        data["gateway"] = gateway
+    control_ui = gateway.setdefault("controlUi", {})
+    if not isinstance(control_ui, dict):
+        control_ui = {}
+        gateway["controlUi"] = control_ui
+
+    existing = control_ui.get("allowedOrigins")
+    merged: list[str] = []
+    if isinstance(existing, list):
+        for item in existing:
+            if isinstance(item, str) and item not in merged:
+                merged.append(item)
+    if origin not in merged:
+        merged.append(origin)
+    control_ui["allowedOrigins"] = merged
+
+    serialized = json.dumps(data, indent=2) + "\n"
+    try:
+        current = config_path.read_text(encoding="utf-8")
+    except Exception:
+        current = ""
+    if current == serialized:
+        return False
+    config_path.write_text(serialized, encoding="utf-8")
+    return True
+
+
 def openclaw_native_ui_upstream(agent: str) -> dict[str, Any]:
     alias = str(agent or "").strip()
     if not alias:
@@ -824,7 +872,7 @@ def installed_agents_summary() -> dict[str, Any]:
     }
 
 
-def approve_openclaw_native_ui_browser(agent: str, *, opened_at_ms: int = 0) -> dict[str, Any]:
+def approve_openclaw_native_ui_browser(agent: str, *, opened_at_ms: int = 0, ui_origin: str = "") -> dict[str, Any]:
     alias = str(agent or "").strip()
     if not alias:
         return {"ok": False, "message": "OpenClaw agent alias is required."}
@@ -836,6 +884,7 @@ def approve_openclaw_native_ui_browser(agent: str, *, opened_at_ms: int = 0) -> 
     if agent_id != "openclaw":
         return {"ok": False, "message": f"Agent '{alias}' does not expose an OpenClaw native UI."}
     install_dir = resolve_openclaw_registered_install_path(str(app.install_path or ""))
+    _sync_openclaw_control_ui_origin(install_dir, ui_origin)
     result = approve_openclaw_browser_device_pairing(install_dir, opened_at_ms=int(opened_at_ms or 0))
     result["agent"] = alias
     result["dashboard_url"] = _openclaw_dashboard_url(str(install_dir))

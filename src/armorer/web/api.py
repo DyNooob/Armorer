@@ -62,6 +62,14 @@ _HOP_BY_HOP_HEADERS = {
 }
 
 
+def _request_origin(request: Request) -> str:
+    forwarded_proto = request.headers.get("x-forwarded-proto")
+    forwarded_host = request.headers.get("x-forwarded-host")
+    host = forwarded_host or request.headers.get("host") or request.url.netloc
+    proto = forwarded_proto or request.url.scheme or "http"
+    return f"{proto}://{host}"
+
+
 @app.get("/api/status")
 def get_status() -> dict:
     return status_summary()
@@ -137,10 +145,15 @@ def post_openclaw_setup(req: OpenClawSetupApplyRequest, agent: str = Query(min_l
 
 @app.post("/api/openclaw/native-ui/approve", dependencies=[Depends(require_ui_token)])
 def post_openclaw_native_ui_approve(
+    request: Request,
     agent: str = Query(min_length=1),
     openedAtMs: int = Query(default=0, ge=0),
 ) -> dict:
-    payload = approve_openclaw_native_ui_browser(agent, opened_at_ms=openedAtMs)
+    payload = approve_openclaw_native_ui_browser(
+        agent,
+        opened_at_ms=openedAtMs,
+        ui_origin=_request_origin(request),
+    )
     if payload.get("ok") is False:
         raise HTTPException(status_code=400, detail=payload.get("message", "Failed to approve OpenClaw browser access"))
     return payload

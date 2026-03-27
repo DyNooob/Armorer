@@ -608,6 +608,21 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
     setOpeningNativeUiAlias(alias);
     setMessage("Opening OpenClaw native UI and preparing browser access.");
     try {
+      const initialApproval = await authorizedFetch(
+        `/api/openclaw/native-ui/approve?agent=${encodeURIComponent(alias)}&openedAtMs=${openedAtMs}`,
+        {
+          method: "POST",
+        },
+        {
+          token,
+          onTokenChange: setToken,
+        },
+      );
+      const initialPayload = await initialApproval.json();
+      if (!initialApproval.ok) {
+        setMessage(initialPayload?.detail || initialPayload?.message || "Armorer could not prepare OpenClaw browser access.");
+        return;
+      }
       const popup = window.open(dashboardUrl, "_blank", "noopener,noreferrer");
       if (!popup) {
         setMessage("Browser popup was blocked. Allow popups for Armorer and try Open native UI again.");
