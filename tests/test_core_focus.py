@@ -87,3 +87,47 @@ def test_non_setup_non_casual_message_still_prompts_topic_switch_when_focus_is_a
     assert prompt == ""
     assert isinstance(payload, dict)
     assert "switch topic" in str(payload.get("message", "")).lower()
+
+
+def test_casual_greeting_clears_pending_focus_switch_confirmation():
+    handler = _FakeHandler()
+    conversation_id = "telegram:1:1"
+    handler._conversation_focus[conversation_id] = {
+        "mode": "assistant_setup_config",
+        "target": "openclaw",
+        "updated_at": time.time(),
+    }
+    handler._pending_decisions[conversation_id] = {
+        "type": "focus_switch_confirm",
+        "created_at": time.time(),
+        "original_prompt": "tell me a joke",
+    }
+
+    prompt, payload = focus_mod._focus_mode_preflight(handler, conversation_id, "hi")
+
+    assert prompt == "hi"
+    assert payload is None
+    assert conversation_id not in handler._conversation_focus
+    assert conversation_id not in handler._pending_decisions
+
+
+def test_stale_focus_switch_confirmation_expires():
+    handler = _FakeHandler()
+    conversation_id = "telegram:1:1"
+    handler._conversation_focus[conversation_id] = {
+        "mode": "assistant_setup_config",
+        "target": "openclaw",
+        "updated_at": time.time(),
+    }
+    handler._pending_decisions[conversation_id] = {
+        "type": "focus_switch_confirm",
+        "created_at": time.time() - (focus_mod._FOCUS_TTL_S + 5),
+        "original_prompt": "tell me a joke",
+    }
+
+    prompt, payload = focus_mod._focus_mode_preflight(handler, conversation_id, "hello")
+
+    assert prompt == "hello"
+    assert payload is None
+    assert conversation_id not in handler._conversation_focus
+    assert conversation_id not in handler._pending_decisions

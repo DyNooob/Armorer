@@ -109,6 +109,18 @@ def _focus_is_stale(focus: dict) -> bool:
     return (time.time() - updated_at) > _FOCUS_TTL_S
 
 
+def _pending_is_stale(pending: dict) -> bool:
+    if not isinstance(pending, dict) or not pending:
+        return False
+    try:
+        created_at = float(pending.get("created_at") or 0)
+    except Exception:
+        created_at = 0.0
+    if created_at <= 0:
+        return True
+    return (time.time() - created_at) > _FOCUS_TTL_S
+
+
 def _focus_mode_preflight(handler, conversation_id: str, prompt: str) -> tuple[str, dict | None]:
     raw_prompt = str(prompt or "").strip()
     if not raw_prompt:
@@ -118,6 +130,12 @@ def _focus_mode_preflight(handler, conversation_id: str, prompt: str) -> tuple[s
     pending_type = str(pending.get("type") or "").strip()
     response = _extract_reply_value(raw_prompt)
     resume_pending = pending.get("resume_pending")
+
+    if pending_type == "focus_switch_confirm":
+        if _pending_is_stale(pending) or _is_casual_message(raw_prompt):
+            handler._clear_pending_decision(conversation_id)
+            handler._clear_focus(conversation_id)
+            return raw_prompt, None
 
     if pending_type == "focus_switch_confirm":
         if _is_yes(response):
