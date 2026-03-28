@@ -35,15 +35,19 @@ proxy.on("error", (error, req, res) => {
 
 function splitNativePath(url) {
   const raw = String(url || "");
+  const queryIndex = raw.indexOf("?");
+  const pathname = queryIndex === -1 ? raw : raw.slice(0, queryIndex);
+  const search = queryIndex === -1 ? "" : raw.slice(queryIndex);
   for (const route of nativeRoutes) {
-    if (!raw.startsWith(route.prefix)) continue;
-    const rest = raw.slice(route.prefix.length);
+    if (!pathname.startsWith(route.prefix)) continue;
+    const rest = pathname.slice(route.prefix.length);
     const slashIndex = rest.indexOf("/");
     const alias = slashIndex === -1 ? rest : rest.slice(0, slashIndex);
     const suffix = slashIndex === -1 ? "/" : `/${rest.slice(slashIndex + 1)}`;
     return {
       alias: decodeURIComponent(alias),
       suffix: suffix === "//" ? "/" : suffix,
+      search,
       upstreamPrefix: route.upstreamPrefix,
     };
   }
@@ -57,7 +61,7 @@ async function proxyHttp(req, res) {
   }
   try {
     const normalizedSuffix = parts.suffix === "/" ? "" : (parts.suffix || "");
-    req.url = `${parts.upstreamPrefix}${encodeURIComponent(parts.alias)}${normalizedSuffix}`;
+    req.url = `${parts.upstreamPrefix}${encodeURIComponent(parts.alias)}${normalizedSuffix}${parts.search || ""}`;
     proxy.web(req, res, { target: apiBase });
   } catch (error) {
     const body = JSON.stringify({
@@ -77,7 +81,7 @@ async function proxyWs(req, socket, head) {
   }
   try {
     const normalizedSuffix = parts.suffix === "/" ? "" : (parts.suffix || "");
-    req.url = `${parts.upstreamPrefix}${encodeURIComponent(parts.alias)}${normalizedSuffix}`;
+    req.url = `${parts.upstreamPrefix}${encodeURIComponent(parts.alias)}${normalizedSuffix}${parts.search || ""}`;
     proxy.ws(req, socket, head, { target: apiWsBase });
   } catch {
     socket.destroy();

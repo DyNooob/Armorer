@@ -986,7 +986,7 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
                 ) : null}
               </dl>
 
-              <div className="mt-5 flex flex-wrap gap-2">
+              <div className="mt-5 flex flex-wrap items-end gap-2">
                 {isOpenClaw && !isInstalling && !isUninstalling ? (
                   <button
                     type="button"
@@ -1009,7 +1009,7 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
                       `Run ${agent.alias}`,
                     )
                   }
-                  className="rounded-2xl bg-emerald-600 px-4 py-2 text-sm font-medium text-white hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-60"
+                  className="inline-flex min-h-10 items-center justify-center rounded-2xl bg-emerald-600 px-4 py-2 text-sm font-medium text-white hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-60"
                   title={runBlockedBySetup ? "Finish setup first" : undefined}
                 >
                   Run
@@ -1019,7 +1019,7 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
                     type="button"
                     disabled={openingNativeUiAlias === agent.alias}
                     onClick={() => void openNativeUi(agent)}
-                    className="inline-flex items-center gap-2 rounded-2xl border border-zinc-700 px-4 py-2 text-sm text-zinc-200 hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-60"
+                    className="inline-flex min-h-10 items-center gap-2 rounded-2xl border border-zinc-700 px-4 py-2 text-sm text-zinc-200 hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-60"
                   >
                     {openingNativeUiAlias === agent.alias ? (
                       <>
@@ -1040,7 +1040,7 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
                   <button
                     disabled={isBusy || isInstalling}
                     onClick={() => setConfirmUninstallAlias(agent.alias)}
-                    className="inline-flex items-center gap-2 rounded-2xl border border-rose-500/20 bg-rose-500/10 px-4 py-2 text-sm text-rose-200 hover:bg-rose-500/15 disabled:cursor-not-allowed disabled:opacity-60"
+                    className="inline-flex min-h-10 items-center gap-2 rounded-2xl border border-rose-500/20 bg-rose-500/10 px-4 py-2 text-sm text-rose-200 hover:bg-rose-500/15 disabled:cursor-not-allowed disabled:opacity-60"
                   >
                     <Trash2 className="h-4 w-4" />
                     Uninstall
