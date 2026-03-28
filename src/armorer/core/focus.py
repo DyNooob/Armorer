@@ -6,6 +6,23 @@ import time
 from armorer.core.prompt_parsing import _normalize_prompt, _extract_reply_value, _is_yes, _is_no
 
 
+_FOCUS_TTL_S = 30 * 60
+_CASUAL_MESSAGES = {
+    "hi",
+    "hello",
+    "hey",
+    "yo",
+    "sup",
+    "thanks",
+    "thank you",
+    "thx",
+    "ok",
+    "okay",
+    "cool",
+    "nice",
+}
+
+
 def _risk_label_for_prompt(prompt: str) -> str:
     p = str(prompt or "").lower()
     risky = [
@@ -69,6 +86,27 @@ def _is_assistant_setup_config_related(prompt: str) -> bool:
     has_assistant = any(t in p for t in assistant_terms)
     has_topic = any(t in p for t in topic_terms)
     return has_assistant and has_topic
+
+
+def _is_casual_message(prompt: str) -> bool:
+    normalized = _normalize_prompt(prompt)
+    if not normalized:
+        return False
+    if normalized in _CASUAL_MESSAGES:
+        return True
+    return bool(re.fullmatch(r"(hi|hello|hey|thanks|thank you|thx|ok|okay|cool|nice)[!. ]*", normalized))
+
+
+def _focus_is_stale(focus: dict) -> bool:
+    if not isinstance(focus, dict) or not focus:
+        return False
+    try:
+        updated_at = float(focus.get("updated_at") or 0)
+    except Exception:
+        updated_at = 0.0
+    if updated_at <= 0:
+        return True
+    return (time.time() - updated_at) > _FOCUS_TTL_S
 
 
 def _focus_mode_preflight(handler, conversation_id: str, prompt: str) -> tuple[str, dict | None]:
@@ -136,10 +174,24 @@ def _focus_mode_preflight(handler, conversation_id: str, prompt: str) -> tuple[s
             handler._set_focus(conversation_id, mode="assistant_setup_config", target=target)
         return raw_prompt, None
 
+    if _focus_is_stale(focus):
+        handler._clear_focus(conversation_id)
+        focus = {}
+
+    if not focus:
+        if _is_assistant_setup_config_related(raw_prompt):
+            target = _extract_focus_target(handler, raw_prompt)
+            handler._set_focus(conversation_id, mode="assistant_setup_config", target=target)
+        return raw_prompt, None
+
     if str(focus.get("mode") or "") != "assistant_setup_config":
         return raw_prompt, None
 
     if handler._allow_pending_openclaw_reply_through_focus_gate(pending, response):
+        return raw_prompt, None
+
+    if _is_casual_message(raw_prompt):
+        handler._clear_focus(conversation_id)
         return raw_prompt, None
 
     if _is_assistant_setup_config_related(raw_prompt):
