@@ -9,7 +9,7 @@ function requestOrigin(req: NextRequest): string {
   return `${proto}://${host}`;
 }
 
-function rewriteDashboardUrl(origin: string, alias: string, value: string): string {
+function rewriteDashboardUrl(origin: string, agentId: string, alias: string, value: string): string {
   const raw = String(value || "").trim();
   if (!raw) return raw;
   try {
@@ -17,8 +17,17 @@ function rewriteDashboardUrl(origin: string, alias: string, value: string): stri
     if (!["127.0.0.1", "localhost", "[::1]"].includes(parsed.hostname)) {
       return raw;
     }
+    const normalizedAgent = String(agentId || "").trim().toLowerCase();
+    let nativePath = "";
+    if (normalizedAgent === "openclaw") {
+      nativePath = `/native/openclaw/${encodeURIComponent(alias)}/`;
+    } else if (normalizedAgent === "influencerpy") {
+      nativePath = `/native/influencerpy/${encodeURIComponent(alias)}/`;
+    } else {
+      return raw;
+    }
     const originUrl = new URL(origin);
-    originUrl.pathname = `/native/openclaw/${encodeURIComponent(alias)}/`;
+    originUrl.pathname = nativePath;
     originUrl.search = parsed.search;
     originUrl.hash = parsed.hash;
     return originUrl.toString();
@@ -45,7 +54,8 @@ export async function GET(req: NextRequest) {
       const dashboardUrl = agent.dashboard_url;
       if (typeof dashboardUrl === "string" && dashboardUrl.trim()) {
         const alias = String(agent.alias || "openclaw").trim() || "openclaw";
-        agent.dashboard_url = rewriteDashboardUrl(origin, alias, dashboardUrl);
+        const agentId = String(agent.agent_id || "").trim();
+        agent.dashboard_url = rewriteDashboardUrl(origin, agentId, alias, dashboardUrl);
       }
     }
     return NextResponse.json(payload, { status: upstream.status });

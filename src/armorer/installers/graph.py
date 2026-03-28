@@ -61,7 +61,25 @@ class InstallerGraph:
         try:
             if self.builder._should_use_repo_plan_directly():
                 _activity_box("Armorer Activity", f"Using repository compose plan for [bold]{self.builder.app_name}[/bold].")
-                plan = self.builder._fallback_plan_from_repo()
+                try:
+                    plan = self.builder._fallback_plan_from_repo()
+                except ValueError:
+                    if getattr(self.builder.installer_instance, "_active_playbook", None):
+                        setup_steps = self.builder.installer_instance._detect_setup_sequence()
+                        if setup_steps:
+                            _activity_box(
+                                "Armorer Activity",
+                                "Generating playbook-managed runtime files before compose detection.",
+                            )
+                            self.builder.installer_instance._execute_setup_sequence(
+                                setup_steps,
+                                context="repo-plan-bootstrap",
+                            )
+                            plan = self.builder._fallback_plan_from_repo()
+                        else:
+                            raise
+                    else:
+                        raise
                 out["repo_mapper"] = NodeResult(result=type("RepoMapResult", (), {"text": "deterministic-repo-plan"})())
                 out["compose_planner"] = NodeResult(result=type("ArchitectResult", (), {"structured_output": plan})())
                 out["hardening_reviewer"] = NodeResult(result=type("HardeningResult", (), {"structured_output": plan})())

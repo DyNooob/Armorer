@@ -974,6 +974,173 @@ def _openclaw_dashboard_state(app: Any) -> dict[str, Any]:
     }
 
 
+def _read_key_value_file(path: Path) -> dict[str, str]:
+    if not path.exists():
+        return {}
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except Exception:
+        return {}
+    values: dict[str, str] = {}
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        values[key.strip()] = value.strip()
+    return values
+
+
+
+def _influencerpy_dashboard_url(install_path: str) -> str:
+    root = Path(str(install_path or "").strip())
+    values = _read_key_value_file(root / '.influencerpy' / '.env')
+    port = str(values.get('INFLUENCERPY_FRONTEND_PORT') or '3080').strip()
+    if not port.isdigit():
+        return ''
+    return f'http://127.0.0.1:{port}/'
+
+
+
+def _influencerpy_tailscale_state(app: Any) -> dict[str, Any]:
+    state = app.app_config_state if isinstance(app.app_config_state, dict) else {}
+    local_status = tailscale_status_summary()
+    local_serve_status = tailscale_serve_status_summary()
+    access_mode = str(state.get('access_mode') or 'local').strip().lower()
+    remote_target = str(state.get('remote_host') or '').strip() if access_mode == 'remote_tailscale' else ''
+    remote_status = tailscale_status_summary(remote_target) if remote_target else local_status
+    remote_serve_status = tailscale_serve_status_summary(remote_target) if remote_target else local_serve_status
+    magicdns_name = str(state.get('remote_magicdns_name') or remote_status.get('magicdns_name') or '').strip()
+    configured = bool(
+        access_mode == 'remote_tailscale'
+        and remote_status.get('available')
+        and remote_status.get('logged_in')
+        and magicdns_name
+        and remote_serve_status.get('enabled')
+    )
+    last_check_error = str(remote_status.get('last_check_error') or remote_serve_status.get('last_check_error') or '').strip()
+    if access_mode == 'remote_tailscale' and not magicdns_name and not last_check_error:
+        last_check_error = 'Tailscale is signed in, but no MagicDNS name is available on the selected host.'
+    return {
+        'configured': configured,
+        'local_available': bool(local_status.get('available')),
+        'local_logged_in': bool(local_status.get('logged_in')),
+        'remote_available': bool(remote_status.get('available')),
+        'remote_logged_in': bool(remote_status.get('logged_in')),
+        'remote_magicdns_name': magicdns_name,
+        'tailnet_name': str(remote_status.get('tailnet_name') or local_status.get('tailnet_name') or '').strip(),
+        'reachable': bool(remote_status.get('reachable') and magicdns_name and remote_serve_status.get('enabled')),
+        'serve_enabled': bool(remote_serve_status.get('enabled')),
+        'serve_configured': bool(remote_serve_status.get('configured')),
+        'serve_enable_url': str(remote_serve_status.get('enable_url') or '').strip(),
+        'last_check_error': last_check_error,
+    }
+
+
+
+def _influencerpy_dashboard_state(app: Any) -> dict[str, Any]:
+    install_dir = Path(str(app.install_path or '')).expanduser().resolve()
+    state = app.app_config_state if isinstance(app.app_config_state, dict) else {}
+    tailscale = _influencerpy_tailscale_state(app)
+    access_mode = str(state.get('access_mode') or 'local').strip().lower()
+    local_dashboard_url = _influencerpy_dashboard_url(str(install_dir))
+    remote_magicdns_name = str(state.get('remote_magicdns_name') or tailscale.get('remote_magicdns_name') or '').strip()
+    remote_host = str(state.get('remote_host') or remote_magicdns_name or '').strip()
+
+    if access_mode == 'remote_tailscale':
+        secure_dashboard_url = ''
+        if remote_magicdns_name:
+            alias = quote(str(getattr(app, 'alias', '') or getattr(app, 'name', '') or 'influencerpy').strip() or 'influencerpy')
+            secure_dashboard_url = f'https://{remote_magicdns_name}/native/influencerpy/{alias}/'
+        dashboard_ready = bool(tailscale.get('configured') and secure_dashboard_url)
+        return {
+            'dashboard_url': secure_dashboard_url,
+            'dashboard_ready': dashboard_ready,
+            'dashboard_secure': dashboard_ready,
+            'dashboard_requires_secure_context': True,
+            'dashboard_block_reason': '' if dashboard_ready else 'tailscale_not_configured',
+            'access_mode': 'remote_tailscale',
+            'remote_host': remote_host,
+            'remote_magicdns_name': remote_magicdns_name,
+            'tailscale': tailscale,
+        }
+
+    return {
+        'dashboard_url': local_dashboard_url,
+        'dashboard_ready': bool(local_dashboard_url),
+        'dashboard_secure': False,
+        'dashboard_requires_secure_context': False,
+        'dashboard_block_reason': '',
+        'access_mode': 'local',
+        'remote_host': '',
+        'remote_magicdns_name': '',
+        'tailscale': {
+            'configured': False,
+            'local_available': bool(tailscale.get('local_available')),
+            'local_logged_in': bool(tailscale.get('local_logged_in')),
+            'remote_available': False,
+            'remote_logged_in': False,
+            'remote_magicdns_name': '',
+            'tailnet_name': str(tailscale.get('tailnet_name') or '').strip(),
+            'reachable': False,
+            'serve_enabled': bool(tailscale.get('serve_enabled')),
+            'serve_configured': bool(tailscale.get('serve_configured')),
+            'serve_enable_url': str(tailscale.get('serve_enable_url') or '').strip(),
+            'last_check_error': '',
+        },
+    }
+
+
+
+def _dashboard_state_for_app(app: Any) -> dict[str, Any]:
+    agent_key = str(app.agent_id or app.name or '').strip().lower()
+    if agent_key == 'openclaw':
+        return _openclaw_dashboard_state(app)
+    if agent_key == 'influencerpy':
+        return _influencerpy_dashboard_state(app)
+    return {
+        'dashboard_url': '',
+        'dashboard_ready': False,
+        'dashboard_secure': False,
+        'dashboard_requires_secure_context': False,
+        'dashboard_block_reason': '',
+        'access_mode': 'local',
+        'remote_host': '',
+        'remote_magicdns_name': '',
+        'tailscale': None,
+    }
+
+
+
+def influencerpy_dashboard_upstream(agent: str) -> dict[str, Any]:
+    alias = str(agent or '').strip()
+    if not alias:
+        return {'ok': False, 'message': 'InfluencerPy agent alias is required.'}
+    reg = AppRegistry()
+    app = reg.get_app(alias)
+    if not app:
+        return {'ok': False, 'message': f"InfluencerPy agent '{alias}' is not installed."}
+    agent_id = str(app.agent_id or app.name or '').strip().lower()
+    if agent_id != 'influencerpy':
+        return {'ok': False, 'message': f"Agent '{alias}' does not expose an InfluencerPy dashboard."}
+    install_dir = Path(str(app.install_path or '')).expanduser().resolve()
+    values = _read_key_value_file(install_dir / '.influencerpy' / '.env')
+    frontend_port = str(values.get('INFLUENCERPY_FRONTEND_PORT') or '3080').strip()
+    backend_port = str(values.get('INFLUENCERPY_BACKEND_PORT') or '8789').strip()
+    if not frontend_port.isdigit():
+        return {'ok': False, 'message': f"InfluencerPy dashboard port is unavailable for '{alias}'."}
+    if not backend_port.isdigit():
+        return {'ok': False, 'message': f"InfluencerPy API port is unavailable for '{alias}'."}
+    return {
+        'ok': True,
+        'agent': alias,
+        'http_base': f'http://127.0.0.1:{frontend_port}',
+        'ws_base': f'ws://127.0.0.1:{frontend_port}',
+        'api_base': f'http://127.0.0.1:{backend_port}/api',
+        'mount_path': f'/native/influencerpy/{alias}',
+    }
+
+
 def _armorer_base_urls() -> dict[str, str]:
     local_url = "http://127.0.0.1:3000"
     local_status = tailscale_status_summary()
@@ -1173,21 +1340,7 @@ def installed_agents_summary() -> dict[str, Any]:
                 "channels_enabled": list(a.channels_enabled or []),
                 "skills_enabled": list(a.skills_enabled or []),
                 "status": status_map.get(a.name, {}),
-                **(
-                    _openclaw_dashboard_state(a)
-                    if str(a.agent_id or a.name).strip().lower() == "openclaw"
-                    else {
-                        "dashboard_url": "",
-                        "dashboard_ready": False,
-                        "dashboard_secure": False,
-                        "dashboard_requires_secure_context": False,
-                        "dashboard_block_reason": "",
-                        "access_mode": "local",
-                        "remote_host": "",
-                        "remote_magicdns_name": "",
-                        "tailscale": None,
-                    }
-                ),
+                **_dashboard_state_for_app(a),
                 "setup": _openclaw_setup_snapshot(a.name) if str(a.agent_id or a.name).strip().lower() == "openclaw" else {},
             }
             for a in apps

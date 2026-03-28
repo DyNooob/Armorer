@@ -16,65 +16,65 @@ services:
   migrate:
     <<: *agpt-services
     extends:
-      file: ./installed/AutoGPT/autogpt_platform/docker-compose.platform.yml
+      file: ./installed/autogpt_2/autogpt_platform/docker-compose.platform.yml
       service: migrate
     env_file:
-      - ./installed/AutoGPT/autogpt_platform/backend/.env
+      - ./installed/autogpt_2/autogpt_platform/backend/.env
     
 
   redis:
     <<: *agpt-services
     extends:
-      file: ./installed/AutoGPT/autogpt_platform/docker-compose.platform.yml
+      file: ./installed/autogpt_2/autogpt_platform/docker-compose.platform.yml
       service: redis
     
 
   rabbitmq:
     <<: *agpt-services
     extends:
-      file: ./installed/AutoGPT/autogpt_platform/docker-compose.platform.yml
+      file: ./installed/autogpt_2/autogpt_platform/docker-compose.platform.yml
       service: rabbitmq
     
 
   rest_server:
     <<: *agpt-services
     extends:
-      file: ./installed/AutoGPT/autogpt_platform/docker-compose.platform.yml
+      file: ./installed/autogpt_2/autogpt_platform/docker-compose.platform.yml
       service: rest_server
     
 
   executor:
     <<: *agpt-services
     extends:
-      file: ./installed/AutoGPT/autogpt_platform/docker-compose.platform.yml
+      file: ./installed/autogpt_2/autogpt_platform/docker-compose.platform.yml
       service: executor
     
 
   websocket_server:
     <<: *agpt-services
     extends:
-      file: ./installed/AutoGPT/autogpt_platform/docker-compose.platform.yml
+      file: ./installed/autogpt_2/autogpt_platform/docker-compose.platform.yml
       service: websocket_server
     
 
   database_manager:
     <<: *agpt-services
     extends:
-      file: ./installed/AutoGPT/autogpt_platform/docker-compose.platform.yml
+      file: ./installed/autogpt_2/autogpt_platform/docker-compose.platform.yml
       service: database_manager
     
 
   scheduler_server:
     <<: *agpt-services
     extends:
-      file: ./installed/AutoGPT/autogpt_platform/docker-compose.platform.yml
+      file: ./installed/autogpt_2/autogpt_platform/docker-compose.platform.yml
       service: scheduler_server
     
 
   notification_server:
     <<: *agpt-services
     extends:
-      file: ./installed/AutoGPT/autogpt_platform/docker-compose.platform.yml
+      file: ./installed/autogpt_2/autogpt_platform/docker-compose.platform.yml
       service: notification_server
     
 
@@ -102,7 +102,7 @@ services:
   frontend:
     <<: *agpt-services
     extends:
-      file: ./installed/AutoGPT/autogpt_platform/docker-compose.platform.yml
+      file: ./installed/autogpt_2/autogpt_platform/docker-compose.platform.yml
       service: frontend
     
 
@@ -145,14 +145,14 @@ services:
   kong:
     <<: *supabase-services
     extends:
-      file: ./installed/AutoGPT/autogpt_platform/db/docker/docker-compose.yml
+      file: ./installed/autogpt_2/autogpt_platform/db/docker/docker-compose.yml
       service: kong
     
 
   auth:
     <<: *supabase-services
     extends:
-      file: ./installed/AutoGPT/autogpt_platform/db/docker/docker-compose.yml
+      file: ./installed/autogpt_2/autogpt_platform/db/docker/docker-compose.yml
       service: auth
     environment:
       GOTRUE_MAILER_AUTOCONFIRM: true

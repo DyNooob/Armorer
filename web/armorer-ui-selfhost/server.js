@@ -7,7 +7,10 @@ const hostname = process.env.HOSTNAME || "0.0.0.0";
 const port = Number(process.env.PORT || 3000);
 const apiBase = String(process.env.ARMORER_API_BASE || "http://host.docker.internal:8788").replace(/\/+$/, "");
 const apiWsBase = apiBase.replace(/^http/i, "ws");
-const nativePrefix = "/native/openclaw/";
+const nativeRoutes = [
+  { prefix: "/native/openclaw/", upstreamPrefix: "/api/openclaw/native-ui/" },
+  { prefix: "/native/influencerpy/", upstreamPrefix: "/api/influencerpy/dashboard/" },
+];
 
 const app = next({ dev, hostname, port });
 const handle = app.getRequestHandler();
@@ -32,15 +35,19 @@ proxy.on("error", (error, req, res) => {
 
 function splitNativePath(url) {
   const raw = String(url || "");
-  if (!raw.startsWith(nativePrefix)) return null;
-  const rest = raw.slice(nativePrefix.length);
-  const slashIndex = rest.indexOf("/");
-  const alias = slashIndex === -1 ? rest : rest.slice(0, slashIndex);
-  const suffix = slashIndex === -1 ? "/" : `/${rest.slice(slashIndex + 1)}`;
-  return {
-    alias: decodeURIComponent(alias),
-    suffix: suffix === "//" ? "/" : suffix,
-  };
+  for (const route of nativeRoutes) {
+    if (!raw.startsWith(route.prefix)) continue;
+    const rest = raw.slice(route.prefix.length);
+    const slashIndex = rest.indexOf("/");
+    const alias = slashIndex === -1 ? rest : rest.slice(0, slashIndex);
+    const suffix = slashIndex === -1 ? "/" : `/${rest.slice(slashIndex + 1)}`;
+    return {
+      alias: decodeURIComponent(alias),
+      suffix: suffix === "//" ? "/" : suffix,
+      upstreamPrefix: route.upstreamPrefix,
+    };
+  }
+  return null;
 }
 
 async function proxyHttp(req, res) {
@@ -49,7 +56,8 @@ async function proxyHttp(req, res) {
     return handle(req, res);
   }
   try {
-    req.url = `/api/openclaw/native-ui/${encodeURIComponent(parts.alias)}${parts.suffix || "/"}`;
+    const normalizedSuffix = parts.suffix === "/" ? "" : (parts.suffix || "");
+    req.url = `${parts.upstreamPrefix}${encodeURIComponent(parts.alias)}${normalizedSuffix}`;
     proxy.web(req, res, { target: apiBase });
   } catch (error) {
     const body = JSON.stringify({
@@ -68,7 +76,8 @@ async function proxyWs(req, socket, head) {
     return;
   }
   try {
-    req.url = `/api/openclaw/native-ui/${encodeURIComponent(parts.alias)}${parts.suffix || "/"}`;
+    const normalizedSuffix = parts.suffix === "/" ? "" : (parts.suffix || "");
+    req.url = `${parts.upstreamPrefix}${encodeURIComponent(parts.alias)}${normalizedSuffix}`;
     proxy.ws(req, socket, head, { target: apiWsBase });
   } catch {
     socket.destroy();

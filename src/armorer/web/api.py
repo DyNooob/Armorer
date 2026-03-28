@@ -30,6 +30,7 @@ from armorer.web.services import (
     alerts_summary,
     apply_openclaw_setup,
     installed_agents_summary,
+    influencerpy_dashboard_upstream,
     openclaw_native_ui_upstream,
     openclaw_setup_summary,
     openclaw_chat_history,
@@ -80,6 +81,102 @@ def _header_origin(headers, *, fallback_scheme: str = "http") -> str:
     if forwarded_host:
         return f"{forwarded_proto or fallback_scheme}://{forwarded_host}"
     return ""
+
+
+async def _proxy_influencerpy_dashboard_http(request: Request, agent: str, rest: str = "") -> Response:
+    target = influencerpy_dashboard_upstream(agent)
+    if not target.get("ok"):
+        raise HTTPException(status_code=404, detail=target.get("message", "InfluencerPy dashboard is unavailable"))
+    suffix = f"/{rest or ''}".replace("//", "/")
+    query = f"?{request.url.query}" if request.url.query else ""
+    if suffix == "/api" or suffix.startswith("/api/"):
+        api_suffix = suffix[4:] or "/"
+        upstream_base = str(target.get("api_base") or "")
+        if not upstream_base:
+            raise HTTPException(status_code=502, detail="InfluencerPy API upstream is unavailable")
+        upstream_url = f"{upstream_base}{api_suffix}{query}"
+    else:
+        mount_path = str(target.get("mount_path") or "").rstrip("/")
+        normalized_suffix = "" if suffix == "/" else suffix
+        upstream_url = f"{target['http_base']}{mount_path}{normalized_suffix}{query}"
+    headers = _openclaw_proxy_headers(request.headers)
+    headers["accept-encoding"] = "identity"
+    body = await request.body()
+    timeout = httpx.Timeout(30.0, connect=10.0)
+    async with httpx.AsyncClient(follow_redirects=False, timeout=timeout) as client:
+        upstream = await client.request(
+            request.method,
+            upstream_url,
+            headers=headers,
+            content=body,
+        )
+    response_headers = {
+        key: value
+        for key, value in upstream.headers.items()
+        if key.lower() not in _HOP_BY_HOP_HEADERS
+    }
+    return Response(content=upstream.content, status_code=upstream.status_code, headers=response_headers)
+
+
+@app.api_route("/api/influencerpy/dashboard/{agent}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"])
+@app.api_route("/api/influencerpy/dashboard/{agent}/{rest:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"])
+async def proxy_influencerpy_dashboard_http(request: Request, agent: str, rest: str = "") -> Response:
+    return await _proxy_influencerpy_dashboard_http(request, agent, rest)
+
+
+@app.websocket("/api/influencerpy/dashboard/{agent}")
+@app.websocket("/api/influencerpy/dashboard/{agent}/{rest:path}")
+async def proxy_influencerpy_dashboard_ws(websocket: WebSocket, agent: str, rest: str = "") -> None:
+    target = influencerpy_dashboard_upstream(agent)
+    if not target.get("ok"):
+        await websocket.close(code=4404)
+        return
+    suffix = f"/{rest or ''}".replace("//", "/")
+    query = f"?{websocket.url.query}" if websocket.url.query else ""
+    if suffix == "/api" or suffix.startswith("/api/"):
+        api_suffix = suffix[4:] or "/"
+        upstream_base = str(target.get("api_base") or "").replace("http://", "ws://").replace("https://", "wss://")
+        if not upstream_base:
+            await websocket.close(code=1011, reason="InfluencerPy API upstream is unavailable")
+            return
+        upstream_url = f"{upstream_base}{api_suffix}{query}"
+    else:
+        mount_path = str(target.get("mount_path") or "").rstrip("/")
+        normalized_suffix = "" if suffix == "/" else suffix
+        upstream_url = f"{target['ws_base']}{mount_path}{normalized_suffix}{query}"
+    subprotocols = list(websocket.scope.get("subprotocols") or [])
+    upstream_origin = _header_origin(websocket.headers, fallback_scheme="http")
+    await websocket.accept()
+    try:
+        async with websockets.connect(
+            upstream_url,
+            subprotocols=subprotocols or None,
+            origin=upstream_origin or None,
+        ) as upstream:
+            async def client_to_upstream() -> None:
+                while True:
+                    message = await websocket.receive()
+                    if message["type"] == "websocket.disconnect":
+                        break
+                    if message.get("text") is not None:
+                        await upstream.send(message["text"])
+                    elif message.get("bytes") is not None:
+                        await upstream.send(message["bytes"])
+
+            async def upstream_to_client() -> None:
+                async for message in upstream:
+                    if isinstance(message, bytes):
+                        await websocket.send_bytes(message)
+                    else:
+                        await websocket.send_text(message)
+
+            await asyncio.gather(client_to_upstream(), upstream_to_client())
+    except WebSocketDisconnect:
+        return
+    except ConnectionClosed:
+        return
+    except Exception:
+        await websocket.close(code=1011)
 
 
 @app.get("/api/status")

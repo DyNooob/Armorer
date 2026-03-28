@@ -658,11 +658,15 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
     const dashboardUrl = String(agent.dashboard_url || "").trim();
     if (!dashboardUrl) return;
     const alias = String(agent.alias || "").trim();
+    const agentId = String(agent.agent_id || "").trim().toLowerCase();
+    const displayName = agentId === "openclaw" ? "OpenClaw" : alias || "dashboard";
     if (agent.access_mode === "remote_tailscale") {
       if (!agent.dashboard_ready) {
         const blockers = tailscaleChecklist(agent.tailscale);
-        setMessage(blockers[0] || agent.tailscale?.last_check_error || "Remote OpenClaw needs Tailscale before the dashboard can open.");
-        router.push(`/agents/installed/${encodeURIComponent(alias)}/setup`);
+        setMessage(blockers[0] || agent.tailscale?.last_check_error || `Remote ${displayName} needs Tailscale before the dashboard can open.`);
+        if (agentId === "openclaw") {
+          router.push(`/agents/installed/${encodeURIComponent(alias)}/setup`);
+        }
         return;
       }
       const popup = window.open(dashboardUrl, "_blank", "noopener,noreferrer");
@@ -670,7 +674,16 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
         setMessage("Browser popup was blocked. Allow popups for Armorer and try Open dashboard again.");
         return;
       }
-      setMessage("Opening the private OpenClaw dashboard through Tailscale.");
+      setMessage(`Opening the private ${displayName} dashboard through Tailscale.`);
+      return;
+    }
+    if (agentId !== "openclaw") {
+      const popup = window.open(dashboardUrl, "_blank", "noopener,noreferrer");
+      if (!popup) {
+        setMessage("Browser popup was blocked. Allow popups for Armorer and try Open dashboard again.");
+        return;
+      }
+      setMessage(`Opening ${displayName} dashboard.`);
       return;
     }
     const openedAtMs = Date.now();

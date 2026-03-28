@@ -130,7 +130,7 @@ def tailscale_serve_status_summary(host: str | None = None) -> Dict[str, Any]:
 
     summary["available"] = True
     try:
-        result = _run_command(["tailscale", "serve", "status"], host=target, timeout=15)
+        result = _run_command(["tailscale", "serve", "status", "--json"], host=target, timeout=15)
     except Exception as exc:
         summary["last_check_error"] = f"Armorer could not query Tailscale Serve. {exc}"
         return summary
@@ -142,7 +142,12 @@ def tailscale_serve_status_summary(host: str | None = None) -> Dict[str, Any]:
     enable_url = enable_url_match.group(0) if enable_url_match else ""
 
     if result.returncode == 0:
-        configured = "no serve config" not in combined_output.lower()
+        configured = False
+        try:
+            payload = json.loads(result.stdout or "{}")
+            configured = bool(payload.get("Foreground") or payload.get("Background"))
+        except Exception:
+            configured = "no serve config" not in combined_output.lower()
         summary.update(
             {
                 "enabled": True,
