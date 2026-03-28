@@ -395,7 +395,7 @@ def _collect_effective_secrets(
     return effective
 
 
-@tool
+@tool(category="setup_state", verification_level="live_state", safe_for_retrieval=True)
 def get_openclaw_setup_context(agent: str) -> Dict[str, Any]:
     """Return current OpenClaw config state, available options, credential hints, and skill readiness."""
     _, app_meta, resolved = _resolve_app(agent)
@@ -557,7 +557,7 @@ def get_openclaw_setup_context(agent: str) -> Dict[str, Any]:
     }
 
 
-@tool
+@tool(category="setup_state", verification_level="selection_validation", safe_for_retrieval=True)
 def validate_openclaw_selection(
     agent: str,
     config_patch: Optional[Dict[str, Any]] = None,
@@ -653,7 +653,7 @@ def validate_openclaw_selection(
     }
 
 
-@tool
+@tool(category="setup_state", verification_level="setup_mutation")
 def apply_openclaw_config(
     agent: str,
     config_patch: Optional[Dict[str, Any]] = None,

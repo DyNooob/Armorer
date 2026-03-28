@@ -7,7 +7,7 @@ from typing import Any, Dict, List
 from armorer.agent_sdk import tool
 
 
-@tool
+@tool(category="workflow", verification_level="workflow_step")
 def workflow(tasks: List[str]) -> Dict[str, Any]:
     """
     Execute a simple sequential workflow description.

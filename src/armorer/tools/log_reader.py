@@ -77,7 +77,7 @@ def _read_logs_impl(session_id: str, start_line: int = 1, num_lines: int = 50) -
     return f"{header}\n" + "\n".join(batch)
 
 
-@tool
+@tool(category="debug", verification_level="log_read", safe_for_retrieval=True)
 def read_logs(session_id: str, start_line: int = 1, num_lines: int = 50) -> str:
     """
     Read a batch of lines from the stored error log.

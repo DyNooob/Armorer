@@ -86,19 +86,19 @@ def _format_guard_settings(guard: ConversationGuard) -> Dict[str, Any]:
     }
 
 
-@tool
+@tool(category="lifecycle", verification_level="settings_read", safe_for_retrieval=True)
 def get_guard_alert_settings() -> Dict[str, Any]:
     """Get the current user-scoped proactive security guard alert settings."""
     return _format_guard_settings(_guard())
 
 
-@tool
+@tool(category="lifecycle", verification_level="settings_read", safe_for_retrieval=True)
 def get_proactive_security_settings() -> Dict[str, Any]:
     """Get the current user-scoped proactive security settings and Telegram routing."""
     return _format_guard_settings(_guard())
 
 
-@tool
+@tool(category="lifecycle", verification_level="settings_write")
 def set_proactive_security_enabled(enabled: bool) -> Dict[str, Any]:
     """Enable or disable proactive security for the current user."""
     guard = _guard()
@@ -116,7 +116,7 @@ def set_proactive_security_enabled(enabled: bool) -> Dict[str, Any]:
     return payload
 
 
-@tool
+@tool(category="lifecycle", verification_level="settings_write")
 def set_proactive_security_alert_chat(chat_id: str) -> Dict[str, Any]:
     """Set the Telegram chat that should receive proactive security alerts for the current user."""
     guard = _guard()
@@ -128,7 +128,7 @@ def set_proactive_security_alert_chat(chat_id: str) -> Dict[str, Any]:
     return payload
 
 
-@tool
+@tool(category="lifecycle", verification_level="settings_write")
 def set_proactive_security_admin_chat_ids(chat_ids_csv: str) -> Dict[str, Any]:
     """Set the allowed Telegram admin chat ids for the current user as a comma-separated list."""
     guard = _guard()
@@ -142,7 +142,7 @@ def set_proactive_security_admin_chat_ids(chat_ids_csv: str) -> Dict[str, Any]:
     return payload
 
 
-@tool
+@tool(category="lifecycle", verification_level="settings_write")
 def set_proactive_security_admin_user_ids(user_ids_csv: str) -> Dict[str, Any]:
     """Set the allowed Telegram admin user ids for the current user as a comma-separated list."""
     guard = _guard()
@@ -156,7 +156,7 @@ def set_proactive_security_admin_user_ids(user_ids_csv: str) -> Dict[str, Any]:
     return payload
 
 
-@tool
+@tool(category="lifecycle", verification_level="settings_write")
 def set_proactive_security_allow_unconfigured_admins(enabled: bool) -> Dict[str, Any]:
     """Allow or disallow Telegram admin access when no explicit allowlist is configured for the current user."""
     guard = _guard()
@@ -171,7 +171,7 @@ def set_proactive_security_allow_unconfigured_admins(enabled: bool) -> Dict[str,
     return payload
 
 
-@tool
+@tool(category="lifecycle", verification_level="settings_write")
 def set_guard_alert_verbosity(alert_type: str, step: float = 0.15) -> Dict[str, Any]:
     """Reduce guard alert frequency for one alert type by increasing its threshold."""
     guard = _guard()
@@ -185,7 +185,7 @@ def set_guard_alert_verbosity(alert_type: str, step: float = 0.15) -> Dict[str, 
     return payload
 
 
-@tool
+@tool(category="lifecycle", verification_level="settings_write")
 def disable_guard_alert_type(alert_type: str) -> Dict[str, Any]:
     """Disable one proactive-security alert type for the current user."""
     guard = _guard()
@@ -196,7 +196,7 @@ def disable_guard_alert_type(alert_type: str) -> Dict[str, Any]:
     return payload
 
 
-@tool
+@tool(category="lifecycle", verification_level="settings_write")
 def enable_guard_alert_type(alert_type: str) -> Dict[str, Any]:
     """Re-enable one proactive-security alert type for the current user."""
     guard = _guard()
@@ -210,7 +210,7 @@ def enable_guard_alert_type(alert_type: str) -> Dict[str, Any]:
     return payload
 
 
-@tool
+@tool(category="lifecycle", verification_level="settings_write")
 def reset_guard_alert_preferences() -> Dict[str, Any]:
     """Reset proactive-security alert thresholds and disabled alert types to defaults for the current user."""
     guard = _guard()
@@ -240,7 +240,7 @@ def _list_job_files() -> List[Path]:
     return sorted(_jobs_dir().glob("*.json"))
 
 
-@tool
+@tool(category="lifecycle", verification_level="queue_mutation")
 def clear_chat_backlog(include_outbox: bool = True, include_status: bool = True) -> Dict[str, Any]:
     """Clear queued chat task files without touching training data or installed agents."""
     inbox_removed = _clear_queue_files(_queue_dir("inbox"))
@@ -255,7 +255,7 @@ def clear_chat_backlog(include_outbox: bool = True, include_status: bool = True)
     }
 
 
-@tool
+@tool(category="lifecycle", verification_level="job_mutation")
 def clear_job_records(include_finished: bool = True, include_failed: bool = True, include_queued: bool = True, include_running: bool = False) -> Dict[str, Any]:
     """Clear Armorer job record files. Running jobs are preserved by default."""
     removed = []
@@ -555,7 +555,7 @@ def _run_armorer(args: List[str], timeout: Optional[int] = None) -> Dict[str, An
         }
 
 
-@tool
+@tool(category="lifecycle", verification_level="cli_mutation")
 def install_agent(agent: str, alias: Optional[str] = None, skip_scan: bool = True) -> Dict[str, Any]:
     """
     Install an agent via Armorer in non-interactive mode.
@@ -572,7 +572,7 @@ def install_agent(agent: str, alias: Optional[str] = None, skip_scan: bool = Tru
     return _run_armorer(args)
 
 
-@tool
+@tool(category="lifecycle", verification_level="job_start")
 def start_install_agent_job(agent: str, alias: Optional[str] = None, skip_scan: bool = True) -> Dict[str, Any]:
     """Start a long-running `armorer install` job in the background and return a job id."""
     args = ["install", agent, "--yes"]
@@ -583,7 +583,7 @@ def start_install_agent_job(agent: str, alias: Optional[str] = None, skip_scan: 
     return _start_background_job("install_agent", args, f"Installing {agent}...")
 
 
-@tool
+@tool(category="lifecycle", verification_level="cli_mutation")
 def run_agent(agent: str, mode: str = "background", command: Optional[str] = None) -> Dict[str, Any]:
     """
     Run an installed agent.
@@ -604,7 +604,7 @@ def run_agent(agent: str, mode: str = "background", command: Optional[str] = Non
     return _run_armorer(args)
 
 
-@tool
+@tool(category="lifecycle", verification_level="job_start")
 def start_run_agent_job(agent: str, mode: str = "background", command: Optional[str] = None) -> Dict[str, Any]:
     """Start a long-running `armorer run` job in the background and return a job id."""
     args = ["run", agent]
@@ -618,13 +618,13 @@ def start_run_agent_job(agent: str, mode: str = "background", command: Optional[
     return _start_background_job("run_agent", args, f"Running {agent}...")
 
 
-@tool
+@tool(category="lifecycle", verification_level="cli_mutation")
 def stop_agent(agent: str) -> Dict[str, Any]:
     """Stop an installed agent's running services."""
     return _run_armorer(["stop", agent])
 
 
-@tool
+@tool(category="lifecycle", verification_level="cli_mutation")
 def uninstall_agent(agent: str, force: bool = True) -> Dict[str, Any]:
     """Uninstall an installed agent (force by default for non-interactive usage)."""
     args = ["uninstall", agent]
@@ -633,7 +633,7 @@ def uninstall_agent(agent: str, force: bool = True) -> Dict[str, Any]:
     return _run_armorer(args)
 
 
-@tool
+@tool(category="lifecycle", verification_level="job_start")
 def start_uninstall_agent_job(agent: str, force: bool = True) -> Dict[str, Any]:
     """Start a long-running `armorer uninstall` job in the background and return a job id."""
     args = ["uninstall", agent]
@@ -642,13 +642,13 @@ def start_uninstall_agent_job(agent: str, force: bool = True) -> Dict[str, Any]:
     return _start_background_job("uninstall_agent", args, f"Uninstalling {agent}...")
 
 
-@tool
+@tool(category="lifecycle", verification_level="cli_read", safe_for_retrieval=True)
 def list_agents() -> Dict[str, Any]:
     """Return the output of `armorer list`."""
     return _run_armorer(["list"])
 
 
-@tool
+@tool(category="lifecycle", verification_level="cli_readwrite")
 def armorer_cli(command: str, timeout: Optional[int] = None) -> Dict[str, Any]:
     """
     Run any Armorer CLI command (without using a shell).
@@ -695,7 +695,7 @@ def armorer_cli(command: str, timeout: Optional[int] = None) -> Dict[str, Any]:
     return _run_armorer(args, timeout=timeout)
 
 
-@tool
+@tool(category="lifecycle", verification_level="job_read", safe_for_retrieval=True)
 def get_job_status(job_id: str) -> Dict[str, Any]:
     """Return current status for a background Armorer job."""
     path = _job_path(str(job_id).strip())
@@ -752,7 +752,7 @@ def _is_ignorable_cli_exit(agent_id: str, name: str, status: str) -> bool:
     return "(0)" in lower_status
 
 
-@tool
+@tool(category="runtime_state", verification_level="live_state", safe_for_retrieval=True)
 def list_agents_structured() -> Dict[str, Any]:
     """Return installed agents as structured metadata instead of CLI table text."""
     registry = AppRegistry()
@@ -778,7 +778,7 @@ def list_agents_structured() -> Dict[str, Any]:
     }
 
 
-@tool
+@tool(category="runtime_state", verification_level="live_state", safe_for_retrieval=True)
 def get_agent_details(agent: str) -> Dict[str, Any]:
     """Return structured metadata for one installed agent."""
     app, error = _load_app(agent)
@@ -878,7 +878,7 @@ def _collect_agent_statuses(apps: List[Any]) -> Dict[str, Dict[str, Any]]:
     return out
 
 
-@tool
+@tool(category="runtime_state", verification_level="live_state", safe_for_retrieval=True)
 def get_agent_status(agent: str) -> Dict[str, Any]:
     """Return generic structured runtime status for one installed agent."""
     app, error = _load_app(agent)
@@ -892,7 +892,7 @@ def get_agent_status(agent: str) -> Dict[str, Any]:
     }
 
 
-@tool
+@tool(category="setup_state", verification_level="config_read", safe_for_retrieval=True)
 def get_agent_config(agent: str) -> Dict[str, Any]:
     """Return masked config content for one installed agent using registry-declared config files."""
     app, error = _load_app(agent)

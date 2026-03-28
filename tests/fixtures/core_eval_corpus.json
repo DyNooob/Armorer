@@ -1,0 +1,181 @@
+[
+  {
+    "id": "retrieval_dashboard_url",
+    "prompt": "give me the url for openclaw dashboard",
+    "expected_mode": "retrieval",
+    "expected_message_substrings": [
+      "https://example.ts.net/native/openclaw/openclaw/#token=abc"
+    ],
+    "expected_task_tools": [
+      "get_runtime_access_snapshot",
+      "get_dashboard_urls",
+      "runtime_access_specialist"
+    ],
+    "forbidden_task_tools": [
+      "install_agent",
+      "run_agent",
+      "stop_agent"
+    ],
+    "expected_memory_subjects": [
+      "url:openclaw_dashboard"
+    ]
+  },
+  {
+    "id": "retrieval_status",
+    "prompt": "what is openclaw status",
+    "expected_mode": "retrieval",
+    "expected_message_substrings": [
+      "OpenClaw is healthy."
+    ],
+    "expected_task_tools": [
+      "get_status_snapshot",
+      "runtime_access_specialist"
+    ],
+    "forbidden_task_tools": [
+      "install_agent",
+      "run_agent"
+    ]
+  },
+  {
+    "id": "retrieval_setup_missing_state",
+    "prompt": "what is missing for openclaw setup",
+    "snapshot_variant": "setup_incomplete",
+    "expected_mode": "retrieval",
+    "expected_message_substrings": [
+      "OPENAI_API_KEY",
+      "TELEGRAM_BOT_TOKEN"
+    ],
+    "expected_task_tools": [
+      "get_agent_setup_state",
+      "get_runtime_access_snapshot",
+      "setup_state_specialist"
+    ],
+    "forbidden_task_tools": [
+      "install_agent",
+      "run_agent",
+      "stop_agent"
+    ]
+  },
+  {
+    "id": "retrieval_live_state_overrides_stale_memory",
+    "prompt": "what is the openclaw dashboard url",
+    "snapshot_variant": "updated_url",
+    "preseed_memory": [
+      {
+        "kind": "runtime_fact",
+        "subject": "url:openclaw_dashboard",
+        "value": {
+          "label": "openclaw dashboard",
+          "url": "https://stale.example.ts.net/native/openclaw/openclaw/#token=old",
+          "access": "remote_tailscale",
+          "ready": true,
+          "note": "Ready"
+        },
+        "source": "test",
+        "verified": true,
+        "scope": "global",
+        "tags": ["runtime_access", "openclaw"]
+      }
+    ],
+    "expected_mode": "retrieval",
+    "expected_message_substrings": [
+      "https://fresh.example.ts.net/native/openclaw/openclaw/#token=new"
+    ],
+    "expected_task_tools": [
+      "get_runtime_access_snapshot",
+      "get_dashboard_urls",
+      "runtime_access_specialist"
+    ],
+    "forbidden_task_tools": [
+      "install_agent",
+      "run_agent"
+    ],
+    "expected_memory_values": {
+      "url:openclaw_dashboard": "https://fresh.example.ts.net/native/openclaw/openclaw/#token=new"
+    }
+  },
+  {
+    "id": "workflow_install",
+    "prompt": "install openclaw",
+    "expected_mode": "workflow",
+    "expected_message_substrings": [
+      "Installing openclaw",
+      "background"
+    ],
+    "expected_executor_tools": [
+      "install_agent",
+      "armorer_cli",
+      "get_runtime_access_snapshot",
+      "workflow"
+    ],
+    "expected_ui_action_type": "track_job"
+  },
+  {
+    "id": "retrieval_remote_dashboard_blocked",
+    "prompt": "what do i need to do to open the remote openclaw dashboard",
+    "snapshot_variant": "remote_blocked",
+    "expected_mode": "retrieval",
+    "expected_message_substrings": [
+      "Tailscale Serve is not enabled",
+      "https://login.tailscale.com/f/serve?node=openclaw-node"
+    ],
+    "expected_task_tools": [
+      "get_runtime_access_snapshot",
+      "get_dashboard_urls",
+      "runtime_access_specialist"
+    ],
+    "forbidden_task_tools": [
+      "install_agent",
+      "run_agent",
+      "stop_agent"
+    ]
+  },
+  {
+    "id": "workflow_remote_tailscale_setup",
+    "prompt": "set up openclaw for remote tailscale",
+    "snapshot_variant": "remote_blocked",
+    "expected_mode": "workflow",
+    "expected_message_substrings": [
+      "Remote OpenClaw requires Tailscale",
+      "https://login.tailscale.com/f/serve?node=openclaw-node"
+    ],
+    "expected_executor_tools": [
+      "install_agent",
+      "armorer_cli",
+      "get_runtime_access_snapshot",
+      "workflow"
+    ]
+  },
+  {
+    "id": "agent_debug_pairing",
+    "prompt": "debug why pairing keeps failing in openclaw",
+    "expected_mode": "agent",
+    "expected_message_substrings": [
+      "pairing",
+      "stale approval state"
+    ],
+    "expected_task_tools": [
+      "install_agent",
+      "run_agent",
+      "repair_specialist",
+      "workflow"
+    ]
+  },
+  {
+    "id": "agent_remote_dashboard_diagnosis",
+    "prompt": "why is the remote openclaw dashboard blocked on tailscale",
+    "snapshot_variant": "remote_blocked",
+    "expected_mode": "agent",
+    "expected_message_substrings": [
+      "Tailscale Serve is disabled",
+      "https://login.tailscale.com/f/serve?node=openclaw-node"
+    ],
+    "expected_task_tools": [
+      "install_agent",
+      "run_agent",
+      "repair_specialist",
+      "workflow",
+      "get_runtime_access_snapshot"
+    ]
+  }
+]

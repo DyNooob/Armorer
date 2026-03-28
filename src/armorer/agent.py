@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Optional
 import json
 import os
 import re
@@ -14,9 +14,9 @@ import questionary
 from openai import AsyncOpenAI
 from pydantic import BaseModel
 
-from agents import Agent, OpenAIChatCompletionsModel, Runner, function_tool, set_tracing_disabled
+from agents import Agent, OpenAIChatCompletionsModel, Runner, SQLiteSession, function_tool, set_tracing_disabled
 
-from armorer.agent_sdk import tool
+from armorer.agent_sdk import attach_tool_metadata, get_tool_metadata, tool, tool_name
 from armorer.config import resolve_armorer_config_dir
 from armorer.profiles import NetworkPolicy
 from armorer.security.policy import PolicyGuard, get_policy_guard, policy_scope
@@ -28,7 +28,7 @@ from armorer.tools.search import google_search, is_available as is_search_availa
 MAX_CHARS = 20000
 
 
-@tool
+@tool(category="system_io", verification_level="runtime_command")
 def shell(command: str, work_dir: str = None, timeout: Optional[int] = None) -> str:
     """Execute a shell command on the system."""
     cwd = Path.cwd().resolve()
@@ -82,7 +82,7 @@ def shell(command: str, work_dir: str = None, timeout: Optional[int] = None) -> 
         return f"Error executing shell: {str(e)}"
 
 
-@tool
+@tool(category="system_io", verification_level="file_write")
 def file_write(path: str, content: str) -> str:
     """Write content to an allowed file path."""
     try:
@@ -113,7 +113,7 @@ def file_write(path: str, content: str) -> str:
         return f"Error writing file: {str(e)}"
 
 
-@tool
+@tool(category="system_io", verification_level="file_read", safe_for_retrieval=True)
 def file_read(path: str) -> str:
     """Read file contents from allowed project locations."""
     try:
@@ -477,6 +477,7 @@ class ManagedAgent:
     tools: List[Any]
     model: OpenAIChatCompletionsModel
     session_id: str = ""
+    hooks: Any = None
 
 
 class BaseAgent:
@@ -571,6 +572,7 @@ class BaseAgent:
         session_manager: Any = None,
         model: Any = None,
         structured_output_model: type[BaseModel] | None = None,
+        hooks: Any = None,
     ) -> ManagedAgent:
         del status_obj, trace_tags, session_manager
 
@@ -602,6 +604,7 @@ class BaseAgent:
             tools=self._wrap_tools(tool_fns),
             model=chosen_model,
             session_id=session_id or "",
+            hooks=hooks,
         )
 
     def init_agent(
@@ -611,6 +614,7 @@ class BaseAgent:
         status_obj: Any = None,
         session_id: Optional[str] = None,
         agent_name: Optional[str] = None,
+        hooks: Any = None,
     ) -> None:
         self._persistent_agent = self.get_agent(
             system_prompt,
@@ -618,19 +622,91 @@ class BaseAgent:
             status_obj=status_obj,
             session_id=session_id,
             agent_name=agent_name,
+            hooks=hooks,
         )
+
+    def _session_for_id(self, session_id: str):
+        safe_session_id = str(session_id or "").strip()
+        if not safe_session_id:
+            return None
+        db_path = resolve_armorer_config_dir() / "agent_sessions.sqlite"
+        return SQLiteSession(safe_session_id, db_path=db_path)
 
     def _run_with_agent(self, managed: ManagedAgent, user_input: str, structured_output_model: Optional[Any] = None):
         set_tracing_disabled(True)
-        agent = Agent(
+        agent = self._sdk_agent_from_managed(managed, structured_output_model=structured_output_model)
+        result = Runner.run_sync(
+            agent,
+            user_input,
+            max_turns=20,
+            session=self._session_for_id(managed.session_id),
+            hooks=managed.hooks,
+        )
+        return result
+
+    def _sdk_agent_from_managed(
+        self,
+        managed: ManagedAgent,
+        *,
+        structured_output_model: Optional[Any] = None,
+    ) -> Agent:
+        return Agent(
             name=managed.name,
             instructions=managed.system_prompt,
             tools=managed.tools,
             model=managed.model,
             output_type=structured_output_model,
         )
-        result = Runner.run_sync(agent, user_input, max_turns=20)
-        return result
+
+    def create_agent_tool(
+        self,
+        *,
+        system_prompt: str,
+        tool_name: str,
+        tool_description: str,
+        tools: Optional[List[Any]] = None,
+        agent_name: Optional[str] = None,
+        session_id: Optional[str] = None,
+        custom_output_extractor: Optional[Callable[[Any], Awaitable[str]]] = None,
+    ):
+        try:
+            managed = self.get_agent(
+                system_prompt=system_prompt,
+                tools=tools,
+                session_id=session_id,
+                agent_name=agent_name or tool_name,
+            )
+            sdk_agent = self._sdk_agent_from_managed(managed)
+            return attach_tool_metadata(
+                sdk_agent.as_tool(
+                    tool_name=tool_name,
+                    tool_description=tool_description,
+                    custom_output_extractor=custom_output_extractor,
+                ),
+                tool_name=tool_name,
+                description=tool_description,
+                category="specialist",
+                verification_level="specialist_agent",
+                safe_for_retrieval=False,
+            )
+        except Exception as exc:
+            async def _unavailable_specialist(*args, **kwargs) -> str:
+                del args, kwargs
+                return (
+                    f"Specialist tool '{tool_name}' is currently unavailable because its model backend "
+                    f"could not be initialized: {exc}"
+                )
+
+            _unavailable_specialist.__name__ = tool_name
+            _unavailable_specialist.__doc__ = tool_description
+            return attach_tool_metadata(
+                function_tool(_unavailable_specialist, strict_mode=False),
+                name=tool_name,
+                description=tool_description,
+                category="specialist",
+                verification_level="specialist_unavailable",
+                safe_for_retrieval=False,
+            )
 
     def _consent_for_hosted_fallback(self) -> bool:
         if self._allow_hosted_fallback:
@@ -875,8 +951,19 @@ class BaseAgent:
         failure_labels: list[str],
     ) -> None:
         try:
-            tool_names = [getattr(tool, "name", getattr(tool, "__name__", "")) for tool in managed_agent.tools]
+            tool_names = [tool_name(tool) or getattr(tool, "name", getattr(tool, "__name__", "")) for tool in managed_agent.tools]
             trace_id = managed_agent.session_id or f"{managed_agent.name}-{int(time.time() * 1000)}"
+            tool_categories = []
+            for tool in managed_agent.tools:
+                meta = get_tool_metadata(tool)
+                if meta:
+                    tool_categories.append(
+                        {
+                            "name": meta.name,
+                            "category": meta.category,
+                            "verification_level": meta.verification_level,
+                        }
+                    )
             
             messages = list(user_input)
             if trace_attempts:
@@ -897,7 +984,7 @@ class BaseAgent:
             elif final_response_text:
                 messages.append({"role": "assistant", "content": final_response_text})
 
-            record_training_trace(
+            trace = record_training_trace(
                 trace_id=trace_id,
                 session_id=managed_agent.session_id or managed_agent.name,
                 messages=messages,
@@ -912,6 +999,14 @@ class BaseAgent:
                 failure_labels=failure_labels,
                 guard=self.policy_guard,
             )
+            if tool_categories:
+                try:
+                    trace_path = Path(trace["raw_path"])
+                    raw = json.loads(trace_path.read_text(encoding="utf-8"))
+                    raw["tool_metadata"] = tool_categories
+                    trace_path.write_text(json.dumps(raw, indent=2, ensure_ascii=True), encoding="utf-8")
+                except Exception:
+                    pass
         except Exception:
             pass
 

@@ -101,7 +101,7 @@ def _get_app_with_openclaw_fallback(registry: AppRegistry, app_name: str) -> Opt
     fallback = _fallback_openclaw_default_app(registry, requested)
     return fallback or app
 
-@tool
+@tool(category="interaction", verification_level="user_input")
 def ask_selection(message: str, options: List[str]) -> str:
     """
     Present a selection menu to the user and return the chosen option.
@@ -123,7 +123,7 @@ def ask_selection(message: str, options: List[str]) -> str:
     
     return choice or ""
 
-@tool
+@tool(category="interaction", verification_level="registry_write")
 def update_app_metadata(app_name: str, key: str, value: Any) -> str:
     """
     Update a specific metadata field for a registered application.
@@ -158,7 +158,7 @@ def update_app_metadata(app_name: str, key: str, value: Any) -> str:
     registry.add_app(app)
     return f"Successfully updated '{key}' for {app_name}."
 
-@tool
+@tool(category="interaction", verification_level="redaction")
 def redact_secret(app_name: str, secret: str, target_files: Optional[List[str]] = None) -> str:
     """
     Hunt down and redact a specific secret from the specified files (or all files if none provided).

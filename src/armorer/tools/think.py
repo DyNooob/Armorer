@@ -7,7 +7,7 @@ from typing import Any, Dict, List, Optional
 from armorer.agent_sdk import tool
 
 
-@tool
+@tool(category="reasoning", verification_level="internal_support")
 def think(
     thought: str,
     cycle_count: int = 1,

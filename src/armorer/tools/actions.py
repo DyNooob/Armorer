@@ -2,7 +2,7 @@ from typing import List, Union
 from armorer.agent_sdk import tool
 from armorer.installers.schemas import DeploymentPlan
 
-@tool
+@tool(category="workflow", verification_level="plan_submission")
 def submit_deployment_plan(docker_compose: str, intent_checklist: List[str]) -> str:
     """
     Submit the final Deployment Plan for execution.

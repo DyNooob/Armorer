@@ -39,7 +39,7 @@ def _get_client():
         _client = genai.Client(api_key=api_key)
     return _client
 
-@tool
+@tool(category="knowledge", verification_level="external_grounded_search", safe_for_retrieval=True)
 def google_search(query: str) -> str:
     """
     Search the web using Google Grounding Search for authoritative answers.

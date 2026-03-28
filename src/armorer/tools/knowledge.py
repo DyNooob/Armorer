@@ -4,7 +4,7 @@ from armorer.knowledge import KnowledgeBase
 
 _kb = KnowledgeBase()
 
-@tool
+@tool(category="knowledge", verification_level="knowledge_lookup", safe_for_retrieval=True)
 def search_knowledge(query: str) -> str:
     """
     Search the Armorer Knowledge Base for information on specific topics 
@@ -16,7 +16,7 @@ def search_knowledge(query: str) -> str:
     results = _kb.search(query)
     return results or "No relevant information found in the knowledge base."
 
-@tool
+@tool(category="knowledge", verification_level="knowledge_lookup", safe_for_retrieval=True)
 def get_knowledge_topic(topic_name: str) -> str:
     """
     Retrieve the full content of a specific knowledge base topic.
@@ -28,7 +28,7 @@ def get_knowledge_topic(topic_name: str) -> str:
     content = _kb.get(topic_name)
     return content or f"Topic '{topic_name}' not found."
 
-@tool
+@tool(category="knowledge", verification_level="knowledge_lookup", safe_for_retrieval=True)
 def list_knowledge_topics() -> List[str]:
     """
     List all available topics in the Armorer Knowledge Base.

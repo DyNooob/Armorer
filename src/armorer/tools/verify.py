@@ -7,7 +7,7 @@ import json
 
 from armorer import docker_runner
 
-@tool
+@tool(category="verification", verification_level="deployment_verification", safe_for_retrieval=True)
 def verify_deployment(install_path: str) -> str:
     """
     Verify the health and configuration of the installed application.
@@ -114,7 +114,7 @@ def verify_deployment(install_path: str) -> str:
     except Exception as e:
         return f"Verification tool failed: {e}"
 
-@tool
+@tool(category="verification", verification_level="static_analysis", safe_for_retrieval=True)
 def analyze_dockerfile(path: str) -> str:
     """
     Perform a static security and best-practice analysis of a Dockerfile.
