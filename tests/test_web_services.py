@@ -83,6 +83,50 @@ def test_openclaw_dashboard_state_uses_tailscale_https_for_remote_mode(monkeypat
     assert state["dashboard_url"] == "https://raspberrypi.tailnet.ts.net/native/openclaw/openclaw/#token=abc123"
 
 
+def test_openclaw_dashboard_state_recovers_remote_mode_from_config_when_state_is_stale(monkeypatch):
+    app = SimpleNamespace(
+        alias="openclaw",
+        install_path="/tmp/openclaw",
+        dashboard_url="http://127.0.0.1:18789/#token=abc123",
+        app_config_state={"access_mode": "local"},
+    )
+    monkeypatch.setattr(
+        "armorer.web.services.load_openclaw_instance_config",
+        lambda install_dir, state: SimpleNamespace(
+            access_mode="remote_tailscale",
+            remote_host="raspberrypi.tailnet.ts.net",
+            remote_magicdns_name="raspberrypi.tailnet.ts.net",
+        ),
+    )
+    monkeypatch.setattr(
+        "armorer.web.services._openclaw_dashboard_url",
+        lambda install_path: "http://127.0.0.1:18789/#token=abc123",
+    )
+    monkeypatch.setattr(
+        "armorer.web.services._openclaw_tailscale_state",
+        lambda current: {
+            "configured": True,
+            "local_available": True,
+            "local_logged_in": True,
+            "remote_available": True,
+            "remote_logged_in": True,
+            "remote_magicdns_name": "raspberrypi.tailnet.ts.net",
+            "tailnet_name": "tailnet.ts.net",
+            "reachable": True,
+            "serve_enabled": True,
+            "serve_configured": True,
+            "serve_enable_url": "",
+            "last_check_error": "",
+        },
+    )
+
+    state = _openclaw_dashboard_state(app)
+
+    assert state["access_mode"] == "remote_tailscale"
+    assert state["dashboard_ready"] is True
+    assert state["dashboard_url"] == "https://raspberrypi.tailnet.ts.net/native/openclaw/openclaw/#token=abc123"
+
+
 @patch("armorer.web.services.load_openclaw_instance_config")
 @patch("armorer.web.services.resolve_openclaw_registered_install_path")
 @patch("armorer.web.services.AppRegistry")

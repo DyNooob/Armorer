@@ -403,6 +403,26 @@ def _apply_openclaw_otel_diagnostics(data: Dict[str, Any], app_name: str) -> Non
     entries["diagnostics-otel"] = entry
 
 
+def _infer_remote_tailscale_origin(data: dict[str, Any]) -> str:
+    gateway = data.get("gateway") if isinstance(data.get("gateway"), dict) else {}
+    if not isinstance(gateway, dict):
+        return ""
+    control_ui = gateway.get("controlUi") if isinstance(gateway.get("controlUi"), dict) else {}
+    if not isinstance(control_ui, dict):
+        return ""
+    origins = control_ui.get("allowedOrigins")
+    if not isinstance(origins, list):
+        return ""
+    for origin in origins:
+        value = str(origin or "").strip()
+        if not value.lower().startswith("https://"):
+            continue
+        host = value[8:].split("/", 1)[0].strip().lower()
+        if host.endswith(".ts.net"):
+            return host
+    return ""
+
+
 def load_openclaw_instance_config(install_dir: Path, app_state: Dict[str, Any] | None = None) -> OpenClawInstanceConfig:
     env = _load_env_map(install_dir / ".env")
     runtime_env = _load_env_map(install_dir / ".openclaw" / ".env")
@@ -418,6 +438,14 @@ def load_openclaw_instance_config(install_dir: Path, app_state: Dict[str, Any] |
     trusted_proxies = gateway.get("trustedProxies", [])
     remote_host = str(state.get("remote_host") or "").strip()
     remote_magicdns_name = str(state.get("remote_magicdns_name") or "").strip()
+    inferred_magicdns_name = _infer_remote_tailscale_origin(data)
+    if inferred_magicdns_name:
+        if not remote_magicdns_name:
+            remote_magicdns_name = inferred_magicdns_name
+        if access_mode == "local":
+            access_mode = "remote_tailscale"
+        if not remote_host:
+            remote_host = inferred_magicdns_name
 
     primary_provider = str(state.get("primary_provider") or "openai")
     default_model = str(state.get("default_model") or "gpt-4o")

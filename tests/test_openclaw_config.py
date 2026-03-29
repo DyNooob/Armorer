@@ -6,7 +6,7 @@ from unittest.mock import patch
 import os
 
 from armorer.apps.openclaw import OpenClawInstanceConfig, apply_openclaw_instance_config
-from armorer.apps.openclaw.config_adapter import _repair_openclaw_runtime_access
+from armorer.apps.openclaw.config_adapter import _repair_openclaw_runtime_access, load_openclaw_instance_config
 from armorer.main import _build_runtime_env
 from armorer.openclaw_config import (
     canonicalize_openclaw_mount_env_paths,
@@ -415,3 +415,30 @@ def test_apply_openclaw_instance_config_adds_tailscale_origin_for_remote_access(
 
     data = json.loads((tmp_path / ".openclaw" / "openclaw.json").read_text())
     assert "https://raspberrypi.tailnet.ts.net" in data["gateway"]["controlUi"]["allowedOrigins"]
+
+
+def test_load_openclaw_instance_config_infers_remote_tailscale_from_allowed_origin(tmp_path):
+    (tmp_path / ".env").write_text("")
+    config_path = tmp_path / ".openclaw" / "openclaw.json"
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    config_path.write_text(
+        json.dumps(
+            {
+                "gateway": {
+                    "controlUi": {
+                        "allowedOrigins": [
+                            "http://127.0.0.1:18789",
+                            "https://raspberrypi.tailnet.ts.net",
+                        ]
+                    }
+                }
+            }
+        )
+        + "\n"
+    )
+
+    config = load_openclaw_instance_config(tmp_path, {"access_mode": "local"})
+
+    assert config.access_mode == "remote_tailscale"
+    assert config.remote_magicdns_name == "raspberrypi.tailnet.ts.net"
+    assert config.remote_host == "raspberrypi.tailnet.ts.net"

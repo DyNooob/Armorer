@@ -143,6 +143,7 @@ def tailscale_serve_status_summary(host: str | None = None) -> Dict[str, Any]:
 
     if result.returncode == 0:
         configured = False
+        payload: dict[str, Any] = {}
         try:
             payload = json.loads(result.stdout or "{}")
             configured = bool(payload.get("Foreground") or payload.get("Background"))
@@ -154,6 +155,7 @@ def tailscale_serve_status_summary(host: str | None = None) -> Dict[str, Any]:
                 "configured": configured,
                 "enable_url": "",
                 "last_check_error": "",
+                "raw": payload,
             }
         )
         return summary
@@ -175,6 +177,34 @@ def tailscale_serve_status_summary(host: str | None = None) -> Dict[str, Any]:
     summary["enable_url"] = enable_url
     summary["last_check_error"] = detail
     return summary
+
+
+def _serve_status_matches_target(summary: Dict[str, Any], target: str) -> bool:
+    normalized_target = str(target or "").strip().rstrip("/")
+    if not normalized_target:
+        return False
+
+    raw = summary.get("raw")
+    if not isinstance(raw, dict):
+        return False
+
+    candidates: list[str] = []
+    background = raw.get("Background")
+    if isinstance(background, dict):
+        for listener in background.values():
+            if isinstance(listener, dict):
+                proxy = str(listener.get("Proxy") or listener.get("proxy") or "").strip()
+                if proxy:
+                    candidates.append(proxy.rstrip("/"))
+    foreground = raw.get("Foreground")
+    if isinstance(foreground, dict):
+        for listener in foreground.values():
+            if isinstance(listener, dict):
+                proxy = str(listener.get("Proxy") or listener.get("proxy") or "").strip()
+                if proxy:
+                    candidates.append(proxy.rstrip("/"))
+
+    return normalized_target in candidates
 
 
 def ensure_tailscale_serve(target: str, *, host: str | None = None) -> Dict[str, Any]:
@@ -238,13 +268,26 @@ def ensure_tailscale_serve(target: str, *, host: str | None = None) -> Dict[str,
 
     if result.returncode != 0:
         detail = (result.stderr or result.stdout or "").strip()
+        current_serve_status = tailscale_serve_status_summary(host)
+        if (
+            "listener already exists for port 443" in detail.lower()
+            and current_serve_status.get("configured")
+            and _serve_status_matches_target(current_serve_status, normalized_target)
+        ):
+            return {
+                "ok": True,
+                "configured": True,
+                "url": f"https://{magicdns_name}",
+                "magicdns_name": magicdns_name,
+                "message": "",
+            }
         return {
             "ok": False,
             "configured": False,
             "url": "",
             "magicdns_name": magicdns_name,
             "message": detail or "Tailscale Serve configuration failed.",
-            "enable_url": str(tailscale_serve_status_summary(host).get("enable_url") or "").strip(),
+            "enable_url": str(current_serve_status.get("enable_url") or "").strip(),
         }
 
     return {
