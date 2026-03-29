@@ -10,7 +10,6 @@ monitor_targets:
   - pyproject.toml
   - uv.lock
   - docker-compose.yml
-  - .influencerpy/.env
   - Dockerfile
 run:
   startup_services:

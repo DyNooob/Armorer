@@ -1641,6 +1641,22 @@ class ArmorerCoreHandler(FileSystemEventHandler):
             return True
         return False
 
+    def _is_mutation_protected_file(self, file_path: Path, app) -> bool:
+        current = os.path.abspath(str(file_path))
+        roots = [
+            os.path.abspath(app.install_path),
+            os.path.abspath(self._translate_to_container_path(app.install_path)),
+        ]
+        config_files = dict(getattr(app, "config_files", {}) or {})
+        for rel_path in config_files.values():
+            if not rel_path:
+                continue
+            for root in roots:
+                candidate = os.path.abspath(os.path.join(root, str(rel_path)))
+                if current == candidate:
+                    return True
+        return file_path.name.startswith(".env")
+
     def _inspect_and_sanitize(self, file_path: str, app):
         try:
             content = Path(file_path).read_text()
@@ -1693,27 +1709,49 @@ class ArmorerCoreHandler(FileSystemEventHandler):
 
             redacted = str(scan.sanitized_text or "")
             if redacted and redacted != content:
-                Path(file_path).write_text(redacted)
-                self._record_runtime_event(
-                    agent_alias=str(app.name),
-                    agent_id=str(getattr(app, "agent_id", "") or ""),
-                    event_type="file",
-                    subtype="redaction_overwrite",
-                    severity="warn",
-                    path=file_path,
-                    verdict="rewritten",
-                    raw={
-                        "original_len": len(content),
-                        "redacted_len": len(redacted),
-                    },
-                )
-                self._audit(
-                    "file_redaction_overwrite",
-                    app_name=app.name,
-                    file=file_path,
-                    original_len=len(content),
-                    redacted_len=len(redacted),
-                )
+                if self._is_mutation_protected_file(Path(file_path), app):
+                    self._record_runtime_event(
+                        agent_alias=str(app.name),
+                        agent_id=str(getattr(app, "agent_id", "") or ""),
+                        event_type="file",
+                        subtype="redaction_skipped_protected",
+                        severity="warn",
+                        path=file_path,
+                        verdict="protected",
+                        raw={
+                            "original_len": len(content),
+                            "redacted_len": len(redacted),
+                        },
+                    )
+                    self._audit(
+                        "file_redaction_skipped_protected",
+                        app_name=app.name,
+                        file=file_path,
+                        original_len=len(content),
+                        redacted_len=len(redacted),
+                    )
+                else:
+                    Path(file_path).write_text(redacted)
+                    self._record_runtime_event(
+                        agent_alias=str(app.name),
+                        agent_id=str(getattr(app, "agent_id", "") or ""),
+                        event_type="file",
+                        subtype="redaction_overwrite",
+                        severity="warn",
+                        path=file_path,
+                        verdict="rewritten",
+                        raw={
+                            "original_len": len(content),
+                            "redacted_len": len(redacted),
+                        },
+                    )
+                    self._audit(
+                        "file_redaction_overwrite",
+                        app_name=app.name,
+                        file=file_path,
+                        original_len=len(content),
+                        redacted_len=len(redacted),
+                    )
         except Exception as e:
             logger.error(f"Oversight error: {e}")
 
