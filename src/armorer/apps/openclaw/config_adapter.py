@@ -5,7 +5,9 @@ import stat
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List
+from urllib.parse import urlsplit, urlunsplit
 
+from armorer.config import ConfigManager
 from armorer.openclaw_config import (
     canonicalize_openclaw_mount_env_paths,
     derive_openclaw_control_ui_origins,
@@ -67,6 +69,8 @@ _WEB_ENV_KEYS = {
 
 _OPENCLAW_RUNTIME_UID = 1000
 _OPENCLAW_RUNTIME_GID = 1000
+_OTEL_HOST_ALIAS = "host.docker.internal"
+_OTEL_DEFAULT_PORT = "4318"
 
 
 def _qualified_model(provider: str, model: str) -> str:
@@ -292,6 +296,106 @@ def _repair_openclaw_runtime_access(install_dir: Path, config_path: Path, runtim
     if not _runtime_user_can_enter_dir(workspace_dir):
         issues.append(f"OpenClaw runtime cannot access workspace directory {workspace_dir}.")
     return list(dict.fromkeys(issues))
+
+
+def _find_compose_path(install_dir: Path) -> Path | None:
+    for name in ("docker-compose.yml", "docker-compose.yaml"):
+        candidate = install_dir / name
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def _ensure_openclaw_runtime_host_alias(install_dir: Path) -> bool:
+    compose_path = _find_compose_path(install_dir)
+    if compose_path is None:
+        return False
+    try:
+        import yaml
+    except Exception:
+        return False
+
+    try:
+        data = yaml.safe_load(compose_path.read_text()) or {}
+    except Exception:
+        return False
+    services = data.get("services")
+    if not isinstance(services, dict):
+        return False
+
+    changed = False
+    alias_entry = f"{_OTEL_HOST_ALIAS}:host-gateway"
+    for service_name in ("openclaw-gateway", "openclaw-cli"):
+        service = services.get(service_name)
+        if not isinstance(service, dict):
+            continue
+        extra_hosts = service.get("extra_hosts")
+        if not isinstance(extra_hosts, list):
+            extra_hosts = []
+        normalized = [str(item).strip() for item in extra_hosts if str(item).strip()]
+        if alias_entry not in normalized:
+            normalized.append(alias_entry)
+            service["extra_hosts"] = normalized
+            changed = True
+
+    if changed:
+        compose_path.write_text(yaml.safe_dump(data, sort_keys=False))
+    return changed
+
+
+def _collector_endpoint_base() -> str:
+    cfg = ConfigManager()
+    endpoint = str(cfg.get_key("ARMORER_OTEL_ENDPOINT") or "").strip()
+    if endpoint:
+        return endpoint
+    port = str(cfg.get_key("ARMORER_OTEL_COLLECTOR_PORT") or _OTEL_DEFAULT_PORT).strip() or _OTEL_DEFAULT_PORT
+    return f"http://127.0.0.1:{port}"
+
+
+def _normalize_openclaw_otel_runtime_endpoint(endpoint: str) -> str:
+    raw = str(endpoint or "").strip()
+    if not raw:
+        raw = f"http://127.0.0.1:{_OTEL_DEFAULT_PORT}"
+    parsed = urlsplit(raw)
+    hostname = (parsed.hostname or "").strip().lower()
+    if hostname in {"127.0.0.1", "localhost", "::1"}:
+        netloc_host = _OTEL_HOST_ALIAS
+        if parsed.port:
+            netloc_host = f"{netloc_host}:{parsed.port}"
+        parsed = parsed._replace(netloc=netloc_host)
+    return urlunsplit(parsed).rstrip("/")
+
+
+def _apply_openclaw_otel_diagnostics(data: Dict[str, Any], app_name: str) -> None:
+    diagnostics = data.get("diagnostics")
+    if not isinstance(diagnostics, dict):
+        diagnostics = {}
+        data["diagnostics"] = diagnostics
+    diagnostics["enabled"] = True
+    diagnostics["otel"] = {
+        "enabled": True,
+        "endpoint": _normalize_openclaw_otel_runtime_endpoint(_collector_endpoint_base()),
+        "protocol": "http/protobuf",
+        "serviceName": str(app_name or "openclaw").strip() or "openclaw",
+        "traces": True,
+        "metrics": True,
+        "logs": True,
+    }
+
+    plugins = data.get("plugins")
+    if not isinstance(plugins, dict):
+        plugins = {}
+        data["plugins"] = plugins
+    plugins["enabled"] = True
+    entries = plugins.get("entries")
+    if not isinstance(entries, dict):
+        entries = {}
+        plugins["entries"] = entries
+    entry = entries.get("diagnostics-otel")
+    if not isinstance(entry, dict):
+        entry = {}
+    entry["enabled"] = True
+    entries["diagnostics-otel"] = entry
 
 
 def load_openclaw_instance_config(install_dir: Path, app_state: Dict[str, Any] | None = None) -> OpenClawInstanceConfig:
@@ -563,10 +667,12 @@ def apply_openclaw_instance_config(
                 search.setdefault("kimi", {})["apiKey"] = kimi_key
 
     data.pop("armorer", None)
+    _apply_openclaw_otel_diagnostics(data, install_dir.name)
 
     _save_json_dict(config_path, data)
     ensure_openclaw_bootstrap_config(config_path, install_dir)
     current_config_text = config_path.read_text() if config_path.exists() else ""
+    compose_changed = _ensure_openclaw_runtime_host_alias(install_dir)
 
     access_issues = _repair_openclaw_runtime_access(install_dir, config_path, runtime_env_path)
 
@@ -577,5 +683,6 @@ def apply_openclaw_instance_config(
         "skills_enabled": list(config.enabled_skills),
         "runtime_env_changed": previous_runtime_env != current_runtime_env,
         "bootstrap_config_changed": previous_config_text != current_config_text,
+        "compose_changed": compose_changed,
         "runtime_access_issues": access_issues,
     }

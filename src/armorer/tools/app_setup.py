@@ -750,7 +750,7 @@ def apply_openclaw_config(
         }
 
     runtime_restart = {"restarted": False, "warnings": []}
-    if result.get("runtime_env_changed") or result.get("bootstrap_config_changed"):
+    if result.get("runtime_env_changed") or result.get("bootstrap_config_changed") or result.get("compose_changed"):
         try:
             ensure_openclaw_runtime_bootstrap(install_dir)
         except Exception as exc:

@@ -94,9 +94,19 @@ def test_prompt_openclaw_pairing_followup_uses_detected_code_when_bot_reply_is_m
     assert result["statuses"]["telegram"]["approved"] is True
 
 
+@patch("armorer.apps.openclaw.config_adapter.ConfigManager")
 @patch("armorer.apps.openclaw.config_adapter.ensure_openclaw_instance_ports")
-def test_apply_openclaw_instance_config_writes_env_and_json(mock_ports, tmp_path):
+def test_apply_openclaw_instance_config_writes_env_and_json(mock_ports, mock_cfg_cls, tmp_path):
     (tmp_path / ".env").write_text("OPENCLAW_CONFIG_DIR=./.openclaw\nOPENCLAW_WORKSPACE_DIR=./workspace\n")
+    (tmp_path / "docker-compose.yml").write_text(
+        "services:\n  openclaw-gateway:\n    image: test\n  openclaw-cli:\n    image: test\n"
+    )
+    mock_cfg = MagicMock()
+    mock_cfg.get_key.side_effect = lambda key: {
+        "ARMORER_OTEL_ENDPOINT": "http://127.0.0.1:4318",
+        "ARMORER_OTEL_COLLECTOR_PORT": "4318",
+    }.get(key)
+    mock_cfg_cls.return_value = mock_cfg
     cfg = OpenClawInstanceConfig(
         access_mode="reverse_proxy",
         primary_provider="openai",
@@ -134,6 +144,15 @@ def test_apply_openclaw_instance_config_writes_env_and_json(mock_ports, tmp_path
     assert data["gateway"]["controlUi"]["allowedOrigins"]
     assert "trustedProxies" not in data["gateway"]
     assert data["agents"]["defaults"]["model"]["primary"] == "openai/gpt-4o"
+    assert data["diagnostics"]["enabled"] is True
+    assert data["diagnostics"]["otel"]["enabled"] is True
+    assert data["diagnostics"]["otel"]["endpoint"] == "http://host.docker.internal:4318"
+    assert data["diagnostics"]["otel"]["serviceName"] == tmp_path.name
+    assert data["diagnostics"]["otel"]["traces"] is True
+    assert data["diagnostics"]["otel"]["metrics"] is True
+    assert data["diagnostics"]["otel"]["logs"] is True
+    assert data["plugins"]["enabled"] is True
+    assert data["plugins"]["entries"]["diagnostics-otel"]["enabled"] is True
     assert data["channels"]["telegram"]["enabled"] is True
     assert data["tools"]["web"]["search"]["enabled"] is True
     assert data["tools"]["web"]["search"]["provider"] == "brave"
@@ -142,11 +161,18 @@ def test_apply_openclaw_instance_config_writes_env_and_json(mock_ports, tmp_path
     assert data["skills"]["entries"]["filesystem"]["env"]["ROOT_DIR"] == "/tmp"
     assert "armorer" not in data
     assert result["channels_enabled"] == ["telegram"]
+    assert result["compose_changed"] is True
+    compose_text = (tmp_path / "docker-compose.yml").read_text()
+    assert "host.docker.internal:host-gateway" in compose_text
 
 
+@patch("armorer.apps.openclaw.config_adapter.ConfigManager")
 @patch("armorer.apps.openclaw.config_adapter.ensure_openclaw_instance_ports")
-def test_apply_openclaw_instance_config_writes_ollama_runtime_config(mock_ports, tmp_path):
+def test_apply_openclaw_instance_config_writes_ollama_runtime_config(mock_ports, mock_cfg_cls, tmp_path):
     (tmp_path / ".env").write_text("OPENCLAW_CONFIG_DIR=./.openclaw\nOPENCLAW_WORKSPACE_DIR=./workspace\n")
+    mock_cfg = MagicMock()
+    mock_cfg.get_key.side_effect = lambda key: None
+    mock_cfg_cls.return_value = mock_cfg
     cfg = OpenClawInstanceConfig(
         access_mode="local",
         primary_provider="ollama",
@@ -866,6 +892,7 @@ def test_apply_openclaw_config_provisions_tailscale_serve_for_remote_mode(
         "skills_enabled": [],
         "runtime_env_changed": False,
         "bootstrap_config_changed": False,
+        "compose_changed": True,
     }
     mock_load_compose_services.return_value = {"openclaw-gateway": {}}
     mock_recreate_compose_service.return_value = SimpleNamespace(returncode=0, stdout="", stderr="")
@@ -900,6 +927,7 @@ def test_apply_openclaw_config_provisions_tailscale_serve_for_remote_mode(
         "localhost:3000",
         host="raspberrypi.tailnet.ts.net",
     )
+    mock_recreate_compose_service.assert_called_once_with(install_dir, "openclaw-gateway")
     assert result["tailscale_publish"]["configured"] is True
 
 
