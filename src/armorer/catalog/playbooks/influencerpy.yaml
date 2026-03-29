@@ -42,7 +42,7 @@ setup:
         mkdir -p .influencerpy/logs/app;
         [ -f .influencerpy/.env ] || touch .influencerpy/.env;
         [ -f .influencerpy/config.yaml ] || touch .influencerpy/config.yaml;
-        chown "${uid_val}:${gid_val}" .influencerpy .influencerpy/.env .influencerpy/config.yaml 2>/dev/null || true;
+        chown -R "${uid_val}:${gid_val}" .influencerpy 2>/dev/null || true;
         chmod 600 .influencerpy/.env || true;
         chmod 600 .influencerpy/config.yaml || true;
         chmod -R 777 .influencerpy/logs || true;'
