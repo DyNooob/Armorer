@@ -99,7 +99,7 @@ def test_prompt_openclaw_pairing_followup_uses_detected_code_when_bot_reply_is_m
 def test_apply_openclaw_instance_config_writes_env_and_json(mock_ports, mock_cfg_cls, tmp_path):
     (tmp_path / ".env").write_text("OPENCLAW_CONFIG_DIR=./.openclaw\nOPENCLAW_WORKSPACE_DIR=./workspace\n")
     (tmp_path / "docker-compose.yml").write_text(
-        "services:\n  openclaw-gateway:\n    image: test\n  openclaw-cli:\n    image: test\n"
+        "services:\n  openclaw-gateway:\n    image: test\n  openclaw-cli:\n    image: test\n    network_mode: service:openclaw-gateway\n"
     )
     mock_cfg = MagicMock()
     mock_cfg.get_key.side_effect = lambda key: {
@@ -163,7 +163,8 @@ def test_apply_openclaw_instance_config_writes_env_and_json(mock_ports, mock_cfg
     assert result["channels_enabled"] == ["telegram"]
     assert result["compose_changed"] is True
     compose_text = (tmp_path / "docker-compose.yml").read_text()
-    assert "host.docker.internal:host-gateway" in compose_text
+    assert compose_text.count("host.docker.internal:host-gateway") == 1
+    assert "network_mode: service:openclaw-gateway" in compose_text
 
 
 @patch("armorer.apps.openclaw.config_adapter.ConfigManager")

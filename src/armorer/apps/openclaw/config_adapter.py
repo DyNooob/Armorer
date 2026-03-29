@@ -329,6 +329,11 @@ def _ensure_openclaw_runtime_host_alias(install_dir: Path) -> bool:
         service = services.get(service_name)
         if not isinstance(service, dict):
             continue
+        if str(service.get("network_mode") or "").strip():
+            if service.get("extra_hosts"):
+                service.pop("extra_hosts", None)
+                changed = True
+            continue
         extra_hosts = service.get("extra_hosts")
         if not isinstance(extra_hosts, list):
             extra_hosts = []
