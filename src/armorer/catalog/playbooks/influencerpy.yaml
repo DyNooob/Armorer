@@ -37,9 +37,14 @@ setup:
     - label: Prepare InfluencerPy config directory
       command: >-
         bash -lc 'set -euo pipefail;
+        uid_val="$(id -u)";
+        gid_val="$(id -g)";
         mkdir -p .influencerpy/logs/app;
         [ -f .influencerpy/.env ] || touch .influencerpy/.env;
+        [ -f .influencerpy/config.yaml ] || touch .influencerpy/config.yaml;
+        chown "${uid_val}:${gid_val}" .influencerpy .influencerpy/.env .influencerpy/config.yaml 2>/dev/null || true;
         chmod 600 .influencerpy/.env || true;
+        chmod 600 .influencerpy/config.yaml || true;
         chmod -R 777 .influencerpy/logs || true;'
       cwd: .
     - label: Set default Armorer-managed InfluencerPy ports
@@ -71,10 +76,14 @@ setup:
     - label: Generate Armorer-managed compose file
       command: |
         python3 - <<'PY'
+        import os
         from pathlib import Path
+        uid = os.getuid()
+        gid = os.getgid()
         compose = '''services:
           influencerpy:
             build: .
+            user: "{uid}:{gid}"
             restart: unless-stopped
             ports:
               - "127.0.0.1:${INFLUENCERPY_FRONTEND_PORT:-3080}:3000"
@@ -102,7 +111,7 @@ setup:
               timeout: 10s
               retries: 5
               start_period: 40s
-        '''
+        '''.format(uid=uid, gid=gid)
         Path('docker-compose.yml').write_text(compose)
         print('[Armorer] Wrote docker-compose.yml for InfluencerPy.')
         PY
