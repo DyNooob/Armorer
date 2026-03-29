@@ -166,22 +166,6 @@ def approve_openclaw_browser_device_pairing(
     pending = list(pairs.get("pending", []))
     paired = list(pairs.get("paired", []))
 
-    eligible_paired = [
-        item
-        for item in paired
-        if str(item.get("client_id") or "").strip() == "openclaw-control-ui"
-        and str(item.get("client_mode") or "").strip() == "webchat"
-    ]
-    if eligible_paired:
-        return {
-            "ok": True,
-            "status": "already_paired",
-            "approved": False,
-            "request_id": "",
-            "device_id": str(eligible_paired[-1].get("device_id") or "").strip(),
-            "message": "Browser access was already approved for this OpenClaw dashboard.",
-        }
-
     candidates = [
         item
         for item in pending
@@ -205,6 +189,21 @@ def approve_openclaw_browser_device_pairing(
         # than treating it as missing solely because its timestamp predates opened_at_ms.
         fresh = list(recent)
     if not fresh:
+        eligible_paired = [
+            item
+            for item in paired
+            if str(item.get("client_id") or "").strip() == "openclaw-control-ui"
+            and str(item.get("client_mode") or "").strip() == "webchat"
+        ]
+        if eligible_paired:
+            return {
+                "ok": True,
+                "status": "already_paired",
+                "approved": False,
+                "request_id": "",
+                "device_id": str(eligible_paired[-1].get("device_id") or "").strip(),
+                "message": "Browser access was already approved for this OpenClaw dashboard.",
+            }
         return {
             "ok": True,
             "status": "waiting",

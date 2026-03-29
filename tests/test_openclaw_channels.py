@@ -265,6 +265,45 @@ def test_approve_openclaw_browser_device_pairing_falls_back_to_single_recent_req
     assert mock_run_cli.call_args.args[1] == ["devices", "approve", "req-123"]
 
 
+@patch("armorer.apps.openclaw.channels._run_openclaw_cli")
+@patch("armorer.apps.openclaw.channels.discover_openclaw_device_pairings")
+@patch("armorer.apps.openclaw.channels.time.time", return_value=10.0)
+def test_approve_openclaw_browser_device_pairing_prefers_pending_request_over_older_paired_device(
+    _mock_time,
+    mock_discover_pairings,
+    mock_run_cli,
+    tmp_path,
+):
+    mock_discover_pairings.return_value = {
+        "pending": [
+            {
+                "client_id": "openclaw-control-ui",
+                "client_mode": "webchat",
+                "request_id": "req-new",
+                "device_id": "dev-new",
+                "ts": 9_500,
+            }
+        ],
+        "paired": [
+            {
+                "client_id": "openclaw-control-ui",
+                "client_mode": "webchat",
+                "device_id": "dev-old",
+                "approved_at_ms": 1_000,
+            }
+        ],
+    }
+    mock_run_cli.return_value = MagicMock(returncode=0, stdout="approved\n", stderr="")
+
+    result = approve_openclaw_browser_device_pairing(tmp_path, opened_at_ms=0, max_age_ms=60_000)
+
+    assert result["ok"] is True
+    assert result["status"] == "approved"
+    assert result["request_id"] == "req-new"
+    assert result["device_id"] == "dev-new"
+    assert mock_run_cli.call_args.args[1] == ["devices", "approve", "req-new"]
+
+
 def test_discover_openclaw_pairing_requests_reads_pending_telegram_codes(tmp_path):
     pairing_file = tmp_path / ".openclaw" / "credentials" / "telegram-pairing.json"
     pairing_file.parent.mkdir(parents=True)
