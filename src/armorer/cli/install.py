@@ -11,6 +11,7 @@ from typing import Any, Callable, Optional
 from rich.panel import Panel
 from rich.table import Table
 
+from armorer.config import resolve_armorer_config_dir
 from armorer.profiles import RiskProfile, FilesystemPolicy, NetworkPolicy
 from armorer.registry import AppRegistry
 from armorer.cli import common as cli_common
@@ -23,6 +24,25 @@ def is_ignorable_cli_exit(container_name: str, status_text: str) -> bool:
     name = (container_name or "").lower()
     status = (status_text or "").lower()
     return "cli" in name and "exited" in status
+
+
+def _cleanup_uninstalled_agent_artifacts(agent_name: str) -> None:
+    config_dir = resolve_armorer_config_dir()
+    history_file = config_dir / "conversation_history" / f"agent:{agent_name}.jsonl"
+    report_dir = config_dir / "reports"
+
+    for path in (history_file,):
+        try:
+            path.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    if report_dir.exists():
+        for pdf in report_dir.glob(f"{agent_name}-daily-*.pdf"):
+            try:
+                pdf.unlink()
+            except Exception:
+                continue
 
 
 def install_impl(
@@ -491,6 +511,7 @@ def uninstall_impl(agent: str, force: bool) -> None:
         cli_common.console.print(f"[dim]Removed {install_dir}[/dim]")
 
     registry.remove_app(app.name)
+    _cleanup_uninstalled_agent_artifacts(app.name)
     cli_common.console.print(f"[green]✓ {app.name} uninstalled successfully.[/green]")
 
 

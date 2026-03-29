@@ -1,4 +1,5 @@
 import pytest
+from pathlib import Path
 from typer.testing import CliRunner
 from armorer.apps.openclaw import OpenClawInstanceConfig
 from armorer.main import app, install
@@ -104,6 +105,54 @@ def test_uninstall_uses_docker_runner_compose_down(monkeypatch, tmp_path):
     cli_install.uninstall_impl("fake", force=True)
     assert called["cwd"] == tmp_path
     assert called["volumes"] is True
+
+
+def test_uninstall_cleans_daily_report_artifacts(monkeypatch, tmp_path):
+    from armorer.cli import install as cli_install
+
+    class _App:
+        name = "fake"
+        agent_id = "fake"
+        install_path = str(tmp_path / "install-root")
+
+    class _Registry:
+        removed = []
+
+        def remove_app(self, name: str) -> None:
+            self.removed.append(name)
+
+    install_root = Path(_App.install_path)
+    install_root.mkdir(parents=True)
+    config_dir = tmp_path / ".armorer"
+    history_file = config_dir / "conversation_history" / "agent:fake.jsonl"
+    report_file = config_dir / "reports" / "fake-daily-20260329-0900.pdf"
+    history_file.parent.mkdir(parents=True)
+    report_file.parent.mkdir(parents=True)
+    history_file.write_text("[]\n")
+    report_file.write_text("pdf")
+
+    monkeypatch.setattr(cli_install, "AppRegistry", lambda: _Registry())
+    monkeypatch.setattr(cli_install.cli_registry, "get_app_with_openclaw_fallback", lambda *a, **k: _App())
+    monkeypatch.setattr(cli_install.cli_registry, "resolve_install_path", lambda p: install_root)
+    monkeypatch.setattr(cli_install, "resolve_armorer_config_dir", lambda default=None: config_dir)
+
+    import types, sys
+
+    sys.modules["questionary"] = types.SimpleNamespace(confirm=lambda *a, **k: type("X", (), {"ask": lambda self: True})())
+
+    monkeypatch.setattr(
+        cli_install.docker_runner,
+        "compose_down",
+        lambda **kwargs: cli_install.docker_runner.DockerResult(
+            args=["docker", "compose", "down"], returncode=0, stdout="", stderr=""
+        ),
+    )
+
+    cli_install.uninstall_impl("fake", force=True)
+
+    assert not install_root.exists()
+    assert not history_file.exists()
+    assert not report_file.exists()
 
 
 @patch("armorer.main.load_dotenv")

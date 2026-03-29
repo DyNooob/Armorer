@@ -52,8 +52,10 @@ def _collect_daily_report_stats(handler, end_time: datetime, window_hours: int) 
     history_dir = handler.config_dir / "conversation_history"
     by_agent: dict[str, dict] = {}
     snippets_by_agent: dict[str, list[str]] = {}
+    installed_app_names: set[str] = set()
 
     for app in _list_apps_with_openclaw_fallback(handler):
+        installed_app_names.add(app.name)
         by_agent[app.name] = {
             "events": 0,
             "runtime_events": 0,
@@ -66,14 +68,8 @@ def _collect_daily_report_stats(handler, end_time: datetime, window_hours: int) 
     if history_dir.exists():
         for f in history_dir.glob("agent:*.jsonl"):
             app_name = f.stem.split("agent:", 1)[-1]
-            if app_name not in by_agent:
-                by_agent[app_name] = {
-                    "events": 0,
-                    "runtime_events": 0,
-                    "suspicious": 0,
-                    "redactions": 0,
-                    "reasons": {},
-                }
+            if app_name not in installed_app_names:
+                continue
             try:
                 lines = f.read_text().splitlines()
             except Exception:
