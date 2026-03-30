@@ -1125,8 +1125,8 @@ def influencerpy_dashboard_upstream(agent: str) -> dict[str, Any]:
         return {'ok': False, 'message': f"Agent '{alias}' does not expose an InfluencerPy dashboard."}
     install_dir = Path(str(app.install_path or '')).expanduser().resolve()
     values = _read_key_value_file(install_dir / '.influencerpy' / '.env')
-    frontend_port = str(values.get('INFLUENCERPY_FRONTEND_PORT') or '3080').strip()
-    backend_port = str(values.get('INFLUENCERPY_BACKEND_PORT') or '8789').strip()
+    frontend_port = str(values.get('INFLUENCERPY_FRONTEND_PORT') or '3080').strip().strip("'").strip('"')
+    backend_port = str(values.get('INFLUENCERPY_BACKEND_PORT') or '8789').strip().strip("'").strip('"')
     if not frontend_port.isdigit():
         return {'ok': False, 'message': f"InfluencerPy dashboard port is unavailable for '{alias}'."}
     if not backend_port.isdigit():
