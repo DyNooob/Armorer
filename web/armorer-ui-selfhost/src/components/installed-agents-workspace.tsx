@@ -338,6 +338,20 @@ function dashboardAccessLabel(agent: InstalledAgent): string {
   return agent.access_mode === "remote_tailscale" ? "Remote via Tailscale" : "Local";
 }
 
+function agentSettingsUrl(agent: InstalledAgent): string {
+  const agentId = String(agent.agent_id || "").trim().toLowerCase();
+  if (agentId === "openclaw") {
+    return `/agents/installed/${encodeURIComponent(String(agent.alias || "").trim())}/setup`;
+  }
+  if (agentId === "influencerpy") {
+    const dashboardUrl = String(agent.dashboard_url || "").trim();
+    if (!dashboardUrl) return "";
+    const normalized = dashboardUrl.endsWith("/") ? dashboardUrl : `${dashboardUrl}/`;
+    return `${normalized}settings`;
+  }
+  return "";
+}
+
 function tailscaleChecklist(state?: TailscaleState | null): string[] {
   const items: string[] = [];
   if (!state?.local_available) items.push("Install Tailscale on this machine.");
@@ -865,6 +879,7 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
             .filter(Boolean);
           const isBusy = busyAgent === agent.alias;
           const isOpenClaw = String(agent.agent_id || "").toLowerCase() === "openclaw";
+          const isInfluencerPy = String(agent.agent_id || "").toLowerCase() === "influencerpy";
           const setup = agent.setup;
           const setupRequired = Boolean(setup?.requires_setup);
           const isInstalling = Boolean(
@@ -880,7 +895,14 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
           const runBlockedBySetup = isOpenClaw && setupRequired;
           const isExpanded = setupAgentAlias === agent.alias && isOpenClaw;
           const accessLabel = dashboardAccessLabel(agent);
-          const remoteTailscale = isOpenClaw && agent.access_mode === "remote_tailscale";
+          const remoteTailscale = agent.access_mode === "remote_tailscale";
+          const settingsUrl = agentSettingsUrl(agent);
+          const canEditSetup = Boolean(
+            settingsUrl &&
+              !isInstalling &&
+              !isUninstalling &&
+              (isOpenClaw || (isInfluencerPy && agent.dashboard_url)),
+          );
           const remoteChecklist = tailscaleChecklist(agent.tailscale);
           const statusTone = isInstalling || isUninstalling ? "warn" : agentStatusTone(agent.status);
           const statusLabel = isUninstalling ? "Uninstalling" : isInstalling ? "Installing" : agentStatusLabel(agent.status);
@@ -920,7 +942,7 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
                   <dt className="text-[11px] uppercase tracking-[0.24em] text-zinc-500">Health</dt>
                   <dd className="mt-1">{statusLabel}</dd>
                 </div>
-                {isOpenClaw ? (
+                {isOpenClaw || isInfluencerPy ? (
                   <div>
                     <dt className="text-[11px] uppercase tracking-[0.24em] text-zinc-500">Dashboard access</dt>
                     <dd className="mt-1">{accessLabel}</dd>
@@ -987,11 +1009,20 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
               </dl>
 
               <div className="mt-5 flex flex-wrap items-end gap-2">
-                {isOpenClaw && !isInstalling && !isUninstalling ? (
+                {canEditSetup ? (
                   <button
                     type="button"
                     onClick={() => {
-                      router.push(`/agents/installed/${encodeURIComponent(agent.alias)}/setup`);
+                      if (isOpenClaw) {
+                        router.push(settingsUrl);
+                        return;
+                      }
+                      const popup = window.open(settingsUrl, "_blank", "noopener,noreferrer");
+                      if (!popup) {
+                        setMessage("Browser popup was blocked. Allow popups for Armorer and try Edit setup again.");
+                        return;
+                      }
+                      setMessage(`Opening ${agent.alias} settings.`);
                     }}
                     className={`inline-flex items-center gap-2 rounded-2xl px-4 py-2 text-sm font-medium ${setupRequired ? "bg-emerald-400 text-zinc-950" : "border border-zinc-700 text-zinc-200 hover:bg-zinc-800"}`}
                   >
