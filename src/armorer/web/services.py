@@ -10,6 +10,8 @@ import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlparse
+from urllib.error import HTTPError
+from urllib.request import urlopen
 
 from armorer import db as armorer_db
 from armorer.catalog import all_known_agents
@@ -1001,6 +1003,29 @@ def _influencerpy_dashboard_url(install_path: str) -> str:
     return f'http://127.0.0.1:{port}/'
 
 
+def _mounted_dashboard_url(agent_id: str, alias: str, *, secure: bool) -> str:
+    bases = _armorer_base_urls()
+    base = str(bases.get("secure_url" if secure else "local_url") or "").strip().rstrip("/")
+    if not base:
+        return ""
+    safe_agent = quote(str(agent_id or "").strip() or "agent")
+    safe_alias = quote(str(alias or "").strip() or safe_agent)
+    return f"{base}/native/{safe_agent}/{safe_alias}/"
+
+
+def _mounted_dashboard_ready(agent_id: str, alias: str) -> bool:
+    mounted_url = _mounted_dashboard_url(agent_id, alias, secure=False)
+    if not mounted_url:
+        return False
+    try:
+        with urlopen(mounted_url, timeout=3.0) as response:
+            return 200 <= getattr(response, "status", 0) < 500
+    except HTTPError as exc:
+        return 200 <= exc.code < 500
+    except Exception:
+        return False
+
+
 
 def _influencerpy_tailscale_state(app: Any) -> dict[str, Any]:
     state = app.app_config_state if isinstance(app.app_config_state, dict) else {}
@@ -1043,22 +1068,21 @@ def _influencerpy_dashboard_state(app: Any) -> dict[str, Any]:
     state = app.app_config_state if isinstance(app.app_config_state, dict) else {}
     tailscale = _influencerpy_tailscale_state(app)
     access_mode = str(state.get('access_mode') or 'local').strip().lower()
-    local_dashboard_url = _influencerpy_dashboard_url(str(install_dir))
+    alias = str(getattr(app, 'alias', '') or getattr(app, 'name', '') or 'influencerpy').strip() or 'influencerpy'
+    local_dashboard_url = _mounted_dashboard_url('influencerpy', alias, secure=False)
+    mounted_ready = _mounted_dashboard_ready('influencerpy', alias)
     remote_magicdns_name = str(state.get('remote_magicdns_name') or tailscale.get('remote_magicdns_name') or '').strip()
     remote_host = str(state.get('remote_host') or remote_magicdns_name or '').strip()
 
     if access_mode == 'remote_tailscale':
-        secure_dashboard_url = ''
-        if remote_magicdns_name:
-            alias = quote(str(getattr(app, 'alias', '') or getattr(app, 'name', '') or 'influencerpy').strip() or 'influencerpy')
-            secure_dashboard_url = f'https://{remote_magicdns_name}/native/influencerpy/{alias}/'
-        dashboard_ready = bool(tailscale.get('configured') and secure_dashboard_url)
+        secure_dashboard_url = _mounted_dashboard_url('influencerpy', alias, secure=True)
+        dashboard_ready = bool(tailscale.get('configured') and secure_dashboard_url and mounted_ready)
         return {
             'dashboard_url': secure_dashboard_url,
             'dashboard_ready': dashboard_ready,
             'dashboard_secure': dashboard_ready,
             'dashboard_requires_secure_context': True,
-            'dashboard_block_reason': '' if dashboard_ready else 'tailscale_not_configured',
+            'dashboard_block_reason': '' if dashboard_ready else ('tailscale_not_configured' if not tailscale.get('configured') else 'mounted_dashboard_unavailable'),
             'access_mode': 'remote_tailscale',
             'remote_host': remote_host,
             'remote_magicdns_name': remote_magicdns_name,
@@ -1067,10 +1091,10 @@ def _influencerpy_dashboard_state(app: Any) -> dict[str, Any]:
 
     return {
         'dashboard_url': local_dashboard_url,
-        'dashboard_ready': bool(local_dashboard_url),
+        'dashboard_ready': bool(local_dashboard_url and mounted_ready),
         'dashboard_secure': False,
         'dashboard_requires_secure_context': False,
-        'dashboard_block_reason': '',
+        'dashboard_block_reason': '' if mounted_ready else 'mounted_dashboard_unavailable',
         'access_mode': 'local',
         'remote_host': '',
         'remote_magicdns_name': '',
