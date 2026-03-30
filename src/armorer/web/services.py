@@ -995,7 +995,7 @@ def _read_key_value_file(path: Path) -> dict[str, str]:
 def _influencerpy_dashboard_url(install_path: str) -> str:
     root = Path(str(install_path or "").strip())
     values = _read_key_value_file(root / '.influencerpy' / '.env')
-    port = str(values.get('INFLUENCERPY_FRONTEND_PORT') or '3080').strip()
+    port = str(values.get('INFLUENCERPY_FRONTEND_PORT') or '3080').strip().strip("'").strip('"')
     if not port.isdigit():
         return ''
     return f'http://127.0.0.1:{port}/'
