@@ -12,6 +12,67 @@ from armorer.main import _configure_openclaw_instance, _prompt_openclaw_pairing_
 runner = CliRunner()
 
 
+@patch("armorer.tools.app_setup._openclaw_provider_catalog")
+@patch("armorer.tools.app_setup._openclaw_tailscale_state")
+@patch("armorer.tools.app_setup.discover_openclaw_skills")
+@patch("armorer.tools.app_setup.ConfigManager")
+@patch("armorer.tools.app_setup.AppRegistry")
+def test_get_openclaw_setup_context_includes_openai_codex_credential_key(
+    mock_registry_cls,
+    mock_cfg_cls,
+    mock_discover_skills,
+    mock_tailscale,
+    mock_provider_catalog,
+    tmp_path,
+):
+    install_dir = tmp_path / "openclaw"
+    install_dir.mkdir()
+    app_meta = SimpleNamespace(
+        agent_id="openclaw",
+        name="openclaw",
+        install_path=str(install_dir),
+        app_config_state={},
+        managed_files=[],
+        channels_enabled=[],
+        skills_enabled=[],
+        injected_skills=[],
+    )
+    registry = MagicMock()
+    registry.get_app.return_value = app_meta
+    mock_registry_cls.return_value = registry
+
+    cfg = MagicMock()
+    cfg.find_vault_key.return_value = None
+    cfg.get_key.return_value = None
+    mock_cfg_cls.return_value = cfg
+    mock_discover_skills.return_value = []
+    mock_provider_catalog.return_value = {
+        "providers": ["openai", "openai-codex"],
+        "provider_default_models": {"openai": "gpt-4o", "openai-codex": "gpt-5-codex"},
+        "provider_models": {"openai": ["gpt-4o"], "openai-codex": ["gpt-5-codex"]},
+        "discovery_error": "",
+    }
+    mock_tailscale.return_value = {
+        "configured": False,
+        "local_available": True,
+        "local_logged_in": True,
+        "remote_available": True,
+        "remote_logged_in": True,
+        "remote_magicdns_name": "",
+        "tailnet_name": "tailnet.ts.net",
+        "reachable": True,
+        "serve_enabled": False,
+        "serve_configured": False,
+        "serve_enable_url": "https://login.tailscale.com/f/serve?node=abc123",
+        "last_check_error": "",
+    }
+
+    context = get_openclaw_setup_context("openclaw")
+
+    assert context["ok"] is True
+    assert context["options"]["provider_credential_keys"]["openai-codex"] == "OPENAI_API_KEY"
+
+
 @patch("armorer.main._prepare_openclaw_skills")
 @patch("armorer.main._prompt_secret_with_help")
 @patch("armorer.main.discover_openclaw_skills")

@@ -158,6 +158,8 @@ type OpenClawSetupForm = {
 
 type WizardStep = 1 | 2 | 3 | 4 | 5 | 6;
 
+type SetupFeedbackTone = "info" | "error";
+
 function panelClass() {
   return "rounded-[28px] border border-zinc-800/70 bg-[linear-gradient(180deg,rgba(24,24,27,0.82),rgba(9,9,11,0.9))] shadow-[0_18px_50px_rgba(0,0,0,0.22)]";
 }
@@ -231,6 +233,7 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
   const [message, setMessage] = useState("");
+  const [messageTone, setMessageTone] = useState<SetupFeedbackTone>("info");
   const [currentStep, setCurrentStep] = useState<WizardStep>(1);
   const [applyStageIndex, setApplyStageIndex] = useState(0);
   const [refreshingRuntime, setRefreshingRuntime] = useState(false);
@@ -273,12 +276,15 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
           setPayload(setupData);
           setForm((current) => current || newSetupForm(setupData));
           setMessage("");
+          setMessageTone("info");
         } else {
           setMessage(setupData?.ok === false ? "Armorer could not load OpenClaw setup." : "OpenClaw setup is unavailable.");
+          setMessageTone("error");
         }
       } catch {
         if (!cancelled) {
           setMessage("Armorer could not load the OpenClaw setup page.");
+          setMessageTone("error");
         }
       } finally {
         if (!cancelled) setLoading(false);
@@ -500,6 +506,7 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
     if (!form) return;
     setBusy(true);
     setMessage("");
+    setMessageTone("info");
     try {
       const applyBody = { ...form, pairingCode: "", accessMode: form.accessMode, remoteHost: form.remoteHost };
       const res = await authorizedFetch(`/api/openclaw/setup?agent=${encodeURIComponent(alias)}`, {
@@ -513,6 +520,7 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
       const data = await res.json();
       if (!res.ok) {
         setMessage(data?.detail || data?.message || "OpenClaw setup failed.");
+        setMessageTone("error");
         return;
       }
       const { setupData, ok } = await reloadSetup(token);
@@ -524,8 +532,10 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
         }
       }
       setMessage(data?.message || "OpenClaw setup applied.");
+      setMessageTone("info");
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "OpenClaw setup failed.");
+      setMessageTone("error");
     } finally {
       setBusy(false);
     }
@@ -535,6 +545,7 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
     if (!form) return;
     setBusy(true);
     setMessage("");
+    setMessageTone("info");
     try {
       const res = await authorizedFetch(`/api/openclaw/setup?agent=${encodeURIComponent(alias)}`, {
         method: "POST",
@@ -547,6 +558,7 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
       const data = await res.json();
       if (!res.ok) {
         setMessage(data?.detail || data?.message || "Telegram pairing failed.");
+        setMessageTone("error");
         return;
       }
       const { setupData, ok } = await reloadSetup(token);
@@ -555,8 +567,10 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
         setForm(newSetupForm(setupData));
       }
       setMessage(data?.message || "Telegram pairing processed.");
+      setMessageTone("info");
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "Telegram pairing failed.");
+      setMessageTone("error");
     } finally {
       setBusy(false);
     }
@@ -568,6 +582,7 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
       const { agentsData, ok } = await reloadSetup(token);
       if (!ok) {
         setMessage("Armorer could not refresh the OpenClaw runtime state.");
+        setMessageTone("error");
         return;
       }
       const refreshedAgent = (agentsData.agents || []).find((item) => item.alias === alias) || null;
@@ -579,8 +594,10 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
           ? "OpenClaw is running now. You can continue with Telegram pairing."
           : "OpenClaw is still starting. Give it a few seconds, then refresh again.",
       );
+      setMessageTone(ready ? "info" : "error");
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "Armorer could not refresh the runtime state.");
+      setMessageTone("error");
     } finally {
       setRefreshingRuntime(false);
     }
@@ -590,20 +607,25 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
     if (!token) return;
     setRefreshingTailscale(true);
     setMessage("");
+    setMessageTone("info");
     try {
       const { setupData, ok } = await reloadSetup(token);
       if (!ok) {
         setMessage("Armorer could not refresh Tailscale status.");
+        setMessageTone("error");
         return;
       }
       const refreshedState = setupData?.tailscale || setupData?.setup?.tailscale || null;
       if (refreshedState?.serve_enabled) {
         setMessage("Tailscale Serve is enabled now. You can continue with remote access.");
+        setMessageTone("info");
       } else {
         setMessage(refreshedState?.last_check_error || "Tailscale Serve is still not enabled yet.");
+        setMessageTone("error");
       }
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "Armorer could not refresh Tailscale status.");
+      setMessageTone("error");
     } finally {
       setRefreshingTailscale(false);
     }
@@ -649,6 +671,11 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
   const showWebSearchCredentialInput =
     form.webSearchProvider !== "disabled" && (!webSearchMeta?.present || replaceWebSearchCredential || Boolean(form.webSearchApiKey.trim()));
   const showTelegramBotTokenInput = !telegramBotMeta?.present || replaceTelegramBotToken || Boolean(form.telegramBotToken.trim());
+  const showServeEnableAction = Boolean(remoteMode && !tailscaleState?.serve_enabled && tailscaleState?.serve_enable_url);
+  const feedbackBoxClass =
+    messageTone === "error"
+      ? "border-amber-500/20 bg-amber-500/10 text-amber-200"
+      : "border-emerald-500/20 bg-emerald-500/10 text-emerald-200";
 
   return (
     <div className="space-y-6">
@@ -1277,8 +1304,35 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
             ) : null}
 
             {message ? (
-              <div className="mt-5 rounded-2xl border border-emerald-500/20 bg-emerald-500/10 px-4 py-3 text-sm text-emerald-200">
-                {message}
+              <div className={`mt-5 rounded-2xl border px-4 py-3 text-sm ${feedbackBoxClass}`}>
+                <div>{message}</div>
+                {showServeEnableAction ? (
+                  <div className="mt-3 flex flex-wrap items-center gap-3">
+                    <a
+                      href={tailscaleState?.serve_enable_url}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center rounded-full border border-amber-400/30 bg-amber-500/10 px-3 py-2 text-xs font-medium text-amber-50 hover:bg-amber-500/15"
+                    >
+                      Enable Tailscale Serve
+                    </a>
+                    <button
+                      type="button"
+                      onClick={() => void refreshTailscaleStatus()}
+                      disabled={refreshingTailscale}
+                      className="inline-flex items-center gap-2 rounded-full border border-zinc-700 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-60"
+                    >
+                      {refreshingTailscale ? (
+                        <>
+                          <LoaderCircle className="h-3.5 w-3.5 animate-spin" />
+                          Checking
+                        </>
+                      ) : (
+                        "Check again"
+                      )}
+                    </button>
+                  </div>
+                ) : null}
               </div>
             ) : null}
           </section>
@@ -1407,7 +1461,7 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
             </div>
 
             {message ? (
-              <div className="mt-5 rounded-2xl border border-emerald-500/20 bg-emerald-500/10 px-4 py-3 text-sm text-emerald-200">
+              <div className={`mt-5 rounded-2xl border px-4 py-3 text-sm ${feedbackBoxClass}`}>
                 {message}
               </div>
             ) : null}
