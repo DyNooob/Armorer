@@ -20,6 +20,13 @@ from .skills import (
     ensure_openclaw_skill_runtime_dependencies,
     runtime_openclaw_bin_exists,
 )
+from .provider_auth import (
+    cancel_provider_auth_session,
+    provider_auth_session_status,
+    provider_auth_statuses,
+    start_provider_auth_session,
+    submit_provider_auth_input,
+)
 
 __all__ = [
     "OpenClawInstanceConfig",
@@ -38,4 +45,9 @@ __all__ = [
     "discover_openclaw_skills",
     "ensure_openclaw_skill_runtime_dependencies",
     "runtime_openclaw_bin_exists",
+    "provider_auth_statuses",
+    "provider_auth_session_status",
+    "start_provider_auth_session",
+    "submit_provider_auth_input",
+    "cancel_provider_auth_session",
 ]

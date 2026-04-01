@@ -31,9 +31,13 @@ from armorer.security.conversation_guard import ConversationGuard
 from armorer.tools.app_setup import apply_openclaw_config, get_openclaw_setup_context
 from armorer.apps.openclaw import (
     approve_openclaw_browser_device_pairing,
+    cancel_provider_auth_session,
     discover_openclaw_pairing_requests,
     load_openclaw_instance_config,
+    provider_auth_session_status,
     seed_openclaw_telegram_allowlist,
+    start_provider_auth_session,
+    submit_provider_auth_input,
     verify_openclaw_channels,
 )
 from armorer.apps.openclaw.config_adapter import OPENCLAW_PROVIDER_ENV_KEYS
@@ -1545,6 +1549,66 @@ def openclaw_setup_summary(agent: str) -> dict[str, Any]:
         "armorer_telegram_identity": _armorer_telegram_identity(),
         "pending_pairings": pending_pairings,
     }
+
+
+def _resolve_openclaw_install_dir(agent: str) -> tuple[bool, str, Path | None]:
+    registry = AppRegistry()
+    app = registry.get_app(agent)
+    if not app:
+        return False, f"OpenClaw instance '{agent}' is not installed.", None
+    if str(app.agent_id or app.name or "").strip().lower() != "openclaw":
+        return False, f"'{agent}' is not an OpenClaw instance.", None
+    install_dir = resolve_openclaw_registered_install_path(app.install_path)
+    if not install_dir.exists():
+        return False, f"Install path no longer exists: {install_dir}", None
+    return True, "", install_dir
+
+
+def openclaw_provider_auth_status(agent: str, provider: str) -> dict[str, Any]:
+    ok, message, install_dir = _resolve_openclaw_install_dir(agent)
+    if not ok or install_dir is None:
+        return {"ok": False, "message": message}
+    payload = provider_auth_session_status(agent, install_dir, str(provider or "").strip().lower())
+    payload["agent"] = agent
+    return payload
+
+
+def start_openclaw_provider_auth(agent: str, provider: str) -> dict[str, Any]:
+    ok, message, install_dir = _resolve_openclaw_install_dir(agent)
+    if not ok or install_dir is None:
+        return {"ok": False, "message": message}
+    payload = start_provider_auth_session(agent, install_dir, str(provider or "").strip().lower())
+    payload["agent"] = agent
+    return payload
+
+
+def submit_openclaw_provider_auth(agent: str, provider: str, session_id: str, text: str) -> dict[str, Any]:
+    ok, message, install_dir = _resolve_openclaw_install_dir(agent)
+    if not ok or install_dir is None:
+        return {"ok": False, "message": message}
+    payload = submit_provider_auth_input(
+        agent,
+        install_dir,
+        str(provider or "").strip().lower(),
+        str(session_id or "").strip(),
+        str(text or ""),
+    )
+    payload["agent"] = agent
+    return payload
+
+
+def cancel_openclaw_provider_auth(agent: str, provider: str, session_id: str = "") -> dict[str, Any]:
+    ok, message, install_dir = _resolve_openclaw_install_dir(agent)
+    if not ok or install_dir is None:
+        return {"ok": False, "message": message}
+    payload = cancel_provider_auth_session(
+        agent,
+        install_dir,
+        str(provider or "").strip().lower(),
+        str(session_id or "").strip(),
+    )
+    payload["agent"] = agent
+    return payload
 
 
 def apply_openclaw_setup(agent: str, payload: dict[str, Any]) -> dict[str, Any]:

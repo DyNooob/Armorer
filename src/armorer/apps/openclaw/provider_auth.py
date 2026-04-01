@@ -1,0 +1,421 @@
+from __future__ import annotations
+
+import errno
+import fcntl
+import json
+import os
+import pty
+import re
+import select
+import shlex
+import signal
+import subprocess
+import threading
+import time
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, Optional
+
+from armorer.compose_runtime import build_compose_service_command, load_compose_services
+
+PROVIDER_AUTH_FLOWS: Dict[str, Dict[str, Any]] = {
+    "openai-codex": {
+        "login_command": ["models", "auth", "login", "--provider", "openai-codex"],
+        "check_command": ["models", "status", "--json"],
+        "interactive_required": True,
+    },
+}
+
+_URL_PATTERN = re.compile(r"https?://[^\s<>()\"']+")
+_INPUT_PROMPTS = (
+    "paste the redirect url",
+    "paste redirect url",
+    "paste the callback url",
+    "paste callback url",
+    "paste the code",
+    "paste code",
+    "enter the code",
+    "enter code",
+)
+_AUTH_SESSIONS: Dict[str, "ProviderAuthSession"] = {}
+_AUTH_LOCK = threading.Lock()
+
+
+def _extract_openclaw_json(text: str) -> Dict[str, Any]:
+    raw = str(text or "").strip()
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        pass
+    start = raw.find("{")
+    end = raw.rfind("}")
+    if start != -1 and end != -1 and end > start:
+        try:
+            data = json.loads(raw[start : end + 1])
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+    return {}
+
+
+def _run_openclaw_cli_json(install_dir: Path, args: list[str], *, timeout: int = 45) -> subprocess.CompletedProcess[str]:
+    services = load_compose_services(install_dir)
+    built = build_compose_service_command(
+        install_dir,
+        services,
+        "openclaw-cli",
+        args,
+        use_service_ports=False,
+        prefer_exec_delegate=True,
+        allow_any_exec_delegate=True,
+    )
+    try:
+        return subprocess.run(
+            built["cmd"],
+            cwd=install_dir,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        return subprocess.CompletedProcess(
+            built["cmd"],
+            124,
+            stdout=str(exc.stdout or ""),
+            stderr=f"Timed out after {timeout}s while running: {' '.join(args)}",
+        )
+
+
+def provider_auth_statuses(install_dir: Path) -> Dict[str, Dict[str, Any]]:
+    snapshot = _run_openclaw_cli_json(install_dir, ["models", "status", "--json"])
+    payload = _extract_openclaw_json(snapshot.stdout or snapshot.stderr or "")
+    detail = str(snapshot.stderr or snapshot.stdout or "").strip()
+    auth = payload.get("auth") if isinstance(payload, dict) else {}
+    missing_in_use = {
+        str(item).strip()
+        for item in (auth.get("missingProvidersInUse") if isinstance(auth, dict) else []) or []
+        if str(item).strip()
+    }
+    oauth = auth.get("oauth") if isinstance(auth, dict) else {}
+    oauth_providers = oauth.get("providers") if isinstance(oauth, dict) else []
+    oauth_map = {
+        str(item.get("provider") or "").strip(): item
+        for item in (oauth_providers if isinstance(oauth_providers, list) else [])
+        if isinstance(item, dict) and str(item.get("provider") or "").strip()
+    }
+
+    statuses: Dict[str, Dict[str, Any]] = {}
+    for provider, meta in PROVIDER_AUTH_FLOWS.items():
+        oauth_entry = oauth_map.get(provider) or {}
+        status = str(oauth_entry.get("status") or "").strip().lower()
+        profiles = oauth_entry.get("profiles") if isinstance(oauth_entry.get("profiles"), list) else []
+        missing = provider in missing_in_use or status in {"missing", "invalid", "expired", "error", "unusable", "revoked"}
+        ready = bool(payload) and not missing and (bool(profiles) or status in {"ok", "ready", "configured", "active", "valid"})
+        if not payload:
+            message = "Armorer could not verify this provider auth from the OpenClaw runtime."
+        elif missing:
+            message = (
+                f"OpenClaw is using {provider}, but it has no saved auth profile yet. "
+                f"Run `{shlex.join(meta['login_command'])}` in the OpenClaw runtime, then come back and check again."
+            )
+        elif ready:
+            message = f"OpenClaw has a saved auth profile for {provider}."
+        else:
+            message = f"Armorer could not confirm that {provider} is authenticated yet."
+        statuses[provider] = {
+            "provider": provider,
+            "required": True,
+            "ready": ready,
+            "status": status or ("missing" if missing else "unknown"),
+            "message": message,
+            "detail": detail.splitlines()[-1] if detail else "",
+            "interactive_required": bool(meta.get("interactive_required")),
+            "login_command": shlex.join(meta["login_command"]),
+            "check_command": shlex.join(meta["check_command"]),
+            "profiles": [str(item).strip() for item in profiles if str(item).strip()],
+            "missing_in_use": missing,
+            "checked": bool(payload),
+        }
+    return statuses
+
+
+@dataclass
+class ProviderAuthSession:
+    session_id: str
+    agent: str
+    provider: str
+    install_dir: Path
+    process: subprocess.Popen[bytes]
+    master_fd: int
+    login_command: list[str]
+    started_at: float
+    state: str = "running"
+    auth_url: str = ""
+    needs_input: bool = False
+    prompt: str = ""
+    output: str = ""
+    message: str = ""
+    auth_ready: bool = False
+    exit_code: Optional[int] = None
+    last_update_at: float = field(default_factory=time.time)
+    completed_at: Optional[float] = None
+
+    def snapshot(self) -> Dict[str, Any]:
+        recent_lines = [line for line in self.output.splitlines() if line.strip()][-20:]
+        return {
+            "ok": True,
+            "session_id": self.session_id,
+            "agent": self.agent,
+            "provider": self.provider,
+            "running": self.state in {"running", "awaiting_input"},
+            "state": self.state,
+            "auth_url": self.auth_url,
+            "needs_input": self.needs_input,
+            "prompt": self.prompt,
+            "message": self.message,
+            "auth_ready": self.auth_ready,
+            "exit_code": self.exit_code,
+            "started_at": self.started_at,
+            "last_update_at": self.last_update_at,
+            "completed_at": self.completed_at,
+            "login_command": shlex.join(self.login_command),
+            "recent_output": recent_lines,
+        }
+
+
+def _session_key(agent: str, provider: str) -> str:
+    return f"{agent}:{provider}"
+
+
+def _cleanup_session(session: ProviderAuthSession) -> None:
+    try:
+        os.close(session.master_fd)
+    except Exception:
+        pass
+
+
+def _read_session_output(session: ProviderAuthSession) -> None:
+    chunks: list[str] = []
+    while True:
+        try:
+            ready, _, _ = select.select([session.master_fd], [], [], 0)
+        except Exception:
+            break
+        if not ready:
+            break
+        try:
+            data = os.read(session.master_fd, 4096)
+        except OSError as exc:
+            if exc.errno in {errno.EIO, errno.EBADF}:
+                break
+            raise
+        if not data:
+            break
+        chunks.append(data.decode("utf-8", errors="replace"))
+    if not chunks:
+        return
+    text = "".join(chunks)
+    session.output = (session.output + text)[-24000:]
+    session.last_update_at = time.time()
+    if not session.auth_url:
+        match = _URL_PATTERN.search(text)
+        if match:
+            session.auth_url = match.group(0)
+    combined = session.output.lower()
+    needs_input = any(prompt in combined for prompt in _INPUT_PROMPTS)
+    session.needs_input = needs_input and not session.auth_ready
+    if session.needs_input:
+        session.state = "awaiting_input"
+        session.prompt = "Paste the final redirect URL or auth code from the provider sign-in flow."
+
+
+def _refresh_session_state(session: ProviderAuthSession) -> None:
+    _read_session_output(session)
+    returncode = session.process.poll()
+    if returncode is None:
+        if session.state not in {"awaiting_input"}:
+            session.state = "running"
+        if not session.message:
+            session.message = "OpenClaw is waiting for provider authentication."
+        return
+    session.exit_code = returncode
+    session.completed_at = time.time()
+    auth_status = provider_auth_statuses(session.install_dir).get(session.provider) or {}
+    session.auth_ready = bool(auth_status.get("ready"))
+    if session.auth_ready:
+        session.state = "ready"
+        session.message = str(auth_status.get("message") or "Provider authentication is complete.")
+    elif returncode == 0:
+        session.state = "completed"
+        session.message = str(auth_status.get("message") or "Provider auth flow finished, but Armorer still could not verify it.")
+    else:
+        session.state = "failed"
+        last_line = ""
+        for line in reversed(session.output.splitlines()):
+            stripped = line.strip()
+            if stripped:
+                last_line = stripped
+                break
+        session.message = last_line or str(auth_status.get("message") or "Provider auth flow failed.")
+    _cleanup_session(session)
+
+
+def _start_provider_auth_process(install_dir: Path, provider: str) -> ProviderAuthSession:
+    services = load_compose_services(install_dir)
+    if "openclaw-cli" not in services and "openclaw-gateway" not in services:
+        raise RuntimeError("OpenClaw runtime services are not available in this install.")
+    flow = PROVIDER_AUTH_FLOWS.get(provider)
+    if not flow:
+        raise RuntimeError(f"Armorer does not support interactive auth for provider '{provider}' yet.")
+    built = build_compose_service_command(
+        install_dir,
+        services,
+        "openclaw-cli",
+        list(flow["login_command"]),
+        use_service_ports=False,
+        prefer_exec_delegate=True,
+        allow_any_exec_delegate=True,
+    )
+    master_fd, slave_fd = pty.openpty()
+    flags = fcntl.fcntl(master_fd, fcntl.F_GETFL)
+    fcntl.fcntl(master_fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
+    process = subprocess.Popen(
+        built["cmd"],
+        cwd=install_dir,
+        stdin=slave_fd,
+        stdout=slave_fd,
+        stderr=slave_fd,
+        close_fds=True,
+        start_new_session=True,
+    )
+    os.close(slave_fd)
+    return ProviderAuthSession(
+        session_id=str(uuid.uuid4()),
+        agent="",
+        provider=provider,
+        install_dir=install_dir,
+        process=process,
+        master_fd=master_fd,
+        login_command=list(flow["login_command"]),
+        started_at=time.time(),
+        message="OpenClaw is starting the provider auth flow.",
+    )
+
+
+def provider_auth_session_status(agent: str, install_dir: Path, provider: str) -> Dict[str, Any]:
+    flow = PROVIDER_AUTH_FLOWS.get(provider)
+    auth_status = provider_auth_statuses(install_dir).get(provider) or {}
+    key = _session_key(agent, provider)
+    with _AUTH_LOCK:
+        session = _AUTH_SESSIONS.get(key)
+        if session:
+            _refresh_session_state(session)
+            if session.state in {"ready", "completed", "failed", "cancelled"} and session.completed_at and time.time() - session.completed_at > 300:
+                _AUTH_SESSIONS.pop(key, None)
+        session = _AUTH_SESSIONS.get(key)
+        snapshot = session.snapshot() if session else None
+    return {
+        "ok": True,
+        "provider": provider,
+        "supported": bool(flow),
+        "auth": auth_status,
+        "session": snapshot,
+    }
+
+
+def start_provider_auth_session(agent: str, install_dir: Path, provider: str) -> Dict[str, Any]:
+    auth_status = provider_auth_statuses(install_dir).get(provider) or {}
+    if auth_status.get("ready"):
+        return {
+            "ok": True,
+            "provider": provider,
+            "auth": auth_status,
+            "session": None,
+            "message": str(auth_status.get("message") or "Provider authentication is already complete."),
+        }
+    key = _session_key(agent, provider)
+    with _AUTH_LOCK:
+        session = _AUTH_SESSIONS.get(key)
+        if session:
+            _refresh_session_state(session)
+            if session.state in {"running", "awaiting_input"}:
+                return {
+                    "ok": True,
+                    "provider": provider,
+                    "auth": provider_auth_statuses(install_dir).get(provider) or auth_status,
+                    "session": session.snapshot(),
+                    "message": session.message,
+                }
+        session = _start_provider_auth_process(install_dir, provider)
+        session.agent = agent
+        _AUTH_SESSIONS[key] = session
+        _refresh_session_state(session)
+        return {
+            "ok": True,
+            "provider": provider,
+            "auth": provider_auth_statuses(install_dir).get(provider) or auth_status,
+            "session": session.snapshot(),
+            "message": session.message,
+        }
+
+
+def submit_provider_auth_input(agent: str, install_dir: Path, provider: str, session_id: str, text: str) -> Dict[str, Any]:
+    key = _session_key(agent, provider)
+    with _AUTH_LOCK:
+        session = _AUTH_SESSIONS.get(key)
+        if not session or session.session_id != session_id:
+            return {
+                "ok": False,
+                "message": "That provider auth session is no longer active. Start it again.",
+            }
+        _refresh_session_state(session)
+        if session.state not in {"running", "awaiting_input"}:
+            return {
+                "ok": False,
+                "message": "That provider auth session is no longer waiting for input.",
+            }
+        payload = f"{str(text or '').strip()}\n".encode("utf-8")
+        os.write(session.master_fd, payload)
+        session.needs_input = False
+        session.prompt = ""
+        session.state = "running"
+        session.message = "Armorer sent the provider callback details to OpenClaw."
+        _refresh_session_state(session)
+        return {
+            "ok": True,
+            "provider": provider,
+            "auth": provider_auth_statuses(install_dir).get(provider) or {},
+            "session": session.snapshot(),
+            "message": session.message,
+        }
+
+
+def cancel_provider_auth_session(agent: str, install_dir: Path, provider: str, session_id: str = "") -> Dict[str, Any]:
+    key = _session_key(agent, provider)
+    with _AUTH_LOCK:
+        session = _AUTH_SESSIONS.get(key)
+        if not session:
+            return {"ok": True, "message": "No provider auth session was active."}
+        if session_id and session.session_id != session_id:
+            return {"ok": False, "message": "That provider auth session no longer matches the active one."}
+        try:
+            os.killpg(session.process.pid, signal.SIGTERM)
+        except Exception:
+            pass
+        session.state = "cancelled"
+        session.completed_at = time.time()
+        session.message = "Provider auth flow cancelled."
+        _cleanup_session(session)
+        _AUTH_SESSIONS.pop(key, None)
+        return {
+            "ok": True,
+            "provider": provider,
+            "auth": provider_auth_statuses(install_dir).get(provider) or {},
+            "session": None,
+            "message": session.message,
+        }

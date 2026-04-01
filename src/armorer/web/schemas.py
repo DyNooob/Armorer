@@ -55,3 +55,18 @@ class OpenClawSetupApplyRequest(BaseModel):
     webSearchProvider: str | None = "disabled"
     webSearchApiKey: str | None = None
     pairingCode: str | None = None
+
+
+class OpenClawProviderAuthStartRequest(BaseModel):
+    provider: str = Field(min_length=1)
+
+
+class OpenClawProviderAuthSubmitRequest(BaseModel):
+    provider: str = Field(min_length=1)
+    sessionId: str = Field(min_length=1)
+    input: str = Field(min_length=1)
+
+
+class OpenClawProviderAuthCancelRequest(BaseModel):
+    provider: str = Field(min_length=1)
+    sessionId: str | None = None

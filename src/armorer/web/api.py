@@ -15,10 +15,14 @@ from armorer.core.response import _normalize_core_response
 from armorer.messaging import InboxOutboxRelay
 from armorer.messaging.bridge import build_local_cli_task_metadata
 from armorer.tools import orchestrator
+from armorer.version import get_version
 from armorer.web.auth import require_ui_token
 from armorer.web.schemas import (
     ChatRequest,
     InstallActionRequest,
+    OpenClawProviderAuthCancelRequest,
+    OpenClawProviderAuthStartRequest,
+    OpenClawProviderAuthSubmitRequest,
     OpenClawSetupApplyRequest,
     OpenClawChatRequest,
     RunActionRequest,
@@ -29,9 +33,11 @@ from armorer.web.services import (
     approve_openclaw_native_ui_browser,
     alerts_summary,
     apply_openclaw_setup,
+    cancel_openclaw_provider_auth,
     installed_agents_summary,
     influencerpy_dashboard_upstream,
     openclaw_native_ui_upstream,
+    openclaw_provider_auth_status,
     openclaw_setup_summary,
     openclaw_chat_history,
     read_recent_jobs,
@@ -40,6 +46,8 @@ from armorer.web.services import (
     run_openclaw_chat_turn,
     sanitize_job_payload,
     settings_summary,
+    start_openclaw_provider_auth,
+    submit_openclaw_provider_auth,
     sync_telegram_setup,
     sync_telegram_shortcuts,
     update_settings,
@@ -48,7 +56,7 @@ from armorer.web.services import (
 )
 
 
-app = FastAPI(title="Armorer UI API", version="0.1.0")
+app = FastAPI(title="Armorer UI API", version=get_version())
 
 _HOP_BY_HOP_HEADERS = {
     "connection",
@@ -257,6 +265,38 @@ def post_openclaw_setup(req: OpenClawSetupApplyRequest, agent: str = Query(min_l
     payload = apply_openclaw_setup(agent, req.model_dump(exclude_none=True))
     if payload.get("ok") is False:
         raise HTTPException(status_code=400, detail=payload.get("message", "Failed to apply OpenClaw setup"))
+    return payload
+
+
+@app.get("/api/openclaw/provider-auth", dependencies=[Depends(require_ui_token)])
+def get_openclaw_provider_auth(agent: str = Query(min_length=1), provider: str = Query(min_length=1)) -> dict:
+    payload = openclaw_provider_auth_status(agent, provider)
+    if payload.get("ok") is False:
+        raise HTTPException(status_code=400, detail=payload.get("message", "Failed to read OpenClaw provider auth state"))
+    return payload
+
+
+@app.post("/api/openclaw/provider-auth/start", dependencies=[Depends(require_ui_token)])
+def post_openclaw_provider_auth_start(req: OpenClawProviderAuthStartRequest, agent: str = Query(min_length=1)) -> dict:
+    payload = start_openclaw_provider_auth(agent, req.provider)
+    if payload.get("ok") is False:
+        raise HTTPException(status_code=400, detail=payload.get("message", "Failed to start OpenClaw provider auth"))
+    return payload
+
+
+@app.post("/api/openclaw/provider-auth/submit", dependencies=[Depends(require_ui_token)])
+def post_openclaw_provider_auth_submit(req: OpenClawProviderAuthSubmitRequest, agent: str = Query(min_length=1)) -> dict:
+    payload = submit_openclaw_provider_auth(agent, req.provider, req.sessionId, req.input)
+    if payload.get("ok") is False:
+        raise HTTPException(status_code=400, detail=payload.get("message", "Failed to continue OpenClaw provider auth"))
+    return payload
+
+
+@app.post("/api/openclaw/provider-auth/cancel", dependencies=[Depends(require_ui_token)])
+def post_openclaw_provider_auth_cancel(req: OpenClawProviderAuthCancelRequest, agent: str = Query(min_length=1)) -> dict:
+    payload = cancel_openclaw_provider_auth(agent, req.provider, req.sessionId or "")
+    if payload.get("ok") is False:
+        raise HTTPException(status_code=400, detail=payload.get("message", "Failed to cancel OpenClaw provider auth"))
     return payload
 
 
