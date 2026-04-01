@@ -1373,7 +1373,9 @@ def installed_agents_summary() -> dict[str, Any]:
                 "skills_enabled": list(a.skills_enabled or []),
                 "status": status_map.get(a.name, {}),
                 **_dashboard_state_for_app(a),
-                "setup": _openclaw_setup_snapshot(a.name) if str(a.agent_id or a.name).strip().lower() == "openclaw" else {},
+                "setup": openclaw_setup_summary(a.name).get("setup", {})
+                if str(a.agent_id or a.name).strip().lower() == "openclaw"
+                else {},
             }
             for a in apps
         ],

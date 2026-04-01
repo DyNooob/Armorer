@@ -7,6 +7,7 @@ from armorer.web.services import (
     _openclaw_tailscale_state,
     _openclaw_dashboard_state,
     _structured_settings_payload,
+    installed_agents_summary,
     _sync_openclaw_control_ui_origin,
     urls_summary,
 )
@@ -308,3 +309,42 @@ def test_urls_summary_includes_armorer_and_openclaw(monkeypatch):
     assert payload["ok"] is True
     assert payload["items"][0]["url"] == "https://raspberrypi.tailnet.ts.net"
     assert any(item["label"] == "openclaw dashboard" for item in payload["items"])
+
+
+def test_installed_agents_summary_uses_live_openclaw_setup_summary(monkeypatch):
+    app = SimpleNamespace(
+        name="openclaw",
+        agent_id="openclaw",
+        install_path="/tmp/openclaw",
+        description="",
+        run_commands=[],
+        channels_enabled=["telegram"],
+        skills_enabled=["healthcheck"],
+    )
+    registry = MagicMock()
+    registry.list_apps.return_value = [app]
+    monkeypatch.setattr("armorer.web.services.AppRegistry", lambda: registry)
+    monkeypatch.setattr("armorer.web.services.list_agents_structured", lambda: {"agents": []})
+    monkeypatch.setattr(
+        "armorer.web.services._dashboard_state_for_app",
+        lambda _app: {"dashboard_ready": True, "dashboard_url": "https://example.test"},
+    )
+    monkeypatch.setattr(
+        "armorer.web.services.openclaw_setup_summary",
+        lambda agent: {
+            "ok": True,
+            "agent": agent,
+            "setup": {
+                "requires_setup": False,
+                "provider": "openai-codex",
+                "provider_ready": True,
+                "access_mode": "remote_tailscale",
+            },
+        },
+    )
+
+    payload = installed_agents_summary()
+
+    assert payload["ok"] is True
+    assert payload["agents"][0]["setup"]["requires_setup"] is False
+    assert payload["agents"][0]["setup"]["provider"] == "openai-codex"
