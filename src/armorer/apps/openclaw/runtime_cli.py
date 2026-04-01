@@ -501,9 +501,26 @@ def openclaw_is_read_only_check(run_args: List[str]) -> bool:
     head = str(run_args[0]).strip().lower()
     if head in {"status", "doctor", "health"}:
         return True
+    if head == "models" and len(run_args) > 1:
+        sub = str(run_args[1]).strip().lower()
+        return sub == "status"
     if head == "gateway" and len(run_args) > 1:
         sub = str(run_args[1]).strip().lower()
         return sub in {"probe", "status", "health"}
+    return False
+
+
+def openclaw_requires_passthrough_run(run_args: List[str]) -> bool:
+    if not run_args:
+        return False
+    head = str(run_args[0]).strip().lower()
+    if head != "models" or len(run_args) < 2:
+        return False
+    sub = str(run_args[1]).strip().lower()
+    if sub == "status":
+        return True
+    if sub == "auth":
+        return True
     return False
 
 

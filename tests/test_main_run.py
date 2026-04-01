@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import click
+import pytest
 from typer.testing import CliRunner
 
 from armorer.main import (
@@ -609,6 +610,7 @@ def test_run_openclaw_multiple_instances_interactive_selects_alias(tmp_path: Pat
         return "openclaw_2"
 
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ARMORER_SANDBOX", "0")
     monkeypatch.setattr("armorer.main.load_dotenv", lambda *args, **kwargs: None)
     monkeypatch.setattr("armorer.main._check_notifications", lambda *args, **kwargs: None)
     monkeypatch.setattr("armorer.main.AppRegistry", lambda: registry)
@@ -869,6 +871,70 @@ def test_run_openclaw_status_bypasses_menu_when_shortcut_catalog_lacks_status(tm
     assert result.exit_code == 0
     assert ["docker", "compose", "run", "--rm", "--service-ports", "openclaw-cli", "status"] in calls
     assert "Bypassing interactive menu for direct command args." in result.stdout
+
+
+def test_run_openclaw_models_auth_login_uses_passthrough_without_preflight_or_repair(tmp_path: Path, monkeypatch):
+    install_dir = tmp_path / "installed" / "openclaw"
+    install_dir.mkdir(parents=True)
+    (install_dir / "docker-compose.yml").write_text(
+        "services:\n"
+        "  openclaw-gateway:\n"
+        "    image: ghcr.io/openclaw/openclaw:main\n"
+        "  openclaw-cli:\n"
+        "    image: ghcr.io/openclaw/openclaw:main\n"
+        "    tty: true\n"
+        "    stdin_open: true\n"
+    )
+
+    app_meta = AppMetadata(
+        name="openclaw",
+        install_path=str(install_dir),
+        agent_id="openclaw",
+        run_commands=[],
+    )
+    registry = MagicMock()
+    registry.get_app.return_value = app_meta
+    registry.list_apps.return_value = [app_meta]
+
+    passthrough_calls: list[dict[str, object]] = []
+
+    def _fake_compose_run(**kwargs):
+        passthrough_calls.append(kwargs)
+        return SimpleNamespace(returncode=0, stdout="", stderr="", args=["docker", "compose", "run"])
+
+    def _unexpected_preflight(*args, **kwargs):
+        raise AssertionError("preflight should be skipped for provider auth passthrough")
+
+    def _unexpected_repair(*args, **kwargs):
+        raise AssertionError("repair should be skipped for provider auth passthrough")
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("armorer.main.AppRegistry", lambda: registry)
+    monkeypatch.setattr("armorer.main.ConfigManager", lambda: MagicMock())
+    monkeypatch.setattr("armorer.main.resolve_playbook", lambda *args, **kwargs: None)
+    monkeypatch.setattr("armorer.main._resolve_install_path", lambda path, to_host=False: Path(path))
+    monkeypatch.setattr("armorer.main._ensure_runtime_path_env_defaults", lambda install_dir: None)
+    monkeypatch.setattr("armorer.main._ensure_runtime_local_images", lambda install_dir, runtime_env=None: None)
+    monkeypatch.setattr("armorer.main._ensure_openclaw_runtime_defaults", lambda compose_dir, run_env, persist=True: None)
+    monkeypatch.setattr("armorer.main._ensure_openclaw_gateway_allowed_origins", lambda compose_dir, persist=True: None)
+    monkeypatch.setattr("armorer.main._build_runtime_env", lambda install_dir: {})
+    monkeypatch.setattr("armorer.main._reconcile_openclaw_gateway_token", lambda compose_dir, run_env: None)
+    monkeypatch.setattr("armorer.main._ensure_runtime_security_approvals", lambda *args, **kwargs: None)
+    monkeypatch.setattr("armorer.main._prefill_from_vault_checklist", lambda *args, **kwargs: None)
+    monkeypatch.setattr("armorer.main._ensure_armorer_core", lambda: None)
+    monkeypatch.setattr("armorer.main._ensure_self_docker_image", lambda *args, **kwargs: None)
+    monkeypatch.setattr("armorer.main._pick_interactive_service", lambda services_data, services, args: "openclaw-cli")
+    monkeypatch.setattr("armorer.main._preflight_interactive_custom_openclaw_run", _unexpected_preflight)
+    monkeypatch.setattr("armorer.main._attempt_agentic_run_repair", _unexpected_repair)
+    monkeypatch.setattr("armorer.docker_runner.compose_run", _fake_compose_run)
+
+    run_command(SimpleNamespace(args=["models", "auth", "login", "--provider", "openai-codex"]), "openclaw")
+
+    assert len(passthrough_calls) == 1
+    assert passthrough_calls[0]["service"] == "openclaw-cli"
+    assert passthrough_calls[0]["run_args"] == ("models", "auth", "login", "--provider", "openai-codex")
+    assert passthrough_calls[0]["interactive"] is True
+    assert passthrough_calls[0]["no_tty"] is True
 
 
 def test_openclaw_gateway_exec_override_applies_to_read_only_gateway_probe():

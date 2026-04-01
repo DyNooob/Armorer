@@ -10,6 +10,7 @@ from armorer.apps.openclaw.provider_auth import (
     provider_auth_statuses,
     start_provider_auth_session,
 )
+from armorer.apps.openclaw.runtime_cli import openclaw_requires_passthrough_run
 
 
 def test_meaningful_recent_output_compacts_interactive_noise():
@@ -136,3 +137,9 @@ def test_refresh_session_state_does_not_reuse_old_prompt_after_submit(mock_read_
     assert session.state == "running"
     assert session.needs_input is False
     mock_read_output.assert_called_once_with(session)
+
+
+def test_openclaw_requires_passthrough_run_for_models_auth_and_status():
+    assert openclaw_requires_passthrough_run(["models", "auth", "login", "--provider", "openai-codex"]) is True
+    assert openclaw_requires_passthrough_run(["models", "status", "--json"]) is True
+    assert openclaw_requires_passthrough_run(["status"]) is False

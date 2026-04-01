@@ -2248,6 +2248,9 @@ def run(
     resolved_instance_alias = str(getattr(app_meta, "name", "") or agent).strip() or str(agent).strip()
     is_openclaw_agent = _infer_agent_id(resolved_agent_ref) == "openclaw"
     openclaw_read_only_check = is_openclaw_agent and _openclaw_is_read_only_check(list(ctx.args))
+    openclaw_passthrough_run = (
+        is_openclaw_agent and openclaw_runtime_cli.openclaw_requires_passthrough_run(list(ctx.args))
+    )
     known_spec = (
         resolve_playbook(getattr(app_meta, "agent_id", ""))
         or resolve_playbook(agent)
@@ -2305,6 +2308,9 @@ def run(
             resolved_agent_ref = str(getattr(app_meta, "agent_id", "") or agent).strip() or str(agent).strip()
             is_openclaw_agent = _infer_agent_id(resolved_agent_ref) == "openclaw"
             openclaw_read_only_check = is_openclaw_agent and _openclaw_is_read_only_check(list(ctx.args))
+            openclaw_passthrough_run = (
+                is_openclaw_agent and openclaw_runtime_cli.openclaw_requires_passthrough_run(list(ctx.args))
+            )
             if is_openclaw_agent:
                 compose_subdir = str(getattr(known_spec, "compose_subdir", ".") or ".").strip() or "."
                 resolved_openclaw_runtime_dir = _resolve_openclaw_runtime_dir(install_dir, compose_subdir)
@@ -2825,7 +2831,7 @@ def run(
 
             _prefill_from_vault_checklist(agent, install_dir, "custom", ctx.args)
             run_env = _runtime_env_for_execution(openclaw_read_only_check)
-            if is_openclaw_agent and ctx.args:
+            if is_openclaw_agent and ctx.args and not openclaw_passthrough_run:
                 preflight_rc = _preflight_interactive_custom_openclaw_run(compose_dir)
                 if preflight_rc is not None:
                     raise typer.Exit(preflight_rc)
@@ -2834,20 +2840,37 @@ def run(
             if is_openclaw_agent and _openclaw_is_read_only_check(list(ctx.args)):
                 command_timeout = max(30, min(startup_timeout, 180))
             try:
-                # Need --service-ports; compose_run doesn't currently expose it.
-                # Use compose_generic so all compose invocations remain centralized.
-                result = docker_runner.compose_generic(
-                    cwd=compose_dir,
-                    subcommand=[
-                        "run",
-                        "--rm",
-                        "--service-ports",
-                        service_name,
-                        *[str(a) for a in ctx.args],
-                    ],
-                    env=run_env,
-                    check=False,
-                )
+                if openclaw_passthrough_run:
+                    # Preserve the real OpenClaw TTY flow for provider auth and model status
+                    # commands instead of routing them through the captured-output repair path.
+                    service_name = "openclaw-cli"
+                    result = docker_runner.compose_run(
+                        cwd=compose_dir,
+                        service=service_name,
+                        run_args=tuple(str(a) for a in ctx.args),
+                        rm=True,
+                        no_tty=not sys.stdin.isatty(),
+                        env=run_env,
+                        interactive=True,
+                        stdin=sys.stdin,
+                        stdout=sys.stdout,
+                        stderr=sys.stderr,
+                    )
+                else:
+                    # Need --service-ports; compose_run doesn't currently expose it.
+                    # Use compose_generic so all compose invocations remain centralized.
+                    result = docker_runner.compose_generic(
+                        cwd=compose_dir,
+                        subcommand=[
+                            "run",
+                            "--rm",
+                            "--service-ports",
+                            service_name,
+                            *[str(a) for a in ctx.args],
+                        ],
+                        env=run_env,
+                        check=False,
+                    )
             except KeyboardInterrupt:
                 console.print("\n[yellow]○ Run interrupted by user.[/yellow]")
                 raise typer.Exit(0)
@@ -2874,6 +2897,8 @@ def run(
             if result.returncode in (130, 137):
                 console.print("\n[yellow]○ Run interrupted by user.[/yellow]")
                 raise typer.Exit(0)
+            if openclaw_passthrough_run:
+                raise typer.Exit(result.returncode if result.returncode != 0 else 0)
 
         # If we reach here, the container exited with an error
         if repair_budget > 0 and _attempt_agentic_run_repair(
