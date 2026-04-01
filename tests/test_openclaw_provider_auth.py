@@ -6,6 +6,7 @@ from armorer.apps.openclaw.provider_auth import (
     _auth_redirect_details,
     _meaningful_recent_output,
     _provider_runtime_preflight,
+    _refresh_session_state,
     start_provider_auth_session,
 )
 
@@ -92,3 +93,30 @@ def test_provider_auth_session_snapshot_uses_clean_recent_output():
     assert "OAuth URL ready" in snapshot["recent_output"]
     assert "Paste the authorization code (or full redirect URL):" in snapshot["recent_output"]
     assert not any(len(item) == 1 for item in snapshot["recent_output"])
+
+
+@patch("armorer.apps.openclaw.provider_auth._read_session_output")
+def test_refresh_session_state_does_not_reuse_old_prompt_after_submit(mock_read_output):
+    class _Proc:
+        def poll(self):
+            return None
+
+    session = ProviderAuthSession(
+        session_id="sess-2",
+        agent="openclaw",
+        provider="openai-codex",
+        install_dir=Path("/tmp/openclaw"),
+        process=_Proc(),  # type: ignore[arg-type]
+        master_fd=0,
+        login_command=["models", "auth", "login", "--provider", "openai-codex"],
+        started_at=1.0,
+        state="running",
+        output="OAuth URL ready\nPaste the authorization code (or full redirect URL):\n",
+        prompt_scan_offset=len("OAuth URL ready\nPaste the authorization code (or full redirect URL):\n"),
+    )
+
+    _refresh_session_state(session)
+
+    assert session.state == "running"
+    assert session.needs_input is False
+    mock_read_output.assert_called_once_with(session)

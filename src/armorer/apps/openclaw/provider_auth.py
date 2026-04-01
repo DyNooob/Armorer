@@ -273,6 +273,7 @@ class ProviderAuthSession:
     output: str = ""
     message: str = ""
     auth_ready: bool = False
+    prompt_scan_offset: int = 0
     exit_code: Optional[int] = None
     last_update_at: float = field(default_factory=time.time)
     completed_at: Optional[float] = None
@@ -319,6 +320,7 @@ def _cleanup_session(session: ProviderAuthSession) -> None:
 
 
 def _read_session_output(session: ProviderAuthSession) -> None:
+    previous_length = len(session.output)
     chunks: list[str] = []
     while True:
         try:
@@ -340,6 +342,8 @@ def _read_session_output(session: ProviderAuthSession) -> None:
         return
     text = "".join(chunks)
     session.output = (session.output + text)[-24000:]
+    if previous_length > len(session.output):
+        session.prompt_scan_offset = max(0, session.prompt_scan_offset - (previous_length - len(session.output)))
     session.last_update_at = time.time()
     cleaned = _clean_terminal_text(session.output)
     compact = _compact_terminal_text(session.output)
@@ -356,12 +360,18 @@ def _read_session_output(session: ProviderAuthSession) -> None:
         session.auth_url = preferred
     elif not session.auth_url and urls:
         session.auth_url = urls[0]
-    combined = f"{cleaned}\n{compact}".lower()
+    prompt_window = session.output[session.prompt_scan_offset:]
+    prompt_window_clean = _clean_terminal_text(prompt_window)
+    prompt_window_compact = _compact_terminal_text(prompt_window)
+    combined = f"{prompt_window_clean}\n{prompt_window_compact}".lower()
     needs_input = any(prompt in combined for prompt in _INPUT_PROMPTS)
     session.needs_input = needs_input and not session.auth_ready
     if session.needs_input:
         session.state = "awaiting_input"
         session.prompt = "Paste the final redirect URL or auth code from the provider sign-in flow."
+    elif session.state == "awaiting_input":
+        session.state = "running"
+        session.prompt = ""
 
 
 def _refresh_session_state(session: ProviderAuthSession) -> None:
@@ -529,6 +539,7 @@ def submit_provider_auth_input(agent: str, install_dir: Path, provider: str, ses
         session.needs_input = False
         session.prompt = ""
         session.state = "running"
+        session.prompt_scan_offset = len(session.output)
         session.message = "Armorer sent the provider callback details to OpenClaw."
         _refresh_session_state(session)
         return {
