@@ -1,0 +1,83 @@
+from pathlib import Path
+from unittest.mock import patch
+
+from armorer.apps.openclaw.provider_auth import (
+    ProviderAuthSession,
+    _meaningful_recent_output,
+    _provider_runtime_preflight,
+    start_provider_auth_session,
+)
+
+
+def test_meaningful_recent_output_compacts_interactive_noise():
+    noisy = (
+        "[openai-codex] Failed to bind http://127.0.0.1:1455 ( EADDRINUSE ) Falling back to manual paste.\n"
+        "\x1b[32m◇\x1b[39m  OAuth URL ready\n"
+        "h\n"
+        "t\n"
+        "t\n"
+        "p\n"
+        "s\n"
+        ":\n"
+        "Paste the authorization code (or full redirect URL):\n"
+    )
+
+    output = _meaningful_recent_output(
+        noisy,
+        auth_url="https://auth.openai.com/oauth/authorize?foo=bar",
+        needs_input=True,
+    )
+
+    assert any("OAuth URL ready" in item for item in output)
+    assert any("Paste the authorization code" in item for item in output)
+    assert not any(item == "h" for item in output)
+
+
+@patch("armorer.apps.openclaw.provider_auth.load_compose_services")
+@patch("armorer.apps.openclaw.provider_auth._run_openclaw_cli_json")
+def test_provider_runtime_preflight_reports_missing_docker(mock_run, mock_load_services, tmp_path):
+    install_dir = tmp_path / "openclaw"
+    install_dir.mkdir()
+    mock_load_services.return_value = {"openclaw-cli": {}}
+    mock_run.return_value.returncode = 1
+    mock_run.return_value.stdout = ""
+    mock_run.return_value.stderr = "Cannot connect to the Docker daemon at unix:///var/run/docker.sock"
+
+    ok, message = _provider_runtime_preflight(install_dir, "openai-codex")
+
+    assert ok is False
+    assert "Docker is not available" in message
+
+
+@patch("armorer.apps.openclaw.provider_auth._provider_runtime_preflight")
+def test_start_provider_auth_session_checks_runtime_before_start(mock_preflight, tmp_path):
+    install_dir = tmp_path / "openclaw"
+    install_dir.mkdir()
+    mock_preflight.return_value = (False, "OpenClaw is installed but not running yet.")
+
+    result = start_provider_auth_session("openclaw", install_dir, "openai-codex")
+
+    assert result["ok"] is False
+    assert result["message"] == "OpenClaw is installed but not running yet."
+
+
+def test_provider_auth_session_snapshot_uses_clean_recent_output():
+    session = ProviderAuthSession(
+        session_id="sess-1",
+        agent="openclaw",
+        provider="openai-codex",
+        install_dir=Path("/tmp/openclaw"),
+        process=None,  # type: ignore[arg-type]
+        master_fd=0,
+        login_command=["models", "auth", "login", "--provider", "openai-codex"],
+        started_at=1.0,
+        auth_url="https://auth.openai.com/oauth/authorize?foo=bar",
+        needs_input=True,
+        output="OAuth URL ready\nPaste the authorization code (or full redirect URL):\n",
+    )
+
+    snapshot = session.snapshot()
+
+    assert "OAuth URL ready" in snapshot["recent_output"]
+    assert "Paste the authorization code (or full redirect URL):" in snapshot["recent_output"]
+    assert not any(len(item) == 1 for item in snapshot["recent_output"])

@@ -60,6 +60,55 @@ def _compact_terminal_text(text: str) -> str:
     return "".join(part for part in cleaned.splitlines())
 
 
+def _last_non_empty_line(text: str) -> str:
+    for line in reversed(_clean_terminal_text(text).splitlines()):
+        stripped = line.strip()
+        if stripped:
+            return stripped
+    return ""
+
+
+def _meaningful_recent_output(text: str, *, auth_url: str = "", needs_input: bool = False) -> list[str]:
+    cleaned = _clean_terminal_text(text)
+    compact = _compact_terminal_text(text)
+    lines: list[str] = []
+    for raw in cleaned.splitlines():
+        stripped = " ".join(raw.split()).strip()
+        if len(stripped) < 3:
+            continue
+        if len(stripped) == 3 and stripped.startswith("[") and stripped.endswith("]"):
+            continue
+        alnum_count = sum(char.isalnum() for char in stripped)
+        if alnum_count < 2:
+            continue
+        lines.append(stripped)
+    if lines:
+        tail = lines[-12:]
+        single_char_ratio = sum(len(line) == 1 for line in tail) / max(len(tail), 1)
+        if single_char_ratio < 0.3:
+            return tail
+
+    normalized: list[str] = []
+    bind_match = re.search(r"Failed to bind .*?manual paste\.", compact, re.IGNORECASE)
+    if bind_match:
+        normalized.append(bind_match.group(0).strip())
+    if "oauth url ready" in compact.lower():
+        normalized.append("OAuth URL ready")
+    if auth_url:
+        normalized.append(f"Open this URL in your browser: {auth_url}")
+    if needs_input or any(prompt in compact.lower() for prompt in _INPUT_PROMPTS):
+        normalized.append("Paste the final redirect URL or auth code from the provider sign-in flow.")
+    if not normalized:
+        fallback = _last_non_empty_line(cleaned)
+        if fallback:
+            normalized.append(fallback)
+    deduped: list[str] = []
+    for item in normalized:
+        if item and item not in deduped:
+            deduped.append(item)
+    return deduped[-12:]
+
+
 def _extract_openclaw_json(text: str) -> Dict[str, Any]:
     raw = str(text or "").strip()
     if not raw:
@@ -162,6 +211,35 @@ def provider_auth_statuses(install_dir: Path) -> Dict[str, Dict[str, Any]]:
     return statuses
 
 
+def _provider_runtime_preflight(install_dir: Path, provider: str) -> tuple[bool, str]:
+    flow = PROVIDER_AUTH_FLOWS.get(provider)
+    if not flow:
+        return False, f"Armorer does not support interactive auth for provider '{provider}' yet."
+    if not install_dir.exists():
+        return False, f"OpenClaw install path does not exist: {install_dir}"
+    try:
+        services = load_compose_services(install_dir)
+    except Exception as exc:
+        return False, f"Armorer could not inspect the OpenClaw runtime: {exc}"
+    if "openclaw-cli" not in services and "openclaw-gateway" not in services:
+        return False, "OpenClaw runtime services are not available in this install."
+    probe = _run_openclaw_cli_json(install_dir, list(flow["check_command"]), timeout=30)
+    payload = _extract_openclaw_json(probe.stdout or probe.stderr or "")
+    if probe.returncode == 0 or payload:
+        return True, ""
+    detail = _last_non_empty_line(probe.stderr or probe.stdout or "")
+    lowered = detail.lower()
+    if "cannot connect to the docker daemon" in lowered:
+        return False, "Docker is not available from the OpenClaw runtime yet. Start Docker and try again."
+    if "no such service" in lowered:
+        return False, "The OpenClaw runtime is missing its expected CLI service."
+    if "is not running" in lowered:
+        return False, "The OpenClaw runtime is installed but not running yet."
+    if probe.returncode == 124:
+        return False, "OpenClaw did not respond in time while checking provider auth readiness."
+    return False, detail or "Armorer could not reach the OpenClaw runtime to start provider authentication."
+
+
 @dataclass
 class ProviderAuthSession:
     session_id: str
@@ -184,8 +262,6 @@ class ProviderAuthSession:
     completed_at: Optional[float] = None
 
     def snapshot(self) -> Dict[str, Any]:
-        cleaned = _clean_terminal_text(self.output)
-        recent_lines = [line.strip() for line in cleaned.splitlines() if line.strip()][-20:]
         return {
             "ok": True,
             "session_id": self.session_id,
@@ -203,7 +279,11 @@ class ProviderAuthSession:
             "last_update_at": self.last_update_at,
             "completed_at": self.completed_at,
             "login_command": _display_command(self.login_command),
-            "recent_output": recent_lines,
+            "recent_output": _meaningful_recent_output(
+                self.output,
+                auth_url=self.auth_url,
+                needs_input=self.needs_input,
+            ),
         }
 
 
@@ -296,12 +376,12 @@ def _refresh_session_state(session: ProviderAuthSession) -> None:
 
 
 def _start_provider_auth_process(install_dir: Path, provider: str) -> ProviderAuthSession:
-    services = load_compose_services(install_dir)
-    if "openclaw-cli" not in services and "openclaw-gateway" not in services:
-        raise RuntimeError("OpenClaw runtime services are not available in this install.")
     flow = PROVIDER_AUTH_FLOWS.get(provider)
     if not flow:
         raise RuntimeError(f"Armorer does not support interactive auth for provider '{provider}' yet.")
+    services = load_compose_services(install_dir)
+    if "openclaw-cli" not in services and "openclaw-gateway" not in services:
+        raise RuntimeError("OpenClaw runtime services are not available in this install.")
     built = build_compose_service_command(
         install_dir,
         services,
@@ -366,6 +446,14 @@ def provider_auth_session_status(agent: str, install_dir: Path, provider: str) -
 
 
 def start_provider_auth_session(agent: str, install_dir: Path, provider: str) -> Dict[str, Any]:
+    preflight_ok, preflight_message = _provider_runtime_preflight(install_dir, provider)
+    if not preflight_ok:
+        return {
+            "ok": False,
+            "provider": provider,
+            "session": None,
+            "message": preflight_message,
+        }
     auth_status = provider_auth_statuses(install_dir).get(provider) or {}
     if auth_status.get("ready"):
         return {
