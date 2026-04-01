@@ -207,7 +207,7 @@ type ProviderAuthSession = {
 };
 
 type WizardStep = 1 | 2 | 3 | 4 | 5 | 6;
-type ProviderAuthAction = "start" | "refresh" | "submit" | "cancel" | null;
+type ProviderAuthAction = "start" | "submit" | "cancel" | null;
 
 type SetupFeedbackTone = "info" | "error";
 
@@ -403,6 +403,11 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
     const lines = providerAuthSessionForProvider?.session?.recent_output || [];
     return lines.filter((line) => !/^https?:\/\//i.test(line)).slice(-4);
   }, [providerAuthSessionForProvider]);
+  const providerAuthState = providerAuthSessionForProvider?.session?.state || "";
+  const providerAuthNeedsCallback = Boolean(
+    providerAuthSessionForProvider?.session?.needs_input
+    || providerAuthSessionForProvider?.session?.manual_callback_capture_required,
+  );
   const webSearchMeta = useMemo(() => {
     if (!payload || !form || !form.webSearchProvider || form.webSearchProvider === "disabled") return null;
     const entry = Object.entries(payload.context.credentials || {}).find(
@@ -595,7 +600,7 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
             setForm((current) => current || newSetupForm(setupData));
           }
         }
-        if (data?.session?.running) {
+        if (data?.session?.running || data?.session?.needs_input || data?.session?.manual_callback_capture_required) {
           timer = window.setTimeout(loadStatus, 2000);
         }
       } catch {
@@ -610,7 +615,16 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
       cancelled = true;
       if (timer) window.clearTimeout(timer);
     };
-  }, [alias, form?.provider, providerAuthMeta?.required, token]);
+  }, [
+    alias,
+    form?.provider,
+    providerAuthMeta?.required,
+    token,
+    providerAuthSessionForProvider?.session?.session_id,
+    providerAuthSessionForProvider?.session?.running,
+    providerAuthSessionForProvider?.session?.needs_input,
+    providerAuthSessionForProvider?.session?.manual_callback_capture_required,
+  ]);
 
   useEffect(() => {
     if (currentStep === 5 && setupApplied && showPairStep) {
@@ -753,44 +767,6 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
     }
   };
 
-  const refreshProviderAuth = async () => {
-    if (!token) return;
-    setProviderAuthAction("refresh");
-    setMessage("");
-    setMessageTone("info");
-    try {
-      const provider = form?.provider || "";
-      const res = await authorizedFetch(
-        `/api/openclaw/provider-auth?agent=${encodeURIComponent(alias)}&provider=${encodeURIComponent(provider)}`,
-        { method: "GET" },
-        { token, onTokenChange: setToken },
-      );
-      const data = await res.json();
-      setProviderAuthSession(data);
-      const refreshed = data?.auth;
-      if (refreshed?.ready) {
-        setMessage(refreshed.message || "OpenClaw authentication is ready now.");
-        setMessageTone("info");
-        const { setupData, ok } = await reloadSetup(token);
-        if (ok) {
-          setPayload(setupData);
-          setForm((current) => current || newSetupForm(setupData));
-        }
-      } else {
-        setMessage(
-          refreshed?.message
-          || "OpenClaw still needs provider authentication before you can continue.",
-        );
-        setMessageTone("error");
-      }
-    } catch (error) {
-      setMessage(error instanceof Error ? error.message : "Armorer could not refresh the OpenClaw auth state.");
-      setMessageTone("error");
-    } finally {
-      setProviderAuthAction(null);
-    }
-  };
-
   const startProviderAuth = async () => {
     if (!token || !form) return;
     setProviderAuthAction("start");
@@ -815,6 +791,9 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
       setProviderAuthSession(data);
       setMessage(data?.message || "OpenClaw provider authentication started. Armorer will keep checking for the sign-in link and callback prompt.");
       setMessageTone("info");
+      window.setTimeout(() => {
+        void reloadSetup(token);
+      }, 1200);
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "Armorer could not start provider authentication.");
       setMessageTone("error");
@@ -850,7 +829,7 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
       }
       setProviderAuthSession(data);
       setProviderAuthInput("");
-      setMessage(data?.message || "OpenClaw provider authentication continued.");
+      setMessage(data?.message || "Armorer sent the callback to OpenClaw. It will keep checking until authentication finishes.");
       setMessageTone("info");
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "Armorer could not continue provider authentication.");
@@ -1236,7 +1215,11 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
                     <div className="mt-4 flex flex-wrap items-center gap-3">
                       <button
                         type="button"
-                        onClick={() => void startProviderAuth()}
+                        onClick={() => {
+                          if (!providerAuthMeta.ready) {
+                            void startProviderAuth();
+                          }
+                        }}
                         disabled={providerAuthBusy || Boolean(providerAuthMeta.ready)}
                         className="inline-flex items-center gap-2 rounded-full border border-sky-400/20 bg-sky-500/10 px-3 py-2 text-xs font-medium text-sky-50 hover:bg-sky-500/15 disabled:cursor-not-allowed disabled:opacity-60"
                       >
@@ -1247,23 +1230,12 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
                           </>
                         ) : providerAuthMeta.ready ? (
                           "Connected"
+                        ) : providerAuthNeedsCallback ? (
+                          "Waiting for callback"
+                        ) : providerAuthState === "running" ? (
+                          "Waiting for sign-in"
                         ) : (
                           "Connect provider"
-                        )}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void refreshProviderAuth()}
-                        disabled={providerAuthBusy}
-                        className="inline-flex items-center gap-2 rounded-full border border-sky-400/20 bg-sky-500/10 px-3 py-2 text-xs font-medium text-sky-50 hover:bg-sky-500/15 disabled:cursor-not-allowed disabled:opacity-60"
-                      >
-                        {providerAuthAction === "refresh" ? (
-                          <>
-                            <LoaderCircle className="h-3.5 w-3.5 animate-spin" />
-                            Checking
-                          </>
-                        ) : (
-                          "Check authentication"
                         )}
                       </button>
                       {providerAuthSessionForProvider?.session?.running ? (
@@ -1346,6 +1318,9 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
                                   "Submit callback"
                                 )}
                               </button>
+                              <div className="text-xs leading-6 text-sky-100/70">
+                                After you submit, Armorer will keep checking OpenClaw automatically. You should not need to click anything else.
+                              </div>
                             </div>
                           </div>
                         ) : null}
