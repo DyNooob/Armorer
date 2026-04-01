@@ -8,6 +8,7 @@ import pty
 import re
 import select
 import shlex
+import shutil
 import signal
 import subprocess
 import threading
@@ -281,11 +282,16 @@ def _start_provider_auth_process(install_dir: Path, provider: str) -> ProviderAu
         prefer_exec_delegate=True,
         allow_any_exec_delegate=True,
     )
+    cmd = list(built["cmd"])
+    if shutil.which("script"):
+        # `script` forces an interactive pseudo-terminal around Docker compose,
+        # which is required for OpenClaw's OAuth login flows.
+        cmd = ["script", "-q", "-c", shlex.join(cmd), "/dev/null"]
     master_fd, slave_fd = pty.openpty()
     flags = fcntl.fcntl(master_fd, fcntl.F_GETFL)
     fcntl.fcntl(master_fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
     process = subprocess.Popen(
-        built["cmd"],
+        cmd,
         cwd=install_dir,
         stdin=slave_fd,
         stdout=slave_fd,
