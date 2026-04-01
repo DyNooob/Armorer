@@ -110,6 +110,9 @@ type OpenClawSetupContext = {
       key: string;
       name: string;
       description: string;
+      primary_env?: string | null;
+      required_env: string[];
+      present_env?: string[];
       ready: boolean;
       missing_env: string[];
       missing_bins: string[];
@@ -174,6 +177,7 @@ type OpenClawSetupForm = {
   enabledSkills: string[];
   webSearchProvider: string;
   webSearchApiKey: string;
+  extraSecrets: Record<string, string>;
   pairingCode: string;
   accessMode: "local" | "remote_tailscale";
   remoteHost: string;
@@ -249,6 +253,7 @@ function newSetupForm(payload: OpenClawSetupPayload): OpenClawSetupForm {
     enabledSkills: current.enabled_skills || [],
     webSearchProvider: current.web_search_provider || "disabled",
     webSearchApiKey: "",
+    extraSecrets: {},
     pairingCode: String(payload.pending_pairings?.[0]?.code || ""),
     accessMode: current.access_mode === "remote_tailscale" ? "remote_tailscale" : "local",
     remoteHost: String(current.remote_host || ""),
@@ -452,6 +457,30 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
     () => payload?.context.options.skills.filter((skill) => !skill.ready).length || 0,
     [payload],
   );
+  const selectedSkillCredentialGroups = useMemo(() => {
+    if (!payload || !form) return [];
+    return payload.context.options.skills
+      .filter((skill) => form.enabledSkills.includes(skill.key))
+      .map((skill) => {
+        const envKeys = [...new Set([...(skill.required_env || []), skill.primary_env || ""])]
+          .map((value) => String(value || "").trim())
+          .filter(Boolean);
+        return {
+          skill,
+          envKeys: envKeys.map((envKey) => {
+            const meta = payload.context.credentials?.[envKey];
+            return {
+              key: envKey,
+              present: Boolean(meta?.present),
+              title: meta?.help?.title || envKey,
+              summary: meta?.help?.summary || `Optional: provide ${envKey} for ${skill.name || skill.key}.`,
+              where: meta?.help?.where || "This secret is stored for this OpenClaw agent and applied to the runtime on save.",
+            };
+          }),
+        };
+      })
+      .filter((group) => group.envKeys.length > 0);
+  }, [form, payload]);
   const pairingPending = Boolean(payload?.pending_pairings?.length);
   const pairingReady = Boolean(form?.telegramEnabled && (telegramBotMeta?.present || form?.telegramBotToken.trim()));
   const runtimeReadyForPairing = useMemo(() => {
@@ -488,6 +517,7 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
     if (form.providerApiKey.trim()) return true;
     if (form.telegramBotToken.trim()) return true;
     if (form.webSearchApiKey.trim()) return true;
+    if (Object.values(form.extraSecrets || {}).some((value) => String(value || "").trim())) return true;
     return false;
   }, [form, payload]);
   const setupApplied = Boolean(payload && !payload.setup.requires_setup && !hasPendingConfigChanges);
@@ -644,7 +674,16 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
     setMessage("");
     setMessageTone("info");
     try {
-      const applyBody = { ...form, pairingCode: "", accessMode: form.accessMode, remoteHost: form.remoteHost };
+      const extraSecrets = Object.fromEntries(
+        Object.entries(form.extraSecrets || {}).filter(([, value]) => String(value || "").trim()),
+      );
+      const applyBody = {
+        ...form,
+        extraSecrets,
+        pairingCode: "",
+        accessMode: form.accessMode,
+        remoteHost: form.remoteHost,
+      };
       const res = await authorizedFetch(`/api/openclaw/setup?agent=${encodeURIComponent(alias)}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1519,6 +1558,56 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
                 );
               })}
             </div>
+
+            {selectedSkillCredentialGroups.length ? (
+              <div className="mt-5 rounded-[24px] border border-zinc-800/80 bg-zinc-950/55 p-5">
+                <div className="text-[11px] uppercase tracking-[0.24em] text-zinc-500">Optional skill credentials</div>
+                <div className="mt-2 text-sm text-zinc-300">
+                  Add any tokens your selected skills need now. Armorer will store them for this OpenClaw agent and apply them when setup is saved.
+                </div>
+                <div className="mt-4 space-y-4">
+                  {selectedSkillCredentialGroups.map(({ skill, envKeys }) => (
+                    <div key={skill.key} className="rounded-[20px] border border-zinc-800/80 bg-zinc-950/70 p-4">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <div className="text-sm font-medium text-zinc-100">{skill.name || skill.key}</div>
+                        {tonePill(skill.ready ? "Ready now" : "Can be completed here", skill.ready ? "good" : "warn")}
+                      </div>
+                      <div className="mt-4 space-y-4">
+                        {envKeys.map((envMeta) => (
+                          <div key={`${skill.key}-${envMeta.key}`}>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <div className="text-sm font-medium text-zinc-100">{envMeta.title}</div>
+                              {tonePill(envMeta.present ? "Already configured" : "Optional", envMeta.present ? "good" : "neutral")}
+                            </div>
+                            <p className="mt-1 text-sm leading-7 text-zinc-400">{envMeta.summary}</p>
+                            <input
+                              type="password"
+                              value={form.extraSecrets?.[envMeta.key] || ""}
+                              onChange={(event) =>
+                                setForm((current) =>
+                                  current
+                                    ? {
+                                        ...current,
+                                        extraSecrets: {
+                                          ...(current.extraSecrets || {}),
+                                          [envMeta.key]: event.target.value,
+                                        },
+                                      }
+                                    : current,
+                                )
+                              }
+                              className="mt-3 w-full rounded-2xl border border-zinc-800 bg-zinc-900/80 px-4 py-3 text-sm text-zinc-100"
+                              placeholder={envMeta.present ? `Paste a new ${envMeta.key} to replace the saved value` : `Paste ${envMeta.key}`}
+                            />
+                            <p className="mt-2 text-xs leading-6 text-zinc-500">{envMeta.where}</p>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ) : null}
           </div>
           ) : null}
 

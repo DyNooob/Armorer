@@ -177,6 +177,9 @@ def _channel_secret_value(cfg: ConfigManager, agent: str, key_name: str) -> Opti
 
 
 def _secret_value(cfg: ConfigManager, agent: str, key_name: str) -> Optional[str]:
+    scoped_value = cfg.get_scoped_secret(agent, key_name, fallback_to_global=False)
+    if isinstance(scoped_value, str) and scoped_value.strip():
+        return scoped_value
     if _is_channel_secret(key_name):
         return _channel_secret_value(cfg, agent, key_name)
     return cfg.find_vault_key(key_name) or cfg.get_key(key_name)
@@ -322,11 +325,16 @@ def _credential_hint(key_name: str) -> Dict[str, str]:
     return dict(CREDENTIAL_HELP.get(key_name) or {})
 
 
-def _list_skill_metadata(install_dir: Path, cfg: ConfigManager, staged_secrets: Optional[Dict[str, str]] = None) -> List[Dict[str, Any]]:
+def _list_skill_metadata(
+    install_dir: Path,
+    cfg: ConfigManager,
+    agent: str,
+    staged_secrets: Optional[Dict[str, str]] = None,
+) -> List[Dict[str, Any]]:
     staged = staged_secrets or {}
 
     def env_lookup(name: str) -> Optional[str]:
-        return staged.get(name) or cfg.find_vault_key(name) or cfg.get_key(name)
+        return staged.get(name) or _secret_value(cfg, agent, name)
 
     skills: List[Dict[str, Any]] = []
     for skill in discover_openclaw_skills(install_dir):
@@ -342,6 +350,11 @@ def _list_skill_metadata(install_dir: Path, cfg: ConfigManager, staged_secrets: 
                 "description": skill.description,
                 "primary_env": skill.primary_env,
                 "required_env": list(skill.required_env),
+                "present_env": [
+                    env_name
+                    for env_name in dict.fromkeys([skill.primary_env, *skill.required_env])
+                    if env_name and env_lookup(env_name)
+                ],
                 "required_bins": list(skill.required_bins),
                 "ready": check.ready,
                 "missing_env": list(check.missing_env),
@@ -376,6 +389,7 @@ def _merge_config(current: OpenClawInstanceConfig, config_patch: Dict[str, Any])
 
 
 def _prepare_skill_settings(
+    agent: str,
     install_dir: Path,
     cfg: ConfigManager,
     selected_skills: List[str],
@@ -388,7 +402,7 @@ def _prepare_skill_settings(
     selected_skill_objs = [catalog[name] for name in selected_skills if name in catalog]
 
     def env_lookup(name: str) -> Optional[str]:
-        return staged_secrets.get(name) or cfg.find_vault_key(name) or cfg.get_key(name)
+        return staged_secrets.get(name) or _secret_value(cfg, agent, name)
 
     runtime_result = ensure_openclaw_skill_runtime_dependencies(install_dir, selected_skill_objs)
     warnings.extend(runtime_result.get("warnings", []))
@@ -506,6 +520,16 @@ def get_openclaw_setup_context(agent: str) -> Dict[str, Any]:
             "present": bool(_secret_value(cfg, agent, env_key)),
             "help": _credential_hint(env_key),
         }
+    for skill in discover_openclaw_skills(install_dir):
+        for env_key in dict.fromkeys([skill.primary_env, *skill.required_env]):
+            if not env_key:
+                continue
+            required_credentials[env_key] = {
+                "kind": "skill",
+                "skill": skill.key,
+                "present": bool(_secret_value(cfg, agent, env_key)),
+                "help": _credential_hint(env_key),
+            }
 
     provider_env = _PROVIDER_ENV_KEYS.get(current.primary_provider, "")
     current_provider_key_present = bool(provider_env and _secret_value(cfg, agent, provider_env))
@@ -609,7 +633,7 @@ def get_openclaw_setup_context(agent: str) -> Dict[str, Any]:
             "web_search_providers": list(_WEB_CHOICES),
             "channels": list(_CHANNEL_CHOICES),
             "access_modes": ["local", "remote_tailscale"],
-            "skills": _list_skill_metadata(install_dir, cfg),
+            "skills": _list_skill_metadata(install_dir, cfg, agent),
         },
         "tailscale": tailscale,
         "credentials": required_credentials,
@@ -691,6 +715,7 @@ def validate_openclaw_selection(
         errors.append(f"Unknown skills selected: {', '.join(invalid_skills)}.")
 
     ready_skills, skill_settings, skill_warnings = _prepare_skill_settings(
+        agent,
         install_dir,
         cfg,
         list(proposed.enabled_skills),
@@ -783,8 +808,10 @@ def apply_openclaw_config(
             cfg.set_key(key_name, value)
         elif _is_channel_secret(key_name):
             cfg.save_scoped_secret(agent, key_name, value, description=description)
-        else:
+        elif key_name in set(_PROVIDER_ENV_KEYS.values()) | set(_WEB_ENV_KEYS.values()):
             cfg.save_to_vault(key_name, value, description=description)
+        else:
+            cfg.save_scoped_secret(agent, key_name, value, description=description)
 
     if not validation.get("ok"):
         return validation
@@ -943,5 +970,29 @@ def apply_openclaw_config(
         "channel_verification": channel_verify,
         "pairing_approval": pairing_result,
         "tailscale_publish": tailscale_publish,
+        "result": result,
+    }
+
+
+@tool(category="setup_state", verification_level="secret_mutation")
+def set_openclaw_secret(agent: str, key: str, value: str) -> Dict[str, Any]:
+    """Store or update an OpenClaw runtime secret for a specific agent."""
+    normalized_key = str(key or "").strip()
+    normalized_value = str(value or "").strip()
+    if not normalized_key or not normalized_value:
+        return {"ok": False, "message": "Both key and value are required."}
+    result = apply_openclaw_config(
+        agent,
+        config_patch={},
+        secrets={normalized_key: normalized_value},
+        bind_channels=False,
+    )
+    if not result.get("ok"):
+        return result
+    return {
+        "ok": True,
+        "agent": agent,
+        "key": normalized_key,
+        "message": f"Saved {normalized_key} for OpenClaw agent '{agent}'.",
         "result": result,
     }

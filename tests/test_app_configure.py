@@ -5,10 +5,12 @@ from unittest.mock import MagicMock, patch
 from typer.testing import CliRunner
 
 from armorer.apps.openclaw import OpenClawInstanceConfig, apply_openclaw_instance_config
+from armorer.apps.openclaw.skills import OpenClawSkill
 from armorer.tools.app_setup import (
     _openclaw_tailscale_state,
     apply_openclaw_config,
     get_openclaw_setup_context,
+    set_openclaw_secret,
     validate_openclaw_selection,
 )
 from armorer.main import _configure_openclaw_instance, _prompt_openclaw_pairing_followup, app
@@ -112,6 +114,82 @@ def test_get_openclaw_setup_context_includes_openai_codex_oauth_hint(
     assert context["options"]["provider_setup_hints"]["amazon-bedrock"]["title"] == "Amazon Bedrock credentials"
     assert context["options"]["provider_credential_keys"]["kimi-coding"] == "KIMI_API_KEY"
     assert context["options"]["provider_credential_keys"]["vercel-ai-gateway"] == "AI_GATEWAY_API_KEY"
+
+
+@patch("armorer.tools.app_setup._provider_runtime_auth_statuses")
+@patch("armorer.tools.app_setup._openclaw_provider_catalog")
+@patch("armorer.tools.app_setup._openclaw_tailscale_state")
+@patch("armorer.tools.app_setup.discover_openclaw_skills")
+@patch("armorer.tools.app_setup.ConfigManager")
+@patch("armorer.tools.app_setup.AppRegistry")
+def test_get_openclaw_setup_context_includes_skill_secret_requirements(
+    mock_registry_cls,
+    mock_cfg_cls,
+    mock_discover_skills,
+    mock_tailscale,
+    mock_provider_catalog,
+    mock_provider_auth,
+    tmp_path,
+):
+    install_dir = tmp_path / "openclaw"
+    install_dir.mkdir()
+    app_meta = SimpleNamespace(
+        agent_id="openclaw",
+        name="openclaw",
+        install_path=str(install_dir),
+        app_config_state={},
+        managed_files=[],
+        channels_enabled=[],
+        skills_enabled=["gh-issues"],
+        injected_skills=[],
+    )
+    registry = MagicMock()
+    registry.get_app.return_value = app_meta
+    mock_registry_cls.return_value = registry
+
+    cfg = MagicMock()
+    cfg.find_vault_key.return_value = None
+    cfg.get_key.return_value = None
+    cfg.get_scoped_secret.return_value = None
+    mock_cfg_cls.return_value = cfg
+    mock_discover_skills.return_value = [
+        OpenClawSkill(
+            key="gh-issues",
+            name="GitHub Issues",
+            description="Track GitHub issues",
+            skill_dir=install_dir / "skills" / "gh-issues",
+            primary_env="GH_TOKEN",
+            required_env=["GH_TOKEN"],
+        )
+    ]
+    mock_provider_catalog.return_value = {
+        "providers": ["openai-codex"],
+        "provider_default_models": {"openai-codex": "gpt-5.4"},
+        "provider_models": {"openai-codex": ["gpt-5.4"]},
+        "discovery_error": "",
+    }
+    mock_provider_auth.return_value = {"openai-codex": {"ready": True}}
+    mock_tailscale.return_value = {
+        "configured": True,
+        "local_available": True,
+        "local_logged_in": True,
+        "remote_available": True,
+        "remote_logged_in": True,
+        "remote_magicdns_name": "raspberrypi.tailnet.ts.net",
+        "tailnet_name": "tailnet.ts.net",
+        "reachable": True,
+        "serve_enabled": True,
+        "serve_configured": True,
+        "serve_enable_url": "",
+        "last_check_error": "",
+    }
+
+    context = get_openclaw_setup_context("openclaw")
+
+    assert context["credentials"]["GH_TOKEN"]["kind"] == "skill"
+    assert context["credentials"]["GH_TOKEN"]["skill"] == "gh-issues"
+    assert context["credentials"]["GH_TOKEN"]["present"] is False
+    assert context["options"]["skills"][0]["required_env"] == ["GH_TOKEN"]
 
 
 @patch("armorer.tools.app_setup.tailscale_serve_status_summary")
@@ -227,6 +305,108 @@ def test_apply_openclaw_config_uses_local_tailscale_publish_for_same_machine_rem
 
     assert result["ok"] is True
     mock_ensure_tailscale_serve.assert_called_once_with("localhost:3000", host=None)
+
+
+@patch("armorer.tools.app_setup.ensure_tailscale_serve")
+@patch("armorer.tools.app_setup.resolve_openclaw_registered_install_path")
+@patch("armorer.tools.app_setup.load_openclaw_instance_config")
+@patch("armorer.tools.app_setup.validate_openclaw_selection")
+@patch("armorer.tools.app_setup.apply_openclaw_instance_config")
+@patch("armorer.tools.app_setup.AppRegistry")
+@patch("armorer.tools.app_setup.ConfigManager")
+def test_apply_openclaw_config_saves_generic_runtime_secret_as_scoped(
+    mock_cfg_cls,
+    mock_registry_cls,
+    mock_apply_instance_config,
+    mock_validate,
+    mock_load_config,
+    mock_resolve_install,
+    mock_ensure_tailscale_serve,
+    tmp_path,
+):
+    install_dir = tmp_path / "openclaw"
+    install_dir.mkdir()
+    app_meta = SimpleNamespace(
+        agent_id="openclaw",
+        name="openclaw",
+        install_path=str(install_dir),
+        app_config_state={},
+        managed_files=[],
+        channels_enabled=["telegram"],
+        skills_enabled=["gh-issues"],
+        injected_skills=[],
+    )
+    registry = MagicMock()
+    registry.get_app.return_value = app_meta
+    mock_registry_cls.return_value = registry
+    mock_resolve_install.return_value = install_dir
+    mock_load_config.return_value = OpenClawInstanceConfig(
+        access_mode="local",
+        primary_provider="openai-codex",
+        default_model="gpt-5.4",
+        enabled_channels=["telegram"],
+        enabled_skills=["gh-issues"],
+        trusted_proxies=[],
+        skill_settings={},
+        web_search_provider="disabled",
+    )
+    cfg = MagicMock()
+    cfg.find_vault_key.return_value = None
+    cfg.get_key.return_value = None
+    cfg.get_scoped_secret.return_value = None
+    mock_cfg_cls.return_value = cfg
+    mock_validate.return_value = {
+        "ok": True,
+        "warnings": [],
+        "errors": [],
+        "missing_credentials": [],
+        "prepared_skills": ["gh-issues"],
+        "skill_settings": {"gh-issues": {"enabled": True, "apiKey": "ghp_test"}},
+        "proposed_config": {
+            **OpenClawInstanceConfig(
+                access_mode="local",
+                primary_provider="openai-codex",
+                default_model="gpt-5.4",
+                enabled_channels=["telegram"],
+                enabled_skills=["gh-issues"],
+                trusted_proxies=[],
+                skill_settings={},
+                web_search_provider="disabled",
+            ).__dict__,
+            "skill_settings": {"gh-issues": {"enabled": True, "apiKey": "ghp_test"}},
+        },
+    }
+    mock_apply_instance_config.return_value = {
+        "app_config_state": {},
+        "managed_files": [],
+        "channels_enabled": ["telegram"],
+        "skills_enabled": ["gh-issues"],
+        "runtime_env_changed": False,
+        "bootstrap_config_changed": False,
+        "compose_changed": False,
+        "runtime_access_issues": [],
+    }
+    mock_ensure_tailscale_serve.return_value = {"ok": True, "configured": True, "message": ""}
+
+    result = apply_openclaw_config("openclaw", secrets={"GH_TOKEN": "ghp_test"}, bind_channels=False)
+
+    assert result["ok"] is True
+    cfg.save_scoped_secret.assert_called_once_with("openclaw", "GH_TOKEN", "ghp_test", description="OpenClaw credential for openclaw")
+
+
+@patch("armorer.tools.app_setup.apply_openclaw_config")
+def test_set_openclaw_secret_uses_apply_openclaw_config(mock_apply):
+    mock_apply.return_value = {"ok": True, "message": "Applied"}
+
+    result = set_openclaw_secret("openclaw", "GH_TOKEN", "ghp_test")
+
+    assert result["ok"] is True
+    mock_apply.assert_called_once_with(
+        "openclaw",
+        config_patch={},
+        secrets={"GH_TOKEN": "ghp_test"},
+        bind_channels=False,
+    )
 
 
 @patch("armorer.main._prepare_openclaw_skills")

@@ -1665,6 +1665,13 @@ def apply_openclaw_setup(agent: str, payload: dict[str, Any]) -> dict[str, Any]:
     web_secret = str(payload.get("webSearchApiKey") or "").strip()
     if web_key and web_secret:
         secrets[web_key] = web_secret
+    extra_secrets = payload.get("extraSecrets") or {}
+    if isinstance(extra_secrets, dict):
+        for raw_key, raw_value in extra_secrets.items():
+            key_name = str(raw_key or "").strip()
+            value = str(raw_value or "").strip()
+            if key_name and value:
+                secrets[key_name] = value
 
     cfg = ConfigManager()
     armorer_telegram_token = str(cfg.get_armorer_telegram_bot_token() or cfg.get_key("TELEGRAM_BOT_TOKEN") or "").strip()
