@@ -17,6 +17,7 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Optional
+from urllib.parse import urlparse
 
 from armorer.compose_runtime import build_compose_service_command, load_compose_services
 
@@ -247,7 +248,7 @@ def _read_session_output(session: ProviderAuthSession) -> None:
         (
             item
             for item in urls
-            if "127.0.0.1" not in item and "localhost" not in item
+            if (urlparse(item).hostname or "").strip().lower() not in {"127.0.0.1", "localhost"}
         ),
         "",
     )
