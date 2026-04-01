@@ -233,20 +233,22 @@ def _serve_status_matches_target(summary: Dict[str, Any], target: str) -> bool:
         return False
 
     candidates: list[str] = []
-    background = raw.get("Background")
-    if isinstance(background, dict):
-        for listener in background.values():
-            if isinstance(listener, dict):
-                proxy = str(listener.get("Proxy") or listener.get("proxy") or "").strip()
-                if proxy:
-                    candidates.append(_normalize_proxy_target(proxy))
-    foreground = raw.get("Foreground")
-    if isinstance(foreground, dict):
-        for listener in foreground.values():
-            if isinstance(listener, dict):
-                proxy = str(listener.get("Proxy") or listener.get("proxy") or "").strip()
-                if proxy:
-                    candidates.append(_normalize_proxy_target(proxy))
+
+    def _collect_proxy_targets(value: Any) -> None:
+        if isinstance(value, dict):
+            for key, nested in value.items():
+                if str(key).lower() == "proxy":
+                    normalized = _normalize_proxy_target(str(nested or ""))
+                    if normalized:
+                        candidates.append(normalized)
+                else:
+                    _collect_proxy_targets(nested)
+        elif isinstance(value, list):
+            for nested in value:
+                _collect_proxy_targets(nested)
+
+    _collect_proxy_targets(raw.get("Background"))
+    _collect_proxy_targets(raw.get("Foreground"))
 
     return normalized_target in candidates
 
