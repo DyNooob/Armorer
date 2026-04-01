@@ -1271,6 +1271,14 @@ def ensure_armorer_ui_container(
     project_root = Path.cwd()
     ui_dir = project_root / "web" / "armorer-ui-selfhost"
     dockerfile = ui_dir / "Dockerfile"
+    managed_ui_api_base = resolve_managed_host_ui_api_base(str(api_base or "").strip())
+    if not _ensure_host_ui_api_process(
+        managed_ui_api_base,
+        force_restart=force_rebuild,
+        project_root=project_root,
+    ):
+        console.print("[yellow]Armorer UI API is not reachable; skipping UI container bootstrap.[/yellow]")
+        return False
     _agent_dbg_ui(
         "H3",
         "core_lifecycle:ensure_armorer_ui_container",
@@ -1280,6 +1288,7 @@ def ensure_armorer_ui_container(
             "ui_dir_exists": ui_dir.is_dir(),
             "dockerfile_exists": dockerfile.exists(),
             "host_port": int(host_port),
+            "managed_ui_api_base": managed_ui_api_base,
         },
     )
     if not dockerfile.exists():

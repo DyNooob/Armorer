@@ -116,8 +116,17 @@ def test_ensure_self_docker_image_can_skip_prompted_rebuild(mock_run, mock_print
 
 @patch("armorer.cli.core_lifecycle.inspect_named_container")
 @patch("armorer.cli.core_lifecycle.docker_runner.docker_rm")
+@patch("armorer.cli.core_lifecycle._ensure_host_ui_api_process", return_value=True)
+@patch("armorer.cli.core_lifecycle.resolve_managed_host_ui_api_base", return_value="http://127.0.0.1:8788")
 @patch("armorer.cli.core_lifecycle.subprocess.run")
-def test_ensure_armorer_ui_container_rebuilds_when_image_is_stale(mock_run, mock_rm, mock_inspect, tmp_path):
+def test_ensure_armorer_ui_container_rebuilds_when_image_is_stale(
+    mock_run,
+    mock_resolve_ui_api_base,
+    mock_ensure_ui_api,
+    mock_rm,
+    mock_inspect,
+    tmp_path,
+):
     ui_dir = tmp_path / "web" / "armorer-ui-selfhost"
     ui_dir.mkdir(parents=True)
     (ui_dir / "Dockerfile").write_text("FROM node:20-alpine\n")
@@ -135,11 +144,42 @@ def test_ensure_armorer_ui_container_rebuilds_when_image_is_stale(mock_run, mock
                 ]
                 assert ensure_armorer_ui_container() is True
 
+    mock_resolve_ui_api_base.assert_called_once_with("")
+    mock_ensure_ui_api.assert_called_once_with(
+        "http://127.0.0.1:8788",
+        force_restart=False,
+        project_root=tmp_path,
+    )
     assert mock_rm.called
     build_cmd = mock_run.call_args_list[0].args[0]
     assert build_cmd[:3] == ["docker", "build", "-t"]
     assert _UI_DOCKER_IMAGE in build_cmd
     assert any("armorer.build_fingerprint=fp-ui" in str(part) for part in build_cmd)
+
+
+@patch("armorer.cli.core_lifecycle._ensure_host_ui_api_process", return_value=False)
+@patch("armorer.cli.core_lifecycle.resolve_managed_host_ui_api_base", return_value="http://127.0.0.1:8788")
+@patch("armorer.cli.core_lifecycle.subprocess.run")
+def test_ensure_armorer_ui_container_aborts_when_ui_api_cannot_start(
+    mock_run,
+    mock_resolve_ui_api_base,
+    mock_ensure_ui_api,
+    tmp_path,
+):
+    ui_dir = tmp_path / "web" / "armorer-ui-selfhost"
+    ui_dir.mkdir(parents=True)
+    (ui_dir / "Dockerfile").write_text("FROM node:20-alpine\n")
+
+    with patch("armorer.cli.core_lifecycle.Path.cwd", return_value=tmp_path):
+        assert ensure_armorer_ui_container(force_rebuild=True) is False
+
+    mock_resolve_ui_api_base.assert_called_once_with("")
+    mock_ensure_ui_api.assert_called_once_with(
+        "http://127.0.0.1:8788",
+        force_restart=True,
+        project_root=tmp_path,
+    )
+    mock_run.assert_not_called()
 
 
 @patch("armorer.cli.core_lifecycle.subprocess.run")
