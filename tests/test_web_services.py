@@ -3,6 +3,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from armorer.web.services import (
+    _openclaw_setup_state_from_context,
     _openclaw_tailscale_state,
     _openclaw_dashboard_state,
     _structured_settings_payload,
@@ -168,6 +169,66 @@ def test_openclaw_tailscale_state_reuses_local_status_for_same_machine_remote_ho
     assert state["remote_magicdns_name"] == "raspberrypi.tailnet.ts.net"
     assert status_calls == [None]
     assert serve_calls == [None]
+
+
+def test_openclaw_setup_state_accepts_oauth_provider_auth_without_env_key():
+    setup = _openclaw_setup_state_from_context(
+        {
+            "current_config": {
+                "primary_provider": "openai-codex",
+                "default_model": "gpt-5.4",
+                "enabled_channels": ["telegram"],
+                "enabled_skills": [],
+                "access_mode": "remote_tailscale",
+            },
+            "state_summary": {
+                "provider_credential_present": False,
+                "channel_state": {
+                    "telegram": {"missing_keys": []},
+                },
+            },
+            "options": {
+                "provider_auth_statuses": {
+                    "openai-codex": {"ready": True},
+                },
+            },
+            "tailscale": {"configured": True},
+        }
+    )
+
+    assert setup["provider_credential_present"] is False
+    assert setup["provider_auth_ready"] is True
+    assert setup["provider_ready"] is True
+    assert setup["telegram_ready"] is True
+    assert setup["requires_setup"] is False
+
+
+def test_openclaw_setup_state_still_requires_setup_when_provider_auth_is_missing():
+    setup = _openclaw_setup_state_from_context(
+        {
+            "current_config": {
+                "primary_provider": "openai-codex",
+                "default_model": "gpt-5.4",
+                "enabled_channels": ["telegram"],
+                "enabled_skills": [],
+            },
+            "state_summary": {
+                "provider_credential_present": False,
+                "channel_state": {
+                    "telegram": {"missing_keys": []},
+                },
+            },
+            "options": {
+                "provider_auth_statuses": {
+                    "openai-codex": {"ready": False},
+                },
+            },
+        }
+    )
+
+    assert setup["provider_auth_ready"] is False
+    assert setup["provider_ready"] is False
+    assert setup["requires_setup"] is True
 
 
 @patch("armorer.web.services.load_openclaw_instance_config")

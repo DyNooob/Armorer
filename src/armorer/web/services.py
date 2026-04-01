@@ -1417,6 +1417,7 @@ def _armorer_telegram_identity() -> dict[str, Any]:
 def _openclaw_setup_state_from_context(context: dict[str, Any]) -> dict[str, Any]:
     current = dict(context.get("current_config") or {})
     state_summary = dict(context.get("state_summary") or {})
+    options = dict(context.get("options") or {})
     channel_state = dict(state_summary.get("channel_state") or {})
     tailscale = dict(context.get("tailscale") or {})
     enabled_channels = list(current.get("enabled_channels") or [])
@@ -1424,15 +1425,20 @@ def _openclaw_setup_state_from_context(context: dict[str, Any]) -> dict[str, Any
     provider = str(current.get("primary_provider") or state_summary.get("provider") or "").strip()
     model = str(current.get("default_model") or state_summary.get("model") or "").strip()
     provider_credential_present = bool(state_summary.get("provider_credential_present"))
+    provider_auth_status = dict((options.get("provider_auth_statuses") or {}).get(provider) or {})
+    provider_auth_ready = bool(provider_auth_status.get("ready"))
+    provider_ready = provider_credential_present or provider_auth_ready
     telegram_enabled = "telegram" in enabled_channels
     telegram_channel = dict(channel_state.get("telegram") or {})
     telegram_ready = (not telegram_enabled) or not list(telegram_channel.get("missing_keys") or [])
-    requires_setup = bool((not enabled_channels) or (not provider_credential_present) or (telegram_enabled and not telegram_ready))
+    requires_setup = bool((not enabled_channels) or (not provider_ready) or (telegram_enabled and not telegram_ready))
     return {
         "requires_setup": requires_setup,
         "provider": provider,
         "model": model,
         "provider_credential_present": provider_credential_present,
+        "provider_auth_ready": provider_auth_ready,
+        "provider_ready": provider_ready,
         "enabled_channels": enabled_channels,
         "enabled_skills": enabled_skills,
         "telegram_ready": telegram_ready,
