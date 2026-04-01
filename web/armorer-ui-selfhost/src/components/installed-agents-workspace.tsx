@@ -904,6 +904,10 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
               (isOpenClaw || (isInfluencerPy && agent.dashboard_url)),
           );
           const remoteChecklist = tailscaleChecklist(agent.tailscale);
+          const showDashboardButton = Boolean(
+            agent.dashboard_url &&
+              (!isOpenClaw || (!setupRequired && (agent.access_mode !== "remote_tailscale" || agent.dashboard_ready))),
+          );
           const statusTone = isInstalling || isUninstalling ? "warn" : agentStatusTone(agent.status);
           const statusLabel = isUninstalling ? "Uninstalling" : isInstalling ? "Installing" : agentStatusLabel(agent.status);
           const statusSummary = isUninstalling
@@ -1045,7 +1049,7 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
                 >
                   Run
                 </button>
-                {agent.dashboard_url ? (
+                {showDashboardButton ? (
                   <button
                     type="button"
                     disabled={openingNativeUiAlias === agent.alias}
@@ -1058,7 +1062,7 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
                         Preparing native UI
                       </>
                     ) : (
-                      remoteTailscale && !agent.dashboard_ready ? "Set up Tailscale" : remoteTailscale ? "Open dashboard" : "Open native UI"
+                      remoteTailscale ? "Open dashboard" : "Open native UI"
                     )}
                   </button>
                 ) : null}
