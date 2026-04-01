@@ -17,7 +17,7 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Optional
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from armorer.compose_runtime import build_compose_service_command, load_compose_services
 
@@ -107,6 +107,20 @@ def _meaningful_recent_output(text: str, *, auth_url: str = "", needs_input: boo
         if item and item not in deduped:
             deduped.append(item)
     return deduped[-12:]
+
+
+def _auth_redirect_details(auth_url: str) -> tuple[str, str, bool]:
+    if not auth_url:
+        return "", "", False
+    try:
+        parsed = urlparse(auth_url)
+        redirect_values = parse_qs(parsed.query).get("redirect_uri") or []
+        redirect_uri = str(redirect_values[0] or "").strip() if redirect_values else ""
+        redirect_host = (urlparse(redirect_uri).hostname or "").strip().lower() if redirect_uri else ""
+        manual_capture_required = redirect_host in {"localhost", "127.0.0.1", "::1"}
+        return redirect_uri, redirect_host, manual_capture_required
+    except Exception:
+        return "", "", False
 
 
 def _extract_openclaw_json(text: str) -> Dict[str, Any]:
@@ -262,6 +276,7 @@ class ProviderAuthSession:
     completed_at: Optional[float] = None
 
     def snapshot(self) -> Dict[str, Any]:
+        redirect_uri, redirect_host, manual_capture_required = _auth_redirect_details(self.auth_url)
         return {
             "ok": True,
             "session_id": self.session_id,
@@ -274,6 +289,9 @@ class ProviderAuthSession:
             "prompt": self.prompt,
             "message": self.message,
             "auth_ready": self.auth_ready,
+            "redirect_uri": redirect_uri,
+            "redirect_host": redirect_host,
+            "manual_callback_capture_required": manual_capture_required,
             "exit_code": self.exit_code,
             "started_at": self.started_at,
             "last_update_at": self.last_update_at,

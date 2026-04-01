@@ -194,6 +194,9 @@ type ProviderAuthSession = {
     running: boolean;
     state: string;
     auth_url: string;
+    redirect_uri?: string;
+    redirect_host?: string;
+    manual_callback_capture_required?: boolean;
     needs_input: boolean;
     prompt: string;
     message: string;
@@ -1276,6 +1279,19 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
                     </div>
                     {providerAuthSessionForProvider?.session ? (
                       <div className="mt-4 space-y-3">
+                        {providerAuthSessionForProvider.session.manual_callback_capture_required ? (
+                          <div className="rounded-2xl border border-amber-500/20 bg-amber-500/10 p-4 text-sm leading-7 text-amber-100">
+                            <div className="font-medium text-amber-50">Remote-device callback note</div>
+                            <p className="mt-2">
+                              This provider redirects back to{" "}
+                              <span className="font-mono text-xs">{providerAuthSessionForProvider.session.redirect_uri || "localhost"}</span>.
+                              When you’re signing in from another device, that localhost page will fail to load. That is expected.
+                            </p>
+                            <p className="mt-2">
+                              After you finish signing in, copy the full failed URL from your browser address bar and paste it below. Armorer will hand that callback back to OpenClaw inside the runtime.
+                            </p>
+                          </div>
+                        ) : null}
                         {providerAuthSessionForProvider.session.auth_url ? (
                           <a
                             href={providerAuthSessionForProvider.session.auth_url}
@@ -1295,8 +1311,17 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
                               value={providerAuthInput}
                               onChange={(event) => setProviderAuthInput(event.target.value)}
                               className="mt-3 min-h-[110px] w-full rounded-2xl border border-zinc-800 bg-zinc-950/80 px-4 py-3 text-sm text-zinc-100"
-                              placeholder="Paste the final redirect URL or auth code"
+                              placeholder={
+                                providerAuthSessionForProvider.session.manual_callback_capture_required
+                                  ? "Paste the full failed localhost callback URL from your browser"
+                                  : "Paste the final redirect URL or auth code"
+                              }
                             />
+                            {providerAuthSessionForProvider.session.manual_callback_capture_required ? (
+                              <p className="mt-2 text-xs leading-6 text-sky-100/70">
+                                Example: <span className="font-mono">http://localhost:1455/auth/callback?code=...&amp;state=...</span>
+                              </p>
+                            ) : null}
                             <div className="mt-3 flex flex-wrap items-center gap-3">
                               <button
                                 type="button"

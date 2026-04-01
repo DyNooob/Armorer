@@ -3,6 +3,7 @@ from unittest.mock import patch
 
 from armorer.apps.openclaw.provider_auth import (
     ProviderAuthSession,
+    _auth_redirect_details,
     _meaningful_recent_output,
     _provider_runtime_preflight,
     start_provider_auth_session,
@@ -31,6 +32,16 @@ def test_meaningful_recent_output_compacts_interactive_noise():
     assert any("OAuth URL ready" in item for item in output)
     assert any("Paste the authorization code" in item for item in output)
     assert not any(item == "h" for item in output)
+
+
+def test_auth_redirect_details_flags_localhost_callback_as_manual_capture():
+    redirect_uri, redirect_host, manual_capture_required = _auth_redirect_details(
+        "https://auth.openai.com/oauth/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback"
+    )
+
+    assert redirect_uri == "http://localhost:1455/auth/callback"
+    assert redirect_host == "localhost"
+    assert manual_capture_required is True
 
 
 @patch("armorer.apps.openclaw.provider_auth.load_compose_services")
