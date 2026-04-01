@@ -44,8 +44,38 @@ CREDENTIAL_HELP: Dict[str, Dict[str, str]] = {
     },
     "OLLAMA_BASE_URL": {
         "title": "Ollama Base URL",
-        "summary": "Use the local or remote Ollama HTTP endpoint Armorer should call.",
-        "where": "Typical local value: http://localhost:11434/v1/",
+        "summary": "Use the native Ollama base URL that OpenClaw should call. OpenClaw expects the upstream Ollama endpoint, not an OpenAI-compatible /v1 suffix.",
+        "where": "Typical local value: http://localhost:11434",
+    },
+    "VLLM_API_KEY": {
+        "title": "vLLM API Key",
+        "summary": "Set the token OpenClaw should send to your vLLM server. If your self-hosted vLLM endpoint does not enforce auth, any non-empty value is fine for discovery.",
+        "where": "Use the token configured on your vLLM gateway, or a placeholder value if the endpoint is intentionally unauthenticated.",
+    },
+    "AI_GATEWAY_API_KEY": {
+        "title": "Vercel AI Gateway API Key",
+        "summary": "Create or reuse an AI Gateway key for requests routed through Vercel AI Gateway.",
+        "where": "Vercel dashboard -> AI Gateway -> API Keys.",
+    },
+    "CLOUDFLARE_AI_GATEWAY_API_KEY": {
+        "title": "Cloudflare AI Gateway API Key",
+        "summary": "Use the upstream provider key that Cloudflare AI Gateway should forward on requests.",
+        "where": "For Anthropic-backed gateways, use your Anthropic API key together with the Cloudflare gateway settings.",
+    },
+    "KILOCODE_API_KEY": {
+        "title": "Kilo Gateway API Key",
+        "summary": "Create a Kilo Gateway API key for routed model access.",
+        "where": "Kilo Gateway dashboard.",
+    },
+    "MINIMAX_API_KEY": {
+        "title": "MiniMax API Key",
+        "summary": "Create a MiniMax API key for MiniMax-hosted model access.",
+        "where": "MiniMax console -> API keys.",
+    },
+    "XIAOMI_API_KEY": {
+        "title": "Xiaomi MiMo API Key",
+        "summary": "Create a Xiaomi MiMo API key for Xiaomi-hosted model access.",
+        "where": "Xiaomi MiMo console or account settings.",
     },
     "TELEGRAM_BOT_TOKEN": {
         "title": "Telegram Bot Token",
@@ -89,7 +119,62 @@ CREDENTIAL_HELP: Dict[str, Dict[str, str]] = {
     },
     "MOONSHOT_API_KEY": {
         "title": "Moonshot API Key",
-        "summary": "Create a Moonshot API key if you want OpenClaw web search to use Kimi.",
+        "summary": "Create a Moonshot API key for the Moonshot API provider (`moonshot/...`).",
         "where": "Moonshot AI console -> API keys.",
+    },
+    "HUGGINGFACE_HUB_TOKEN": {
+        "title": "Hugging Face Token",
+        "summary": "Create a fine-grained Hugging Face token with Inference Provider access. OpenClaw also accepts the same value via HF_TOKEN.",
+        "where": "Hugging Face account settings -> Tokens.",
+    },
+    "NVIDIA_API_KEY": {
+        "title": "NVIDIA API Key",
+        "summary": "Create an NVIDIA API key for NVIDIA-hosted model endpoints.",
+        "where": "NVIDIA API catalog / NIM settings.",
+    },
+    "QIANFAN_API_KEY": {
+        "title": "Qianfan API Key",
+        "summary": "Create a Qianfan API key for Baidu Qianfan-hosted models.",
+        "where": "Baidu Qianfan console -> API keys.",
+    },
+    "VOLCANO_ENGINE_API_KEY": {
+        "title": "Volcengine API Key",
+        "summary": "Create a Volcengine (Doubao) API key for Volcengine-hosted models.",
+        "where": "Volcengine console -> API keys.",
+    },
+    "BYTEPLUS_API_KEY": {
+        "title": "BytePlus API Key",
+        "summary": "Create a BytePlus API key for BytePlus-hosted model access.",
+        "where": "BytePlus ModelArk console -> API keys.",
+    },
+    "VENICE_API_KEY": {
+        "title": "Venice API Key",
+        "summary": "Create a Venice API key for Venice-hosted model access.",
+        "where": "Venice dashboard -> API keys.",
+    },
+    "SGLANG_API_KEY": {
+        "title": "SGLang API Key",
+        "summary": "Set the token OpenClaw should send to your SGLang server. If your self-hosted endpoint does not enforce auth, any non-empty value is fine for discovery.",
+        "where": "Use the token configured on your SGLang gateway, or a placeholder value if the endpoint is intentionally unauthenticated.",
+    },
+    "ZAI_API_KEY": {
+        "title": "Z.AI API Key",
+        "summary": "Create a Z.AI API key for GLM / Z.AI-hosted model access.",
+        "where": "Z.AI console -> API keys.",
+    },
+    "MODELSTUDIO_API_KEY": {
+        "title": "Model Studio API Key",
+        "summary": "Create a Qwen / Model Studio API key for Model Studio-hosted model access.",
+        "where": "Alibaba Cloud Model Studio console -> API keys.",
+    },
+    "SYNTHETIC_API_KEY": {
+        "title": "Synthetic API Key",
+        "summary": "Create a Synthetic API key for Synthetic-hosted model access.",
+        "where": "Synthetic dashboard -> API keys.",
+    },
+    "LITELLM_API_KEY": {
+        "title": "LiteLLM Virtual Key",
+        "summary": "Use the LiteLLM virtual key or proxy token configured on your LiteLLM gateway.",
+        "where": "LiteLLM proxy settings or dashboard.",
     },
 }

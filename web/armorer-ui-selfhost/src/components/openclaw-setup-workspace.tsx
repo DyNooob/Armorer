@@ -80,6 +80,12 @@ type OpenClawSetupContext = {
     access_modes?: Array<"local" | "remote_tailscale">;
     web_search_providers?: string[];
     provider_credential_keys: Record<string, string>;
+    provider_setup_hints?: Record<string, {
+      title?: string;
+      summary?: string;
+      where?: string;
+      input_required?: boolean;
+    }>;
     provider_default_models: Record<string, string>;
     provider_models: Record<string, string[]>;
     provider_discovery_error?: string;
@@ -330,6 +336,10 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
       where: value.help?.where || "",
       present: Boolean(value.present),
     };
+  }, [payload, form]);
+  const providerSetupHint = useMemo(() => {
+    if (!payload || !form) return null;
+    return payload.context.options.provider_setup_hints?.[form.provider] || null;
   }, [payload, form]);
   const webSearchMeta = useMemo(() => {
     if (!payload || !form || !form.webSearchProvider || form.webSearchProvider === "disabled") return null;
@@ -932,6 +942,19 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
                   </>
                 )}
                 {providerCredentialMeta.where ? <p className="mt-2 text-xs leading-6 text-zinc-500">{providerCredentialMeta.where}</p> : null}
+              </div>
+            ) : providerSetupHint ? (
+              <div className="mt-4 rounded-[22px] border border-sky-500/20 bg-sky-500/10 p-4">
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="text-sm font-medium text-sky-100">{providerSetupHint.title || `${form.provider} setup`}</div>
+                  {tonePill("Provider-specific sign-in", "neutral")}
+                </div>
+                <p className="mt-2 text-sm leading-7 text-sky-100/85">
+                  {providerSetupHint.summary || `This provider needs a dedicated setup flow inside OpenClaw.`}
+                </p>
+                {providerSetupHint.where ? (
+                  <p className="mt-2 text-xs leading-6 text-sky-100/70">{providerSetupHint.where}</p>
+                ) : null}
               </div>
             ) : (
               <div className="mt-4 rounded-[22px] border border-amber-500/20 bg-amber-500/10 p-4 text-sm leading-7 text-amber-200">

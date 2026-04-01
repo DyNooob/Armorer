@@ -57,6 +57,45 @@ _WEB_ENV_KEYS = {
     "kimi": "MOONSHOT_API_KEY",
 }
 
+_PROVIDER_SETUP_HINTS = {
+    "openai-codex": {
+        "title": "OpenAI Codex OAuth",
+        "summary": "This provider uses OpenClaw's Codex OAuth flow instead of a plain API key. Sign in through OpenClaw so it can store the per-agent OAuth profile.",
+        "where": "Run `openclaw models auth login --provider openai-codex` inside the OpenClaw runtime, or use the OpenClaw onboarding flow with the openai-codex auth choice.",
+        "input_required": False,
+    },
+    "amazon-bedrock": {
+        "title": "Amazon Bedrock credentials",
+        "summary": "Amazon Bedrock uses AWS credentials and region configuration, not a single API key field.",
+        "where": "Configure the OpenClaw runtime with AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_REGION, or another supported AWS credential chain before choosing amazon-bedrock models.",
+        "input_required": False,
+    },
+    "qwen": {
+        "title": "Qwen provider setup",
+        "summary": "OpenClaw documents Qwen portal auth separately from the normal API-key providers. For production, OpenClaw recommends the Model Studio provider instead of the legacy Qwen portal flow.",
+        "where": "Prefer the `modelstudio` provider with MODELSTUDIO_API_KEY. If you intentionally use legacy Qwen portal auth, complete that login inside OpenClaw first.",
+        "input_required": False,
+    },
+    "google-gemini-cli": {
+        "title": "Google Gemini CLI auth",
+        "summary": "This provider uses the Google Gemini CLI auth flow rather than a plain API key entry in Armorer.",
+        "where": "Complete the Google Gemini CLI login flow inside the OpenClaw runtime before selecting this provider.",
+        "input_required": False,
+    },
+    "google-vertex": {
+        "title": "Google Vertex auth",
+        "summary": "This provider expects Google Cloud / Vertex credentials rather than a single Gemini API key field.",
+        "where": "Configure ADC or service-account credentials for the OpenClaw runtime, then use the Google Vertex provider.",
+        "input_required": False,
+    },
+    "github-copilot": {
+        "title": "GitHub Copilot auth",
+        "summary": "GitHub Copilot uses its own sign-in flow instead of a plain API key field in Armorer.",
+        "where": "Complete the GitHub Copilot login flow inside OpenClaw before selecting this provider.",
+        "input_required": False,
+    },
+}
+
 
 def _normalize_openclaw_access_mode(value: Any) -> str:
     mode = str(value or "").strip().lower()
@@ -521,6 +560,7 @@ def get_openclaw_setup_context(agent: str) -> Dict[str, Any]:
                 for provider, env_key in _PROVIDER_ENV_KEYS.items()
                 if env_key
             },
+            "provider_setup_hints": dict(_PROVIDER_SETUP_HINTS),
             "provider_default_models": dict(
                 provider_catalog.get("provider_default_models")
                 or {provider: _default_model(provider) for provider in _PROVIDER_CHOICES}

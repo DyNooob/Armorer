@@ -19,7 +19,6 @@ from armorer.openclaw_config import (
 
 OPENCLAW_PROVIDER_ENV_KEYS = {
     "openai": "OPENAI_API_KEY",
-    "openai-codex": "OPENAI_API_KEY",
     "anthropic": "ANTHROPIC_API_KEY",
     "gemini": "GEMINI_API_KEY",
     "google": "GEMINI_API_KEY",
@@ -27,6 +26,7 @@ OPENCLAW_PROVIDER_ENV_KEYS = {
     "xai": "XAI_API_KEY",
     "moonshot": "MOONSHOT_API_KEY",
     "kimi": "KIMI_API_KEY",
+    "kimi-coding": "KIMI_API_KEY",
     "mistral": "MISTRAL_API_KEY",
     "together": "TOGETHER_API_KEY",
     "cerebras": "CEREBRAS_API_KEY",
@@ -38,11 +38,17 @@ OPENCLAW_PROVIDER_ENV_KEYS = {
     "byteplus": "BYTEPLUS_API_KEY",
     "venice": "VENICE_API_KEY",
     "sglang": "SGLANG_API_KEY",
+    "vllm": "VLLM_API_KEY",
     "zai": "ZAI_API_KEY",
     "modelstudio": "MODELSTUDIO_API_KEY",
     "synthetic": "SYNTHETIC_API_KEY",
     "litellm": "LITELLM_API_KEY",
     "openrouter": "OPENROUTER_API_KEY",
+    "vercel-ai-gateway": "AI_GATEWAY_API_KEY",
+    "cloudflare-ai-gateway": "CLOUDFLARE_AI_GATEWAY_API_KEY",
+    "kilocode": "KILOCODE_API_KEY",
+    "minimax": "MINIMAX_API_KEY",
+    "xiaomi": "XIAOMI_API_KEY",
     "ollama": "OLLAMA_BASE_URL",
 }
 

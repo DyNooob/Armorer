@@ -17,7 +17,7 @@ runner = CliRunner()
 @patch("armorer.tools.app_setup.discover_openclaw_skills")
 @patch("armorer.tools.app_setup.ConfigManager")
 @patch("armorer.tools.app_setup.AppRegistry")
-def test_get_openclaw_setup_context_includes_openai_codex_credential_key(
+def test_get_openclaw_setup_context_includes_openai_codex_oauth_hint(
     mock_registry_cls,
     mock_cfg_cls,
     mock_discover_skills,
@@ -47,9 +47,21 @@ def test_get_openclaw_setup_context_includes_openai_codex_credential_key(
     mock_cfg_cls.return_value = cfg
     mock_discover_skills.return_value = []
     mock_provider_catalog.return_value = {
-        "providers": ["openai", "openai-codex"],
-        "provider_default_models": {"openai": "gpt-4o", "openai-codex": "gpt-5-codex"},
-        "provider_models": {"openai": ["gpt-4o"], "openai-codex": ["gpt-5-codex"]},
+        "providers": ["openai", "openai-codex", "amazon-bedrock", "kimi-coding", "vercel-ai-gateway"],
+        "provider_default_models": {
+            "openai": "gpt-4o",
+            "openai-codex": "gpt-5-codex",
+            "amazon-bedrock": "claude-sonnet-4-6",
+            "kimi-coding": "k2p5",
+            "vercel-ai-gateway": "claude-sonnet-4-6",
+        },
+        "provider_models": {
+            "openai": ["gpt-4o"],
+            "openai-codex": ["gpt-5-codex"],
+            "amazon-bedrock": ["claude-sonnet-4-6"],
+            "kimi-coding": ["k2p5"],
+            "vercel-ai-gateway": ["claude-sonnet-4-6"],
+        },
         "discovery_error": "",
     }
     mock_tailscale.return_value = {
@@ -70,7 +82,11 @@ def test_get_openclaw_setup_context_includes_openai_codex_credential_key(
     context = get_openclaw_setup_context("openclaw")
 
     assert context["ok"] is True
-    assert context["options"]["provider_credential_keys"]["openai-codex"] == "OPENAI_API_KEY"
+    assert "openai-codex" not in context["options"]["provider_credential_keys"]
+    assert context["options"]["provider_setup_hints"]["openai-codex"]["title"] == "OpenAI Codex OAuth"
+    assert context["options"]["provider_setup_hints"]["amazon-bedrock"]["title"] == "Amazon Bedrock credentials"
+    assert context["options"]["provider_credential_keys"]["kimi-coding"] == "KIMI_API_KEY"
+    assert context["options"]["provider_credential_keys"]["vercel-ai-gateway"] == "AI_GATEWAY_API_KEY"
 
 
 @patch("armorer.main._prepare_openclaw_skills")
