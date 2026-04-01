@@ -207,7 +207,7 @@ type ProviderAuthSession = {
 };
 
 type WizardStep = 1 | 2 | 3 | 4 | 5 | 6;
-type ProviderAuthAction = "start" | "submit" | "cancel" | null;
+type ProviderAuthAction = "start" | "submit" | "cancel" | "refresh" | null;
 
 type SetupFeedbackTone = "info" | "error";
 
@@ -875,6 +875,52 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
     }
   };
 
+  const refreshProviderAuthStatus = async () => {
+    if (!token || !form) return;
+    setProviderAuthAction("refresh");
+    setMessage("");
+    setMessageTone("info");
+    try {
+      const res = await authorizedFetch(
+        `/api/openclaw/provider-auth?agent=${encodeURIComponent(alias)}&provider=${encodeURIComponent(form.provider)}`,
+        { method: "GET" },
+        { token, onTokenChange: setToken },
+      );
+      const data = await res.json();
+      if (!res.ok) {
+        setMessage(data?.detail || data?.message || "Armorer could not check provider authentication.");
+        setMessageTone("error");
+        return;
+      }
+      setProviderAuthSession(data);
+      const { setupData, ok } = await reloadSetup(token);
+      if (!ok) {
+        setMessage(data?.message || "Armorer checked the provider auth state, but could not refresh setup.");
+        setMessageTone("error");
+        return;
+      }
+      setPayload(setupData);
+      setForm((current) => current || newSetupForm(setupData));
+      const refreshedStatus = setupData?.context?.options?.provider_auth_statuses?.[form.provider];
+      if (refreshedStatus?.ready) {
+        setMessage("Authentication is ready now. You can continue to the next step.");
+        setMessageTone("info");
+      } else {
+        setMessage(
+          refreshedStatus?.message
+            || data?.auth?.message
+            || "Authentication is still missing. Finish the login command on the OpenClaw machine, then check again.",
+        );
+        setMessageTone("error");
+      }
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "Armorer could not check provider authentication.");
+      setMessageTone("error");
+    } finally {
+      setProviderAuthAction(null);
+    }
+  };
+
   if (loading) {
     return (
       <div className={`${panelClass()} p-8`}>
@@ -1208,54 +1254,89 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
                       </div>
                     ) : null}
                     {providerAuthMeta.interactive_required ? (
-                      <p className="mt-2 text-xs leading-6 text-sky-100/70">
-                        Armorer can launch this auth flow for you, but the provider still needs your browser consent. If OpenClaw asks for the final redirect URL or code, paste it back here and Armorer will finish the login inside the runtime.
-                      </p>
-                    ) : null}
-                    <div className="mt-4 flex flex-wrap items-center gap-3">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (!providerAuthMeta.ready) {
-                            void startProviderAuth();
-                          }
-                        }}
-                        disabled={providerAuthBusy || Boolean(providerAuthMeta.ready)}
-                        className="inline-flex items-center gap-2 rounded-full border border-sky-400/20 bg-sky-500/10 px-3 py-2 text-xs font-medium text-sky-50 hover:bg-sky-500/15 disabled:cursor-not-allowed disabled:opacity-60"
-                      >
-                        {providerAuthAction === "start" ? (
-                          <>
-                            <LoaderCircle className="h-3.5 w-3.5 animate-spin" />
-                            Starting
-                          </>
-                        ) : providerAuthMeta.ready ? (
-                          "Connected"
-                        ) : providerAuthNeedsCallback ? (
-                          "Waiting for callback"
-                        ) : providerAuthState === "running" ? (
-                          "Waiting for sign-in"
-                        ) : (
-                          "Connect provider"
-                        )}
-                      </button>
-                      {providerAuthSessionForProvider?.session?.running ? (
+                      <>
+                        <div className="mt-3 rounded-2xl border border-sky-400/10 bg-black/20 p-4 text-sm leading-7 text-sky-100/85">
+                          <div className="font-medium text-sky-50">How to finish this step</div>
+                          <div className="mt-2">1. Run the login command on the machine where OpenClaw is installed.</div>
+                          <div>2. Complete the browser sign-in flow there.</div>
+                          <div>3. Come back here and click <span className="font-medium text-sky-50">I completed login, check again</span>.</div>
+                        </div>
+                        <div className="mt-4 flex flex-wrap items-center gap-3">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (!providerAuthMeta.ready) {
+                                void refreshProviderAuthStatus();
+                              }
+                            }}
+                            disabled={providerAuthBusy || Boolean(providerAuthMeta.ready)}
+                            className="inline-flex items-center gap-2 rounded-full border border-sky-400/20 bg-sky-500/10 px-3 py-2 text-xs font-medium text-sky-50 hover:bg-sky-500/15 disabled:cursor-not-allowed disabled:opacity-60"
+                          >
+                            {providerAuthAction === "refresh" ? (
+                              <>
+                                <LoaderCircle className="h-3.5 w-3.5 animate-spin" />
+                                Checking
+                              </>
+                            ) : providerAuthMeta.ready ? (
+                              "Connected"
+                            ) : (
+                              "I completed login, check again"
+                            )}
+                          </button>
+                          <Link
+                            href={`/agents/installed/${encodeURIComponent(alias)}`}
+                            className="inline-flex items-center rounded-full border border-zinc-700 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800"
+                          >
+                            Back to installed agent
+                          </Link>
+                        </div>
+                      </>
+                    ) : (
+                      <div className="mt-4 flex flex-wrap items-center gap-3">
                         <button
                           type="button"
-                          onClick={() => void cancelProviderAuth()}
-                          disabled={providerAuthBusy}
-                          className="inline-flex items-center rounded-full border border-zinc-700 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-60"
+                          onClick={() => {
+                            if (!providerAuthMeta.ready) {
+                              void startProviderAuth();
+                            }
+                          }}
+                          disabled={providerAuthBusy || Boolean(providerAuthMeta.ready)}
+                          className="inline-flex items-center gap-2 rounded-full border border-sky-400/20 bg-sky-500/10 px-3 py-2 text-xs font-medium text-sky-50 hover:bg-sky-500/15 disabled:cursor-not-allowed disabled:opacity-60"
                         >
-                          Cancel
+                          {providerAuthAction === "start" ? (
+                            <>
+                              <LoaderCircle className="h-3.5 w-3.5 animate-spin" />
+                              Starting
+                            </>
+                          ) : providerAuthMeta.ready ? (
+                            "Connected"
+                          ) : providerAuthNeedsCallback ? (
+                            "Waiting for callback"
+                          ) : providerAuthState === "running" ? (
+                            "Waiting for sign-in"
+                          ) : (
+                            "Connect provider"
+                          )}
                         </button>
-                      ) : null}
-                      <Link
-                        href={`/agents/installed/${encodeURIComponent(alias)}`}
-                        className="inline-flex items-center rounded-full border border-zinc-700 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800"
-                      >
-                        Back to installed agent
-                      </Link>
-                    </div>
-                    {providerAuthSessionForProvider?.session ? (
+                        {providerAuthSessionForProvider?.session?.running ? (
+                          <button
+                            type="button"
+                            onClick={() => void cancelProviderAuth()}
+                            disabled={providerAuthBusy}
+                            className="inline-flex items-center rounded-full border border-zinc-700 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-60"
+                          >
+                            Cancel
+                          </button>
+                        ) : null}
+                        <Link
+                          href={`/agents/installed/${encodeURIComponent(alias)}`}
+                          className="inline-flex items-center rounded-full border border-zinc-700 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800"
+                        >
+                          Back to installed agent
+                        </Link>
+                      </div>
+                    )}
+                    {!providerAuthMeta.interactive_required && providerAuthSessionForProvider?.session ? (
                       <div className="mt-4 space-y-3">
                         {providerAuthSessionForProvider.session.manual_callback_capture_required ? (
                           <div className="rounded-2xl border border-amber-500/20 bg-amber-500/10 p-4 text-sm leading-7 text-amber-100">
