@@ -176,7 +176,12 @@ def tailscale_serve_status_summary(host: str | None = None) -> Dict[str, Any]:
         payload: dict[str, Any] = {}
         try:
             payload = json.loads(result.stdout or "{}")
-            configured = bool(payload.get("Foreground") or payload.get("Background"))
+            configured = bool(
+                payload.get("Foreground")
+                or payload.get("Background")
+                or payload.get("Web")
+                or payload.get("TCP")
+            )
         except Exception:
             configured = "no serve config" not in combined_output.lower()
         summary.update(
@@ -247,8 +252,7 @@ def _serve_status_matches_target(summary: Dict[str, Any], target: str) -> bool:
             for nested in value:
                 _collect_proxy_targets(nested)
 
-    _collect_proxy_targets(raw.get("Background"))
-    _collect_proxy_targets(raw.get("Foreground"))
+    _collect_proxy_targets(raw)
 
     return normalized_target in candidates
 
