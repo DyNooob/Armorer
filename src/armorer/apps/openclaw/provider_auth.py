@@ -36,6 +36,8 @@ _INPUT_PROMPTS = (
     "paste redirect url",
     "paste the callback url",
     "paste callback url",
+    "paste the authorization code",
+    "authorization code (or full redirect url)",
     "paste the code",
     "paste code",
     "enter the code",

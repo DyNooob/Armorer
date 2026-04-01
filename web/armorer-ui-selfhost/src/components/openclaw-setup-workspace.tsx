@@ -207,6 +207,7 @@ type ProviderAuthSession = {
 };
 
 type WizardStep = 1 | 2 | 3 | 4 | 5 | 6;
+type ProviderAuthAction = "start" | "refresh" | "submit" | "cancel" | null;
 
 type SetupFeedbackTone = "info" | "error";
 
@@ -290,7 +291,7 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
   const [refreshingTailscale, setRefreshingTailscale] = useState(false);
   const [providerAuthSession, setProviderAuthSession] = useState<ProviderAuthSession | null>(null);
   const [providerAuthInput, setProviderAuthInput] = useState("");
-  const [providerAuthBusy, setProviderAuthBusy] = useState(false);
+  const [providerAuthAction, setProviderAuthAction] = useState<ProviderAuthAction>(null);
   const [replaceProviderCredential, setReplaceProviderCredential] = useState(false);
   const [replaceTelegramBotToken, setReplaceTelegramBotToken] = useState(false);
   const [replaceWebSearchCredential, setReplaceWebSearchCredential] = useState(false);
@@ -397,6 +398,11 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
     if (providerAuthSession.provider !== form.provider) return null;
     return providerAuthSession;
   }, [providerAuthSession, form]);
+  const providerAuthBusy = providerAuthAction !== null;
+  const providerAuthProgressLines = useMemo(() => {
+    const lines = providerAuthSessionForProvider?.session?.recent_output || [];
+    return lines.filter((line) => !/^https?:\/\//i.test(line)).slice(-4);
+  }, [providerAuthSessionForProvider]);
   const webSearchMeta = useMemo(() => {
     if (!payload || !form || !form.webSearchProvider || form.webSearchProvider === "disabled") return null;
     const entry = Object.entries(payload.context.credentials || {}).find(
@@ -749,7 +755,7 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
 
   const refreshProviderAuth = async () => {
     if (!token) return;
-    setProviderAuthBusy(true);
+    setProviderAuthAction("refresh");
     setMessage("");
     setMessageTone("info");
     try {
@@ -781,13 +787,13 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
       setMessage(error instanceof Error ? error.message : "Armorer could not refresh the OpenClaw auth state.");
       setMessageTone("error");
     } finally {
-      setProviderAuthBusy(false);
+      setProviderAuthAction(null);
     }
   };
 
   const startProviderAuth = async () => {
     if (!token || !form) return;
-    setProviderAuthBusy(true);
+    setProviderAuthAction("start");
     setMessage("");
     setMessageTone("info");
     try {
@@ -807,19 +813,19 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
         return;
       }
       setProviderAuthSession(data);
-      setMessage(data?.message || "OpenClaw provider authentication started.");
+      setMessage(data?.message || "OpenClaw provider authentication started. Armorer will keep checking for the sign-in link and callback prompt.");
       setMessageTone("info");
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "Armorer could not start provider authentication.");
       setMessageTone("error");
     } finally {
-      setProviderAuthBusy(false);
+      setProviderAuthAction(null);
     }
   };
 
   const submitProviderAuth = async () => {
     if (!token || !form || !providerAuthInput.trim() || !providerAuthSessionForProvider?.session?.session_id) return;
-    setProviderAuthBusy(true);
+    setProviderAuthAction("submit");
     setMessage("");
     setMessageTone("info");
     try {
@@ -850,13 +856,13 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
       setMessage(error instanceof Error ? error.message : "Armorer could not continue provider authentication.");
       setMessageTone("error");
     } finally {
-      setProviderAuthBusy(false);
+      setProviderAuthAction(null);
     }
   };
 
   const cancelProviderAuth = async () => {
     if (!token || !form || !providerAuthSessionForProvider?.session?.session_id) return;
-    setProviderAuthBusy(true);
+    setProviderAuthAction("cancel");
     setMessage("");
     setMessageTone("info");
     try {
@@ -886,7 +892,7 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
       setMessage(error instanceof Error ? error.message : "Armorer could not cancel provider authentication.");
       setMessageTone("error");
     } finally {
-      setProviderAuthBusy(false);
+      setProviderAuthAction(null);
     }
   };
 
@@ -1234,7 +1240,7 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
                         disabled={providerAuthBusy || Boolean(providerAuthMeta.ready)}
                         className="inline-flex items-center gap-2 rounded-full border border-sky-400/20 bg-sky-500/10 px-3 py-2 text-xs font-medium text-sky-50 hover:bg-sky-500/15 disabled:cursor-not-allowed disabled:opacity-60"
                       >
-                        {providerAuthBusy && !providerAuthSessionForProvider?.session?.running ? (
+                        {providerAuthAction === "start" ? (
                           <>
                             <LoaderCircle className="h-3.5 w-3.5 animate-spin" />
                             Starting
@@ -1251,7 +1257,7 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
                         disabled={providerAuthBusy}
                         className="inline-flex items-center gap-2 rounded-full border border-sky-400/20 bg-sky-500/10 px-3 py-2 text-xs font-medium text-sky-50 hover:bg-sky-500/15 disabled:cursor-not-allowed disabled:opacity-60"
                       >
-                        {providerAuthBusy ? (
+                        {providerAuthAction === "refresh" ? (
                           <>
                             <LoaderCircle className="h-3.5 w-3.5 animate-spin" />
                             Checking
@@ -1302,10 +1308,12 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
                             Open sign-in page
                           </a>
                         ) : null}
-                        {providerAuthSessionForProvider.session.needs_input ? (
+                        {(providerAuthSessionForProvider.session.needs_input || providerAuthSessionForProvider.session.manual_callback_capture_required) ? (
                           <div className="rounded-2xl border border-sky-400/10 bg-black/20 p-4">
                             <div className="text-sm font-medium text-sky-50">
-                              {providerAuthSessionForProvider.session.prompt || "Paste the final redirect URL or auth code from the provider sign-in flow."}
+                              {providerAuthSessionForProvider.session.manual_callback_capture_required
+                                ? "After sign-in, paste the full failed localhost callback URL from your browser address bar."
+                                : (providerAuthSessionForProvider.session.prompt || "Paste the final redirect URL or auth code from the provider sign-in flow.")}
                             </div>
                             <textarea
                               value={providerAuthInput}
@@ -1329,17 +1337,26 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
                                 disabled={providerAuthBusy || !providerAuthInput.trim()}
                                 className="inline-flex items-center gap-2 rounded-full border border-emerald-500/20 bg-emerald-500/10 px-3 py-2 text-xs font-medium text-emerald-100 hover:bg-emerald-500/15 disabled:cursor-not-allowed disabled:opacity-60"
                               >
-                                Submit callback
+                                {providerAuthAction === "submit" ? (
+                                  <>
+                                    <LoaderCircle className="h-3.5 w-3.5 animate-spin" />
+                                    Submitting
+                                  </>
+                                ) : (
+                                  "Submit callback"
+                                )}
                               </button>
                             </div>
                           </div>
                         ) : null}
-                        {providerAuthSessionForProvider.session.recent_output?.length ? (
+                        {providerAuthProgressLines.length ? (
                           <div className="rounded-2xl border border-zinc-800/80 bg-zinc-950/70 p-4">
-                            <div className="text-xs uppercase tracking-[0.2em] text-zinc-500">OpenClaw auth output</div>
-                            <pre className="mt-3 max-h-56 overflow-auto whitespace-pre-wrap text-xs leading-6 text-zinc-300">
-                              {providerAuthSessionForProvider.session.recent_output.join("\n")}
-                            </pre>
+                            <div className="text-xs uppercase tracking-[0.2em] text-zinc-500">Progress</div>
+                            <div className="mt-3 space-y-2 text-sm text-zinc-300">
+                              {providerAuthProgressLines.map((line) => (
+                                <div key={line}>{line}</div>
+                              ))}
+                            </div>
                           </div>
                         ) : null}
                       </div>
