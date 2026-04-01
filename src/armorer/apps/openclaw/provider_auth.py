@@ -29,6 +29,7 @@ PROVIDER_AUTH_FLOWS: Dict[str, Dict[str, Any]] = {
 }
 
 _URL_PATTERN = re.compile(r"https?://[^\s<>()\"']+")
+_ANSI_PATTERN = re.compile(r"\x1B[@-_][0-?]*[ -/]*[@-~]")
 _INPUT_PROMPTS = (
     "paste the redirect url",
     "paste redirect url",
@@ -41,6 +42,21 @@ _INPUT_PROMPTS = (
 )
 _AUTH_SESSIONS: Dict[str, "ProviderAuthSession"] = {}
 _AUTH_LOCK = threading.Lock()
+
+
+def _display_command(args: list[str]) -> str:
+    return f"openclaw {shlex.join(args)}"
+
+
+def _clean_terminal_text(text: str) -> str:
+    cleaned = _ANSI_PATTERN.sub("", str(text or ""))
+    cleaned = cleaned.replace("\r", "\n")
+    return cleaned
+
+
+def _compact_terminal_text(text: str) -> str:
+    cleaned = _clean_terminal_text(text)
+    return "".join(part for part in cleaned.splitlines())
 
 
 def _extract_openclaw_json(text: str) -> Dict[str, Any]:
@@ -122,7 +138,7 @@ def provider_auth_statuses(install_dir: Path) -> Dict[str, Dict[str, Any]]:
         elif missing:
             message = (
                 f"OpenClaw is using {provider}, but it has no saved auth profile yet. "
-                f"Run `{shlex.join(meta['login_command'])}` in the OpenClaw runtime, then come back and check again."
+                f"Run `{_display_command(meta['login_command'])}` in the OpenClaw runtime, then come back and check again."
             )
         elif ready:
             message = f"OpenClaw has a saved auth profile for {provider}."
@@ -136,8 +152,8 @@ def provider_auth_statuses(install_dir: Path) -> Dict[str, Dict[str, Any]]:
             "message": message,
             "detail": detail.splitlines()[-1] if detail else "",
             "interactive_required": bool(meta.get("interactive_required")),
-            "login_command": shlex.join(meta["login_command"]),
-            "check_command": shlex.join(meta["check_command"]),
+            "login_command": _display_command(meta["login_command"]),
+            "check_command": _display_command(meta["check_command"]),
             "profiles": [str(item).strip() for item in profiles if str(item).strip()],
             "missing_in_use": missing,
             "checked": bool(payload),
@@ -167,7 +183,8 @@ class ProviderAuthSession:
     completed_at: Optional[float] = None
 
     def snapshot(self) -> Dict[str, Any]:
-        recent_lines = [line for line in self.output.splitlines() if line.strip()][-20:]
+        cleaned = _clean_terminal_text(self.output)
+        recent_lines = [line.strip() for line in cleaned.splitlines() if line.strip()][-20:]
         return {
             "ok": True,
             "session_id": self.session_id,
@@ -184,7 +201,7 @@ class ProviderAuthSession:
             "started_at": self.started_at,
             "last_update_at": self.last_update_at,
             "completed_at": self.completed_at,
-            "login_command": shlex.join(self.login_command),
+            "login_command": _display_command(self.login_command),
             "recent_output": recent_lines,
         }
 
@@ -223,11 +240,20 @@ def _read_session_output(session: ProviderAuthSession) -> None:
     text = "".join(chunks)
     session.output = (session.output + text)[-24000:]
     session.last_update_at = time.time()
+    cleaned = _clean_terminal_text(session.output)
+    compact = _compact_terminal_text(session.output)
     if not session.auth_url:
-        match = _URL_PATTERN.search(text)
-        if match:
-            session.auth_url = match.group(0)
-    combined = session.output.lower()
+        urls = _URL_PATTERN.findall(cleaned)
+        preferred = next(
+            (
+                item
+                for item in urls
+                if "127.0.0.1" not in item and "localhost" not in item
+            ),
+            "",
+        )
+        session.auth_url = preferred or (urls[0] if urls else "")
+    combined = f"{cleaned}\n{compact}".lower()
     needs_input = any(prompt in combined for prompt in _INPUT_PROMPTS)
     session.needs_input = needs_input and not session.auth_ready
     if session.needs_input:
