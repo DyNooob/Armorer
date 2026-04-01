@@ -79,8 +79,8 @@ def test_get_openclaw_setup_context_includes_openai_codex_oauth_hint(
             "status": "missing",
             "message": "OpenClaw is using openai-codex, but it has no saved auth profile yet.",
             "interactive_required": True,
-            "login_command": "openclaw models auth login --provider openai-codex",
-            "check_command": "openclaw models status --json",
+            "login_command": "armorer run openclaw -- models auth login --provider openai-codex",
+            "check_command": "armorer run openclaw -- models status --json",
             "profiles": [],
             "missing_in_use": True,
             "checked": True,
@@ -106,6 +106,8 @@ def test_get_openclaw_setup_context_includes_openai_codex_oauth_hint(
     assert context["ok"] is True
     assert "openai-codex" not in context["options"]["provider_credential_keys"]
     assert context["options"]["provider_setup_hints"]["openai-codex"]["title"] == "OpenAI Codex OAuth"
+    assert context["options"]["provider_setup_hints"]["openai-codex"]["login_command"] == "armorer run openclaw -- models auth login --provider openai-codex"
+    assert "armorer run openclaw -- models status --json" in context["options"]["provider_setup_hints"]["openai-codex"]["where"]
     assert context["options"]["provider_auth_statuses"]["openai-codex"]["ready"] is False
     assert context["options"]["provider_setup_hints"]["amazon-bedrock"]["title"] == "Amazon Bedrock credentials"
     assert context["options"]["provider_credential_keys"]["kimi-coding"] == "KIMI_API_KEY"
@@ -1261,10 +1263,10 @@ def test_validate_openclaw_selection_requires_openai_codex_auth(
             "required": True,
             "ready": False,
             "status": "missing",
-            "message": "OpenClaw is using openai-codex, but it has no saved auth profile yet. Run `openclaw models auth login --provider openai-codex` in the OpenClaw runtime, then come back and check again.",
+            "message": "OpenClaw is using openai-codex, but it has no saved auth profile yet. Run `armorer run openclaw -- models auth login --provider openai-codex` on the machine where this OpenClaw instance runs, then come back and check again.",
             "interactive_required": True,
-            "login_command": "openclaw models auth login --provider openai-codex",
-            "check_command": "openclaw models status --json",
+            "login_command": "armorer run openclaw -- models auth login --provider openai-codex",
+            "check_command": "armorer run openclaw -- models status --json",
             "profiles": [],
             "missing_in_use": True,
             "checked": True,

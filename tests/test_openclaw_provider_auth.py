@@ -7,6 +7,7 @@ from armorer.apps.openclaw.provider_auth import (
     _meaningful_recent_output,
     _provider_runtime_preflight,
     _refresh_session_state,
+    provider_auth_statuses,
     start_provider_auth_session,
 )
 
@@ -43,6 +44,21 @@ def test_auth_redirect_details_flags_localhost_callback_as_manual_capture():
     assert redirect_uri == "http://localhost:1455/auth/callback"
     assert redirect_host == "localhost"
     assert manual_capture_required is True
+
+
+@patch("armorer.apps.openclaw.provider_auth._run_openclaw_cli_json")
+def test_provider_auth_statuses_use_armorer_run_alias_commands(mock_run, tmp_path):
+    install_dir = tmp_path / "openclaw"
+    install_dir.mkdir()
+    mock_run.return_value.returncode = 0
+    mock_run.return_value.stdout = '{"auth":{"missingProvidersInUse":["openai-codex"],"oauth":{"providers":[]}}}'
+    mock_run.return_value.stderr = ""
+
+    status = provider_auth_statuses(install_dir, "myclaw")["openai-codex"]
+
+    assert status["login_command"] == "armorer run myclaw -- models auth login --provider openai-codex"
+    assert status["check_command"] == "armorer run myclaw -- models status --json"
+    assert "armorer run myclaw -- models auth login --provider openai-codex" in status["message"]
 
 
 @patch("armorer.apps.openclaw.provider_auth.load_compose_services")

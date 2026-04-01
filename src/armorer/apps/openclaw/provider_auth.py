@@ -51,6 +51,11 @@ def _display_command(args: list[str]) -> str:
     return f"openclaw {shlex.join(args)}"
 
 
+def _armorer_run_command(agent_alias: str, args: list[str]) -> str:
+    alias = str(agent_alias or "openclaw").strip() or "openclaw"
+    return f"armorer run {alias} -- {shlex.join(args)}"
+
+
 def _clean_terminal_text(text: str) -> str:
     cleaned = _ANSI_PATTERN.sub("", str(text or ""))
     cleaned = cleaned.replace("\r", "\n")
@@ -174,7 +179,7 @@ def _run_openclaw_cli_json(install_dir: Path, args: list[str], *, timeout: int =
         )
 
 
-def provider_auth_statuses(install_dir: Path) -> Dict[str, Dict[str, Any]]:
+def provider_auth_statuses(install_dir: Path, agent_alias: str = "openclaw") -> Dict[str, Dict[str, Any]]:
     snapshot = _run_openclaw_cli_json(install_dir, ["models", "status", "--json"])
     payload = _extract_openclaw_json(snapshot.stdout or snapshot.stderr or "")
     detail = str(snapshot.stderr or snapshot.stdout or "").strip()
@@ -204,7 +209,7 @@ def provider_auth_statuses(install_dir: Path) -> Dict[str, Dict[str, Any]]:
         elif missing:
             message = (
                 f"OpenClaw is using {provider}, but it has no saved auth profile yet. "
-                f"Run `{_display_command(meta['login_command'])}` in the OpenClaw runtime, then come back and check again."
+                f"Run `{_armorer_run_command(agent_alias, meta['login_command'])}` on the machine where this OpenClaw instance runs, then come back and check again."
             )
         elif ready:
             message = f"OpenClaw has a saved auth profile for {provider}."
@@ -218,8 +223,8 @@ def provider_auth_statuses(install_dir: Path) -> Dict[str, Dict[str, Any]]:
             "message": message,
             "detail": detail.splitlines()[-1] if detail else "",
             "interactive_required": bool(meta.get("interactive_required")),
-            "login_command": _display_command(meta["login_command"]),
-            "check_command": _display_command(meta["check_command"]),
+            "login_command": _armorer_run_command(agent_alias, meta["login_command"]),
+            "check_command": _armorer_run_command(agent_alias, meta["check_command"]),
             "profiles": [str(item).strip() for item in profiles if str(item).strip()],
             "missing_in_use": missing,
             "checked": bool(payload),
@@ -385,7 +390,7 @@ def _refresh_session_state(session: ProviderAuthSession) -> None:
         return
     session.exit_code = returncode
     session.completed_at = time.time()
-    auth_status = provider_auth_statuses(session.install_dir).get(session.provider) or {}
+    auth_status = provider_auth_statuses(session.install_dir, session.agent).get(session.provider) or {}
     session.auth_ready = bool(auth_status.get("ready"))
     if session.auth_ready:
         session.state = "ready"
@@ -456,7 +461,7 @@ def _start_provider_auth_process(install_dir: Path, provider: str) -> ProviderAu
 
 def provider_auth_session_status(agent: str, install_dir: Path, provider: str) -> Dict[str, Any]:
     flow = PROVIDER_AUTH_FLOWS.get(provider)
-    auth_status = provider_auth_statuses(install_dir).get(provider) or {}
+    auth_status = provider_auth_statuses(install_dir, agent).get(provider) or {}
     key = _session_key(agent, provider)
     with _AUTH_LOCK:
         session = _AUTH_SESSIONS.get(key)
@@ -502,7 +507,7 @@ def start_provider_auth_session(agent: str, install_dir: Path, provider: str) ->
                 return {
                     "ok": True,
                     "provider": provider,
-                    "auth": provider_auth_statuses(install_dir).get(provider) or auth_status,
+                    "auth": provider_auth_statuses(install_dir, agent).get(provider) or auth_status,
                     "session": session.snapshot(),
                     "message": session.message,
                 }
@@ -513,7 +518,7 @@ def start_provider_auth_session(agent: str, install_dir: Path, provider: str) ->
         return {
             "ok": True,
             "provider": provider,
-            "auth": provider_auth_statuses(install_dir).get(provider) or auth_status,
+            "auth": provider_auth_statuses(install_dir, agent).get(provider) or auth_status,
             "session": session.snapshot(),
             "message": session.message,
         }
@@ -545,7 +550,7 @@ def submit_provider_auth_input(agent: str, install_dir: Path, provider: str, ses
         return {
             "ok": True,
             "provider": provider,
-            "auth": provider_auth_statuses(install_dir).get(provider) or {},
+            "auth": provider_auth_statuses(install_dir, agent).get(provider) or {},
             "session": session.snapshot(),
             "message": session.message,
         }
@@ -571,7 +576,7 @@ def cancel_provider_auth_session(agent: str, install_dir: Path, provider: str, s
         return {
             "ok": True,
             "provider": provider,
-            "auth": provider_auth_statuses(install_dir).get(provider) or {},
+            "auth": provider_auth_statuses(install_dir, agent).get(provider) or {},
             "session": None,
             "message": session.message,
         }

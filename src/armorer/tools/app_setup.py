@@ -67,11 +67,11 @@ _PROVIDER_SETUP_HINTS = {
     "openai-codex": {
         "title": "OpenAI Codex OAuth",
         "summary": "This provider uses OpenClaw's Codex OAuth flow instead of a plain API key. Sign in through OpenClaw so it can store the per-agent OAuth profile.",
-        "where": "Run `openclaw models auth login --provider openai-codex` inside the OpenClaw runtime, or use the OpenClaw onboarding flow with the openai-codex auth choice.",
+        "where": "",
         "input_required": False,
         "interactive_required": True,
-        "login_command": "openclaw models auth login --provider openai-codex",
-        "check_command": "openclaw models status --json",
+        "login_command": "",
+        "check_command": "",
     },
     "amazon-bedrock": {
         "title": "Amazon Bedrock credentials",
@@ -104,6 +104,26 @@ _PROVIDER_SETUP_HINTS = {
         "input_required": False,
     },
 }
+
+
+def _armorer_run_instruction(agent: str, args: list[str]) -> str:
+    alias = str(agent or "openclaw").strip() or "openclaw"
+    return f"armorer run {alias} -- {' '.join(args)}"
+
+
+def _provider_setup_hints_for_agent(agent: str) -> Dict[str, Dict[str, Any]]:
+    hints = {key: dict(value) for key, value in _PROVIDER_SETUP_HINTS.items()}
+    codex_hint = hints.get("openai-codex")
+    if codex_hint is not None:
+        login_command = _armorer_run_instruction(agent, ["models", "auth", "login", "--provider", "openai-codex"])
+        check_command = _armorer_run_instruction(agent, ["models", "status", "--json"])
+        codex_hint["where"] = (
+            f"Run `{login_command}` on the machine where this OpenClaw instance runs. "
+            f"After the browser sign-in finishes, come back here and Armorer will verify it with `{check_command}`."
+        )
+        codex_hint["login_command"] = login_command
+        codex_hint["check_command"] = check_command
+    return hints
 
 
 def _normalize_openclaw_access_mode(value: Any) -> str:
@@ -229,8 +249,8 @@ def _build_openclaw_runtime_env(install_dir: Path) -> Dict[str, str]:
             run_env[key] = str((install_dir / sval).resolve())
     return run_env
 
-def _provider_runtime_auth_statuses(install_dir: Path) -> Dict[str, Dict[str, Any]]:
-    return provider_auth_statuses(install_dir)
+def _provider_runtime_auth_statuses(agent: str, install_dir: Path) -> Dict[str, Dict[str, Any]]:
+    return provider_auth_statuses(install_dir, agent)
 
 
 def _openclaw_provider_catalog(agent: str, install_dir: Path) -> Dict[str, Any]:
@@ -462,7 +482,7 @@ def get_openclaw_setup_context(agent: str) -> Dict[str, Any]:
     )
     tailscale = _openclaw_tailscale_state(current)
     provider_catalog = _openclaw_provider_catalog(agent, install_dir)
-    provider_auth_statuses = _provider_runtime_auth_statuses(install_dir)
+    provider_auth_statuses = _provider_runtime_auth_statuses(agent, install_dir)
 
     required_credentials: Dict[str, Dict[str, Any]] = {}
     for provider, env_key in _PROVIDER_ENV_KEYS.items():
@@ -575,7 +595,7 @@ def get_openclaw_setup_context(agent: str) -> Dict[str, Any]:
                 for provider, env_key in _PROVIDER_ENV_KEYS.items()
                 if env_key
             },
-            "provider_setup_hints": dict(_PROVIDER_SETUP_HINTS),
+            "provider_setup_hints": _provider_setup_hints_for_agent(agent),
             "provider_auth_statuses": provider_auth_statuses,
             "provider_default_models": dict(
                 provider_catalog.get("provider_default_models")
@@ -630,7 +650,7 @@ def validate_openclaw_selection(
         app_meta.app_config_state if isinstance(app_meta.app_config_state, dict) else {},
     )
     provider_catalog = _openclaw_provider_catalog(agent, install_dir)
-    provider_auth_statuses = _provider_runtime_auth_statuses(install_dir)
+    provider_auth_statuses = _provider_runtime_auth_statuses(agent, install_dir)
     proposed = _merge_config(current, config_patch or {})
     staged_secrets = dict(secrets or {})
     tailscale = _openclaw_tailscale_state(proposed)
