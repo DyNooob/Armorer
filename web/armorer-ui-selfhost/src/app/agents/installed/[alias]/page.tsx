@@ -1,10 +1,12 @@
-"use client";
-
-import { useParams } from "next/navigation";
 import { InstalledAgentsWorkspace } from "@/components/installed-agents-workspace";
 
-export default function InstalledAgentDetailPage() {
-  const params = useParams<{ alias: string }>();
-  const alias = String(params?.alias || "");
+export const dynamic = "force-dynamic";
+
+export default async function InstalledAgentDetailPage({
+  params,
+}: {
+  params: Promise<{ alias: string }>;
+}) {
+  const { alias } = await params;
   return <InstalledAgentsWorkspace detailAlias={alias} />;
 }
