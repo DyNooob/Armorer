@@ -242,17 +242,19 @@ def _read_session_output(session: ProviderAuthSession) -> None:
     session.last_update_at = time.time()
     cleaned = _clean_terminal_text(session.output)
     compact = _compact_terminal_text(session.output)
-    if not session.auth_url:
-        urls = _URL_PATTERN.findall(cleaned)
-        preferred = next(
-            (
-                item
-                for item in urls
-                if "127.0.0.1" not in item and "localhost" not in item
-            ),
-            "",
-        )
-        session.auth_url = preferred or (urls[0] if urls else "")
+    urls = _URL_PATTERN.findall(cleaned)
+    preferred = next(
+        (
+            item
+            for item in urls
+            if "127.0.0.1" not in item and "localhost" not in item
+        ),
+        "",
+    )
+    if preferred:
+        session.auth_url = preferred
+    elif not session.auth_url and urls:
+        session.auth_url = urls[0]
     combined = f"{cleaned}\n{compact}".lower()
     needs_input = any(prompt in combined for prompt in _INPUT_PROMPTS)
     session.needs_input = needs_input and not session.auth_ready
