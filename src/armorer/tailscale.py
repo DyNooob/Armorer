@@ -5,6 +5,7 @@ import re
 import shutil
 import subprocess
 from typing import Any, Dict, Sequence
+from urllib.parse import urlparse
 
 
 def tailscale_cli_available() -> bool:
@@ -209,7 +210,21 @@ def tailscale_serve_status_summary(host: str | None = None) -> Dict[str, Any]:
 
 
 def _serve_status_matches_target(summary: Dict[str, Any], target: str) -> bool:
-    normalized_target = str(target or "").strip().rstrip("/")
+    def _normalize_proxy_target(value: str) -> str:
+        raw = str(value or "").strip().rstrip("/")
+        if not raw:
+            return ""
+        candidate = raw if "://" in raw else f"http://{raw}"
+        parsed = urlparse(candidate)
+        host = str(parsed.hostname or "").strip().lower()
+        port = parsed.port
+        if host in {"localhost", "127.0.0.1", "::1"}:
+            host = "loopback"
+        if not host:
+            return raw
+        return f"{host}:{port}" if port is not None else host
+
+    normalized_target = _normalize_proxy_target(target)
     if not normalized_target:
         return False
 
@@ -224,14 +239,14 @@ def _serve_status_matches_target(summary: Dict[str, Any], target: str) -> bool:
             if isinstance(listener, dict):
                 proxy = str(listener.get("Proxy") or listener.get("proxy") or "").strip()
                 if proxy:
-                    candidates.append(proxy.rstrip("/"))
+                    candidates.append(_normalize_proxy_target(proxy))
     foreground = raw.get("Foreground")
     if isinstance(foreground, dict):
         for listener in foreground.values():
             if isinstance(listener, dict):
                 proxy = str(listener.get("Proxy") or listener.get("proxy") or "").strip()
                 if proxy:
-                    candidates.append(proxy.rstrip("/"))
+                    candidates.append(_normalize_proxy_target(proxy))
 
     return normalized_target in candidates
 
