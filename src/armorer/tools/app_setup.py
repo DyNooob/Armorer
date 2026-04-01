@@ -856,7 +856,11 @@ def apply_openclaw_config(
                 }
     tailscale_publish = {"configured": False, "message": ""}
     if proposed.access_mode == "remote_tailscale":
-        tailscale_publish = ensure_tailscale_serve("localhost:3000", host=str(proposed.remote_host or "").strip() or None)
+        publish_host = str(proposed.remote_host or "").strip() or None
+        current_magicdns_name = str(tailscale_status_summary().get("magicdns_name") or "").strip()
+        if tailscale_host_is_local_machine(publish_host, current_magicdns_name):
+            publish_host = None
+        tailscale_publish = ensure_tailscale_serve("localhost:3000", host=publish_host)
         if not tailscale_publish.get("ok"):
             return {
                 "ok": False,

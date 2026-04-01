@@ -134,6 +134,81 @@ def test_openclaw_tailscale_state_reuses_local_status_for_same_machine_remote_ho
     assert mock_serve_status.call_count == 1
 
 
+@patch("armorer.tools.app_setup.ensure_tailscale_serve")
+@patch("armorer.tools.app_setup.resolve_openclaw_registered_install_path")
+@patch("armorer.tools.app_setup.load_openclaw_instance_config")
+@patch("armorer.tools.app_setup.validate_openclaw_selection")
+@patch("armorer.tools.app_setup.apply_openclaw_instance_config")
+@patch("armorer.tools.app_setup.tailscale_status_summary")
+@patch("armorer.tools.app_setup.AppRegistry")
+def test_apply_openclaw_config_uses_local_tailscale_publish_for_same_machine_remote_host(
+    mock_registry_cls,
+    mock_tailscale_status,
+    mock_apply_instance_config,
+    mock_validate,
+    mock_load_config,
+    mock_resolve_install,
+    mock_ensure_tailscale_serve,
+    tmp_path,
+):
+    install_dir = tmp_path / "openclaw"
+    install_dir.mkdir()
+    app_meta = SimpleNamespace(
+        agent_id="openclaw",
+        name="openclaw",
+        install_path=str(install_dir),
+        app_config_state={},
+        managed_files=[],
+        channels_enabled=[],
+        skills_enabled=[],
+        injected_skills=[],
+    )
+    registry = MagicMock()
+    registry.get_app.return_value = app_meta
+    mock_registry_cls.return_value = registry
+    mock_resolve_install.return_value = install_dir
+    mock_load_config.return_value = OpenClawInstanceConfig(
+        access_mode="remote_tailscale",
+        primary_provider="gemini",
+        default_model="gemini-3.1-flash-lite-preview",
+        enabled_channels=[],
+        enabled_skills=[],
+        remote_host="raspberrypi.tailnet.ts.net",
+        remote_magicdns_name="raspberrypi.tailnet.ts.net",
+    )
+    mock_validate.return_value = {"ok": True, "warnings": [], "errors": [], "missing_credentials": []}
+    mock_apply_instance_config.return_value = {
+        "ok": True,
+        "compose_changed": False,
+        "runtime_env_changed": False,
+        "bootstrap_config_changed": False,
+        "channels_enabled": [],
+        "skills_enabled": [],
+        "provider": "gemini",
+        "model": "gemini-3.1-flash-lite-preview",
+    }
+    mock_tailscale_status.return_value = {
+        "available": True,
+        "logged_in": True,
+        "magicdns_name": "raspberrypi.tailnet.ts.net",
+        "tailnet_name": "tailnet.ts.net",
+        "reachable": True,
+        "last_check_error": "",
+    }
+    mock_ensure_tailscale_serve.return_value = {
+        "ok": True,
+        "configured": True,
+        "url": "https://raspberrypi.tailnet.ts.net",
+        "magicdns_name": "raspberrypi.tailnet.ts.net",
+        "message": "",
+    }
+
+    result = apply_openclaw_config("openclaw")
+
+    assert result["ok"] is True
+    mock_ensure_tailscale_serve.assert_called_once_with("localhost:3000", host=None)
+
+
 @patch("armorer.main._prepare_openclaw_skills")
 @patch("armorer.main._prompt_secret_with_help")
 @patch("armorer.main.discover_openclaw_skills")
