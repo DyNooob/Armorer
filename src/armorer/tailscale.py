@@ -22,6 +22,35 @@ def _normalize_host(host: str | None) -> str:
     return value
 
 
+def _friendly_ssh_failure(detail: str, host: str | None = None) -> str:
+    normalized_detail = str(detail or "").strip()
+    if "host key verification failed" in normalized_detail.lower():
+        target = _normalize_host(host)
+        if target:
+            return (
+                f"Armorer could not verify the SSH identity for '{target}'. "
+                "Refresh the SSH/Tailscale host trust for that machine, then try again."
+            )
+        return "Armorer could not verify the SSH identity for the selected host. Refresh the SSH/Tailscale host trust, then try again."
+    return normalized_detail
+
+
+def tailscale_host_is_local_machine(host: str | None, local_magicdns_name: str | None = None) -> bool:
+    target = _normalize_host(host).rstrip(".")
+    if not target:
+        return True
+
+    local_name = str(local_magicdns_name or "").strip().rstrip(".")
+    if not local_name:
+        return False
+
+    candidates = {
+        local_name,
+        local_name.split(".", 1)[0],
+    }
+    return target in candidates
+
+
 def _run_command(args: Sequence[str], *, host: str | None = None, timeout: int = 15) -> subprocess.CompletedProcess[str]:
     target = _normalize_host(host)
     command = list(args)
@@ -74,7 +103,7 @@ def tailscale_status_summary(host: str | None = None) -> Dict[str, Any]:
         detail = (result.stderr or result.stdout or "").strip()
         if "command not found" in detail.lower():
             summary["available"] = False
-        summary["last_check_error"] = detail or "Tailscale status command failed."
+        summary["last_check_error"] = _friendly_ssh_failure(detail, target) or "Tailscale status command failed."
         return summary
 
     try:
@@ -175,7 +204,7 @@ def tailscale_serve_status_summary(host: str | None = None) -> Dict[str, Any]:
     if "command not found" in detail.lower():
         summary["available"] = False
     summary["enable_url"] = enable_url
-    summary["last_check_error"] = detail
+    summary["last_check_error"] = _friendly_ssh_failure(detail, target) or detail
     return summary
 
 

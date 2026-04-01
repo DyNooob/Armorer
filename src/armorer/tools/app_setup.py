@@ -33,7 +33,12 @@ from armorer.openclaw_config import (
     resolve_openclaw_registered_install_path,
 )
 from armorer.registry import AppRegistry
-from armorer.tailscale import ensure_tailscale_serve, tailscale_serve_status_summary, tailscale_status_summary
+from armorer.tailscale import (
+    ensure_tailscale_serve,
+    tailscale_host_is_local_machine,
+    tailscale_serve_status_summary,
+    tailscale_status_summary,
+)
 from dotenv import dotenv_values
 
 
@@ -107,6 +112,8 @@ def _normalize_openclaw_access_mode(value: Any) -> str:
 def _openclaw_tailscale_state(current: OpenClawInstanceConfig) -> Dict[str, Any]:
     local_status = tailscale_status_summary()
     remote_target = str(current.remote_host or "").strip() if current.access_mode == "remote_tailscale" else ""
+    if tailscale_host_is_local_machine(remote_target, str(local_status.get("magicdns_name") or "").strip()):
+        remote_target = ""
     remote_status = tailscale_status_summary(remote_target) if remote_target else local_status
     local_serve_status = tailscale_serve_status_summary()
     remote_serve_status = tailscale_serve_status_summary(remote_target) if remote_target else local_serve_status

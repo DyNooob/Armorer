@@ -1343,7 +1343,7 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
                       </a>
                     ) : null}
                     <Link
-                      href="/settings"
+                      href="/settings?tab=channels#tailscale-settings"
                       className="inline-flex items-center rounded-full border border-zinc-700 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800"
                     >
                       Open Armorer settings
@@ -1551,7 +1551,7 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
                         </a>
                       ) : null}
                       <Link
-                        href="/settings"
+                        href="/settings?tab=channels#tailscale-settings"
                         className="inline-flex items-center rounded-full border border-zinc-700 px-3 py-2 text-[11px] font-medium text-zinc-200 hover:bg-zinc-800"
                       >
                         Open Armorer settings

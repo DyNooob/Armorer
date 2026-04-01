@@ -154,18 +154,20 @@ function withNonEmptySecrets<T extends Record<string, unknown>>(base: T, keys: s
 }
 
 function SectionShell({
+  id,
   icon: Icon,
   title,
   description,
   children,
 }: {
+  id?: string;
   icon: ComponentType<{ className?: string }>;
   title: string;
   description: string;
   children: ReactNode;
 }) {
   return (
-    <section className={`${surfaceClass()} p-6`}>
+    <section id={id} className={`${surfaceClass()} p-6`}>
       <div className="flex items-start justify-between gap-4">
         <div>
           <div className="text-[11px] font-medium uppercase tracking-[0.24em] text-zinc-500">Section</div>
@@ -972,6 +974,7 @@ export default function SettingsPage() {
         <div className="space-y-6">
           {tailscaleSection?.visible ? (
             <SectionShell
+              id="tailscale-settings"
               icon={ChevronRight}
               title="Remote via Tailscale"
               description="Remote OpenClaw dashboards use Tailscale so the browser gets a secure context without exposing the dashboard publicly."

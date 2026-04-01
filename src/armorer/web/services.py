@@ -38,7 +38,7 @@ from armorer.apps.openclaw import (
 )
 from armorer.apps.openclaw.config_adapter import OPENCLAW_PROVIDER_ENV_KEYS
 from armorer.openclaw_config import resolve_openclaw_registered_install_path
-from armorer.tailscale import tailscale_serve_status_summary, tailscale_status_summary
+from armorer.tailscale import tailscale_host_is_local_machine, tailscale_serve_status_summary, tailscale_status_summary
 from armorer.tools.orchestrator import list_agents_structured
 
 
@@ -886,6 +886,8 @@ def _openclaw_tailscale_state(current: Any) -> dict[str, Any]:
         if str(getattr(current, "access_mode", "local") or "local").strip().lower() == "remote_tailscale"
         else ""
     )
+    if tailscale_host_is_local_machine(remote_target, str(local_status.get("magicdns_name") or "").strip()):
+        remote_target = ""
     remote_status = tailscale_status_summary(remote_target) if remote_target else local_status
     remote_serve_status = tailscale_serve_status_summary(remote_target) if remote_target else local_serve_status
     magicdns_name = str(getattr(current, "remote_magicdns_name", "") or remote_status.get("magicdns_name") or "").strip()
@@ -1033,6 +1035,8 @@ def _influencerpy_tailscale_state(app: Any) -> dict[str, Any]:
     local_serve_status = tailscale_serve_status_summary()
     access_mode = str(state.get('access_mode') or 'local').strip().lower()
     remote_target = str(state.get('remote_host') or '').strip() if access_mode == 'remote_tailscale' else ''
+    if tailscale_host_is_local_machine(remote_target, str(local_status.get("magicdns_name") or "").strip()):
+        remote_target = ''
     remote_status = tailscale_status_summary(remote_target) if remote_target else local_status
     remote_serve_status = tailscale_serve_status_summary(remote_target) if remote_target else local_serve_status
     magicdns_name = str(state.get('remote_magicdns_name') or remote_status.get('magicdns_name') or '').strip()

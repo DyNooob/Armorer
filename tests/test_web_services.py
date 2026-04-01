@@ -3,6 +3,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from armorer.web.services import (
+    _openclaw_tailscale_state,
     _openclaw_dashboard_state,
     _structured_settings_payload,
     _sync_openclaw_control_ui_origin,
@@ -125,6 +126,48 @@ def test_openclaw_dashboard_state_recovers_remote_mode_from_config_when_state_is
     assert state["access_mode"] == "remote_tailscale"
     assert state["dashboard_ready"] is True
     assert state["dashboard_url"] == "https://raspberrypi.tailnet.ts.net/native/openclaw/openclaw/#token=abc123"
+
+
+def test_openclaw_tailscale_state_reuses_local_status_for_same_machine_remote_host(monkeypatch):
+    status_calls: list[str | None] = []
+    serve_calls: list[str | None] = []
+
+    def fake_status(host: str | None = None):
+        status_calls.append(host)
+        return {
+            "available": True,
+            "logged_in": True,
+            "magicdns_name": "raspberrypi.tailnet.ts.net",
+            "tailnet_name": "tailnet.ts.net",
+            "reachable": True,
+            "last_check_error": "",
+        }
+
+    def fake_serve(host: str | None = None):
+        serve_calls.append(host)
+        return {
+            "available": True,
+            "enabled": True,
+            "configured": True,
+            "enable_url": "",
+            "last_check_error": "",
+        }
+
+    monkeypatch.setattr("armorer.web.services.tailscale_status_summary", fake_status)
+    monkeypatch.setattr("armorer.web.services.tailscale_serve_status_summary", fake_serve)
+
+    state = _openclaw_tailscale_state(
+        SimpleNamespace(
+            access_mode="remote_tailscale",
+            remote_host="raspberrypi.tailnet.ts.net",
+            remote_magicdns_name="",
+        )
+    )
+
+    assert state["configured"] is True
+    assert state["remote_magicdns_name"] == "raspberrypi.tailnet.ts.net"
+    assert status_calls == [None]
+    assert serve_calls == [None]
 
 
 @patch("armorer.web.services.load_openclaw_instance_config")

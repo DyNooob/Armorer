@@ -1,7 +1,12 @@
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from armorer.tailscale import ensure_tailscale_serve, tailscale_serve_status_summary
+from armorer.tailscale import (
+    ensure_tailscale_serve,
+    tailscale_host_is_local_machine,
+    tailscale_serve_status_summary,
+    tailscale_status_summary,
+)
 
 
 @patch("armorer.tailscale.tailscale_cli_available", return_value=True)
@@ -79,3 +84,27 @@ def test_ensure_tailscale_serve_treats_existing_matching_listener_as_success(
     assert result["ok"] is True
     assert result["configured"] is True
     assert result["url"] == "https://raspberrypi.tailnet.ts.net"
+
+
+@patch("armorer.tailscale.ssh_cli_available", return_value=True)
+@patch("armorer.tailscale._run_command")
+def test_tailscale_status_summary_surfaces_friendly_host_key_message(mock_run_command, _mock_ssh_available):
+    mock_run_command.return_value = SimpleNamespace(
+        returncode=255,
+        stdout="",
+        stderr="Host key verification failed.",
+    )
+
+    summary = tailscale_status_summary("raspberrypi.tailnet.ts.net")
+
+    assert summary["available"] is True
+    assert summary["last_check_error"] == (
+        "Armorer could not verify the SSH identity for 'raspberrypi.tailnet.ts.net'. "
+        "Refresh the SSH/Tailscale host trust for that machine, then try again."
+    )
+
+
+def test_tailscale_host_is_local_machine_matches_magicdns_and_short_hostname():
+    assert tailscale_host_is_local_machine("raspberrypi.tailnet.ts.net", "raspberrypi.tailnet.ts.net") is True
+    assert tailscale_host_is_local_machine("raspberrypi", "raspberrypi.tailnet.ts.net") is True
+    assert tailscale_host_is_local_machine("otherbox.tailnet.ts.net", "raspberrypi.tailnet.ts.net") is False

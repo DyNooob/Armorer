@@ -5,7 +5,12 @@ from unittest.mock import MagicMock, patch
 from typer.testing import CliRunner
 
 from armorer.apps.openclaw import OpenClawInstanceConfig, apply_openclaw_instance_config
-from armorer.tools.app_setup import apply_openclaw_config, get_openclaw_setup_context, validate_openclaw_selection
+from armorer.tools.app_setup import (
+    _openclaw_tailscale_state,
+    apply_openclaw_config,
+    get_openclaw_setup_context,
+    validate_openclaw_selection,
+)
 from armorer.main import _configure_openclaw_instance, _prompt_openclaw_pairing_followup, app
 
 
@@ -87,6 +92,46 @@ def test_get_openclaw_setup_context_includes_openai_codex_oauth_hint(
     assert context["options"]["provider_setup_hints"]["amazon-bedrock"]["title"] == "Amazon Bedrock credentials"
     assert context["options"]["provider_credential_keys"]["kimi-coding"] == "KIMI_API_KEY"
     assert context["options"]["provider_credential_keys"]["vercel-ai-gateway"] == "AI_GATEWAY_API_KEY"
+
+
+@patch("armorer.tools.app_setup.tailscale_serve_status_summary")
+@patch("armorer.tools.app_setup.tailscale_status_summary")
+def test_openclaw_tailscale_state_reuses_local_status_for_same_machine_remote_host(
+    mock_status,
+    mock_serve_status,
+):
+    mock_status.side_effect = [
+        {
+            "available": True,
+            "logged_in": True,
+            "magicdns_name": "raspberrypi.tailnet.ts.net",
+            "tailnet_name": "tailnet.ts.net",
+            "reachable": True,
+            "last_check_error": "",
+        }
+    ]
+    mock_serve_status.side_effect = [
+        {
+            "available": True,
+            "enabled": True,
+            "configured": True,
+            "enable_url": "",
+            "last_check_error": "",
+        }
+    ]
+
+    state = _openclaw_tailscale_state(
+        OpenClawInstanceConfig(
+            access_mode="remote_tailscale",
+            remote_host="raspberrypi.tailnet.ts.net",
+            remote_magicdns_name="",
+        )
+    )
+
+    assert state["configured"] is True
+    assert state["remote_magicdns_name"] == "raspberrypi.tailnet.ts.net"
+    assert mock_status.call_count == 1
+    assert mock_serve_status.call_count == 1
 
 
 @patch("armorer.main._prepare_openclaw_skills")
