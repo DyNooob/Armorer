@@ -85,6 +85,23 @@ type OpenClawSetupContext = {
       summary?: string;
       where?: string;
       input_required?: boolean;
+      interactive_required?: boolean;
+      login_command?: string;
+      check_command?: string;
+    }>;
+    provider_auth_statuses?: Record<string, {
+      provider: string;
+      required: boolean;
+      ready: boolean;
+      status: string;
+      message: string;
+      detail?: string;
+      interactive_required?: boolean;
+      login_command?: string;
+      check_command?: string;
+      profiles?: string[];
+      missing_in_use?: boolean;
+      checked?: boolean;
     }>;
     provider_default_models: Record<string, string>;
     provider_models: Record<string, string[]>;
@@ -341,6 +358,10 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
     if (!payload || !form) return null;
     return payload.context.options.provider_setup_hints?.[form.provider] || null;
   }, [payload, form]);
+  const providerAuthMeta = useMemo(() => {
+    if (!payload || !form) return null;
+    return payload.context.options.provider_auth_statuses?.[form.provider] || null;
+  }, [payload, form]);
   const webSearchMeta = useMemo(() => {
     if (!payload || !form || !form.webSearchProvider || form.webSearchProvider === "disabled") return null;
     const entry = Object.entries(payload.context.credentials || {}).find(
@@ -428,7 +449,12 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
   const remoteChecklist = tailscaleChecklist(tailscaleState);
   const remoteMode = form?.accessMode === "remote_tailscale";
   const showPairStep = Boolean(form?.telegramEnabled);
-  const modelStepComplete = Boolean(form?.provider && form?.model && (!providerCredentialMeta || providerCredentialMeta.present || form.providerApiKey.trim()));
+  const modelStepComplete = Boolean(
+    form?.provider
+    && form?.model
+    && (!providerCredentialMeta || providerCredentialMeta.present || form.providerApiKey.trim())
+    && (!providerAuthMeta?.required || providerAuthMeta.ready),
+  );
   const skillsStepComplete = true;
   const webSearchStepComplete = Boolean(
     form && (form.webSearchProvider === "disabled" || webSearchMeta?.present || form.webSearchApiKey.trim()),
@@ -461,6 +487,7 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
     if (!form) return false;
     if (currentStep === 1) {
       if (!form.provider || !form.model) return false;
+      if (providerAuthMeta?.required && !providerAuthMeta.ready) return false;
       if (form.accessMode === "remote_tailscale") return remoteChecklist.length === 0;
       return true;
     }
@@ -472,7 +499,7 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
     if (currentStep === 4) return !form.telegramEnabled || Boolean(telegramBotMeta?.present || form.telegramBotToken.trim());
     if (currentStep === 5) return setupApplied || !showPairStep;
     return true;
-  }, [currentStep, form, remoteChecklist.length, setupApplied, showPairStep, telegramBotMeta, webSearchMeta]);
+  }, [currentStep, form, providerAuthMeta, remoteChecklist.length, setupApplied, showPairStep, telegramBotMeta, webSearchMeta]);
 
   const goNext = () => {
     if (!canContinueFromStep) return;
@@ -638,6 +665,39 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
       setMessageTone("error");
     } finally {
       setRefreshingTailscale(false);
+    }
+  };
+
+  const refreshProviderAuth = async () => {
+    if (!token) return;
+    setBusy(true);
+    setMessage("");
+    setMessageTone("info");
+    try {
+      const { setupData, ok } = await reloadSetup(token);
+      if (!ok) {
+        setMessage("Armorer could not refresh the OpenClaw auth state.");
+        setMessageTone("error");
+        return;
+      }
+      setPayload(setupData);
+      setForm((current) => current || newSetupForm(setupData));
+      const refreshed = setupData.context.options.provider_auth_statuses?.[form?.provider || ""];
+      if (refreshed?.ready) {
+        setMessage(refreshed.message || "OpenClaw authentication is ready now.");
+        setMessageTone("info");
+      } else {
+        setMessage(
+          refreshed?.message
+          || "OpenClaw still needs provider authentication before you can continue.",
+        );
+        setMessageTone("error");
+      }
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "Armorer could not refresh the OpenClaw auth state.");
+      setMessageTone("error");
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -948,13 +1008,60 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
               <div className="mt-4 rounded-[22px] border border-sky-500/20 bg-sky-500/10 p-4">
                 <div className="flex flex-wrap items-center gap-2">
                   <div className="text-sm font-medium text-sky-100">{providerSetupHint.title || `${form.provider} setup`}</div>
-                  {tonePill("Provider-specific sign-in", "neutral")}
+                  {tonePill(
+                    providerAuthMeta?.required
+                      ? (providerAuthMeta.ready ? "Authentication verified" : "Authentication required")
+                      : "Provider-specific sign-in",
+                    providerAuthMeta?.ready ? "good" : "neutral",
+                  )}
                 </div>
                 <p className="mt-2 text-sm leading-7 text-sky-100/85">
                   {providerSetupHint.summary || `This provider needs a dedicated setup flow inside OpenClaw.`}
                 </p>
                 {providerSetupHint.where ? (
                   <p className="mt-2 text-xs leading-6 text-sky-100/70">{providerSetupHint.where}</p>
+                ) : null}
+                {providerAuthMeta ? (
+                  <div className="mt-4 rounded-2xl border border-sky-400/15 bg-sky-950/30 p-4">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="text-sm font-medium text-sky-50">Runtime auth check</div>
+                      {tonePill(providerAuthMeta.ready ? "Verified" : "Missing", providerAuthMeta.ready ? "good" : "warn")}
+                    </div>
+                    <p className="mt-2 text-sm leading-7 text-sky-100/85">{providerAuthMeta.message}</p>
+                    {providerAuthMeta.login_command ? (
+                      <div className="mt-3 rounded-2xl border border-sky-400/10 bg-black/20 px-4 py-3 font-mono text-xs text-sky-100/85">
+                        {providerAuthMeta.login_command}
+                      </div>
+                    ) : null}
+                    {providerAuthMeta.interactive_required ? (
+                      <p className="mt-2 text-xs leading-6 text-sky-100/70">
+                        OpenClaw requires an interactive TTY for this login flow, so Armorer checks the saved auth state here and blocks the wizard until OpenClaw reports the provider is authenticated.
+                      </p>
+                    ) : null}
+                    <div className="mt-4 flex flex-wrap items-center gap-3">
+                      <button
+                        type="button"
+                        onClick={() => void refreshProviderAuth()}
+                        disabled={busy}
+                        className="inline-flex items-center gap-2 rounded-full border border-sky-400/20 bg-sky-500/10 px-3 py-2 text-xs font-medium text-sky-50 hover:bg-sky-500/15 disabled:cursor-not-allowed disabled:opacity-60"
+                      >
+                        {busy ? (
+                          <>
+                            <LoaderCircle className="h-3.5 w-3.5 animate-spin" />
+                            Checking
+                          </>
+                        ) : (
+                          "Check authentication"
+                        )}
+                      </button>
+                      <Link
+                        href={`/agents/installed/${encodeURIComponent(alias)}`}
+                        className="inline-flex items-center rounded-full border border-zinc-700 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800"
+                      >
+                        Back to installed agent
+                      </Link>
+                    </div>
+                  </div>
                 ) : null}
               </div>
             ) : (

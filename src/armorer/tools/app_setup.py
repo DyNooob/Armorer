@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import asdict
 import os
+import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -19,6 +20,7 @@ from armorer.apps.openclaw import (
     runtime_openclaw_bin_exists,
     verify_openclaw_channels,
 )
+from armorer.apps.openclaw.channels import _run_openclaw_cli
 from armorer.apps.openclaw.config_adapter import OPENCLAW_PROVIDER_ENV_KEYS
 from armorer.apps.openclaw.discovery import openclaw_discovered_catalog, openclaw_discovered_providers, normalize_openclaw_provider_id
 from armorer.compose_runtime import (
@@ -68,6 +70,9 @@ _PROVIDER_SETUP_HINTS = {
         "summary": "This provider uses OpenClaw's Codex OAuth flow instead of a plain API key. Sign in through OpenClaw so it can store the per-agent OAuth profile.",
         "where": "Run `openclaw models auth login --provider openai-codex` inside the OpenClaw runtime, or use the OpenClaw onboarding flow with the openai-codex auth choice.",
         "input_required": False,
+        "interactive_required": True,
+        "login_command": "openclaw models auth login --provider openai-codex",
+        "check_command": "openclaw models status --json",
     },
     "amazon-bedrock": {
         "title": "Amazon Bedrock credentials",
@@ -99,6 +104,14 @@ _PROVIDER_SETUP_HINTS = {
         "where": "Complete the GitHub Copilot login flow inside OpenClaw before selecting this provider.",
         "input_required": False,
     },
+}
+
+_PROVIDER_RUNTIME_AUTH_FLOW = {
+    "openai-codex": {
+        "login_command": "openclaw models auth login --provider openai-codex",
+        "check_command": "openclaw models status --json",
+        "interactive_required": True,
+    }
 }
 
 
@@ -224,6 +237,94 @@ def _build_openclaw_runtime_env(install_dir: Path) -> Dict[str, str]:
         if sval.startswith("/") or sval.startswith("./") or sval.startswith("../"):
             run_env[key] = str((install_dir / sval).resolve())
     return run_env
+
+
+def _extract_openclaw_json(text: str) -> Dict[str, Any]:
+    raw = str(text or "").strip()
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        pass
+    start = raw.find("{")
+    end = raw.rfind("}")
+    if start != -1 and end != -1 and end > start:
+        try:
+            data = json.loads(raw[start : end + 1])
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+    return {}
+
+
+def _openclaw_models_status_snapshot(install_dir: Path) -> Dict[str, Any]:
+    result = _run_openclaw_cli(
+        install_dir,
+        ["models", "status", "--json"],
+        timeout=45,
+        allow_exec_delegate=True,
+    )
+    payload = _extract_openclaw_json(result.stdout or result.stderr or "")
+    detail = str(result.stderr or result.stdout or "").strip()
+    return {
+        "ok": result.returncode == 0 and bool(payload),
+        "payload": payload,
+        "detail": detail.splitlines()[-1] if detail else "",
+    }
+
+
+def _provider_runtime_auth_statuses(install_dir: Path) -> Dict[str, Dict[str, Any]]:
+    snapshot = _openclaw_models_status_snapshot(install_dir)
+    payload = snapshot.get("payload") or {}
+    auth = payload.get("auth") if isinstance(payload, dict) else {}
+    missing_in_use = {
+        str(item).strip()
+        for item in (auth.get("missingProvidersInUse") if isinstance(auth, dict) else []) or []
+        if str(item).strip()
+    }
+    oauth = auth.get("oauth") if isinstance(auth, dict) else {}
+    oauth_providers = oauth.get("providers") if isinstance(oauth, dict) else []
+    oauth_map = {
+        str(item.get("provider") or "").strip(): item
+        for item in (oauth_providers if isinstance(oauth_providers, list) else [])
+        if isinstance(item, dict) and str(item.get("provider") or "").strip()
+    }
+
+    statuses: Dict[str, Dict[str, Any]] = {}
+    for provider, meta in _PROVIDER_RUNTIME_AUTH_FLOW.items():
+        oauth_entry = oauth_map.get(provider) or {}
+        status = str(oauth_entry.get("status") or "").strip().lower()
+        profiles = oauth_entry.get("profiles") if isinstance(oauth_entry.get("profiles"), list) else []
+        missing = provider in missing_in_use or status in {"missing", "invalid", "expired", "error", "unusable", "revoked"}
+        ready = bool(snapshot.get("ok")) and not missing and (bool(profiles) or status in {"ok", "ready", "configured", "active", "valid"})
+        if not snapshot.get("ok"):
+            message = "Armorer could not verify this provider auth from the OpenClaw runtime."
+        elif missing:
+            message = (
+                f"OpenClaw is using {provider}, but it has no saved auth profile yet. "
+                f"Run `{meta['login_command']}` in the OpenClaw runtime, then come back and check again."
+            )
+        elif ready:
+            message = f"OpenClaw has a saved auth profile for {provider}."
+        else:
+            message = f"Armorer could not confirm that {provider} is authenticated yet."
+        statuses[provider] = {
+            "provider": provider,
+            "required": True,
+            "ready": ready,
+            "status": status or ("missing" if missing else "unknown"),
+            "message": message,
+            "detail": str(snapshot.get("detail") or "").strip(),
+            "interactive_required": bool(meta.get("interactive_required")),
+            "login_command": str(meta.get("login_command") or "").strip(),
+            "check_command": str(meta.get("check_command") or "").strip(),
+            "profiles": [str(item).strip() for item in profiles if str(item).strip()],
+            "missing_in_use": missing,
+            "checked": bool(snapshot.get("ok")),
+        }
+    return statuses
 
 
 def _openclaw_provider_catalog(agent: str, install_dir: Path) -> Dict[str, Any]:
@@ -455,6 +556,7 @@ def get_openclaw_setup_context(agent: str) -> Dict[str, Any]:
     )
     tailscale = _openclaw_tailscale_state(current)
     provider_catalog = _openclaw_provider_catalog(agent, install_dir)
+    provider_auth_statuses = _provider_runtime_auth_statuses(install_dir)
 
     required_credentials: Dict[str, Dict[str, Any]] = {}
     for provider, env_key in _PROVIDER_ENV_KEYS.items():
@@ -568,6 +670,7 @@ def get_openclaw_setup_context(agent: str) -> Dict[str, Any]:
                 if env_key
             },
             "provider_setup_hints": dict(_PROVIDER_SETUP_HINTS),
+            "provider_auth_statuses": provider_auth_statuses,
             "provider_default_models": dict(
                 provider_catalog.get("provider_default_models")
                 or {provider: _default_model(provider) for provider in _PROVIDER_CHOICES}
@@ -621,6 +724,7 @@ def validate_openclaw_selection(
         app_meta.app_config_state if isinstance(app_meta.app_config_state, dict) else {},
     )
     provider_catalog = _openclaw_provider_catalog(agent, install_dir)
+    provider_auth_statuses = _provider_runtime_auth_statuses(install_dir)
     proposed = _merge_config(current, config_patch or {})
     staged_secrets = dict(secrets or {})
     tailscale = _openclaw_tailscale_state(proposed)
@@ -637,6 +741,9 @@ def validate_openclaw_selection(
     provider_env = _PROVIDER_ENV_KEYS.get(proposed.primary_provider)
     if provider_env and not (staged_secrets.get(provider_env) or _secret_value(cfg, agent, provider_env)):
         missing_credentials.append({"key": provider_env, "reason": f"Required for provider '{proposed.primary_provider}'.", "help": _credential_hint(provider_env)})
+    provider_auth = provider_auth_statuses.get(proposed.primary_provider)
+    if provider_auth and not provider_auth.get("ready"):
+        errors.append(str(provider_auth.get("message") or f"OpenClaw authentication is still required for provider '{proposed.primary_provider}'."))
 
     invalid_channels = [channel for channel in proposed.enabled_channels if channel not in _CHANNEL_CHOICES]
     if invalid_channels:
@@ -693,10 +800,11 @@ def validate_openclaw_selection(
         "errors": errors,
         "warnings": warnings,
         "tailscale": tailscale,
+        "provider_auth_statuses": provider_auth_statuses,
         "missing_credentials": missing_credentials,
         "prepared_skills": ready_skills,
         "skill_settings": skill_settings,
-        "message": "Validation complete." if not errors else "Validation failed.",
+        "message": "Validation complete." if not errors else errors[0],
     }
 
 

@@ -17,6 +17,7 @@ from armorer.main import _configure_openclaw_instance, _prompt_openclaw_pairing_
 runner = CliRunner()
 
 
+@patch("armorer.tools.app_setup._provider_runtime_auth_statuses")
 @patch("armorer.tools.app_setup._openclaw_provider_catalog")
 @patch("armorer.tools.app_setup._openclaw_tailscale_state")
 @patch("armorer.tools.app_setup.discover_openclaw_skills")
@@ -28,6 +29,7 @@ def test_get_openclaw_setup_context_includes_openai_codex_oauth_hint(
     mock_discover_skills,
     mock_tailscale,
     mock_provider_catalog,
+    mock_provider_auth,
     tmp_path,
 ):
     install_dir = tmp_path / "openclaw"
@@ -69,6 +71,21 @@ def test_get_openclaw_setup_context_includes_openai_codex_oauth_hint(
         },
         "discovery_error": "",
     }
+    mock_provider_auth.return_value = {
+        "openai-codex": {
+            "provider": "openai-codex",
+            "required": True,
+            "ready": False,
+            "status": "missing",
+            "message": "OpenClaw is using openai-codex, but it has no saved auth profile yet.",
+            "interactive_required": True,
+            "login_command": "openclaw models auth login --provider openai-codex",
+            "check_command": "openclaw models status --json",
+            "profiles": [],
+            "missing_in_use": True,
+            "checked": True,
+        }
+    }
     mock_tailscale.return_value = {
         "configured": False,
         "local_available": True,
@@ -89,6 +106,7 @@ def test_get_openclaw_setup_context_includes_openai_codex_oauth_hint(
     assert context["ok"] is True
     assert "openai-codex" not in context["options"]["provider_credential_keys"]
     assert context["options"]["provider_setup_hints"]["openai-codex"]["title"] == "OpenAI Codex OAuth"
+    assert context["options"]["provider_auth_statuses"]["openai-codex"]["ready"] is False
     assert context["options"]["provider_setup_hints"]["amazon-bedrock"]["title"] == "Amazon Bedrock credentials"
     assert context["options"]["provider_credential_keys"]["kimi-coding"] == "KIMI_API_KEY"
     assert context["options"]["provider_credential_keys"]["vercel-ai-gateway"] == "AI_GATEWAY_API_KEY"
@@ -753,6 +771,7 @@ def test_app_configure_supports_skip_bind(
 
 @patch("armorer.apps.openclaw.config_adapter.ensure_openclaw_instance_ports")
 @patch("armorer.tools.app_setup.discover_openclaw_skills")
+@patch("armorer.tools.app_setup._provider_runtime_auth_statuses")
 @patch("armorer.tools.app_setup._openclaw_provider_catalog")
 @patch("armorer.tools.app_setup.approve_openclaw_pairings")
 @patch("armorer.tools.app_setup.verify_openclaw_channels")
@@ -776,6 +795,7 @@ def test_openclaw_chat_tools_context_validate_apply(
     mock_verify_channels,
     mock_approve_pairings,
     mock_provider_catalog,
+    mock_provider_auth,
     mock_discover_skills,
     mock_ports,
     tmp_path,
@@ -789,6 +809,7 @@ def test_openclaw_chat_tools_context_validate_apply(
     cfg.find_vault_key.return_value = None
     cfg.get_key.return_value = None
     mock_cfg_cls.return_value = cfg
+    mock_provider_auth.return_value = {}
     mock_provider_catalog.return_value = {
         "providers": ["openai"],
         "provider_default_models": {"openai": "gpt-4o"},
@@ -1188,6 +1209,103 @@ def test_apply_openclaw_config_pairing_only_skips_validation(
 
 
 @patch("armorer.tools.app_setup.discover_openclaw_skills")
+@patch("armorer.tools.app_setup._provider_runtime_auth_statuses")
+@patch("armorer.tools.app_setup._openclaw_provider_catalog")
+@patch("armorer.tools.app_setup.tailscale_serve_status_summary")
+@patch("armorer.tools.app_setup.tailscale_status_summary")
+@patch("armorer.tools.app_setup.ConfigManager")
+@patch("armorer.tools.app_setup.AppRegistry")
+def test_validate_openclaw_selection_requires_openai_codex_auth(
+    mock_registry_cls,
+    mock_cfg_cls,
+    mock_tailscale,
+    mock_serve_status,
+    mock_provider_catalog,
+    mock_provider_auth,
+    mock_discover_skills,
+    tmp_path,
+):
+    install_dir = tmp_path / "openclaw"
+    install_dir.mkdir()
+    (install_dir / ".env").write_text("OPENCLAW_CONFIG_DIR=./.openclaw\nOPENCLAW_WORKSPACE_DIR=./workspace\n")
+    (install_dir / ".openclaw").mkdir()
+    (install_dir / ".openclaw" / "openclaw.json").write_text("{}\n")
+
+    app_meta = SimpleNamespace(
+        name="openclaw",
+        install_path=str(install_dir),
+        agent_id="openclaw",
+        app_config_state={},
+        managed_files=[],
+        channels_enabled=[],
+        skills_enabled=[],
+        injected_skills=[],
+    )
+    registry = MagicMock()
+    registry.get_app.return_value = app_meta
+    mock_registry_cls.return_value = registry
+
+    cfg = MagicMock()
+    cfg.find_vault_key.return_value = None
+    cfg.get_key.return_value = None
+    mock_cfg_cls.return_value = cfg
+    mock_provider_catalog.return_value = {
+        "providers": ["openai-codex"],
+        "provider_default_models": {"openai-codex": "gpt-5.4"},
+        "provider_models": {"openai-codex": ["gpt-5.4"]},
+        "discovery_error": "",
+    }
+    mock_provider_auth.return_value = {
+        "openai-codex": {
+            "provider": "openai-codex",
+            "required": True,
+            "ready": False,
+            "status": "missing",
+            "message": "OpenClaw is using openai-codex, but it has no saved auth profile yet. Run `openclaw models auth login --provider openai-codex` in the OpenClaw runtime, then come back and check again.",
+            "interactive_required": True,
+            "login_command": "openclaw models auth login --provider openai-codex",
+            "check_command": "openclaw models status --json",
+            "profiles": [],
+            "missing_in_use": True,
+            "checked": True,
+        }
+    }
+    mock_discover_skills.return_value = []
+    mock_tailscale.return_value = {
+        "available": True,
+        "logged_in": True,
+        "magicdns_name": "",
+        "tailnet_name": "tailnet.ts.net",
+        "reachable": True,
+        "last_check_error": "",
+    }
+    mock_serve_status.return_value = {
+        "available": True,
+        "enabled": False,
+        "configured": False,
+        "enable_url": "",
+        "last_check_error": "",
+    }
+
+    validation = validate_openclaw_selection(
+        "openclaw",
+        config_patch={
+            "primary_provider": "openai-codex",
+            "default_model": "gpt-5.4",
+            "enabled_channels": [],
+            "enabled_skills": [],
+            "web_search_provider": "disabled",
+        },
+    )
+
+    assert validation["ok"] is False
+    assert not validation["missing_credentials"]
+    assert "openai-codex" in validation["errors"][0]
+    assert validation["provider_auth_statuses"]["openai-codex"]["ready"] is False
+
+
+@patch("armorer.tools.app_setup.discover_openclaw_skills")
+@patch("armorer.tools.app_setup._provider_runtime_auth_statuses")
 @patch("armorer.tools.app_setup._openclaw_provider_catalog")
 @patch("armorer.tools.app_setup.tailscale_serve_status_summary")
 @patch("armorer.tools.app_setup.tailscale_status_summary")
@@ -1199,6 +1317,7 @@ def test_validate_openclaw_selection_blocks_remote_tailscale_without_local_cli(
     mock_tailscale,
     mock_serve_status,
     mock_provider_catalog,
+    mock_provider_auth,
     mock_discover_skills,
     tmp_path,
 ):
@@ -1232,6 +1351,7 @@ def test_validate_openclaw_selection_blocks_remote_tailscale_without_local_cli(
         "provider_models": {"openai": ["gpt-4o"]},
         "discovery_error": "",
     }
+    mock_provider_auth.return_value = {}
     mock_discover_skills.return_value = []
     mock_tailscale.return_value = {
         "available": False,
@@ -1267,6 +1387,7 @@ def test_validate_openclaw_selection_blocks_remote_tailscale_without_local_cli(
 
 
 @patch("armorer.tools.app_setup.discover_openclaw_skills")
+@patch("armorer.tools.app_setup._provider_runtime_auth_statuses")
 @patch("armorer.tools.app_setup._openclaw_provider_catalog")
 @patch("armorer.tools.app_setup.tailscale_serve_status_summary")
 @patch("armorer.tools.app_setup.tailscale_status_summary")
@@ -1278,6 +1399,7 @@ def test_validate_openclaw_selection_sets_remote_tailscale_magicdns(
     mock_tailscale,
     mock_serve_status,
     mock_provider_catalog,
+    mock_provider_auth,
     mock_discover_skills,
     tmp_path,
 ):
@@ -1311,6 +1433,7 @@ def test_validate_openclaw_selection_sets_remote_tailscale_magicdns(
         "provider_models": {"openai": ["gpt-4o"]},
         "discovery_error": "",
     }
+    mock_provider_auth.return_value = {}
     mock_discover_skills.return_value = []
     mock_tailscale.return_value = {
         "available": True,
@@ -1348,6 +1471,7 @@ def test_validate_openclaw_selection_sets_remote_tailscale_magicdns(
 
 
 @patch("armorer.tools.app_setup.discover_openclaw_skills")
+@patch("armorer.tools.app_setup._provider_runtime_auth_statuses")
 @patch("armorer.tools.app_setup._openclaw_provider_catalog")
 @patch("armorer.tools.app_setup.tailscale_serve_status_summary")
 @patch("armorer.tools.app_setup.tailscale_status_summary")
@@ -1359,6 +1483,7 @@ def test_validate_openclaw_selection_blocks_remote_tailscale_when_serve_disabled
     mock_tailscale,
     mock_serve_status,
     mock_provider_catalog,
+    mock_provider_auth,
     mock_discover_skills,
     tmp_path,
 ):
@@ -1392,6 +1517,7 @@ def test_validate_openclaw_selection_blocks_remote_tailscale_when_serve_disabled
         "provider_models": {"openai": ["gpt-4o"]},
         "discovery_error": "",
     }
+    mock_provider_auth.return_value = {}
     mock_discover_skills.return_value = []
     mock_tailscale.return_value = {
         "available": True,
