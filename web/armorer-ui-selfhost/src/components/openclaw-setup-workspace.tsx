@@ -1523,11 +1523,46 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
             <div className="min-w-0">
               <div className="text-[11px] uppercase tracking-[0.24em] text-zinc-500">Step {currentStep} of {wizardSteps.length}</div>
               {currentStep === 1 && !canContinueFromStep ? (
-                <p className="mt-1 text-xs text-amber-300">
-                  {remoteMode && remoteChecklist.length > 0
-                    ? remoteChecklist[0]
-                    : "Choose a provider and model before continuing."}
-                </p>
+                <>
+                  <p className="mt-1 text-xs text-amber-300">
+                    {remoteMode && remoteChecklist.length > 0
+                      ? remoteChecklist[0]
+                      : "Choose a provider and model before continuing."}
+                  </p>
+                  {showServeEnableAction ? (
+                    <div className="mt-2 flex flex-wrap items-center gap-2">
+                      <a
+                        href={tailscaleState?.serve_enable_url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center rounded-full border border-amber-400/30 bg-amber-500/10 px-3 py-2 text-[11px] font-medium text-amber-50 hover:bg-amber-500/15"
+                      >
+                        Enable Tailscale Serve
+                      </a>
+                      <Link
+                        href="/settings"
+                        className="inline-flex items-center rounded-full border border-zinc-700 px-3 py-2 text-[11px] font-medium text-zinc-200 hover:bg-zinc-800"
+                      >
+                        Open Armorer settings
+                      </Link>
+                      <button
+                        type="button"
+                        onClick={() => void refreshTailscaleStatus()}
+                        disabled={refreshingTailscale}
+                        className="inline-flex items-center gap-2 rounded-full border border-zinc-700 px-3 py-2 text-[11px] font-medium text-zinc-200 hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-60"
+                      >
+                        {refreshingTailscale ? (
+                          <>
+                            <LoaderCircle className="h-3.5 w-3.5 animate-spin" />
+                            Checking
+                          </>
+                        ) : (
+                          "Check again"
+                        )}
+                      </button>
+                    </div>
+                  ) : null}
+                </>
               ) : null}
               {currentStep === 3 && !canContinueFromStep ? (
                 <p className="mt-1 text-xs text-amber-300">Choose a web search provider with its matching credential, or leave web search disabled.</p>
