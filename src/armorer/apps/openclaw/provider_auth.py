@@ -283,6 +283,8 @@ def _start_provider_auth_process(install_dir: Path, provider: str) -> ProviderAu
         allow_any_exec_delegate=True,
     )
     cmd = list(built["cmd"])
+    if len(cmd) >= 4 and cmd[:3] == ["docker", "compose", "exec"] and cmd[3] == "-T":
+        cmd = cmd[:3] + cmd[4:]
     if shutil.which("script"):
         # `script` forces an interactive pseudo-terminal around Docker compose,
         # which is required for OpenClaw's OAuth login flows.
