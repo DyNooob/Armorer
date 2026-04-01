@@ -681,7 +681,8 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
   const showWebSearchCredentialInput =
     form.webSearchProvider !== "disabled" && (!webSearchMeta?.present || replaceWebSearchCredential || Boolean(form.webSearchApiKey.trim()));
   const showTelegramBotTokenInput = !telegramBotMeta?.present || replaceTelegramBotToken || Boolean(form.telegramBotToken.trim());
-  const showServeEnableAction = Boolean(remoteMode && !tailscaleState?.serve_enabled && tailscaleState?.serve_enable_url);
+  const serveBlocked = Boolean(remoteMode && !tailscaleState?.serve_enabled);
+  const showServeEnableAction = Boolean(serveBlocked && tailscaleState?.serve_enable_url);
   const feedbackBoxClass =
     messageTone === "error"
       ? "border-amber-500/20 bg-amber-500/10 text-amber-200"
@@ -1329,16 +1330,24 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
             {message ? (
               <div className={`mt-5 rounded-2xl border px-4 py-3 text-sm ${feedbackBoxClass}`}>
                 <div>{message}</div>
-                {showServeEnableAction ? (
+                {serveBlocked ? (
                   <div className="mt-3 flex flex-wrap items-center gap-3">
-                    <a
-                      href={tailscaleState?.serve_enable_url}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="inline-flex items-center rounded-full border border-amber-400/30 bg-amber-500/10 px-3 py-2 text-xs font-medium text-amber-50 hover:bg-amber-500/15"
+                    {showServeEnableAction ? (
+                      <a
+                        href={tailscaleState?.serve_enable_url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center rounded-full border border-amber-400/30 bg-amber-500/10 px-3 py-2 text-xs font-medium text-amber-50 hover:bg-amber-500/15"
+                      >
+                        Enable Tailscale Serve
+                      </a>
+                    ) : null}
+                    <Link
+                      href="/settings"
+                      className="inline-flex items-center rounded-full border border-zinc-700 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800"
                     >
-                      Enable Tailscale Serve
-                    </a>
+                      Open Armorer settings
+                    </Link>
                     <button
                       type="button"
                       onClick={() => void refreshTailscaleStatus()}
@@ -1529,16 +1538,18 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
                       ? remoteChecklist[0]
                       : "Choose a provider and model before continuing."}
                   </p>
-                  {showServeEnableAction ? (
-                    <div className="mt-2 flex flex-wrap items-center gap-2">
-                      <a
-                        href={tailscaleState?.serve_enable_url}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="inline-flex items-center rounded-full border border-amber-400/30 bg-amber-500/10 px-3 py-2 text-[11px] font-medium text-amber-50 hover:bg-amber-500/15"
-                      >
-                        Enable Tailscale Serve
-                      </a>
+                {serveBlocked ? (
+                  <div className="mt-2 flex flex-wrap items-center gap-2">
+                      {showServeEnableAction ? (
+                        <a
+                          href={tailscaleState?.serve_enable_url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center rounded-full border border-amber-400/30 bg-amber-500/10 px-3 py-2 text-[11px] font-medium text-amber-50 hover:bg-amber-500/15"
+                        >
+                          Enable Tailscale Serve
+                        </a>
+                      ) : null}
                       <Link
                         href="/settings"
                         className="inline-flex items-center rounded-full border border-zinc-700 px-3 py-2 text-[11px] font-medium text-zinc-200 hover:bg-zinc-800"
