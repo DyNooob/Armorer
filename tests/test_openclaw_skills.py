@@ -429,6 +429,66 @@ metadata:
     assert outcome.status == "needs_runtime"
 
 
+def test_describe_openclaw_runtime_normalizes_linux_distros(tmp_path, monkeypatch):
+    (tmp_path / "docker-compose.yml").write_text(
+        """
+services:
+  openclaw-gateway:
+    image: openclaw:local
+"""
+    )
+    monkeypatch.setattr(
+        "armorer.apps.openclaw.skills._runtime_shell_capture",
+        lambda *_args, **_kwargs: (0, "os=debian\narch=aarch64\npm=apt\npm=npm\n"),
+    )
+
+    runtime = describe_openclaw_runtime(tmp_path)
+
+    assert runtime.execution_mode == "container"
+    assert runtime.os_family == "linux"
+    assert runtime.architecture == "arm64"
+    assert runtime.package_managers == ["apt", "npm"]
+
+
+def test_assess_openclaw_skill_feasibility_accepts_linux_support_for_debian_runtime(tmp_path):
+    skill_dir = tmp_path / "skills" / "demo"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        """---
+name: demo
+description: Demo skill
+metadata:
+  openclaw:
+    supportedExecutionModes: [container]
+    supportedOsFamilies: [linux]
+    supportedPackageManagers: [apt]
+    requires:
+      bins: [demo-cli]
+    install:
+      - id: apt
+        kind: apt
+        package: demo-cli
+        bins: [demo-cli]
+---
+"""
+    )
+    skill = discover_openclaw_skills(tmp_path)[0]
+    runtime = OpenClawRuntimeDescriptor(
+        execution_mode="container",
+        os_family="linux",
+        architecture="arm64",
+        package_managers=["apt"],
+        supports_host_integration=False,
+        service_name="openclaw-gateway",
+    )
+
+    outcome = assess_openclaw_skill_feasibility(skill, runtime, env_lookup=lambda _name: None, bin_lookup=lambda _name: False)
+
+    assert outcome.selectable is True
+    assert outcome.status == "auto_installable"
+    assert outcome.reason == ""
+
+
 def test_assess_openclaw_skill_feasibility_disables_host_integration_skill_in_container(tmp_path):
     skill_dir = tmp_path / "skills" / "demo"
     skill_dir.mkdir(parents=True)
@@ -490,20 +550,18 @@ metadata:
 
 
 def test_resolve_runtime_base_image_prefers_running_container_configured_image(tmp_path, monkeypatch):
-    calls = []
+    from armorer import docker_runner
 
-    def fake_run(cmd, cwd=None, capture_output=False, text=False, **kwargs):
-        calls.append(cmd)
-        class Result:
-            def __init__(self, stdout):
-                self.stdout = stdout
-        if cmd[:5] == ["docker", "compose", "ps", "--status", "running"]:
-            return Result("abc123\n")
-        if cmd[:3] == ["docker", "inspect", "abc123"]:
-            return Result("openclaw:local\n")
-        return Result("")
-
-    monkeypatch.setattr("armorer.apps.openclaw.skills.subprocess.run", fake_run)
+    monkeypatch.setattr(
+        docker_runner,
+        "compose_ps",
+        lambda **_kwargs: docker_runner.DockerResult(args=["docker", "compose", "ps"], returncode=0, stdout="abc123\n", stderr=""),
+    )
+    monkeypatch.setattr(
+        docker_runner,
+        "docker_container_inspect_format",
+        lambda *_args, **_kwargs: docker_runner.DockerResult(args=["docker", "inspect"], returncode=0, stdout="openclaw:local\n", stderr=""),
+    )
 
     result = _resolve_runtime_base_image(tmp_path, "openclaw-gateway", "openclaw:local")
 
@@ -511,17 +569,18 @@ def test_resolve_runtime_base_image_prefers_running_container_configured_image(t
 
 
 def test_resolve_runtime_base_image_falls_back_when_container_returns_digest(tmp_path, monkeypatch):
-    def fake_run(cmd, cwd=None, capture_output=False, text=False, **kwargs):
-        class Result:
-            def __init__(self, stdout):
-                self.stdout = stdout
-        if cmd[:5] == ["docker", "compose", "ps", "--status", "running"]:
-            return Result("abc123\n")
-        if cmd[:3] == ["docker", "inspect", "abc123"]:
-            return Result("sha256:deadbeef\n")
-        return Result("")
+    from armorer import docker_runner
 
-    monkeypatch.setattr("armorer.apps.openclaw.skills.subprocess.run", fake_run)
+    monkeypatch.setattr(
+        docker_runner,
+        "compose_ps",
+        lambda **_kwargs: docker_runner.DockerResult(args=["docker", "compose", "ps"], returncode=0, stdout="abc123\n", stderr=""),
+    )
+    monkeypatch.setattr(
+        docker_runner,
+        "docker_container_inspect_format",
+        lambda *_args, **_kwargs: docker_runner.DockerResult(args=["docker", "inspect"], returncode=0, stdout="sha256:deadbeef\n", stderr=""),
+    )
 
     result = _resolve_runtime_base_image(tmp_path, "openclaw-gateway", "openclaw:local")
 
