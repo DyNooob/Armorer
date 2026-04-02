@@ -1,4 +1,4 @@
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from armorer.main import _run_armorer_managed_openclaw_setup
 
@@ -281,4 +281,93 @@ def test_managed_openclaw_setup_can_continue_without_failed_skills(
 
     assert exit_code == 0
     assert mock_apply.call_args.kwargs["unready_skill_action"] == "continue_without_failed"
+    mock_pairing.assert_not_called()
+
+
+@patch("armorer.main.questionary.password")
+@patch("armorer.main._run_openclaw_telegram_pairing")
+@patch("armorer.tools.app_setup.apply_openclaw_config")
+@patch("armorer.tools.app_setup.validate_openclaw_selection")
+@patch("armorer.tools.app_setup.get_openclaw_setup_context")
+@patch("armorer.main._ui_checkbox")
+@patch("armorer.main._ui_confirm")
+@patch("armorer.main._ui_select")
+def test_managed_openclaw_setup_collects_missing_skill_credentials_from_validation(
+    mock_ui_select,
+    mock_ui_confirm,
+    mock_ui_checkbox,
+    mock_get_context,
+    mock_validate,
+    mock_apply,
+    mock_pairing,
+    mock_password,
+):
+    mock_get_context.return_value = {
+        "ok": True,
+        "options": {
+            "providers": ["gemini"],
+            "provider_default_models": {"gemini": "google/gemini-3.1-flash-lite-preview"},
+            "channels": [],
+            "skills": [
+                {
+                    "key": "notion",
+                    "name": "notion",
+                    "description": "Notion integration",
+                    "ready": False,
+                    "missing_env": [],
+                }
+            ],
+        },
+        "current_config": {
+            "primary_provider": "gemini",
+            "default_model": "google/gemini-3.1-flash-lite-preview",
+            "enabled_channels": [],
+            "enabled_skills": [],
+        },
+        "credentials": {
+            "GEMINI_API_KEY": {"present": True},
+        },
+        "state_summary": {
+            "channel_state": {}
+        },
+    }
+    mock_ui_select.side_effect = ["gemini", "google/gemini-3.1-flash-lite-preview"]
+    mock_ui_confirm.side_effect = [True]
+    mock_ui_checkbox.return_value = ["notion"]
+    mock_validate.side_effect = [
+        {
+            "ok": True,
+            "warnings": [],
+            "errors": [],
+            "missing_credentials": [
+                {
+                    "key": "NOTION_API_KEY",
+                    "reason": "Required for skill 'notion'.",
+                    "help": {},
+                }
+            ],
+        },
+        {
+            "ok": True,
+            "warnings": [],
+            "errors": [],
+            "missing_credentials": [],
+            "pending_skill_decision": {},
+        },
+    ]
+    mock_apply.return_value = {
+        "ok": True,
+        "message": "Applied OpenClaw configuration.",
+        "warnings": [],
+        "channel_verification": {"statuses": {}, "warnings": []},
+    }
+    prompt = MagicMock()
+    prompt.ask.return_value = "ntn-secret"
+    mock_password.return_value = prompt
+
+    exit_code = _run_armorer_managed_openclaw_setup("openclaw")
+
+    assert exit_code == 0
+    assert mock_validate.call_count == 2
+    assert mock_apply.call_args.kwargs["secrets"]["NOTION_API_KEY"] == "ntn-secret"
     mock_pairing.assert_not_called()
