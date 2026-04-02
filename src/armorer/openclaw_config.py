@@ -19,7 +19,9 @@ _OPENCLAW_NON_HOST_BINDS = {"lan", "tailnet", "all", "0.0.0.0", "::"}
 _OPENCLAW_CONFIG_DIR_DEFAULT = "./.openclaw"
 _OPENCLAW_WORKSPACE_DIR_DEFAULT = "./workspace"
 _OPENCLAW_LEGACY_LOCAL_IMAGE = "openclaw:local"
-OPENCLAW_RUNTIME_IMAGE_DEFAULT = "ghcr.io/openclaw/openclaw:main"
+# Armorer-managed OpenClaw installs should rebuild the checked-out source tree
+# instead of relying on the upstream "main" image, which can lag releases.
+OPENCLAW_RUNTIME_IMAGE_DEFAULT = _OPENCLAW_LEGACY_LOCAL_IMAGE
 
 
 def _openclaw_local_image_exists() -> bool:
