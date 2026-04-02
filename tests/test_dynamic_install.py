@@ -232,6 +232,31 @@ def test_openclaw_playbook_defaults_new_env_to_local_build(tmp_path):
     assert "OPENCLAW_IMAGE=openclaw:local" in env_text
 
 
+def test_openclaw_playbook_generates_hardened_wrapper_from_local_image(tmp_path):
+    playbook = resolve_playbook("openclaw")
+    assert playbook is not None
+
+    dockerfile_step = next(
+        cmd for cmd in (playbook.commands or [])
+        if cmd.label == "Security hardening: generate hardened Dockerfile and Ansible playbook"
+    )
+
+    result = subprocess.run(
+        dockerfile_step.command,
+        cwd=tmp_path,
+        shell=True,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0
+    dockerfile_text = (tmp_path / "Dockerfile.armorer.hardened").read_text()
+    assert "ARG OPENCLAW_BASE_IMAGE=openclaw:local" in dockerfile_text
+    assert "FROM ${OPENCLAW_BASE_IMAGE}" in dockerfile_text
+    assert "ENV OPENCLAW_BUNDLED_PLUGINS_DIR=/app/extensions" in dockerfile_text
+    assert "COPY package.json" not in dockerfile_text
+
+
 def test_openclaw_optional_scanner_hook_stays_optional_through_loader_and_detection(tmp_path):
     playbook = resolve_playbook("openclaw")
     assert playbook is not None
