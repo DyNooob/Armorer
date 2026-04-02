@@ -256,6 +256,8 @@ services:
 
     assert result["blocked"] == []
     assert "demo" in result["installed"]
+    assert result["skills"]["demo"]["installed"] is True
+    assert result["skills"]["demo"]["runtime_verify_failed"] is False
     dockerfile = (tmp_path / ".armorer" / "openclaw-runtime.Dockerfile").read_text()
     override = (tmp_path / "docker-compose.override.yml").read_text()
     assert "USER root" in dockerfile
@@ -263,6 +265,38 @@ services:
     assert "openclaw:armorer-" in override
     assert any(call[0][:3] == ["docker", "build", "-t"] for call in calls)
     assert any(call[0] == ["docker", "compose", "up", "-d", "--force-recreate"] for call in calls)
+
+
+def test_ensure_openclaw_skill_runtime_dependencies_reports_unsupported_runtime_installer(tmp_path, monkeypatch):
+    skill_dir = tmp_path / "skills" / "demo"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        """---
+name: demo
+description: Demo skill
+metadata:
+  openclaw:
+    requires:
+      bins: [demo-cli]
+    install:
+      - id: brew
+        label: Install with Homebrew
+        kind: brew
+        formula: demo/tap/demo
+        bins: [demo-cli]
+---
+"""
+    )
+    skill = discover_openclaw_skills(tmp_path)[0]
+
+    monkeypatch.setattr("armorer.apps.openclaw.skills.runtime_openclaw_bin_exists", lambda *_args, **_kwargs: False)
+
+    result = ensure_openclaw_skill_runtime_dependencies(tmp_path, [skill])
+
+    assert result["installed"] == []
+    assert result["blocked"] == ["demo"]
+    assert result["skills"]["demo"]["ready"] is False
+    assert result["skills"]["demo"]["unsupported_installers"] == ["Install with Homebrew"]
 
 
 def test_resolve_runtime_base_image_prefers_running_container_configured_image(tmp_path, monkeypatch):

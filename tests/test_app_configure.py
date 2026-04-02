@@ -409,6 +409,159 @@ def test_set_openclaw_secret_uses_apply_openclaw_config(mock_apply):
     )
 
 
+@patch("armorer.tools.app_setup._prepare_skill_settings")
+@patch("armorer.tools.app_setup._provider_runtime_auth_statuses")
+@patch("armorer.tools.app_setup._openclaw_provider_catalog")
+@patch("armorer.tools.app_setup._openclaw_tailscale_state")
+@patch("armorer.tools.app_setup.discover_openclaw_skills")
+@patch("armorer.tools.app_setup.ConfigManager")
+@patch("armorer.tools.app_setup.AppRegistry")
+def test_validate_openclaw_selection_surfaces_pending_skill_decision_for_runtime_failures(
+    mock_registry_cls,
+    mock_cfg_cls,
+    mock_discover_skills,
+    mock_tailscale_state,
+    mock_provider_catalog,
+    mock_provider_auth,
+    mock_prepare_skill_settings,
+    tmp_path,
+):
+    install_dir = tmp_path / "openclaw"
+    install_dir.mkdir()
+    app_meta = SimpleNamespace(
+        name="openclaw",
+        install_path=str(install_dir),
+        agent_id="openclaw",
+        app_config_state={},
+        managed_files=[],
+        channels_enabled=[],
+        skills_enabled=[],
+        injected_skills=[],
+    )
+    registry = MagicMock()
+    registry.get_app.return_value = app_meta
+    mock_registry_cls.return_value = registry
+
+    cfg = MagicMock()
+    cfg.find_vault_key.return_value = None
+    cfg.get_key.return_value = None
+    cfg.get_scoped_secret.return_value = None
+    mock_cfg_cls.return_value = cfg
+    mock_discover_skills.return_value = [OpenClawSkill(key="gogcli", name="gogcli", description="GOG CLI", skill_dir=install_dir / "skills" / "gogcli")]
+    mock_tailscale_state.return_value = {
+        "remote_available": True,
+        "remote_logged_in": True,
+        "serve_enabled": True,
+        "remote_magicdns_name": "",
+    }
+    mock_provider_catalog.return_value = {
+        "providers": ["openai"],
+        "provider_default_models": {"openai": "gpt-4o"},
+        "provider_models": {"openai": ["gpt-4o"]},
+        "discovery_error": "",
+    }
+    mock_provider_auth.return_value = {}
+    mock_prepare_skill_settings.return_value = (
+        [],
+        {},
+        [],
+        {
+            "gogcli": {
+                "key": "gogcli",
+                "ready": False,
+                "missing_env": [],
+                "missing_bins": ["gog"],
+                "unsupported_installers": ["Install with Homebrew"],
+                "runtime_verify_failed": False,
+                "install_attempted": False,
+                "installed": False,
+                "selected_installer": "",
+            }
+        },
+    )
+
+    validation = validate_openclaw_selection(
+        "openclaw",
+        config_patch={
+            "primary_provider": "openai",
+            "default_model": "gpt-4o",
+            "enabled_channels": [],
+            "enabled_skills": ["gogcli"],
+            "web_search_provider": "disabled",
+        },
+        secrets={"OPENAI_API_KEY": "sk-test"},
+    )
+
+    assert validation["ok"] is True
+    assert not validation["missing_credentials"]
+    assert validation["pending_skill_decision"]["failed_skills"][0]["key"] == "gogcli"
+    assert "Homebrew" in validation["pending_skill_decision"]["failed_skills"][0]["reason"]
+
+
+@patch("armorer.tools.app_setup.load_openclaw_instance_config")
+@patch("armorer.tools.app_setup.validate_openclaw_selection")
+@patch("armorer.tools.app_setup.AppRegistry")
+@patch("armorer.tools.app_setup.ConfigManager")
+def test_apply_openclaw_config_requires_confirmation_for_unready_skills(
+    mock_cfg_cls,
+    mock_registry_cls,
+    mock_validate,
+    mock_load_config,
+    tmp_path,
+):
+    install_dir = tmp_path / "openclaw"
+    install_dir.mkdir()
+    app_meta = SimpleNamespace(
+        agent_id="openclaw",
+        name="openclaw",
+        install_path=str(install_dir),
+        app_config_state={},
+        managed_files=[],
+        channels_enabled=[],
+        skills_enabled=[],
+        injected_skills=[],
+    )
+    registry = MagicMock()
+    registry.get_app.return_value = app_meta
+    mock_registry_cls.return_value = registry
+    mock_cfg_cls.return_value = MagicMock()
+    mock_load_config.return_value = OpenClawInstanceConfig(
+        access_mode="local",
+        primary_provider="openai",
+        default_model="gpt-4o",
+        enabled_channels=[],
+        enabled_skills=["gogcli"],
+        trusted_proxies=[],
+        skill_settings={},
+        web_search_provider="disabled",
+    )
+    mock_validate.return_value = {
+        "ok": True,
+        "warnings": [],
+        "errors": [],
+        "missing_credentials": [],
+        "prepared_skills": [],
+        "skill_settings": {},
+        "skill_outcomes": {},
+        "pending_skill_decision": {
+            "message": "Some selected skills could not be prepared in the OpenClaw runtime. Continue without them?",
+            "failed_skills": [{"key": "gogcli", "reason": "runtime binaries still missing: gog"}],
+            "continue_with_skills": [],
+            "options": ["continue_without_failed", "stop_and_revise", "retry_after_runtime_changes"],
+        },
+    }
+
+    result = apply_openclaw_config(
+        "openclaw",
+        config_patch={"enabled_skills": ["gogcli"]},
+        bind_channels=False,
+    )
+
+    assert result["ok"] is False
+    assert result["requires_confirmation"] is True
+    assert result["pending_skill_decision"]["failed_skills"][0]["key"] == "gogcli"
+
+
 @patch("armorer.main._prepare_openclaw_skills")
 @patch("armorer.main._prompt_secret_with_help")
 @patch("armorer.main.discover_openclaw_skills")

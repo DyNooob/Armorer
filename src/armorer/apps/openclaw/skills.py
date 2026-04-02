@@ -331,18 +331,29 @@ def ensure_openclaw_skill_runtime_dependencies(
 ) -> Dict[str, Any]:
     selected = [skill for skill in selected_skills if isinstance(skill, OpenClawSkill)]
     if not selected:
-        return {"installed": [], "warnings": [], "blocked": []}
+        return {"installed": [], "warnings": [], "blocked": [], "skills": {}}
 
     missing_runtime: List[OpenClawSkill] = []
     warnings: List[str] = []
     blocked: List[str] = []
+    skill_results: Dict[str, Dict[str, Any]] = {}
     for skill in selected:
         check = check_openclaw_skill(skill, env_lookup=lambda _name: "present", bin_lookup=lambda name: runtime_openclaw_bin_exists(install_dir, name))
+        skill_results[skill.key] = {
+            "key": skill.key,
+            "ready": not check.missing_bins,
+            "missing_bins": list(check.missing_bins),
+            "install_attempted": False,
+            "installed": False,
+            "runtime_verify_failed": False,
+            "unsupported_installers": [],
+            "selected_installer": "",
+        }
         if check.missing_bins:
             missing_runtime.append(skill)
 
     if not missing_runtime:
-        return {"installed": [], "warnings": [], "blocked": []}
+        return {"installed": [], "warnings": [], "blocked": [], "skills": skill_results}
 
     services = _load_compose_services(install_dir)
     gateway = services.get("openclaw-gateway", {}) if isinstance(services.get("openclaw-gateway"), dict) else {}
@@ -355,13 +366,29 @@ def ensure_openclaw_skill_runtime_dependencies(
     go_modules: List[str] = []
     installed_labels: List[str] = []
     for skill in missing_runtime:
+        skill_state = skill_results.setdefault(
+            skill.key,
+            {
+                "key": skill.key,
+                "ready": False,
+                "missing_bins": [],
+                "install_attempted": False,
+                "installed": False,
+                "runtime_verify_failed": False,
+                "unsupported_installers": [],
+                "selected_installer": "",
+            },
+        )
         option = _select_runtime_install_option(skill)
         if not option:
             blocked.append(skill.key)
+            skill_state["unsupported_installers"] = [option.label for option in skill.install_options]
             warnings.append(
                 f"Skill '{skill.key}' could not be auto-installed in the runtime container; supported runtime installers are apt, npm, and go."
             )
             continue
+        skill_state["install_attempted"] = True
+        skill_state["selected_installer"] = option.label or option.kind
         if option.kind == "apt" and option.package:
             apt_packages.append(option.package)
             installed_labels.append(skill.key)
@@ -373,10 +400,13 @@ def ensure_openclaw_skill_runtime_dependencies(
             installed_labels.append(skill.key)
         else:
             blocked.append(skill.key)
+            skill_state["unsupported_installers"] = [option.label]
             warnings.append(f"Skill '{skill.key}' does not expose a usable runtime installer.")
 
     if not apt_packages and not npm_packages and not go_modules:
-        return {"installed": [], "warnings": warnings, "blocked": blocked}
+        for skill_key in blocked:
+            skill_results.setdefault(skill_key, {}).setdefault("ready", False)
+        return {"installed": [], "warnings": warnings, "blocked": blocked, "skills": skill_results}
 
     key_parts = [base_image, *sorted(apt_packages), *sorted(npm_packages), *sorted(go_modules)]
     image_hash = hashlib.sha256("|".join(key_parts).encode()).hexdigest()[:12]
@@ -417,6 +447,11 @@ def ensure_openclaw_skill_runtime_dependencies(
 
     for skill in selected:
         check = check_openclaw_skill(skill, env_lookup=lambda _name: "present", bin_lookup=lambda name: runtime_openclaw_bin_exists(install_dir, name))
+        skill_state = skill_results.setdefault(skill.key, {"key": skill.key})
+        skill_state["missing_bins"] = list(check.missing_bins)
+        skill_state["ready"] = not check.missing_bins
+        skill_state["installed"] = bool(skill_state.get("install_attempted")) and not check.missing_bins
+        skill_state["runtime_verify_failed"] = bool(skill_state.get("install_attempted")) and bool(check.missing_bins)
         if check.missing_bins and skill.key not in blocked:
             blocked.append(skill.key)
             warnings.append(
@@ -430,4 +465,5 @@ def ensure_openclaw_skill_runtime_dependencies(
         "image_tag": image_tag,
         "dockerfile": str(dockerfile_path),
         "override_file": str(override_path),
+        "skills": skill_results,
     }

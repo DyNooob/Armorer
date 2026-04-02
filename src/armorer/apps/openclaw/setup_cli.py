@@ -622,6 +622,29 @@ def run_armorer_managed_openclaw_setup(
             if key_name:
                 console.print(f"[yellow]- Missing credential: {key_name}[/yellow]")
         return 1
+    pending_skill_decision = validation.get("pending_skill_decision") or {}
+    unready_skill_action = ""
+    if pending_skill_decision:
+        console.print(f"[yellow]{pending_skill_decision.get('message', 'Some selected skills could not be prepared.')}[/yellow]")
+        for item in pending_skill_decision.get("failed_skills") or []:
+            skill_name = str((item or {}).get("key") or "").strip()
+            reason = str((item or {}).get("reason") or "").strip()
+            if skill_name:
+                detail = f": {reason}" if reason else ""
+                console.print(f"[yellow]- {skill_name}{detail}[/yellow]")
+        choice = ui_select(
+            "How should setup continue?",
+            [
+                ui_choice("Continue without the failed skills", "continue_without_failed"),
+                ui_choice("Stop setup and revise the selected skills", "stop_and_revise"),
+                ui_choice("Retry later after fixing runtime/install support", "retry_after_runtime_changes"),
+            ],
+            "stop_and_revise",
+        )
+        unready_skill_action = str(choice or "stop_and_revise").strip()
+        if unready_skill_action != "continue_without_failed":
+            console.print("[yellow]OpenClaw setup stopped before writing config changes for the failed skills.[/yellow]")
+            return 1
 
     with console.status("[bold cyan]Applying OpenClaw setup...[/bold cyan]"):
         result = apply_config(
@@ -634,6 +657,7 @@ def run_armorer_managed_openclaw_setup(
             },
             secrets=secrets,
             bind_channels=True,
+            unready_skill_action=unready_skill_action,
         )
     if not result.get("ok"):
         console.print(f"[red]{result.get('message', 'OpenClaw setup failed.')}[/red]")
