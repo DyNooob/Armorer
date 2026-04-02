@@ -28,7 +28,7 @@ from armorer.core.telegram_setup import _discover_targets_from_updates, _recomme
 from armorer.messaging.telegram import TelegramGateway
 from armorer.registry import AppRegistry
 from armorer.security.conversation_guard import ConversationGuard
-from armorer.tools.app_setup import apply_openclaw_config, get_openclaw_setup_context
+from armorer.tools.app_setup import apply_openclaw_config, get_openclaw_setup_context, set_openclaw_secret
 from armorer.apps.openclaw import (
     approve_openclaw_browser_device_pairing,
     cancel_provider_auth_session,
@@ -1767,6 +1767,14 @@ def apply_openclaw_setup(agent: str, payload: dict[str, Any]) -> dict[str, Any]:
                 result["warnings"] = list(result.get("warnings") or []) + list(allowlist_result.get("warnings") or [])
     result["setup"] = openclaw_setup_summary(agent).get("setup", {})
     return result
+
+
+def save_openclaw_secret(agent: str, key: str, value: str) -> dict[str, Any]:
+    payload = set_openclaw_secret(str(agent or "").strip(), str(key or "").strip(), str(value or ""))
+    if payload.get("ok") is False:
+        return payload
+    payload["setup"] = openclaw_setup_summary(agent).get("setup", {})
+    return payload
 
 
 def _openclaw_install_dir() -> Path:

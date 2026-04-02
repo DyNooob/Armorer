@@ -300,6 +300,7 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
   const [replaceProviderCredential, setReplaceProviderCredential] = useState(false);
   const [replaceTelegramBotToken, setReplaceTelegramBotToken] = useState(false);
   const [replaceWebSearchCredential, setReplaceWebSearchCredential] = useState(false);
+  const [savingSecretKey, setSavingSecretKey] = useState("");
 
   const reloadSetup = async (activeToken: string) => {
     const [agentsRes, setupRes] = await Promise.all([
@@ -481,6 +482,10 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
       })
       .filter((group) => group.envKeys.length > 0);
   }, [form, payload]);
+  const selectedSkillCredentialMap = useMemo(
+    () => Object.fromEntries(selectedSkillCredentialGroups.map((group) => [group.skill.key, group])),
+    [selectedSkillCredentialGroups],
+  );
   const pairingPending = Boolean(payload?.pending_pairings?.length);
   const pairingReady = Boolean(form?.telegramEnabled && (telegramBotMeta?.present || form?.telegramBotToken.trim()));
   const runtimeReadyForPairing = useMemo(() => {
@@ -803,6 +808,53 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
       setMessageTone("error");
     } finally {
       setRefreshingTailscale(false);
+    }
+  };
+
+  const saveSkillSecret = async (envKey: string) => {
+    if (!form) return;
+    const value = String(form.extraSecrets?.[envKey] || "").trim();
+    if (!value) return;
+    setSavingSecretKey(envKey);
+    setMessage("");
+    setMessageTone("info");
+    try {
+      const res = await authorizedFetch(`/api/openclaw/secret?agent=${encodeURIComponent(alias)}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ key: envKey, value }),
+      }, {
+        token,
+        onTokenChange: setToken,
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setMessage(data?.detail || data?.message || `Could not save ${envKey}.`);
+        setMessageTone("error");
+        return;
+      }
+      const { setupData, ok } = await reloadSetup(token);
+      if (ok) {
+        setPayload(setupData);
+      }
+      setForm((current) =>
+        current
+          ? {
+              ...current,
+              extraSecrets: {
+                ...(current.extraSecrets || {}),
+                [envKey]: "",
+              },
+            }
+          : current,
+      );
+      setMessage(data?.message || `Saved ${envKey}.`);
+      setMessageTone("info");
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : `Could not save ${envKey}.`);
+      setMessageTone("error");
+    } finally {
+      setSavingSecretKey("");
     }
   };
 
@@ -1512,6 +1564,7 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
               {payload.context.options.skills.map((skill) => {
                 const selected = form.enabledSkills.includes(skill.key);
                 const blocked = !skill.ready;
+                const credentialGroup = selectedSkillCredentialMap[skill.key];
                 return (
                   <label
                     key={skill.key}
@@ -1552,6 +1605,68 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
                             </div>
                           </div>
                         ) : null}
+                        {selected && credentialGroup?.envKeys?.length ? (
+                          <div className="mt-4 rounded-2xl border border-zinc-800/80 bg-zinc-950/65 p-4">
+                            <div className="text-xs uppercase tracking-[0.2em] text-zinc-500">Credentials for this skill</div>
+                            <div className="mt-3 space-y-4">
+                              {credentialGroup.envKeys.map((envMeta) => {
+                                const draftValue = form.extraSecrets?.[envMeta.key] || "";
+                                const isSaving = savingSecretKey === envMeta.key;
+                                return (
+                                  <div key={`${skill.key}-${envMeta.key}`}>
+                                    <div className="flex flex-wrap items-center gap-2">
+                                      <div className="text-sm font-medium text-zinc-100">{envMeta.title}</div>
+                                      {tonePill(envMeta.present ? "Saved" : "Needed", envMeta.present ? "good" : "warn")}
+                                    </div>
+                                    <p className="mt-1 text-sm leading-7 text-zinc-400">{envMeta.summary}</p>
+                                    <div className="mt-3 flex flex-col gap-3 md:flex-row md:items-center">
+                                      <input
+                                        type="password"
+                                        value={draftValue}
+                                        onClick={(event) => event.stopPropagation()}
+                                        onChange={(event) =>
+                                          setForm((current) =>
+                                            current
+                                              ? {
+                                                  ...current,
+                                                  extraSecrets: {
+                                                    ...(current.extraSecrets || {}),
+                                                    [envMeta.key]: event.target.value,
+                                                  },
+                                                }
+                                              : current,
+                                          )
+                                        }
+                                        className="min-w-0 flex-1 rounded-2xl border border-zinc-800 bg-zinc-900/80 px-4 py-3 text-sm text-zinc-100"
+                                        placeholder={envMeta.present ? `Paste a new ${envMeta.key}` : `Paste ${envMeta.key}`}
+                                      />
+                                      <button
+                                        type="button"
+                                        onClick={(event) => {
+                                          event.preventDefault();
+                                          event.stopPropagation();
+                                          void saveSkillSecret(envMeta.key);
+                                        }}
+                                        disabled={isSaving || !draftValue.trim()}
+                                        className="inline-flex items-center justify-center gap-2 rounded-2xl border border-emerald-500/20 bg-emerald-500/10 px-4 py-3 text-sm font-medium text-emerald-100 hover:bg-emerald-500/15 disabled:cursor-not-allowed disabled:opacity-60"
+                                      >
+                                        {isSaving ? (
+                                          <>
+                                            <LoaderCircle className="h-4 w-4 animate-spin" />
+                                            Saving
+                                          </>
+                                        ) : (
+                                          "Save"
+                                        )}
+                                      </button>
+                                    </div>
+                                    <p className="mt-2 text-xs leading-6 text-zinc-500">{envMeta.where}</p>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        ) : null}
                       </div>
                     </div>
                   </label>
@@ -1559,55 +1674,6 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
               })}
             </div>
 
-            {selectedSkillCredentialGroups.length ? (
-              <div className="mt-5 rounded-[24px] border border-zinc-800/80 bg-zinc-950/55 p-5">
-                <div className="text-[11px] uppercase tracking-[0.24em] text-zinc-500">Optional skill credentials</div>
-                <div className="mt-2 text-sm text-zinc-300">
-                  Add any tokens your selected skills need now. Armorer will store them for this OpenClaw agent and apply them when setup is saved.
-                </div>
-                <div className="mt-4 space-y-4">
-                  {selectedSkillCredentialGroups.map(({ skill, envKeys }) => (
-                    <div key={skill.key} className="rounded-[20px] border border-zinc-800/80 bg-zinc-950/70 p-4">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <div className="text-sm font-medium text-zinc-100">{skill.name || skill.key}</div>
-                        {tonePill(skill.ready ? "Ready now" : "Can be completed here", skill.ready ? "good" : "warn")}
-                      </div>
-                      <div className="mt-4 space-y-4">
-                        {envKeys.map((envMeta) => (
-                          <div key={`${skill.key}-${envMeta.key}`}>
-                            <div className="flex flex-wrap items-center gap-2">
-                              <div className="text-sm font-medium text-zinc-100">{envMeta.title}</div>
-                              {tonePill(envMeta.present ? "Already configured" : "Optional", envMeta.present ? "good" : "neutral")}
-                            </div>
-                            <p className="mt-1 text-sm leading-7 text-zinc-400">{envMeta.summary}</p>
-                            <input
-                              type="password"
-                              value={form.extraSecrets?.[envMeta.key] || ""}
-                              onChange={(event) =>
-                                setForm((current) =>
-                                  current
-                                    ? {
-                                        ...current,
-                                        extraSecrets: {
-                                          ...(current.extraSecrets || {}),
-                                          [envMeta.key]: event.target.value,
-                                        },
-                                      }
-                                    : current,
-                                )
-                              }
-                              className="mt-3 w-full rounded-2xl border border-zinc-800 bg-zinc-900/80 px-4 py-3 text-sm text-zinc-100"
-                              placeholder={envMeta.present ? `Paste a new ${envMeta.key} to replace the saved value` : `Paste ${envMeta.key}`}
-                            />
-                            <p className="mt-2 text-xs leading-6 text-zinc-500">{envMeta.where}</p>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            ) : null}
           </div>
           ) : null}
 

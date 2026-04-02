@@ -23,6 +23,7 @@ from armorer.web.schemas import (
     OpenClawProviderAuthCancelRequest,
     OpenClawProviderAuthStartRequest,
     OpenClawProviderAuthSubmitRequest,
+    OpenClawSecretSaveRequest,
     OpenClawSetupApplyRequest,
     OpenClawChatRequest,
     RunActionRequest,
@@ -44,6 +45,7 @@ from armorer.web.services import (
     reveal_secret_value,
     runtime_events_summary,
     run_openclaw_chat_turn,
+    save_openclaw_secret,
     sanitize_job_payload,
     settings_summary,
     start_openclaw_provider_auth,
@@ -265,6 +267,14 @@ def post_openclaw_setup(req: OpenClawSetupApplyRequest, agent: str = Query(min_l
     payload = apply_openclaw_setup(agent, req.model_dump(exclude_none=True))
     if payload.get("ok") is False:
         raise HTTPException(status_code=400, detail=payload.get("message", "Failed to apply OpenClaw setup"))
+    return payload
+
+
+@app.post("/api/openclaw/secret", dependencies=[Depends(require_ui_token)])
+def post_openclaw_secret(req: OpenClawSecretSaveRequest, agent: str = Query(min_length=1)) -> dict:
+    payload = save_openclaw_secret(agent, req.key, req.value)
+    if payload.get("ok") is False:
+        raise HTTPException(status_code=400, detail=payload.get("message", "Failed to save OpenClaw secret"))
     return payload
 
 

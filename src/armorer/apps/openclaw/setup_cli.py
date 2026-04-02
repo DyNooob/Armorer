@@ -600,27 +600,58 @@ def run_armorer_managed_openclaw_setup(
                         return 1
                     secrets[key_name] = str(token).strip()
 
-    with console.status("[bold cyan]Validating OpenClaw setup...[/bold cyan]"):
-        validation = validate_selection(
-            agent,
-            config_patch={
-                "primary_provider": provider,
-                "default_model": model,
-                "enabled_channels": enabled_channels,
-                "enabled_skills": enabled_skills,
-            },
-            secrets=secrets,
-        )
-    if not validation.get("ok"):
-        console.print(f"[red]{validation.get('message', 'OpenClaw setup validation failed.')}[/red]")
-        for msg in validation.get("errors") or []:
-            console.print(f"[red]- {msg}[/red]")
-        for msg in validation.get("warnings") or []:
-            console.print(f"[yellow]- {msg}[/yellow]")
-        for item in validation.get("missing_credentials") or []:
+    config_patch = {
+        "primary_provider": provider,
+        "default_model": model,
+        "enabled_channels": enabled_channels,
+        "enabled_skills": enabled_skills,
+    }
+    while True:
+        with console.status("[bold cyan]Validating OpenClaw setup...[/bold cyan]"):
+            validation = validate_selection(
+                agent,
+                config_patch=config_patch,
+                secrets=secrets,
+            )
+        if not validation.get("ok"):
+            console.print(f"[red]{validation.get('message', 'OpenClaw setup validation failed.')}[/red]")
+            for msg in validation.get("errors") or []:
+                console.print(f"[red]- {msg}[/red]")
+            for msg in validation.get("warnings") or []:
+                console.print(f"[yellow]- {msg}[/yellow]")
+            for item in validation.get("missing_credentials") or []:
+                key_name = str((item or {}).get("key") or "").strip()
+                if key_name:
+                    console.print(f"[yellow]- Missing credential: {key_name}[/yellow]")
+            return 1
+        missing_credentials = [
+            item
+            for item in (validation.get("missing_credentials") or [])
+            if str((item or {}).get("key") or "").strip()
+        ]
+        if not missing_credentials:
+            break
+        prompted_any = False
+        for item in missing_credentials:
+            key_name = str((item or {}).get("key") or "").strip()
+            if not key_name or key_name in secrets:
+                continue
+            reason = str((item or {}).get("reason") or "").strip()
+            if reason:
+                console.print(f"[yellow]{key_name} is still required: {reason}[/yellow]")
+            token = password_prompt(f"Enter {key_name}:")
+            if not token:
+                console.print(f"[red]{key_name} is required to continue setup.[/red]")
+                return 1
+            secrets[key_name] = str(token).strip()
+            prompted_any = True
+        if prompted_any:
+            continue
+        console.print("[red]OpenClaw setup still reports missing credentials even after prompting for them.[/red]")
+        for item in missing_credentials:
             key_name = str((item or {}).get("key") or "").strip()
             if key_name:
-                console.print(f"[yellow]- Missing credential: {key_name}[/yellow]")
+                console.print(f"[red]- {key_name}[/red]")
         return 1
     pending_skill_decision = validation.get("pending_skill_decision") or {}
     unready_skill_action = ""
@@ -649,12 +680,7 @@ def run_armorer_managed_openclaw_setup(
     with console.status("[bold cyan]Applying OpenClaw setup...[/bold cyan]"):
         result = apply_config(
             agent,
-            config_patch={
-                "primary_provider": provider,
-                "default_model": model,
-                "enabled_channels": enabled_channels,
-                "enabled_skills": enabled_skills,
-            },
+            config_patch=config_patch,
             secrets=secrets,
             bind_channels=True,
             unready_skill_action=unready_skill_action,

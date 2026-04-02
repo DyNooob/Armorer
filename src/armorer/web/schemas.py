@@ -54,7 +54,13 @@ class OpenClawSetupApplyRequest(BaseModel):
     enabledSkills: list[str] | None = None
     webSearchProvider: str | None = "disabled"
     webSearchApiKey: str | None = None
+    extraSecrets: dict[str, str] | None = None
     pairingCode: str | None = None
+
+
+class OpenClawSecretSaveRequest(BaseModel):
+    key: str = Field(min_length=1)
+    value: str = Field(min_length=1)
 
 
 class OpenClawProviderAuthStartRequest(BaseModel):

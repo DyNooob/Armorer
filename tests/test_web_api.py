@@ -275,9 +275,10 @@ def test_openclaw_setup_get_accepts_valid_token(monkeypatch):
 
 def test_openclaw_setup_post_accepts_valid_token(monkeypatch):
     monkeypatch.setenv("ARMORER_UI_API_TOKEN", "secret-token")
+    seen = {}
     monkeypatch.setattr(
         "armorer.web.api.apply_openclaw_setup",
-        lambda agent, payload: {
+        lambda agent, payload: seen.update({"agent": agent, "payload": payload}) or {
             "ok": True,
             "message": f"Applied setup for {agent}",
             "setup": {"requires_setup": False},
@@ -293,10 +294,33 @@ def test_openclaw_setup_post_accepts_valid_token(monkeypatch):
             "reuseArmorerTelegramIdentity": True,
             "enabledSkills": ["blogwatcher"],
             "webSearchProvider": "disabled",
+            "extraSecrets": {"NOTION_API_KEY": "ntn-secret"},
         },
     )
     assert resp.status_code == 200
     assert resp.json()["setup"]["requires_setup"] is False
+    assert seen["payload"]["extraSecrets"]["NOTION_API_KEY"] == "ntn-secret"
+
+
+def test_openclaw_secret_post_accepts_valid_token(monkeypatch):
+    monkeypatch.setenv("ARMORER_UI_API_TOKEN", "secret-token")
+    seen = {}
+    monkeypatch.setattr(
+        "armorer.web.api.save_openclaw_secret",
+        lambda agent, key, value: seen.update({"agent": agent, "key": key, "value": value}) or {
+            "ok": True,
+            "message": f"Saved {key} for {agent}",
+            "setup": {"requires_setup": True},
+        },
+    )
+    resp = client.post(
+        "/api/openclaw/secret?agent=openclaw",
+        headers={"X-ARMORER-UI-TOKEN": "secret-token"},
+        json={"key": "NOTION_API_KEY", "value": "ntn-secret"},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["message"] == "Saved NOTION_API_KEY for openclaw"
+    assert seen == {"agent": "openclaw", "key": "NOTION_API_KEY", "value": "ntn-secret"}
 
 
 def test_openclaw_native_ui_approve_requires_token(monkeypatch):
