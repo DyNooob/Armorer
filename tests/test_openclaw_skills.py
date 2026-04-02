@@ -585,3 +585,26 @@ def test_resolve_runtime_base_image_falls_back_when_container_returns_digest(tmp
     result = _resolve_runtime_base_image(tmp_path, "openclaw-gateway", "openclaw:local")
 
     assert result == "openclaw:local"
+
+
+def test_resolve_runtime_base_image_falls_back_when_running_armorer_image_is_stale(tmp_path, monkeypatch):
+    from armorer import docker_runner
+
+    monkeypatch.setattr(
+        docker_runner,
+        "compose_ps",
+        lambda **_kwargs: docker_runner.DockerResult(args=["docker", "compose", "ps"], returncode=0, stdout="abc123\n", stderr=""),
+    )
+    monkeypatch.setattr(
+        docker_runner,
+        "docker_container_inspect_format",
+        lambda *_args, **_kwargs: docker_runner.DockerResult(
+            args=["docker", "inspect"], returncode=0, stdout="openclaw:armorer-deadbeef\n", stderr=""
+        ),
+    )
+    monkeypatch.setattr("armorer.installers.dynamic.local_images.compose_source_revision", lambda **_kwargs: "new-rev")
+    monkeypatch.setattr("armorer.installers.dynamic.local_images.docker_image_source_revision", lambda _image: "old-rev")
+
+    result = _resolve_runtime_base_image(tmp_path, "openclaw-gateway", "openclaw:local")
+
+    assert result == "openclaw:local"

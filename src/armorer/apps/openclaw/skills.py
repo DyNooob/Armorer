@@ -369,6 +369,7 @@ def _runtime_service_name(install_dir: Path) -> str:
 
 def _resolve_runtime_base_image(install_dir: Path, service_name: str, default_image: str) -> str:
     from armorer import docker_runner
+    from armorer.installers.dynamic.local_images import compose_source_revision, docker_image_source_revision
 
     ps = docker_runner.compose_ps(
         cwd=install_dir,
@@ -381,6 +382,11 @@ def _resolve_runtime_base_image(install_dir: Path, service_name: str, default_im
     image_ref = str(getattr(inspect, "stdout", "") or "").strip()
     if image_ref.startswith("sha256:"):
         return default_image
+    if image_ref.startswith("openclaw:armorer-"):
+        source_rev = compose_source_revision(cwd=install_dir)
+        image_rev = docker_image_source_revision(image_ref)
+        if source_rev and image_rev != source_rev:
+            return default_image
     return image_ref or default_image
 
 
