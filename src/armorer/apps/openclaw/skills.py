@@ -123,10 +123,21 @@ def _normalize_installer_kind(value: object) -> str:
 def _normalize_os_family(value: object) -> str:
     normalized = _normalize_metadata_value(value).lower().replace("_", "-")
     aliases = {
+        "alpine": "linux",
+        "amzn": "linux",
+        "arch": "linux",
+        "centos": "linux",
         "darwin": "macos",
+        "debian": "linux",
+        "fedora": "linux",
+        "linux-gnu": "linux",
         "mac": "macos",
         "macosx": "macos",
+        "opensuse": "linux",
         "osx": "macos",
+        "rhel": "linux",
+        "rocky": "linux",
+        "ubuntu": "linux",
         "win": "windows",
         "win32": "windows",
         "mingw": "windows",
