@@ -465,17 +465,21 @@ def test_validate_openclaw_selection_surfaces_pending_skill_decision_for_runtime
         [],
         {},
         [],
-        {
-            "gogcli": {
-                "key": "gogcli",
-                "ready": False,
-                "missing_env": [],
-                "missing_bins": ["gog"],
-                "unsupported_installers": ["Install with Homebrew"],
-                "runtime_verify_failed": False,
-                "install_attempted": False,
-                "installed": False,
-                "selected_installer": "",
+            {
+                "gogcli": {
+                    "key": "gogcli",
+                    "ready": False,
+                    "selectable": True,
+                    "status": "auto_installable",
+                    "reason": "Unavailable on container linux runtime: skill only declares brew installers.",
+                    "missing_env": [],
+                    "missing_bins": ["gog"],
+                    "auto_install_supported": True,
+                    "unsupported_installers": ["Install with Homebrew"],
+                    "runtime_verify_failed": False,
+                    "install_attempted": False,
+                    "installed": False,
+                    "selected_installer": "",
             }
         },
     )
@@ -495,7 +499,7 @@ def test_validate_openclaw_selection_surfaces_pending_skill_decision_for_runtime
     assert validation["ok"] is True
     assert not validation["missing_credentials"]
     assert validation["pending_skill_decision"]["failed_skills"][0]["key"] == "gogcli"
-    assert "Homebrew" in validation["pending_skill_decision"]["failed_skills"][0]["reason"]
+    assert "brew installers" in validation["pending_skill_decision"]["failed_skills"][0]["reason"]
 
 
 @patch("armorer.tools.app_setup.load_openclaw_instance_config")

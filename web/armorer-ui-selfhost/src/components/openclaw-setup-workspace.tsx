@@ -114,10 +114,36 @@ type OpenClawSetupContext = {
       required_env: string[];
       present_env?: string[];
       ready: boolean;
+      selectable?: boolean;
+      status?: string;
+      reason?: string;
       missing_env: string[];
       missing_bins: string[];
       install_help: string[];
+      supported_installers?: string[];
+      auto_install_supported?: boolean;
+      runtime_support?: {
+        supported_execution_modes?: string[];
+        supported_os_families?: string[];
+        supported_architectures?: string[];
+        supported_package_managers?: string[];
+        requires_host_integration?: boolean;
+      };
+      runtime?: {
+        execution_mode?: string;
+        os_family?: string;
+        architecture?: string;
+        package_managers?: string[];
+        supports_host_integration?: boolean;
+      };
     }>;
+    skill_runtime?: {
+      execution_mode?: string;
+      os_family?: string;
+      architecture?: string;
+      package_managers?: string[];
+      supports_host_integration?: boolean;
+    };
   };
   credentials: Record<string, {
     kind: string;
@@ -454,8 +480,8 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
     () => payload?.context.options.skills.filter((skill) => skill.ready).length || 0,
     [payload],
   );
-  const blockedSkillCount = useMemo(
-    () => payload?.context.options.skills.filter((skill) => !skill.ready).length || 0,
+  const unavailableSkillCount = useMemo(
+    () => payload?.context.options.skills.filter((skill) => skill.selectable === false).length || 0,
     [payload],
   );
   const selectedSkillCredentialGroups = useMemo(() => {
@@ -1551,8 +1577,8 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
               </div>
               <div className="rounded-[22px] border border-amber-500/20 bg-amber-500/10 p-4">
                 <div className="text-[11px] uppercase tracking-[0.24em] text-amber-300/80">Needs setup</div>
-                <div className="mt-2 text-2xl font-semibold text-amber-100">{blockedSkillCount}</div>
-                <div className="mt-1 text-xs leading-6 text-amber-100/70">Skills missing credentials or runtime support</div>
+                <div className="mt-2 text-2xl font-semibold text-amber-100">{unavailableSkillCount}</div>
+                <div className="mt-1 text-xs leading-6 text-amber-100/70">Skills unavailable on this runtime</div>
               </div>
             </div>
 
@@ -1563,7 +1589,13 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
             <div className="mt-5 grid gap-4">
               {payload.context.options.skills.map((skill) => {
                 const selected = form.enabledSkills.includes(skill.key);
-                const blocked = !skill.ready;
+                const selectable = skill.selectable !== false;
+                const blocked = !selectable;
+                const statusLabel = skill.ready
+                  ? "Ready"
+                  : skill.status
+                    ? skill.status.replace(/_/g, " ")
+                    : "Needs setup";
                 const credentialGroup = selectedSkillCredentialMap[skill.key];
                 return (
                   <label
@@ -1574,6 +1606,7 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
                       <input
                         type="checkbox"
                         checked={selected}
+                        disabled={!selectable}
                         onChange={(event) =>
                           setForm((current) =>
                             current
@@ -1592,9 +1625,14 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
                         <div className="flex flex-wrap items-center gap-2">
                           <div className="font-medium text-zinc-100">{skill.name || skill.key}</div>
                           {selected ? tonePill("Selected", "good") : null}
-                          {tonePill(skill.ready ? "Ready" : "Needs setup", skill.ready ? "good" : "warn")}
+                          {tonePill(statusLabel, skill.ready ? "good" : blocked ? "warn" : "neutral")}
                         </div>
                         {skill.description ? <p className="mt-2 text-sm leading-7 text-zinc-400">{skill.description}</p> : null}
+                        {skill.reason ? (
+                          <div className="mt-3 rounded-2xl border border-zinc-800/80 bg-zinc-950/60 p-3 text-sm leading-7 text-zinc-400">
+                            {skill.reason}
+                          </div>
+                        ) : null}
 
                         {(skill.missing_env?.length || skill.missing_bins?.length) ? (
                           <div className="mt-3 rounded-2xl border border-zinc-800/80 bg-zinc-950/60 p-3">

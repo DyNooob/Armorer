@@ -1,11 +1,13 @@
 import json
 import hashlib
+import platform
+import re
 import shlex
 import shutil
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional
 
 import yaml
 
@@ -42,6 +44,16 @@ class OpenClawSkillInstallOption:
 
 
 @dataclass
+class OpenClawRuntimeDescriptor:
+    execution_mode: str
+    os_family: str
+    architecture: str
+    package_managers: List[str] = field(default_factory=list)
+    supports_host_integration: bool = False
+    service_name: str = ""
+
+
+@dataclass
 class OpenClawSkill:
     key: str
     name: str
@@ -52,6 +64,11 @@ class OpenClawSkill:
     required_bins: List[str] = field(default_factory=list)
     any_bins: List[str] = field(default_factory=list)
     install_options: List[OpenClawSkillInstallOption] = field(default_factory=list)
+    supported_execution_modes: List[str] = field(default_factory=list)
+    supported_os_families: List[str] = field(default_factory=list)
+    supported_architectures: List[str] = field(default_factory=list)
+    supported_package_managers: List[str] = field(default_factory=list)
+    requires_host_integration: bool = False
 
 
 @dataclass
@@ -61,6 +78,155 @@ class OpenClawSkillCheck:
     missing_env: List[str] = field(default_factory=list)
     missing_bins: List[str] = field(default_factory=list)
     install_help: List[str] = field(default_factory=list)
+
+
+@dataclass
+class OpenClawSkillFeasibility:
+    key: str
+    ready: bool
+    selectable: bool
+    status: str
+    reason: str = ""
+    missing_env: List[str] = field(default_factory=list)
+    missing_bins: List[str] = field(default_factory=list)
+    install_help: List[str] = field(default_factory=list)
+    supported_installers: List[str] = field(default_factory=list)
+    supported_package_managers: List[str] = field(default_factory=list)
+    auto_install_supported: bool = False
+    runtime_support: Dict[str, Any] = field(default_factory=dict)
+    runtime: Dict[str, Any] = field(default_factory=dict)
+    runtime_verify_failed: bool = False
+    install_attempted: bool = False
+    installed: bool = False
+    selected_installer: str = ""
+    unsupported_installers: List[str] = field(default_factory=list)
+
+
+_AUTO_INSTALL_PACKAGE_MANAGERS = {"apt", "npm", "go"}
+
+
+def _normalize_installer_kind(value: object) -> str:
+    normalized = _normalize_metadata_value(value).lower().replace("_", "-")
+    aliases = {
+        "apt-get": "apt",
+        "homebrew": "brew",
+        "pip": "pip",
+        "pip3": "pip",
+        "python": "pip",
+        "pnpm": "npm",
+        "yarn": "npm",
+        "cargo-install": "cargo",
+    }
+    return aliases.get(normalized, normalized)
+
+
+def _normalize_os_family(value: object) -> str:
+    normalized = _normalize_metadata_value(value).lower().replace("_", "-")
+    aliases = {
+        "darwin": "macos",
+        "mac": "macos",
+        "macosx": "macos",
+        "osx": "macos",
+        "win": "windows",
+        "win32": "windows",
+        "mingw": "windows",
+        "cygwin": "windows",
+    }
+    return aliases.get(normalized, normalized or "unknown")
+
+
+def _normalize_architecture(value: object) -> str:
+    normalized = _normalize_metadata_value(value).lower().replace("_", "-")
+    aliases = {
+        "x64": "x86-64",
+        "amd64": "x86-64",
+        "x86_64": "x86-64",
+        "aarch64": "arm64",
+        "arm64e": "arm64",
+    }
+    return aliases.get(normalized, normalized or "unknown")
+
+
+def _normalize_execution_mode(value: object) -> str:
+    normalized = _normalize_metadata_value(value).lower().replace("_", "-")
+    aliases = {
+        "docker": "container",
+        "compose": "container",
+        "local": "host",
+        "native": "host",
+    }
+    return aliases.get(normalized, normalized or "unknown")
+
+
+def _package_manager_probe_kinds() -> List[str]:
+    return [
+        "apt",
+        "brew",
+        "choco",
+        "winget",
+        "scoop",
+        "npm",
+        "go",
+        "pipx",
+        "pip",
+        "dnf",
+        "yum",
+        "apk",
+        "pacman",
+        "zypper",
+        "cargo",
+    ]
+
+
+def _package_manager_probe_command(kind: str) -> str:
+    commands = {
+        "apt": "command -v apt-get",
+        "brew": "command -v brew",
+        "choco": "command -v choco",
+        "winget": "command -v winget",
+        "scoop": "command -v scoop",
+        "npm": "command -v npm",
+        "go": "command -v go",
+        "pipx": "command -v pipx",
+        "pip": "command -v pip",
+        "dnf": "command -v dnf",
+        "yum": "command -v yum",
+        "apk": "command -v apk",
+        "pacman": "command -v pacman",
+        "zypper": "command -v zypper",
+        "cargo": "command -v cargo",
+    }
+    return commands[kind]
+
+
+def _normalize_metadata_kind_list(values: object) -> List[str]:
+    return [_normalize_installer_kind(value) for value in _normalize_metadata_list(values)]
+
+
+def _runtime_descriptor_payload(runtime: OpenClawRuntimeDescriptor) -> Dict[str, Any]:
+    return {
+        "execution_mode": runtime.execution_mode,
+        "os_family": runtime.os_family,
+        "architecture": runtime.architecture,
+        "package_managers": list(runtime.package_managers),
+        "supports_host_integration": bool(runtime.supports_host_integration),
+        "service_name": runtime.service_name,
+    }
+
+
+def _runtime_label(runtime: OpenClawRuntimeDescriptor) -> str:
+    return f"{runtime.execution_mode} {runtime.os_family} runtime"
+
+
+def _dedupe_preserve(values: Iterable[str]) -> List[str]:
+    seen: set[str] = set()
+    ordered: List[str] = []
+    for value in values:
+        if not value or value in seen:
+            continue
+        seen.add(value)
+        ordered.append(value)
+    return ordered
 
 
 def _parse_skill_frontmatter(skill_md: Path) -> Dict[str, object]:
@@ -117,7 +283,7 @@ def discover_openclaw_skills(install_dir: Path) -> List[OpenClawSkill]:
                         OpenClawSkillInstallOption(
                             id=str(spec.get("id") or f"option-{idx + 1}"),
                             label=str(spec.get("label") or spec.get("kind") or f"option-{idx + 1}"),
-                            kind=_normalize_metadata_value(spec.get("kind")),
+                            kind=_normalize_installer_kind(spec.get("kind")),
                             bins=_normalize_metadata_list(spec.get("bins", [])),
                             formula=_normalize_metadata_value(spec.get("formula")),
                             package=_normalize_metadata_value(spec.get("package")),
@@ -137,6 +303,11 @@ def discover_openclaw_skills(install_dir: Path) -> List[OpenClawSkill]:
                 required_bins=_normalize_metadata_list(requires.get("bins", [])),
                 any_bins=_normalize_metadata_list(requires.get("anyBins", [])),
                 install_options=install_options,
+                supported_execution_modes=_dedupe_preserve(_normalize_execution_mode(value) for value in _normalize_metadata_list(openclaw_meta.get("supportedExecutionModes", []))),
+                supported_os_families=_dedupe_preserve(_normalize_os_family(value) for value in _normalize_metadata_list(openclaw_meta.get("supportedOsFamilies", []))),
+                supported_architectures=_dedupe_preserve(_normalize_architecture(value) for value in _normalize_metadata_list(openclaw_meta.get("supportedArchitectures", []))),
+                supported_package_managers=_dedupe_preserve(_normalize_installer_kind(value) for value in _normalize_metadata_list(openclaw_meta.get("supportedPackageManagers", []))),
+                requires_host_integration=bool(openclaw_meta.get("requiresHostIntegration")),
             )
     return sorted(discovered.values(), key=lambda skill: skill.key)
 
@@ -226,16 +397,37 @@ def _resolve_runtime_user(install_dir: Path, service_name: str, base_image: str,
     return _normalize_metadata_value(getattr(inspect_image, "stdout", ""))
 
 
-def runtime_openclaw_bin_exists(install_dir: Path, bin_name: str, service_name: Optional[str] = None) -> bool:
+def _host_runtime_package_managers() -> List[str]:
+    return [
+        kind
+        for kind in _package_manager_probe_kinds()
+        if shutil.which(_package_manager_probe_command(kind).rsplit(" ", 1)[-1]) is not None
+    ]
+
+
+def _runtime_shell_capture(
+    install_dir: Path,
+    shell_cmd: str,
+    *,
+    service_name: Optional[str] = None,
+) -> tuple[int, str]:
     service = service_name or _runtime_service_name(install_dir)
-    shell_cmd = f"command -v {shlex.quote(bin_name)} >/dev/null 2>&1"
     from armorer import docker_runner
+
+    services = _load_compose_services(install_dir)
+    if service not in services:
+        completed = subprocess.run(
+            ["/bin/sh", "-lc", shell_cmd],
+            capture_output=True,
+            text=True,
+        )
+        return completed.returncode, completed.stdout
 
     ps = docker_runner.compose_ps(
         cwd=install_dir,
         args=["--status", "running", "-q", service],
     )
-    if ps.stdout.strip():
+    if str(getattr(ps, "stdout", "") or "").strip():
         result = docker_runner.compose_exec(
             cwd=install_dir,
             service=service,
@@ -248,21 +440,211 @@ def runtime_openclaw_bin_exists(install_dir: Path, bin_name: str, service_name: 
             entrypoint="/bin/sh",
             run_args=("-lc", shell_cmd),
         )
-    return result.returncode == 0
+    return result.returncode, str(getattr(result, "stdout", "") or "")
 
 
-def _select_runtime_install_option(skill: OpenClawSkill) -> Optional[OpenClawSkillInstallOption]:
-    supported_order = ("apt", "npm", "go")
+def describe_openclaw_runtime(install_dir: Path) -> OpenClawRuntimeDescriptor:
+    services = _load_compose_services(install_dir)
+    service_name = _runtime_service_name(install_dir)
+    if service_name in services:
+        shell_cmd = "\n".join(
+            [
+                'mode=container',
+                'arch="$(uname -m 2>/dev/null || echo unknown)"',
+                'if [ -r /etc/os-release ]; then . /etc/os-release 2>/dev/null; echo "os=${ID:-unknown}"; else echo "os=$(uname -s 2>/dev/null || echo unknown)"; fi',
+                'echo "arch=$arch"',
+                'for pm in apt brew choco winget scoop npm go pipx pip dnf yum apk pacman zypper cargo; do',
+                '  if command -v "$pm" >/dev/null 2>&1; then echo "pm=$pm"; fi',
+                'done',
+            ]
+        )
+        code, stdout = _runtime_shell_capture(install_dir, shell_cmd, service_name=service_name)
+        os_family = "unknown"
+        architecture = "unknown"
+        package_managers: List[str] = []
+        if code == 0:
+            for raw_line in stdout.splitlines():
+                line = raw_line.strip()
+                if line.startswith("os="):
+                    os_family = _normalize_os_family(line.split("=", 1)[1])
+                elif line.startswith("arch="):
+                    architecture = _normalize_architecture(line.split("=", 1)[1])
+                elif line.startswith("pm="):
+                    package_managers.append(_normalize_installer_kind(line.split("=", 1)[1]))
+        return OpenClawRuntimeDescriptor(
+            execution_mode="container",
+            os_family=os_family,
+            architecture=architecture,
+            package_managers=_dedupe_preserve(package_managers),
+            supports_host_integration=False,
+            service_name=service_name,
+        )
+
+    return OpenClawRuntimeDescriptor(
+        execution_mode="host",
+        os_family=_normalize_os_family(platform.system()),
+        architecture=_normalize_architecture(platform.machine()),
+        package_managers=_dedupe_preserve(_host_runtime_package_managers()),
+        supports_host_integration=True,
+        service_name="",
+    )
+
+
+def runtime_openclaw_bin_exists(install_dir: Path, bin_name: str, service_name: Optional[str] = None) -> bool:
+    service = service_name or _runtime_service_name(install_dir)
+    shell_cmd = f"command -v {shlex.quote(bin_name)} >/dev/null 2>&1"
+    code, _stdout = _runtime_shell_capture(install_dir, shell_cmd, service_name=service)
+    return code == 0
+
+
+def _select_runtime_install_option(
+    skill: OpenClawSkill,
+    runtime: Optional[OpenClawRuntimeDescriptor] = None,
+    *,
+    auto_install_only: bool = True,
+) -> Optional[OpenClawSkillInstallOption]:
+    supported_order = ("apt", "npm", "go") if auto_install_only else tuple(
+        _dedupe_preserve(
+            [
+                *(runtime.package_managers if runtime else []),
+                "apt",
+                "brew",
+                "choco",
+                "winget",
+                "scoop",
+                "npm",
+                "pipx",
+                "go",
+                "cargo",
+            ]
+        )
+    )
     for kind in supported_order:
         for option in skill.install_options:
             if option.kind == kind:
+                if runtime and kind not in runtime.package_managers:
+                    continue
                 if kind == "apt" and option.package:
                     return option
                 if kind == "npm" and option.package:
                     return option
                 if kind == "go" and option.module:
                     return option
+                if not auto_install_only and kind in {"brew", "choco", "winget", "scoop", "pipx", "cargo"}:
+                    return option
     return None
+
+
+def assess_openclaw_skill_feasibility(
+    skill: OpenClawSkill,
+    runtime: OpenClawRuntimeDescriptor,
+    *,
+    env_lookup: Optional[Callable[[str], Optional[str]]] = None,
+    bin_lookup: Optional[Callable[[str], bool]] = None,
+) -> OpenClawSkillFeasibility:
+    result = check_openclaw_skill(skill, env_lookup=env_lookup, bin_lookup=bin_lookup)
+    supported_installers = _dedupe_preserve(
+        option.label or option.kind
+        for option in skill.install_options
+        if option.kind and option.kind in runtime.package_managers
+    )
+    matching_package_managers = _dedupe_preserve(
+        manager
+        for manager in [*skill.supported_package_managers, *[option.kind for option in skill.install_options]]
+        if manager and manager in runtime.package_managers
+    )
+    declared_support = bool(
+        matching_package_managers
+        or (skill.supported_execution_modes and runtime.execution_mode in skill.supported_execution_modes)
+        or (skill.supported_os_families and runtime.os_family in skill.supported_os_families)
+        or (skill.supported_architectures and runtime.architecture in skill.supported_architectures)
+    )
+
+    incompatible_reasons: List[str] = []
+    if skill.requires_host_integration and not runtime.supports_host_integration:
+        incompatible_reasons.append(f"Unavailable in {runtime.execution_mode} runtime: skill requires host desktop integration.")
+    if skill.supported_execution_modes and runtime.execution_mode not in skill.supported_execution_modes:
+        incompatible_reasons.append(
+            f"Unavailable on {_runtime_label(runtime)}: no declared support for {runtime.execution_mode} execution mode."
+        )
+    if skill.supported_os_families and runtime.os_family not in skill.supported_os_families:
+        incompatible_reasons.append(
+            f"Unavailable on {_runtime_label(runtime)}: no declared support for {runtime.os_family}."
+        )
+    if skill.supported_architectures and runtime.architecture not in skill.supported_architectures:
+        incompatible_reasons.append(
+            f"Unavailable on {_runtime_label(runtime)}: no declared support for {runtime.architecture}."
+        )
+
+    selectable = False
+    reason = ""
+    if incompatible_reasons:
+        reason = incompatible_reasons[0]
+    else:
+        selectable = bool(result.ready or declared_support)
+        if not selectable:
+            installer_kinds = _dedupe_preserve(option.kind for option in skill.install_options if option.kind)
+            if installer_kinds:
+                reason = (
+                    f"Unavailable on {_runtime_label(runtime)}: skill only declares "
+                    f"{', '.join(installer_kinds)} installers."
+                )
+            else:
+                reason = f"No declared support for {_runtime_label(runtime)}."
+
+    auto_install_option = _select_runtime_install_option(skill, runtime, auto_install_only=True)
+    auto_install_supported = bool(selectable and result.missing_bins and auto_install_option)
+    if selectable and not result.ready:
+        if result.missing_env and result.missing_bins:
+            status = "needs_setup"
+        elif result.missing_env:
+            status = "needs_credentials"
+        elif result.missing_bins and auto_install_supported:
+            status = "auto_installable"
+        elif result.missing_bins:
+            status = "needs_runtime"
+            if not reason:
+                if supported_installers:
+                    reason = (
+                        f"Runtime binaries still missing: {', '.join(result.missing_bins)}. "
+                        f"Install them for {_runtime_label(runtime)} using {', '.join(supported_installers)} and retry."
+                    )
+                else:
+                    reason = (
+                        f"Runtime binaries still missing: {', '.join(result.missing_bins)} for {_runtime_label(runtime)}."
+                    )
+        else:
+            status = "needs_setup"
+    else:
+        status = "ready" if result.ready else "unavailable"
+
+    return OpenClawSkillFeasibility(
+        key=skill.key,
+        ready=result.ready,
+        selectable=selectable,
+        status=status,
+        reason=reason,
+        missing_env=list(result.missing_env),
+        missing_bins=list(result.missing_bins),
+        install_help=list(result.install_help),
+        supported_installers=supported_installers,
+        supported_package_managers=matching_package_managers,
+        auto_install_supported=auto_install_supported,
+        runtime_support={
+            "supported_execution_modes": list(skill.supported_execution_modes),
+            "supported_os_families": list(skill.supported_os_families),
+            "supported_architectures": list(skill.supported_architectures),
+            "supported_package_managers": list(skill.supported_package_managers),
+            "requires_host_integration": bool(skill.requires_host_integration),
+        },
+        runtime=_runtime_descriptor_payload(runtime),
+        selected_installer=(auto_install_option.label or auto_install_option.kind) if auto_install_option else "",
+        unsupported_installers=[
+            option.label or option.kind
+            for option in skill.install_options
+            if option.kind and option.kind not in runtime.package_managers
+        ],
+    )
 
 
 def _runtime_overlay_paths(install_dir: Path) -> tuple[Path, Path]:
@@ -328,32 +710,52 @@ def _render_runtime_overlay(
 def ensure_openclaw_skill_runtime_dependencies(
     install_dir: Path,
     selected_skills: List[OpenClawSkill],
+    env_lookup: Optional[Callable[[str], Optional[str]]] = None,
 ) -> Dict[str, Any]:
     selected = [skill for skill in selected_skills if isinstance(skill, OpenClawSkill)]
     if not selected:
-        return {"installed": [], "warnings": [], "blocked": [], "skills": {}}
+        return {"installed": [], "warnings": [], "blocked": [], "skills": {}, "runtime": {}}
 
-    missing_runtime: List[OpenClawSkill] = []
+    runtime = describe_openclaw_runtime(install_dir)
+    missing_runtime: List[tuple[OpenClawSkill, OpenClawSkillFeasibility]] = []
     warnings: List[str] = []
     blocked: List[str] = []
     skill_results: Dict[str, Dict[str, Any]] = {}
     for skill in selected:
-        check = check_openclaw_skill(skill, env_lookup=lambda _name: "present", bin_lookup=lambda name: runtime_openclaw_bin_exists(install_dir, name))
+        feasibility = assess_openclaw_skill_feasibility(
+            skill,
+            runtime,
+            env_lookup=env_lookup,
+            bin_lookup=lambda name: runtime_openclaw_bin_exists(install_dir, name),
+        )
         skill_results[skill.key] = {
             "key": skill.key,
-            "ready": not check.missing_bins,
-            "missing_bins": list(check.missing_bins),
+            "ready": feasibility.ready,
+            "selectable": feasibility.selectable,
+            "status": feasibility.status,
+            "reason": feasibility.reason,
+            "missing_env": list(feasibility.missing_env),
+            "missing_bins": list(feasibility.missing_bins),
+            "install_help": list(feasibility.install_help),
+            "supported_installers": list(feasibility.supported_installers),
+            "supported_package_managers": list(feasibility.supported_package_managers),
+            "auto_install_supported": feasibility.auto_install_supported,
+            "runtime_support": dict(feasibility.runtime_support),
+            "runtime": dict(feasibility.runtime),
             "install_attempted": False,
             "installed": False,
             "runtime_verify_failed": False,
-            "unsupported_installers": [],
-            "selected_installer": "",
+            "unsupported_installers": list(feasibility.unsupported_installers),
+            "selected_installer": feasibility.selected_installer,
         }
-        if check.missing_bins:
-            missing_runtime.append(skill)
+        if not feasibility.selectable:
+            blocked.append(skill.key)
+            continue
+        if feasibility.missing_bins and feasibility.auto_install_supported:
+            missing_runtime.append((skill, feasibility))
 
     if not missing_runtime:
-        return {"installed": [], "warnings": [], "blocked": [], "skills": skill_results}
+        return {"installed": [], "warnings": warnings, "blocked": blocked, "skills": skill_results, "runtime": _runtime_descriptor_payload(runtime)}
 
     services = _load_compose_services(install_dir)
     gateway = services.get("openclaw-gateway", {}) if isinstance(services.get("openclaw-gateway"), dict) else {}
@@ -365,7 +767,7 @@ def ensure_openclaw_skill_runtime_dependencies(
     npm_packages: List[str] = []
     go_modules: List[str] = []
     installed_labels: List[str] = []
-    for skill in missing_runtime:
+    for skill, _feasibility in missing_runtime:
         skill_state = skill_results.setdefault(
             skill.key,
             {
@@ -379,13 +781,10 @@ def ensure_openclaw_skill_runtime_dependencies(
                 "selected_installer": "",
             },
         )
-        option = _select_runtime_install_option(skill)
+        option = _select_runtime_install_option(skill, runtime, auto_install_only=True)
         if not option:
             blocked.append(skill.key)
-            skill_state["unsupported_installers"] = [option.label for option in skill.install_options]
-            warnings.append(
-                f"Skill '{skill.key}' could not be auto-installed in the runtime container; supported runtime installers are apt, npm, and go."
-            )
+            skill_state["auto_install_supported"] = False
             continue
         skill_state["install_attempted"] = True
         skill_state["selected_installer"] = option.label or option.kind
@@ -401,12 +800,12 @@ def ensure_openclaw_skill_runtime_dependencies(
         else:
             blocked.append(skill.key)
             skill_state["unsupported_installers"] = [option.label]
-            warnings.append(f"Skill '{skill.key}' does not expose a usable runtime installer.")
+            skill_state["auto_install_supported"] = False
 
     if not apt_packages and not npm_packages and not go_modules:
         for skill_key in blocked:
             skill_results.setdefault(skill_key, {}).setdefault("ready", False)
-        return {"installed": [], "warnings": warnings, "blocked": blocked, "skills": skill_results}
+        return {"installed": [], "warnings": warnings, "blocked": blocked, "skills": skill_results, "runtime": _runtime_descriptor_payload(runtime)}
 
     key_parts = [base_image, *sorted(apt_packages), *sorted(npm_packages), *sorted(go_modules)]
     image_hash = hashlib.sha256("|".join(key_parts).encode()).hexdigest()[:12]
@@ -446,16 +845,30 @@ def ensure_openclaw_skill_runtime_dependencies(
         )
 
     for skill in selected:
-        check = check_openclaw_skill(skill, env_lookup=lambda _name: "present", bin_lookup=lambda name: runtime_openclaw_bin_exists(install_dir, name))
+        feasibility = assess_openclaw_skill_feasibility(
+            skill,
+            runtime,
+            env_lookup=env_lookup,
+            bin_lookup=lambda name: runtime_openclaw_bin_exists(install_dir, name),
+        )
         skill_state = skill_results.setdefault(skill.key, {"key": skill.key})
-        skill_state["missing_bins"] = list(check.missing_bins)
-        skill_state["ready"] = not check.missing_bins
-        skill_state["installed"] = bool(skill_state.get("install_attempted")) and not check.missing_bins
-        skill_state["runtime_verify_failed"] = bool(skill_state.get("install_attempted")) and bool(check.missing_bins)
-        if check.missing_bins and skill.key not in blocked:
+        skill_state["missing_env"] = list(feasibility.missing_env)
+        skill_state["missing_bins"] = list(feasibility.missing_bins)
+        skill_state["ready"] = feasibility.ready
+        skill_state["selectable"] = feasibility.selectable
+        skill_state["status"] = feasibility.status
+        skill_state["reason"] = feasibility.reason
+        skill_state["supported_installers"] = list(feasibility.supported_installers)
+        skill_state["supported_package_managers"] = list(feasibility.supported_package_managers)
+        skill_state["auto_install_supported"] = feasibility.auto_install_supported
+        skill_state["runtime_support"] = dict(feasibility.runtime_support)
+        skill_state["runtime"] = dict(feasibility.runtime)
+        skill_state["installed"] = bool(skill_state.get("install_attempted")) and feasibility.ready
+        skill_state["runtime_verify_failed"] = bool(skill_state.get("install_attempted")) and bool(feasibility.missing_bins)
+        if feasibility.missing_bins and skill_state.get("install_attempted") and skill.key not in blocked:
             blocked.append(skill.key)
             warnings.append(
-                f"Skill '{skill.key}' is still missing runtime binaries after installation: {', '.join(check.missing_bins)}."
+                f"Skill '{skill.key}' is still missing runtime binaries after installation: {', '.join(feasibility.missing_bins)}."
             )
 
     return {
@@ -466,4 +879,5 @@ def ensure_openclaw_skill_runtime_dependencies(
         "dockerfile": str(dockerfile_path),
         "override_file": str(override_path),
         "skills": skill_results,
+        "runtime": _runtime_descriptor_payload(runtime),
     }
