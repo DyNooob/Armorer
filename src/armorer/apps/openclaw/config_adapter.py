@@ -443,6 +443,7 @@ def load_openclaw_instance_config(install_dir: Path, app_state: Dict[str, Any] |
     if access_mode not in {"local", "remote_tailscale"}:
         access_mode = "local"
     gateway = data.get("gateway", {}) if isinstance(data.get("gateway"), dict) else {}
+    channels_cfg = data.get("channels", {}) if isinstance(data.get("channels"), dict) else {}
     trusted_proxies = gateway.get("trustedProxies", [])
     remote_host = str(state.get("remote_host") or "").strip()
     remote_magicdns_name = str(state.get("remote_magicdns_name") or "").strip()
@@ -471,6 +472,11 @@ def load_openclaw_instance_config(install_dir: Path, app_state: Dict[str, Any] |
         if any(env.get(key) for key in keys):
             if channel not in enabled_channels:
                 enabled_channels.append(channel)
+    for channel, channel_cfg in channels_cfg.items():
+        if isinstance(channel_cfg, dict) and channel_cfg.get("enabled") is True:
+            normalized_channel = str(channel or "").strip()
+            if normalized_channel and normalized_channel not in enabled_channels:
+                enabled_channels.append(normalized_channel)
 
     armorer_cfg = data.get("armorer", {}) if isinstance(data.get("armorer"), dict) else {}
     agent_cfg = data.get("agent", {}) if isinstance(data.get("agent"), dict) else {}

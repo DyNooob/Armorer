@@ -4,7 +4,7 @@ from unittest.mock import MagicMock, patch
 
 from typer.testing import CliRunner
 
-from armorer.apps.openclaw import OpenClawInstanceConfig, apply_openclaw_instance_config
+from armorer.apps.openclaw import OpenClawInstanceConfig, apply_openclaw_instance_config, load_openclaw_instance_config
 from armorer.apps.openclaw.skills import OpenClawSkill
 from armorer.tools.app_setup import (
     _openclaw_tailscale_state,
@@ -863,6 +863,23 @@ def test_apply_openclaw_instance_config_syncs_skill_env_into_runtime_env(mock_po
     runtime_env_text = (tmp_path / ".openclaw" / ".env").read_text()
     assert "OPENAI_API_KEY=sk-test" in runtime_env_text
     assert "NOTION_API_KEY=ntn-secret" in runtime_env_text
+
+
+def test_load_openclaw_instance_config_reads_enabled_channels_from_openclaw_json(tmp_path):
+    (tmp_path / ".openclaw").mkdir(parents=True)
+    (tmp_path / ".openclaw" / "openclaw.json").write_text(
+        json.dumps(
+            {
+                "channels": {
+                    "telegram": {"enabled": True},
+                }
+            }
+        )
+    )
+
+    current = load_openclaw_instance_config(tmp_path, {})
+
+    assert "telegram" in current.enabled_channels
 
 
 @patch("armorer.apps.openclaw.config_adapter.ensure_openclaw_instance_ports")
