@@ -15,6 +15,7 @@ from armorer.openclaw_config import (
     ensure_openclaw_instance_ports,
     resolve_openclaw_runtime_image,
 )
+from .skills import discover_openclaw_skills
 
 
 OPENCLAW_PROVIDER_ENV_KEYS = {
@@ -595,6 +596,27 @@ def apply_openclaw_instance_config(
         web_secret = str(secrets_map.get(web_env_key) or env.get(web_env_key) or "").strip()
         if web_secret:
             runtime_env_updates[web_env_key] = web_secret
+    for skill in discover_openclaw_skills(install_dir):
+        skill_keys = [
+            key_name
+            for key_name in dict.fromkeys([skill.primary_env, *skill.required_env])
+            if str(key_name or "").strip()
+        ]
+        for key_name in skill_keys:
+            if key_name not in runtime_env_managed_keys:
+                runtime_env_managed_keys.append(key_name)
+            skill_env = {}
+            raw_skill_state = config.skill_settings.get(skill.key) if isinstance(config.skill_settings, dict) else None
+            if isinstance(raw_skill_state, dict):
+                skill_env = raw_skill_state.get("env") if isinstance(raw_skill_state.get("env"), dict) else {}
+            skill_secret = str(
+                secrets_map.get(key_name)
+                or env.get(key_name)
+                or skill_env.get(key_name)
+                or ""
+            ).strip()
+            if skill_secret:
+                runtime_env_updates[key_name] = skill_secret
     runtime_env_path = install_dir / ".openclaw" / ".env"
     previous_runtime_env = runtime_env_path.read_text() if runtime_env_path.exists() else ""
     _sync_env_map(runtime_env_path, runtime_env_updates, runtime_env_managed_keys)

@@ -824,6 +824,47 @@ def test_apply_openclaw_instance_config_removes_stale_runtime_env_for_unselected
     assert "UNMANAGED_KEY=keep-me" in runtime_env_text
 
 
+@patch("armorer.apps.openclaw.config_adapter.discover_openclaw_skills")
+@patch("armorer.apps.openclaw.config_adapter.ensure_openclaw_instance_ports")
+def test_apply_openclaw_instance_config_syncs_skill_env_into_runtime_env(mock_ports, mock_discover_skills, tmp_path):
+    (tmp_path / ".env").write_text("OPENCLAW_CONFIG_DIR=./.openclaw\nOPENCLAW_WORKSPACE_DIR=./workspace\n")
+    mock_discover_skills.return_value = [
+        OpenClawSkill(
+            key="notion",
+            name="Notion",
+            description="Notion integration",
+            skill_dir=tmp_path / "skills" / "notion",
+            primary_env="NOTION_API_KEY",
+            required_env=["NOTION_API_KEY"],
+        )
+    ]
+    cfg = OpenClawInstanceConfig(
+        access_mode="local",
+        primary_provider="openai",
+        default_model="gpt-4o",
+        enabled_channels=[],
+        enabled_skills=["notion"],
+        trusted_proxies=[],
+        skill_settings={
+            "notion": {
+                "enabled": True,
+                "env": {"NOTION_API_KEY": "ntn-inline"},
+            }
+        },
+        web_search_provider="disabled",
+    )
+
+    apply_openclaw_instance_config(
+        tmp_path,
+        cfg,
+        secrets_map={"OPENAI_API_KEY": "sk-test", "NOTION_API_KEY": "ntn-secret"},
+    )
+
+    runtime_env_text = (tmp_path / ".openclaw" / ".env").read_text()
+    assert "OPENAI_API_KEY=sk-test" in runtime_env_text
+    assert "NOTION_API_KEY=ntn-secret" in runtime_env_text
+
+
 @patch("armorer.apps.openclaw.config_adapter.ensure_openclaw_instance_ports")
 def test_apply_openclaw_instance_config_disables_existing_unselected_channel(mock_ports, tmp_path):
     (tmp_path / ".env").write_text("OPENCLAW_CONFIG_DIR=./.openclaw\nOPENCLAW_WORKSPACE_DIR=./workspace\n")
