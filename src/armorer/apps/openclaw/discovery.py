@@ -43,6 +43,51 @@ def openclaw_runtime_image(install_dir: Path, run_env: Dict[str, str]) -> str:
     return resolve_openclaw_runtime_image_from_compose_dir(install_dir, run_env)
 
 
+def _runtime_service_name(install_dir: Path) -> str:
+    try:
+        import yaml
+    except Exception:
+        return "openclaw-gateway"
+    for name in ("docker-compose.yml", "docker-compose.yaml"):
+        compose_path = install_dir / name
+        if not compose_path.exists():
+            continue
+        try:
+            data = yaml.safe_load(compose_path.read_text()) or {}
+        except Exception:
+            continue
+        services = data.get("services", {})
+        if not isinstance(services, dict):
+            continue
+        for candidate in ("openclaw-gateway", "gateway"):
+            if candidate in services:
+                return candidate
+        return next(iter(services.keys()), "openclaw-gateway")
+    return "openclaw-gateway"
+
+
+def _resolve_runtime_fallback_image(install_dir: Path, run_env: Dict[str, str]) -> str:
+    from armorer import docker_runner
+    from armorer.installers.dynamic.local_images import compose_source_revision, docker_image_source_revision
+
+    default_image = openclaw_runtime_image(install_dir, run_env)
+    service_name = _runtime_service_name(install_dir)
+    ps = docker_runner.compose_ps(cwd=install_dir, args=["--status", "running", "-q", service_name])
+    container_id = str(getattr(ps, "stdout", "") or "").strip()
+    if not container_id:
+        return default_image
+    inspect = docker_runner.docker_container_inspect_format(container_id, "{{.Config.Image}}")
+    image_ref = str(getattr(inspect, "stdout", "") or "").strip()
+    if not image_ref or image_ref.startswith("sha256:"):
+        return default_image
+    if image_ref.startswith("openclaw:armorer-"):
+        source_rev = compose_source_revision(cwd=install_dir)
+        image_rev = docker_image_source_revision(image_ref)
+        if source_rev and image_rev != source_rev:
+            return default_image
+    return image_ref
+
+
 def openclaw_provider_models(
     agent: str,
     provider: str,
@@ -90,7 +135,7 @@ def openclaw_provider_models(
     if res.returncode != 0:
         config_dir = openclaw_runtime_mount_path(install_dir, run_env, "OPENCLAW_CONFIG_DIR", ".openclaw")
         workspace_dir = openclaw_runtime_mount_path(install_dir, run_env, "OPENCLAW_WORKSPACE_DIR", "workspace")
-        image = openclaw_runtime_image(install_dir, run_env)
+        image = _resolve_runtime_fallback_image(install_dir, run_env)
         docker_run_cmd = [
             "docker",
             "run",
@@ -185,7 +230,7 @@ def openclaw_discovered_catalog(
     if res.returncode != 0:
         config_dir = openclaw_runtime_mount_path(install_dir, run_env, "OPENCLAW_CONFIG_DIR", ".openclaw")
         workspace_dir = openclaw_runtime_mount_path(install_dir, run_env, "OPENCLAW_WORKSPACE_DIR", "workspace")
-        image = openclaw_runtime_image(install_dir, run_env)
+        image = _resolve_runtime_fallback_image(install_dir, run_env)
         docker_run_cmd = [
             "docker",
             "run",
