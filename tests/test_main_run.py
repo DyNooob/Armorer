@@ -28,6 +28,7 @@ from armorer.main import (
     run as run_command,
     app,
 )
+from armorer.cli.core_lifecycle import inspect_armorer_core_runtime, list_running_host_core_pids
 from armorer.registry import AppMetadata
 from rich.panel import Panel
 
@@ -57,16 +58,55 @@ def test_ensure_host_core_process_reuses_live_core_without_spawning(tmp_path: Pa
     config_dir = tmp_path / "armorer-config"
     config_dir.mkdir(parents=True)
 
-    monkeypatch.setattr("armorer.main._armorer_config_dir", lambda: config_dir)
-    monkeypatch.setattr("armorer.main._list_running_host_core_pids", lambda exclude_pid=None: [24680])
+    monkeypatch.setattr("armorer.cli.core_lifecycle.armorer_config_dir", lambda: config_dir)
+    monkeypatch.setattr("armorer.cli.core_lifecycle.list_running_host_core_pids", lambda exclude_pid=None, config_dir=None: [24680])
 
     def _unexpected_popen(*args, **kwargs):
         raise AssertionError("host core should not be spawned when an instance is already running")
 
-    monkeypatch.setattr("armorer.main.subprocess.Popen", _unexpected_popen)
+    monkeypatch.setattr("armorer.cli.core_lifecycle.subprocess.Popen", _unexpected_popen)
 
     assert _ensure_host_core_process() is True
     assert (config_dir / "core-host.pid").read_text().strip() == "24680"
+
+
+def test_list_running_host_core_pids_filters_by_config_dir(tmp_path: Path, monkeypatch):
+    target_config_dir = tmp_path / "target"
+    target_config_dir.mkdir(parents=True)
+
+    monkeypatch.setattr(
+        "armorer.cli.core_lifecycle.subprocess.run",
+        lambda *args, **kwargs: SimpleNamespace(
+            returncode=0,
+            stdout=(
+                "24680 /usr/bin/python src/armorer/core.py\n"
+                "13579 /usr/bin/python src/armorer/core.py\n"
+            ),
+            stderr="",
+        ),
+    )
+    monkeypatch.setattr(
+        "armorer.cli.core_lifecycle._process_matches_armorer_config_dir",
+        lambda pid, config_dir=None: int(pid) == 24680 and Path(config_dir or "") == target_config_dir,
+    )
+
+    assert list_running_host_core_pids(config_dir=target_config_dir) == [24680]
+
+
+def test_inspect_armorer_core_runtime_prefers_host_process_when_active(tmp_path: Path, monkeypatch):
+    config_dir = tmp_path / "armorer-config"
+    config_dir.mkdir(parents=True)
+    (config_dir / "core-host.pid").write_text("24680")
+
+    monkeypatch.setattr("armorer.cli.core_lifecycle.inspect_named_container", lambda name: {"exists": False, "running": False, "status": ""})
+    monkeypatch.setattr("armorer.cli.core_lifecycle.is_pid_alive", lambda pid: pid == 24680)
+    monkeypatch.setattr("armorer.cli.core_lifecycle._process_matches_armorer_config_dir", lambda pid, config_dir=None: True)
+
+    state = inspect_armorer_core_runtime(config_dir=config_dir)
+
+    assert state["running"] is True
+    assert state["mode"] == "host"
+    assert state["pid"] == 24680
 
 
 def test_ensure_telegram_gateway_autostart_reuses_live_gateway_without_spawning(tmp_path: Path, monkeypatch):
