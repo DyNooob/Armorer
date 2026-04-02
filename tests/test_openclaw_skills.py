@@ -1,7 +1,10 @@
 from armorer.apps.openclaw.skills import (
+    OpenClawRuntimeDescriptor,
     _resolve_runtime_base_image,
     _select_runtime_install_option,
+    assess_openclaw_skill_feasibility,
     check_openclaw_skill,
+    describe_openclaw_runtime,
     discover_openclaw_skills,
     ensure_openclaw_skill_runtime_dependencies,
 )
@@ -251,6 +254,17 @@ services:
 
     monkeypatch.setattr(docker_runner, "docker_build_file", fake_build_file)
     monkeypatch.setattr(docker_runner, "compose_up", fake_compose_up)
+    monkeypatch.setattr(
+        "armorer.apps.openclaw.skills.describe_openclaw_runtime",
+        lambda _install_dir: OpenClawRuntimeDescriptor(
+            execution_mode="container",
+            os_family="linux",
+            architecture="arm64",
+            package_managers=["npm"],
+            supports_host_integration=False,
+            service_name="openclaw-gateway",
+        ),
+    )
 
     result = ensure_openclaw_skill_runtime_dependencies(tmp_path, [skill])
 
@@ -290,6 +304,17 @@ metadata:
     skill = discover_openclaw_skills(tmp_path)[0]
 
     monkeypatch.setattr("armorer.apps.openclaw.skills.runtime_openclaw_bin_exists", lambda *_args, **_kwargs: False)
+    monkeypatch.setattr(
+        "armorer.apps.openclaw.skills.describe_openclaw_runtime",
+        lambda _install_dir: OpenClawRuntimeDescriptor(
+            execution_mode="container",
+            os_family="linux",
+            architecture="arm64",
+            package_managers=["apt", "npm", "go"],
+            supports_host_integration=False,
+            service_name="openclaw-gateway",
+        ),
+    )
 
     result = ensure_openclaw_skill_runtime_dependencies(tmp_path, [skill])
 
@@ -297,6 +322,171 @@ metadata:
     assert result["blocked"] == ["demo"]
     assert result["skills"]["demo"]["ready"] is False
     assert result["skills"]["demo"]["unsupported_installers"] == ["Install with Homebrew"]
+
+
+def test_assess_openclaw_skill_feasibility_marks_brew_only_skill_unavailable_in_linux_container(tmp_path):
+    skill_dir = tmp_path / "skills" / "demo"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        """---
+name: demo
+description: Demo skill
+metadata:
+  openclaw:
+    requires:
+      bins: [demo-cli]
+    install:
+      - id: brew
+        kind: brew
+        formula: demo/tap/demo
+        bins: [demo-cli]
+---
+"""
+    )
+    skill = discover_openclaw_skills(tmp_path)[0]
+    runtime = OpenClawRuntimeDescriptor(
+        execution_mode="container",
+        os_family="linux",
+        architecture="arm64",
+        package_managers=["apt", "npm", "go"],
+        supports_host_integration=False,
+        service_name="openclaw-gateway",
+    )
+
+    outcome = assess_openclaw_skill_feasibility(skill, runtime, env_lookup=lambda _name: None, bin_lookup=lambda _name: False)
+
+    assert outcome.selectable is False
+    assert outcome.status == "unavailable"
+    assert "brew" in outcome.reason
+
+
+def test_assess_openclaw_skill_feasibility_allows_brew_skill_on_host_macos(tmp_path):
+    skill_dir = tmp_path / "skills" / "demo"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        """---
+name: demo
+description: Demo skill
+metadata:
+  openclaw:
+    requires:
+      bins: [demo-cli]
+    install:
+      - id: brew
+        kind: brew
+        formula: demo/tap/demo
+        bins: [demo-cli]
+---
+"""
+    )
+    skill = discover_openclaw_skills(tmp_path)[0]
+    runtime = OpenClawRuntimeDescriptor(
+        execution_mode="host",
+        os_family="macos",
+        architecture="arm64",
+        package_managers=["brew"],
+        supports_host_integration=True,
+    )
+
+    outcome = assess_openclaw_skill_feasibility(skill, runtime, env_lookup=lambda _name: None, bin_lookup=lambda _name: False)
+
+    assert outcome.selectable is True
+    assert outcome.ready is False
+    assert outcome.status == "needs_runtime"
+
+
+def test_assess_openclaw_skill_feasibility_allows_windows_package_manager_support(tmp_path):
+    skill_dir = tmp_path / "skills" / "demo"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        """---
+name: demo
+description: Demo skill
+metadata:
+  openclaw:
+    requires:
+      bins: [demo-cli]
+    install:
+      - id: winget
+        kind: winget
+        package: Demo.CLI
+        bins: [demo-cli]
+---
+"""
+    )
+    skill = discover_openclaw_skills(tmp_path)[0]
+    runtime = OpenClawRuntimeDescriptor(
+        execution_mode="host",
+        os_family="windows",
+        architecture="x86-64",
+        package_managers=["winget"],
+        supports_host_integration=True,
+    )
+
+    outcome = assess_openclaw_skill_feasibility(skill, runtime, env_lookup=lambda _name: None, bin_lookup=lambda _name: False)
+
+    assert outcome.selectable is True
+    assert outcome.status == "needs_runtime"
+
+
+def test_assess_openclaw_skill_feasibility_disables_host_integration_skill_in_container(tmp_path):
+    skill_dir = tmp_path / "skills" / "demo"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        """---
+name: demo
+description: Demo skill
+metadata:
+  openclaw:
+    requiresHostIntegration: true
+    requires:
+      bins: [demo-cli]
+---
+"""
+    )
+    skill = discover_openclaw_skills(tmp_path)[0]
+    runtime = OpenClawRuntimeDescriptor(
+        execution_mode="container",
+        os_family="linux",
+        architecture="arm64",
+        package_managers=["apt"],
+        supports_host_integration=False,
+        service_name="openclaw-gateway",
+    )
+
+    outcome = assess_openclaw_skill_feasibility(skill, runtime, env_lookup=lambda _name: None, bin_lookup=lambda _name: False)
+
+    assert outcome.selectable is False
+    assert "host desktop integration" in outcome.reason
+
+
+def test_assess_openclaw_skill_feasibility_disables_unknown_platform_without_declared_support(tmp_path):
+    skill_dir = tmp_path / "skills" / "demo"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        """---
+name: demo
+description: Demo skill
+metadata:
+  openclaw:
+    requires:
+      bins: [demo-cli]
+---
+"""
+    )
+    skill = discover_openclaw_skills(tmp_path)[0]
+    runtime = OpenClawRuntimeDescriptor(
+        execution_mode="host",
+        os_family="unknown",
+        architecture="unknown",
+        package_managers=[],
+        supports_host_integration=True,
+    )
+
+    outcome = assess_openclaw_skill_feasibility(skill, runtime, env_lookup=lambda _name: None, bin_lookup=lambda _name: False)
+
+    assert outcome.selectable is False
+    assert "No declared support" in outcome.reason
 
 
 def test_resolve_runtime_base_image_prefers_running_container_configured_image(tmp_path, monkeypatch):

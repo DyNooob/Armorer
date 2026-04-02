@@ -130,13 +130,15 @@ def ui_checkbox(message: str, choices: List[Any]):
         return []
 
 
-def ui_choice(title: str, value: Any, *, checked: bool = False) -> Any:
+def ui_choice(title: str, value: Any, *, checked: bool = False, disabled: str | bool = False) -> Any:
     if _HAS_INQUIRERPY:
         item = {"name": title, "value": value}
         if checked:
             item["enabled"] = True
+        if disabled:
+            item["disabled"] = disabled if isinstance(disabled, str) else "Unavailable"
         return item
-    return questionary.Choice(title=title, value=value, checked=checked)
+    return questionary.Choice(title=title, value=value, checked=checked, disabled=disabled)
 
 
 def ui_choice_value(choice: Any) -> Any:

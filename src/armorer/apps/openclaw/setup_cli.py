@@ -566,15 +566,21 @@ def run_armorer_managed_openclaw_setup(
         name = str(skill.get("name") or key).strip()
         description = str(skill.get("description") or "").strip()
         ready = bool(skill.get("ready"))
-        suffix = "ready" if ready else "needs setup"
+        selectable = bool(skill.get("selectable", True))
+        status = str(skill.get("status") or "").strip()
+        reason = str(skill.get("reason") or "").strip()
+        suffix = "ready" if ready else (status.replace("_", " ") if status else "needs setup")
         title = f"{name}  ({suffix})"
         if description:
             title += f"  {description}"
+        if reason and not selectable:
+            title += f"  [{reason}]"
         skill_choices.append(
             ui_choice(
                 truncate_menu_text(title, 110),
                 key,
                 checked=key in current_enabled_skills,
+                disabled=reason if not selectable else False,
             )
         )
     if skill_choices:
@@ -589,6 +595,13 @@ def run_armorer_managed_openclaw_setup(
         }
         for skill_name in enabled_skills:
             skill = skill_meta.get(skill_name, {})
+            if not bool(skill.get("selectable", True)):
+                detail = str(skill.get("reason") or "").strip()
+                console.print(
+                    f"[red]{skill_name} is unavailable on this runtime.[/red]"
+                    + (f" {detail}" if detail else "")
+                )
+                return 1
             missing_env = [str(v).strip() for v in skill.get("missing_env") or [] if str(v).strip()]
             for key_name in missing_env:
                 if key_name in secrets:
