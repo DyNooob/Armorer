@@ -311,7 +311,7 @@ def test_urls_summary_includes_armorer_and_openclaw(monkeypatch):
     assert any(item["label"] == "openclaw dashboard" for item in payload["items"])
 
 
-def test_installed_agents_summary_uses_live_openclaw_setup_summary(monkeypatch):
+def test_installed_agents_summary_uses_lightweight_openclaw_setup_snapshot(monkeypatch):
     app = SimpleNamespace(
         name="openclaw",
         agent_id="openclaw",
@@ -330,16 +330,12 @@ def test_installed_agents_summary_uses_live_openclaw_setup_summary(monkeypatch):
         lambda _app: {"dashboard_ready": True, "dashboard_url": "https://example.test"},
     )
     monkeypatch.setattr(
-        "armorer.web.services.openclaw_setup_summary",
+        "armorer.web.services._openclaw_setup_snapshot",
         lambda agent: {
-            "ok": True,
-            "agent": agent,
-            "setup": {
-                "requires_setup": False,
-                "provider": "openai-codex",
-                "provider_ready": True,
-                "access_mode": "remote_tailscale",
-            },
+            "requires_setup": False,
+            "provider": "openai-codex",
+            "provider_ready": True,
+            "access_mode": "remote_tailscale",
         },
     )
 
