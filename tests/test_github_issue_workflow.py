@@ -59,6 +59,34 @@ Short introduction.
     assert spec.manual_approval_required is True
 
 
+def test_parse_github_issue_spec_supports_simple_free_text_sections():
+    spec = parse_github_issue_spec(
+        issue_number=25,
+        title="Simple issue",
+        body="""
+Add a new welcome line to the CLI.
+
+Expected:
+- Running `armorer` prints `Welcome`.
+- Existing help still shows.
+
+How to test:
+- Run `armorer`.
+- Confirm `Welcome` appears first.
+""",
+    )
+
+    assert spec.summary == "Add a new welcome line to the CLI."
+    assert spec.success_criteria == [
+        "Running `armorer` prints `Welcome`.",
+        "Existing help still shows.",
+    ]
+    assert spec.verification_steps == [
+        "Run `armorer`.",
+        "Confirm `Welcome` appears first.",
+    ]
+
+
 def test_build_briefs_include_private_verification_loop():
     spec = parse_github_issue_spec(
         issue_number=7,

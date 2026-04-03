@@ -7,9 +7,17 @@ from typing import Literal
 
 _SECTION_ALIASES: dict[str, tuple[str, ...]] = {
     "summary": ("summary", "context", "problem"),
-    "success_criteria": ("success criteria", "success criteria / acceptance criteria", "acceptance criteria"),
-    "verification_steps": ("verification steps", "verification", "e2e verification"),
+    "success_criteria": ("success criteria", "success criteria / acceptance criteria", "acceptance criteria", "expected", "expected behavior"),
+    "verification_steps": ("verification steps", "verification", "e2e verification", "how to test", "test", "testing", "verify"),
     "constraints": ("constraints", "guardrails", "privacy"),
+    "manual_approval": ("manual approval", "approval", "merge approval"),
+}
+
+_INLINE_LABEL_ALIASES: dict[str, tuple[str, ...]] = {
+    "summary": ("summary", "context", "problem", "what", "request"),
+    "success_criteria": ("success criteria", "acceptance criteria", "expected", "expected behavior"),
+    "verification_steps": ("verification steps", "how to test", "test", "verify", "testing"),
+    "constraints": ("constraints", "guardrails", "privacy", "notes"),
     "manual_approval": ("manual approval", "approval", "merge approval"),
 }
 
@@ -36,11 +44,20 @@ class GitHubVerificationOutcome:
 def parse_github_issue_spec(*, title: str, body: str, issue_number: int | None = None) -> GitHubIssueSpec:
     normalized_body = str(body or "").strip()
     sections = _parse_markdown_sections(normalized_body)
-    success_criteria = _extract_bullets(sections.get("success_criteria", ""))
-    verification_steps = _extract_bullets(sections.get("verification_steps", ""))
-    constraints = _extract_bullets(sections.get("constraints", ""))
-    summary = sections.get("summary", "").strip() or _fallback_summary(normalized_body)
-    manual_approval_required = _parse_manual_approval(sections.get("manual_approval", ""))
+    inline_sections = _parse_inline_sections(normalized_body)
+    success_criteria = _extract_bullets(sections.get("success_criteria", "") or inline_sections.get("success_criteria", ""))
+    verification_steps = _extract_bullets(sections.get("verification_steps", "") or inline_sections.get("verification_steps", ""))
+    constraints = _extract_bullets(sections.get("constraints", "") or inline_sections.get("constraints", ""))
+    summary = (
+        sections.get("summary", "").strip()
+        or inline_sections.get("summary", "").strip()
+        or _fallback_summary(normalized_body)
+    )
+    if not success_criteria:
+        success_criteria = _infer_success_criteria(normalized_body)
+    if not verification_steps:
+        verification_steps = _infer_verification_steps(normalized_body)
+    manual_approval_required = _parse_manual_approval(sections.get("manual_approval", "") or inline_sections.get("manual_approval", ""))
     return GitHubIssueSpec(
         issue_number=issue_number,
         title=str(title or "").strip(),
@@ -126,6 +143,34 @@ def _section_key_for_line(line: str) -> str | None:
     return None
 
 
+def _parse_inline_sections(body: str) -> dict[str, str]:
+    sections: dict[str, list[str]] = {}
+    current_key: str | None = None
+    for raw_line in str(body or "").splitlines():
+        stripped = raw_line.strip()
+        inline_key, inline_value = _inline_label_for_line(stripped)
+        if inline_key is not None:
+            current_key = inline_key
+            sections.setdefault(current_key, [])
+            if inline_value:
+                sections[current_key].append(inline_value)
+            continue
+        if current_key is not None and stripped:
+            sections[current_key].append(stripped)
+    return {key: "\n".join(lines).strip() for key, lines in sections.items()}
+
+
+def _inline_label_for_line(line: str) -> tuple[str | None, str]:
+    match = re.match(r"^\s*([A-Za-z][A-Za-z /_-]{1,40})\s*:\s*(.*)$", str(line or ""))
+    if not match:
+        return None, ""
+    normalized = re.sub(r"\s+", " ", match.group(1).strip().lower())
+    for canonical, aliases in _INLINE_LABEL_ALIASES.items():
+        if normalized in aliases:
+            return canonical, match.group(2).strip()
+    return None, ""
+
+
 def _extract_bullets(text: str) -> list[str]:
     bullets: list[str] = []
     for line in str(text or "").splitlines():
@@ -143,10 +188,25 @@ def _fallback_summary(body: str) -> str:
     for line in str(body or "").splitlines():
         if _section_key_for_line(line) is not None:
             break
+        inline_key, _ = _inline_label_for_line(line.strip())
+        if inline_key is not None:
+            break
         stripped = line.strip()
         if stripped:
             lines.append(stripped)
+        if lines and not stripped:
+            break
     return " ".join(lines).strip()
+
+
+def _infer_success_criteria(body: str) -> list[str]:
+    matches = re.findall(r"(?im)^\s*[-*]\s+(?:expected|should|must|result|behavior)\s*[:\-]?\s+(.*\S)\s*$", str(body or ""))
+    return [item.strip() for item in matches]
+
+
+def _infer_verification_steps(body: str) -> list[str]:
+    matches = re.findall(r"(?im)^\s*[-*]\s+(?:test|verify|check|run)\s*[:\-]?\s+(.*\S)\s*$", str(body or ""))
+    return [item.strip() for item in matches]
 
 
 def _parse_manual_approval(text: str) -> bool:

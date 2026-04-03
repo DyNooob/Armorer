@@ -41,6 +41,8 @@ GitHub labels provide visible lifecycle state:
 
 GitHub PRs remain the review and merge surface for humans.
 
+GitHub issue comments are the human-readable execution log. The runner posts updates as it moves through major stages so operators can follow progress without opening Actions logs.
+
 ### 2. Armorer as the orchestration layer
 
 Armorer owns the repo-specific workflow logic.
@@ -144,6 +146,34 @@ The verifier brief explicitly says:
 - recommend `back_to_development` if verification is incomplete
 
 If verification completes successfully, the issue moves to `agent-awaiting-approval`.
+
+## Issue Authoring Model
+
+The parser supports both explicit markdown sections and lighter free-text issue bodies.
+
+Supported structured headings include:
+
+- `Summary`
+- `Expected`
+- `Success Criteria`
+- `How to test`
+- `Verification Steps`
+- `Constraints`
+
+Supported inline labels include:
+
+- `What:`
+- `Expected:`
+- `How to test:`
+- `Test:`
+- `Verify:`
+
+This means the workflow can accept more natural issues without forcing the author into a rigid template, while still extracting:
+
+- summary
+- acceptance criteria
+- verification steps
+- constraints
 
 ### Approval
 
@@ -281,6 +311,14 @@ Status signals:
 - comments
 - linked PRs
 
+Typical comments now include:
+
+- pickup details with branch and worktree
+- development completion with commit and summary
+- verification start
+- verification completion and outcome
+- PR creation warnings if GitHub Actions lacks permission
+
 ### Local or CI artifacts
 
 Useful artifacts:
@@ -328,6 +366,7 @@ Known limitations:
 - there is not yet a retry policy that automatically sends failed verification back into a new development pass
 - merge is intentionally manual
 - the scheduled poller is simple and does not yet do priority queues or fairness controls
+- stage comments are append-only; there is not yet a single rolling status comment that gets edited in place
 
 ## Why A GitHub Action Makes Sense
 

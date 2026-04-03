@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 from typer.testing import CliRunner
 
-from armorer.cli.github_workflow import _claude_exec_env, github_app
+from armorer.cli.github_workflow import _claude_exec_env, _safe_create_pull_request, _summarize_output_file, github_app
 from armorer.core.workflows.github_pipeline import (
     build_github_issue_pipeline_plan,
     fetch_github_issue,
@@ -149,3 +149,28 @@ def test_claude_exec_env_prefers_process_environment(monkeypatch):
     env = _claude_exec_env(provider="openrouter")
 
     assert env["ANTHROPIC_AUTH_TOKEN"] == "sk-or-env"
+
+
+def test_safe_create_pull_request_returns_warning_on_failure(monkeypatch):
+    def _raise(*args, **kwargs):
+        raise __import__("subprocess").CalledProcessError(1, ["gh", "pr", "create"], stderr="not permitted")
+
+    monkeypatch.setattr("armorer.cli.github_workflow.create_pull_request", _raise)
+
+    pr_url, pr_error = _safe_create_pull_request(
+        "SecureNeural/Armorer",
+        branch_name="codex/test",
+        title="Test",
+        body="Body",
+        draft=True,
+    )
+
+    assert pr_url == ""
+    assert "not permitted" in pr_error
+
+
+def test_summarize_output_file_returns_first_line(tmp_path: Path):
+    output = tmp_path / "result.txt"
+    output.write_text("Line one\nLine two\n")
+
+    assert _summarize_output_file(output) == "Result summary: Line one"
