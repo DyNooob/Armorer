@@ -1,0 +1,65 @@
+name: Agent-Ready Change Request
+description: Private issue template for Armorer's agentic development and verification pipeline.
+title: "[Agent] "
+labels:
+  - agent-ready
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this template for work that can be handled by the private agent pipeline.
+        Keep sensitive details in the private repository only.
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: Describe the user-visible change and any important context.
+      placeholder: What should change, and why?
+    validations:
+      required: true
+  - type: textarea
+    id: success_criteria
+    attributes:
+      label: Success Criteria
+      description: One bullet per requirement the development agent must satisfy before handoff.
+      placeholder: |
+        - The feature works for...
+        - The change does not regress...
+        - Logs/status show...
+      render: markdown
+    validations:
+      required: true
+  - type: textarea
+    id: verification_steps
+    attributes:
+      label: Verification Steps
+      description: End-to-end checks the independent verifier must perform from a clean setup.
+      placeholder: |
+        - Install Armorer from a clean checkout.
+        - Configure the minimum setup needed to exercise the feature.
+        - Verify the feature as a user would.
+      render: markdown
+    validations:
+      required: true
+  - type: textarea
+    id: constraints
+    attributes:
+      label: Constraints
+      description: Privacy, security, rollout, or implementation guardrails the agents must follow.
+      placeholder: |
+        - Keep all work in the private repo.
+        - Do not change unrelated files.
+        - Do not merge without manual approval.
+      render: markdown
+    validations:
+      required: false
+  - type: dropdown
+    id: manual_approval
+    attributes:
+      label: Manual Approval Before Merge
+      description: Decide whether a human must approve after verification passes.
+      options:
+        - Required
+        - Not required
+    validations:
+      required: true

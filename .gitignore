@@ -225,3 +225,4 @@ installed/
 training_data/
 .armorer_data/
 .tmp/
+.artifacts/
