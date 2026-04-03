@@ -247,12 +247,14 @@ The blank `ANTHROPIC_API_KEY` is intentional so Claude Code does not accidentall
 The GitHub Action lives at:
 
 - [`.github/workflows/github-agent-runner.yml`](/Users/daniel/Projects/armorer-worktrees/github-action-docs/.github/workflows/github-agent-runner.yml)
+- [`.github/workflows/github-pr-verifier.yml`](/Users/daniel/Projects/armorer-worktrees/github-action-docs/.github/workflows/github-pr-verifier.yml)
 
 It can start runs from:
 
 - `issues` events
 - `workflow_dispatch`
 - a scheduled poll
+- `pull_request` events for agent-created PRs
 
 ### Triggers
 
@@ -298,6 +300,15 @@ The job:
 4. configures git identity for commits
 5. runs `armorer.main github run-issue`
 6. uploads the local `.artifacts` directory as a workflow artifact
+
+The PR verifier job:
+
+1. checks out the PR head commit
+2. installs Python, Node, `uv`, and Claude Code
+3. installs Python dependencies
+4. runs `armorer.main github verify-pr`
+5. comments on the PR with the verification steps and a verifier output excerpt
+6. uploads the verifier artifacts
 
 ## Monitoring and Operations
 

@@ -7,9 +7,11 @@ from typer.testing import CliRunner
 from armorer.cli.github_workflow import (
     _claude_exec_env,
     _format_output_excerpt,
+    _issue_number_for_pull_request,
     _pr_body_for_issue,
     _safe_create_pull_request,
     _summarize_output_file,
+    _verification_comment_for_pull_request,
     github_app,
 )
 from armorer.core.workflows.github_pipeline import (
@@ -232,3 +234,27 @@ def test_pr_body_for_issue_includes_change_and_verifier_details(tmp_path: Path, 
     assert "## Verification" in body
     assert "Verifier output:" in body
     assert "Verified `armorer` prints the new line before help output." in body
+
+
+def test_issue_number_for_pull_request_prefers_branch_name():
+    pull_request = SimpleNamespace(head_branch="codex/issue-25-add-welcome", body="Automated run for issue #99")
+
+    assert _issue_number_for_pull_request(pull_request) == 25
+
+
+def test_verification_comment_for_pull_request_includes_steps_and_excerpt(tmp_path: Path):
+    verify_output = tmp_path / "verification.txt"
+    verify_output.write_text("Verified CLI behavior end to end.\nAll checks passed.\n")
+
+    body = _verification_comment_for_pull_request(
+        pr_number=27,
+        issue_number=25,
+        verification_steps=["Run `armorer`.", "Confirm the new line appears."],
+        verify_output=verify_output,
+    )
+
+    assert "### Armorer PR Verification Complete" in body
+    assert "Checks performed:" in body
+    assert "Run `armorer`." in body
+    assert "Verifier output:" in body
+    assert "Verified CLI behavior end to end." in body

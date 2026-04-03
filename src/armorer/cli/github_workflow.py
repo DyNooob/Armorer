@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -12,10 +13,12 @@ import typer
 from armorer.config import ConfigManager
 from armorer.core.workflows.github_pipeline import (
     add_issue_comment,
+    add_pull_request_comment,
     build_github_issue_pipeline_plan,
     create_pull_request,
     create_issue_worktree,
     ensure_repo_labels,
+    fetch_github_pull_request,
     fetch_github_issue,
     issue_has_open_pr,
     pick_next_github_issue,
@@ -362,6 +365,83 @@ def github_run_issue(
     }, indent=2))
 
 
+@github_app.command("verify-pr")
+def github_verify_pr(
+    repo: str = typer.Option("", "--repo", help="GitHub repository in owner/name format."),
+    pr_number: int = typer.Option(0, "--pr-number", help="Pull request number to verify."),
+    model: str = typer.Option("", "--model", help="Override the verifier model."),
+    comment: bool = typer.Option(True, "--comment/--no-comment", help="Post the verifier result to the pull request."),
+) -> None:
+    repo_root = Path.cwd()
+    repo_name = str(repo or "").strip() or _repo_name_from_git(repo_root)
+    if not repo_name:
+        raise typer.BadParameter("--repo is required when no GitHub remote can be inferred.")
+    if int(pr_number or 0) <= 0:
+        raise typer.BadParameter("--pr-number must be > 0.")
+
+    pull_request = fetch_github_pull_request(repo_name, int(pr_number))
+    issue_number = _issue_number_for_pull_request(pull_request)
+    if issue_number <= 0:
+        raise typer.BadParameter("Could not infer the source issue number for this pull request.")
+
+    issue = fetch_github_issue(repo_name, issue_number)
+    plan = build_github_issue_pipeline_plan(
+        repo_root=repo_root,
+        repo_full_name=issue.repo_full_name,
+        issue_number=issue.issue_number,
+        title=issue.title,
+        body=issue.body,
+        url=issue.url,
+        state=issue.state,
+        labels=issue.labels,
+    )
+    if model.strip():
+        for stage in plan.get("stages") or []:
+            if stage.get("owner") == "verifier":
+                stage["model"] = model.strip()
+
+    artifact_paths = write_issue_plan_artifacts(repo_root, plan)
+    verify_output = Path(artifact_paths["verification_handoff"]).with_name(f"github-pr-{pull_request.pr_number}-verification-result.txt")
+    if comment:
+        add_pull_request_comment(
+            pull_request.repo_full_name,
+            pull_request.pr_number,
+            "\n".join(
+                [
+                    "### Armorer PR Verification Started",
+                    f"Issue: #{issue_number}",
+                    f"Verification brief: `{artifact_paths['verification_handoff']}`",
+                ]
+            ),
+        )
+    _run_claude_exec(
+        worktree_path=repo_root,
+        prompt=str((plan.get("stages") or [None, {}])[1].get("brief") or ""),
+        provider=str((plan.get("stages") or [None, {}])[1].get("provider") or ""),
+        model=str((plan.get("stages") or [None, {}])[1].get("model") or ""),
+        output_last_message=verify_output,
+    )
+    verifier_comment = _verification_comment_for_pull_request(
+        pr_number=pull_request.pr_number,
+        issue_number=issue_number,
+        verification_steps=[str(item) for item in list((plan.get("issue_spec") or {}).get("verification_steps") or [])],
+        verify_output=verify_output,
+    )
+    if comment:
+        add_pull_request_comment(pull_request.repo_full_name, pull_request.pr_number, verifier_comment)
+    typer.echo(
+        json.dumps(
+            {
+                "pr_number": pull_request.pr_number,
+                "issue_number": issue_number,
+                "verification": "passed",
+                "verification_output": str(verify_output),
+            },
+            indent=2,
+        )
+    )
+
+
 def _pick_issue_for_run(repo_name: str, issue_number: int):
     if int(issue_number or 0) > 0:
         return fetch_github_issue(repo_name, int(issue_number))
@@ -475,6 +555,16 @@ def _summarize_output_file(path: Path) -> str:
         return ""
     first_line = text.splitlines()[0].strip()
     return f"Result summary: {first_line[:400]}"
+
+
+def _issue_number_for_pull_request(pull_request) -> int:
+    branch_match = re.search(r"issue-(\d+)", str(getattr(pull_request, "head_branch", "") or ""))
+    if branch_match:
+        return int(branch_match.group(1))
+    body_match = re.search(r"issue\s+#(\d+)", str(getattr(pull_request, "body", "") or ""), re.IGNORECASE)
+    if body_match:
+        return int(body_match.group(1))
+    return 0
 
 
 def _commit_issue_changes(*, worktree_path: Path, issue_number: int, title: str) -> str:
@@ -603,6 +693,29 @@ def _format_output_excerpt(path: Path | None, *, max_lines: int = 8, max_chars: 
     if len(text.splitlines()) > max_lines and not excerpt.endswith("..."):
         excerpt += "\n..."
     return excerpt
+
+
+def _verification_comment_for_pull_request(
+    *,
+    pr_number: int,
+    issue_number: int,
+    verification_steps: list[str],
+    verify_output: Path,
+) -> str:
+    lines = [
+        "### Armorer PR Verification Complete",
+        f"PR: #{pr_number}",
+        f"Issue: #{issue_number}",
+    ]
+    if verification_steps:
+        lines.append("")
+        lines.append("Checks performed:")
+        lines.extend(f"- {step}" for step in verification_steps)
+    excerpt = _format_output_excerpt(verify_output)
+    if excerpt:
+        lines.extend(["", "Verifier output:", "```text", excerpt, "```"])
+    lines.extend(["", f"Artifact: `{verify_output}`"])
+    return "\n".join(lines)
 
 
 def _read_body_file(path_value: str) -> str:

@@ -103,6 +103,8 @@ This workflow can be started in three ways:
 
 The GitHub Actions entrypoint lives at [`.github/workflows/github-agent-runner.yml`](/Users/daniel/Projects/armorer-worktrees/github-action-docs/.github/workflows/github-agent-runner.yml).
 
+In addition, every new agent-created PR can trigger an independent PR verifier run through [`.github/workflows/github-pr-verifier.yml`](/Users/daniel/Projects/armorer-worktrees/github-action-docs/.github/workflows/github-pr-verifier.yml). That workflow comments on the PR with the verification steps performed and a verifier output excerpt.
+
 That default is also reflected in the loader at [`src/armorer/core/workflows/github_pipeline_config.py`](/Users/daniel/Projects/armorer-worktrees/github-agent-workflow/src/armorer/core/workflows/github_pipeline_config.py), so future runner code can use one source of truth for planner, developer, verifier, and publisher model selection.
 
 ## Local Verifier Script
