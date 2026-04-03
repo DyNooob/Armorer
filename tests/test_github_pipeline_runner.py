@@ -12,6 +12,7 @@ from armorer.cli.github_workflow import (
     _safe_create_pull_request,
     _summarize_output_file,
     _verification_comment_for_pull_request,
+    _workflow_context_lines,
     github_app,
 )
 from armorer.core.workflows.github_pipeline import (
@@ -258,3 +259,18 @@ def test_verification_comment_for_pull_request_includes_steps_and_excerpt(tmp_pa
     assert "Run `armorer`." in body
     assert "Verifier output:" in body
     assert "Verified CLI behavior end to end." in body
+
+
+def test_workflow_context_lines_includes_run_url(monkeypatch):
+    monkeypatch.setenv("GITHUB_WORKFLOW", "GitHub Agent Runner")
+    monkeypatch.setenv("GITHUB_RUN_ID", "123456")
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "2")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "SecureNeural/Armorer")
+    monkeypatch.setenv("GITHUB_SERVER_URL", "https://github.com")
+
+    lines = _workflow_context_lines()
+
+    assert "Workflow run:" in lines
+    assert "- Workflow: `GitHub Agent Runner`" in lines
+    assert "- Run: `123456` (attempt 2)" in lines
+    assert "- Logs: https://github.com/SecureNeural/Armorer/actions/runs/123456" in lines

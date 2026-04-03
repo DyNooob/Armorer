@@ -544,6 +544,7 @@ def _post_issue_stage_update(repo_full_name: str, issue_number: int, *, stage: s
     }
     body_lines = [f"### Armorer Agent Update: {headings.get(stage, stage)}"]
     body_lines.extend(line for line in lines if str(line or "").strip())
+    body_lines.extend(_workflow_context_lines())
     add_issue_comment(repo_full_name, issue_number, "\n".join(body_lines))
 
 
@@ -715,7 +716,29 @@ def _verification_comment_for_pull_request(
     if excerpt:
         lines.extend(["", "Verifier output:", "```text", excerpt, "```"])
     lines.extend(["", f"Artifact: `{verify_output}`"])
+    lines.extend(_workflow_context_lines())
     return "\n".join(lines)
+
+
+def _workflow_context_lines() -> list[str]:
+    workflow = str(os.environ.get("GITHUB_WORKFLOW") or "").strip()
+    run_id = str(os.environ.get("GITHUB_RUN_ID") or "").strip()
+    run_attempt = str(os.environ.get("GITHUB_RUN_ATTEMPT") or "").strip()
+    server_url = str(os.environ.get("GITHUB_SERVER_URL") or "https://github.com").strip()
+    repository = str(os.environ.get("GITHUB_REPOSITORY") or "").strip()
+
+    if not run_id or not repository:
+        return []
+
+    run_url = f"{server_url.rstrip('/')}/{repository}/actions/runs/{run_id}"
+    lines = [
+        "",
+        "Workflow run:",
+        f"- Workflow: `{workflow or 'GitHub Actions'}`",
+        f"- Run: `{run_id}`" + (f" (attempt {run_attempt})" if run_attempt else ""),
+        f"- Logs: {run_url}",
+    ]
+    return lines
 
 
 def _read_body_file(path_value: str) -> str:
