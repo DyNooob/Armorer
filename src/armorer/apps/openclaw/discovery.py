@@ -5,6 +5,8 @@ import subprocess
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+import yaml
+
 from armorer.openclaw_config import resolve_openclaw_runtime_image_from_compose_dir
 
 
@@ -88,6 +90,48 @@ def _resolve_runtime_fallback_image(install_dir: Path, run_env: Dict[str, str]) 
     return image_ref
 
 
+def _reconcile_runtime_override_file(install_dir: Path, run_env: Dict[str, str]) -> bool:
+    from armorer.installers.dynamic.local_images import compose_source_revision, docker_image_source_revision
+
+    override_path = install_dir / "docker-compose.override.yml"
+    if not override_path.exists():
+        return False
+
+    try:
+        data = yaml.safe_load(override_path.read_text()) or {}
+    except Exception:
+        return False
+
+    services = data.get("services")
+    if not isinstance(services, dict):
+        return False
+
+    desired_image = openclaw_runtime_image(install_dir, run_env)
+    source_rev = compose_source_revision(cwd=install_dir)
+    changed = False
+
+    for service_name in ("openclaw-gateway", "openclaw-cli"):
+        service = services.get(service_name)
+        if not isinstance(service, dict):
+            continue
+        image_ref = str(service.get("image") or "").strip()
+        if not image_ref.startswith("openclaw:armorer-"):
+            continue
+        image_rev = docker_image_source_revision(image_ref)
+        is_stale = not image_rev or (bool(source_rev) and image_rev != source_rev)
+        if not is_stale:
+            continue
+        service["image"] = desired_image
+        service.pop("build", None)
+        changed = True
+
+    if not changed:
+        return False
+
+    override_path.write_text(yaml.safe_dump(data, sort_keys=False))
+    return True
+
+
 def openclaw_provider_models(
     agent: str,
     provider: str,
@@ -100,6 +144,7 @@ def openclaw_provider_models(
         return [], "OpenClaw install directory is unavailable."
 
     run_env = build_runtime_env(install_dir)
+    _reconcile_runtime_override_file(install_dir, run_env)
     compose_cmd = [
         "docker",
         "compose",
@@ -197,6 +242,7 @@ def openclaw_discovered_catalog(
         return [], "OpenClaw install directory is unavailable."
 
     run_env = build_runtime_env(install_dir)
+    _reconcile_runtime_override_file(install_dir, run_env)
     compose_cmd = [
         "docker",
         "compose",

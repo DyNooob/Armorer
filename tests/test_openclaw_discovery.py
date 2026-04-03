@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from armorer.apps.openclaw.discovery import _resolve_runtime_fallback_image
+from armorer.apps.openclaw.discovery import _reconcile_runtime_override_file, _resolve_runtime_fallback_image
 
 
 def test_resolve_runtime_fallback_image_prefers_running_container_image(tmp_path: Path, monkeypatch):
@@ -49,3 +49,49 @@ def test_resolve_runtime_fallback_image_avoids_stale_armorer_image(tmp_path: Pat
     result = _resolve_runtime_fallback_image(tmp_path, {"OPENCLAW_IMAGE": "openclaw:local"})
 
     assert result == "openclaw:local"
+
+
+def test_reconcile_runtime_override_file_rewrites_stale_armorer_image(tmp_path: Path, monkeypatch):
+    override_path = tmp_path / "docker-compose.override.yml"
+    override_path.write_text(
+        "services:\n"
+        "  openclaw-gateway:\n"
+        "    build:\n"
+        "      context: .\n"
+        "      dockerfile: .armorer/openclaw-runtime.Dockerfile\n"
+        "    image: openclaw:armorer-deadbeef\n"
+        "  openclaw-cli:\n"
+        "    image: openclaw:armorer-deadbeef\n"
+    )
+
+    monkeypatch.setattr("armorer.installers.dynamic.local_images.compose_source_revision", lambda **_kwargs: "new-rev")
+    monkeypatch.setattr("armorer.installers.dynamic.local_images.docker_image_source_revision", lambda _image: "old-rev")
+
+    changed = _reconcile_runtime_override_file(tmp_path, {"OPENCLAW_IMAGE": "openclaw:local"})
+
+    assert changed is True
+    text = override_path.read_text()
+    assert "openclaw:armorer-deadbeef" not in text
+    assert "image: openclaw:local" in text
+    assert "dockerfile:" not in text
+
+
+def test_reconcile_runtime_override_file_preserves_current_armorer_image(tmp_path: Path, monkeypatch):
+    override_path = tmp_path / "docker-compose.override.yml"
+    override_path.write_text(
+        "services:\n"
+        "  openclaw-gateway:\n"
+        "    build:\n"
+        "      context: .\n"
+        "      dockerfile: .armorer/openclaw-runtime.Dockerfile\n"
+        "    image: openclaw:armorer-current\n"
+    )
+    before = override_path.read_text()
+
+    monkeypatch.setattr("armorer.installers.dynamic.local_images.compose_source_revision", lambda **_kwargs: "same-rev")
+    monkeypatch.setattr("armorer.installers.dynamic.local_images.docker_image_source_revision", lambda _image: "same-rev")
+
+    changed = _reconcile_runtime_override_file(tmp_path, {"OPENCLAW_IMAGE": "openclaw:local"})
+
+    assert changed is False
+    assert override_path.read_text() == before
