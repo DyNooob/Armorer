@@ -1,16 +1,27 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 from typing import Optional
 
 import typer
 
+from armorer.config import ConfigManager
 from armorer.core.workflows.github_pipeline import (
+    add_issue_comment,
     build_github_issue_pipeline_plan,
+    create_pull_request,
+    create_issue_worktree,
+    ensure_repo_labels,
     fetch_github_issue,
+    issue_has_open_pr,
+    pick_next_github_issue,
     render_github_issue_pipeline_plan,
+    update_issue_labels,
+    write_issue_plan_artifacts,
 )
 
 
@@ -73,6 +84,360 @@ def github_plan(
         typer.echo(json.dumps(plan, indent=2))
     else:
         typer.echo(render_github_issue_pipeline_plan(plan))
+
+
+@github_app.command("pick")
+def github_pick(
+    repo: str = typer.Option("", "--repo", help="GitHub repository in owner/name format."),
+    issue_number: int = typer.Option(0, "--issue-number", help="Specific issue number to pick instead of auto-selection."),
+    worktrees_dir: str = typer.Option("", "--worktrees-dir", help="Optional directory for generated git worktrees."),
+    comment: bool = typer.Option(True, "--comment/--no-comment", help="Post a GitHub comment when the issue is picked."),
+    format: str = typer.Option("text", "--format", help="Output format: text or json."),
+) -> None:
+    repo_root = Path.cwd()
+    repo_name = str(repo or "").strip() or _repo_name_from_git(repo_root)
+    if not repo_name:
+        raise typer.BadParameter("--repo is required when no GitHub remote can be inferred.")
+
+    if int(issue_number or 0) > 0:
+        issue = fetch_github_issue(repo_name, int(issue_number))
+    else:
+        issue = pick_next_github_issue(repo_name)
+        if issue is None:
+            typer.echo("No open GitHub issues matched the pickup rules.")
+            raise typer.Exit(code=1)
+
+    plan = build_github_issue_pipeline_plan(
+        repo_root=repo_root,
+        repo_full_name=issue.repo_full_name,
+        issue_number=issue.issue_number,
+        title=issue.title,
+        body=issue.body,
+        url=issue.url,
+        state=issue.state,
+        labels=issue.labels,
+    )
+    worktree_path = create_issue_worktree(
+        repo_root=repo_root,
+        branch_name=str(plan.get("branch_name") or ""),
+        worktrees_dir=worktrees_dir or None,
+    )
+    artifact_paths = write_issue_plan_artifacts(worktree_path, plan)
+
+    ensure_repo_labels(repo_name, list(plan.get("state_labels") or []))
+    update_issue_labels(
+        issue.repo_full_name,
+        int(issue.issue_number or 0),
+        add=["agent-in-progress"],
+        remove=["agent-ready"],
+    )
+    if comment:
+        add_issue_comment(
+            issue.repo_full_name,
+            int(issue.issue_number or 0),
+            "\n".join(
+                [
+                    "Picked up by Armorer GitHub workflow.",
+                    f"Branch: `{plan.get('branch_name', '')}`",
+                    f"Worktree: `{worktree_path}`",
+                    f"Plan: `{artifact_paths['plan_json']}`",
+                ]
+            ),
+        )
+
+    payload = {
+        "issue_number": issue.issue_number,
+        "repo_full_name": issue.repo_full_name,
+        "branch_name": plan.get("branch_name"),
+        "worktree_path": str(worktree_path),
+        "artifacts": artifact_paths,
+    }
+    if str(format or "").strip().lower() == "json":
+        typer.echo(json.dumps(payload, indent=2))
+    else:
+        typer.echo(
+            "\n".join(
+                [
+                    f"Picked issue #{issue.issue_number}: {issue.title}",
+                    f"Branch: {plan.get('branch_name')}",
+                    f"Worktree: {worktree_path}",
+                    f"Plan: {artifact_paths['plan_json']}",
+                ]
+            )
+        )
+
+
+@github_app.command("run-issue")
+def github_run_issue(
+    repo: str = typer.Option("", "--repo", help="GitHub repository in owner/name format."),
+    issue_number: int = typer.Option(0, "--issue-number", help="Specific issue number to run instead of auto-selection."),
+    worktrees_dir: str = typer.Option("", "--worktrees-dir", help="Optional directory for generated git worktrees."),
+    model: str = typer.Option("", "--model", help="Override the developer and verifier model."),
+    create_pr: bool = typer.Option(True, "--create-pr/--no-create-pr", help="Open a draft PR after verification passes."),
+    draft_pr: bool = typer.Option(True, "--draft-pr/--ready-pr", help="Open the PR as a draft or ready PR."),
+    skip_verify: bool = typer.Option(False, "--skip-verify", help="Stop after development without running the verifier."),
+    skip_push: bool = typer.Option(False, "--skip-push", help="Do not push the branch after committing."),
+    comment: bool = typer.Option(True, "--comment/--no-comment", help="Post issue comments as the workflow progresses."),
+) -> None:
+    repo_root = Path.cwd()
+    repo_name = str(repo or "").strip() or _repo_name_from_git(repo_root)
+    if not repo_name:
+        raise typer.BadParameter("--repo is required when no GitHub remote can be inferred.")
+
+    picked = _pick_issue_for_run(repo_name, issue_number)
+    plan = build_github_issue_pipeline_plan(
+        repo_root=repo_root,
+        repo_full_name=picked.repo_full_name,
+        issue_number=picked.issue_number,
+        title=picked.title,
+        body=picked.body,
+        url=picked.url,
+        state=picked.state,
+        labels=picked.labels,
+    )
+    if model.strip():
+        for stage in plan.get("stages") or []:
+            if stage.get("owner") in {"developer", "verifier"}:
+                stage["model"] = model.strip()
+
+    worktree_path = create_issue_worktree(
+        repo_root=repo_root,
+        branch_name=str(plan.get("branch_name") or ""),
+        worktrees_dir=worktrees_dir or None,
+    )
+    artifact_paths = write_issue_plan_artifacts(worktree_path, plan)
+    ensure_repo_labels(repo_name, list(plan.get("state_labels") or []))
+    update_issue_labels(
+        picked.repo_full_name,
+        int(picked.issue_number or 0),
+        add=["agent-in-progress"],
+        remove=["agent-ready", "agent-blocked", "agent-awaiting-approval"],
+    )
+    if comment:
+        add_issue_comment(
+            picked.repo_full_name,
+            int(picked.issue_number or 0),
+            "\n".join(
+                [
+                    "Starting Armorer GitHub workflow run.",
+                    f"Branch: `{plan.get('branch_name', '')}`",
+                    f"Worktree: `{worktree_path}`",
+                ]
+            ),
+        )
+
+    dev_output = Path(artifact_paths["development_handoff"]).with_name(f"github-issue-{picked.issue_number}-development-result.txt")
+    verify_output = Path(artifact_paths["verification_handoff"]).with_name(f"github-issue-{picked.issue_number}-verification-result.txt")
+
+    _run_claude_exec(
+        worktree_path=worktree_path,
+        prompt=str((plan.get("stages") or [])[0].get("brief") or ""),
+        provider=str((plan.get("stages") or [])[0].get("provider") or ""),
+        model=str((plan.get("stages") or [])[0].get("model") or ""),
+        output_last_message=dev_output,
+    )
+
+    commit_sha = _commit_issue_changes(
+        worktree_path=worktree_path,
+        issue_number=int(picked.issue_number or 0),
+        title=picked.title,
+    )
+    if not skip_push and commit_sha:
+        _push_branch(worktree_path=worktree_path, branch_name=str(plan.get("branch_name") or ""))
+
+    pr_url = ""
+    if skip_verify:
+        if create_pr and commit_sha:
+            pr_url = create_pull_request(
+                picked.repo_full_name,
+                branch_name=str(plan.get("branch_name") or ""),
+                title=f"{picked.title}",
+                body=_pr_body_for_issue(int(picked.issue_number or 0), dev_output, verify_output=None),
+                draft=draft_pr,
+            )
+        if comment:
+            add_issue_comment(
+                picked.repo_full_name,
+                int(picked.issue_number or 0),
+                "\n".join(
+                    [
+                        "Development run completed.",
+                        f"Commit: `{commit_sha}`" if commit_sha else "No code changes were committed.",
+                        f"PR: {pr_url}" if pr_url else "PR creation skipped.",
+                    ]
+                ),
+            )
+        typer.echo(json.dumps({
+            "issue_number": picked.issue_number,
+            "branch_name": plan.get("branch_name"),
+            "worktree_path": str(worktree_path),
+            "commit_sha": commit_sha,
+            "pr_url": pr_url,
+            "verification": "skipped",
+        }, indent=2))
+        raise typer.Exit(code=0)
+
+    update_issue_labels(
+        picked.repo_full_name,
+        int(picked.issue_number or 0),
+        add=["agent-verifying"],
+        remove=["agent-in-progress"],
+    )
+    _run_claude_exec(
+        worktree_path=worktree_path,
+        prompt=str((plan.get("stages") or [None, {}])[1].get("brief") or ""),
+        provider=str((plan.get("stages") or [None, {}])[1].get("provider") or ""),
+        model=str((plan.get("stages") or [None, {}])[1].get("model") or ""),
+        output_last_message=verify_output,
+    )
+    update_issue_labels(
+        picked.repo_full_name,
+        int(picked.issue_number or 0),
+        add=["agent-awaiting-approval"],
+        remove=["agent-verifying"],
+    )
+    if create_pr and commit_sha:
+        pr_url = create_pull_request(
+            picked.repo_full_name,
+            branch_name=str(plan.get("branch_name") or ""),
+            title=f"{picked.title}",
+            body=_pr_body_for_issue(int(picked.issue_number or 0), dev_output, verify_output=verify_output),
+            draft=draft_pr,
+        )
+    if comment:
+        add_issue_comment(
+            picked.repo_full_name,
+            int(picked.issue_number or 0),
+            "\n".join(
+                [
+                    "Development and verification completed.",
+                    f"Commit: `{commit_sha}`" if commit_sha else "No code changes were committed.",
+                    f"PR: {pr_url}" if pr_url else "PR creation skipped.",
+                    "Issue moved to `agent-awaiting-approval`.",
+                ]
+            ),
+        )
+    typer.echo(json.dumps({
+        "issue_number": picked.issue_number,
+        "branch_name": plan.get("branch_name"),
+        "worktree_path": str(worktree_path),
+        "commit_sha": commit_sha,
+        "pr_url": pr_url,
+        "verification": "passed",
+    }, indent=2))
+
+
+def _pick_issue_for_run(repo_name: str, issue_number: int):
+    if int(issue_number or 0) > 0:
+        return fetch_github_issue(repo_name, int(issue_number))
+    issue = pick_next_github_issue(repo_name)
+    if issue is None:
+        raise typer.Exit("No open GitHub issues matched the pickup rules.")
+    return issue
+
+
+def _run_claude_exec(
+    *,
+    worktree_path: Path,
+    prompt: str,
+    provider: str,
+    model: str,
+    output_last_message: Path,
+) -> None:
+    output_last_message.parent.mkdir(parents=True, exist_ok=True)
+    env = _claude_exec_env(provider=provider)
+    env["ARMORER_SANDBOX"] = "0"
+    env["PYTHONPATH"] = str(worktree_path / "src")
+    args = [
+        "claude",
+        "-p",
+        "--bare",
+        "--permission-mode",
+        "bypassPermissions",
+        "--output-format",
+        "json",
+    ]
+    if str(model or "").strip():
+        args.extend(["--model", str(model).strip()])
+    result = subprocess.run(
+        args + [prompt],
+        cwd=worktree_path,
+        env=env,
+        text=True,
+        capture_output=True,
+    )
+    if result.returncode != 0:
+        output_last_message.write_text(str(result.stderr or result.stdout or "").strip() + "\n")
+        raise typer.Exit(result.returncode)
+    payload = json.loads(str(result.stdout or "{}") or "{}")
+    last_message = str(payload.get("result") or "").strip()
+    output_last_message.write_text(last_message + "\n")
+
+
+def _claude_exec_env(*, provider: str) -> dict[str, str]:
+    env = dict(os.environ)
+    normalized = str(provider or "").strip().lower()
+    cfg = ConfigManager()
+    if normalized == "openrouter":
+        key = str(cfg.find_vault_key("OPENROUTER_API_KEY") or "").strip()
+        if not key:
+            raise typer.BadParameter("Missing OPENROUTER_API_KEY in Armorer vault for openrouter workflow runs.")
+        env["ANTHROPIC_BASE_URL"] = "https://openrouter.ai/api"
+        env["ANTHROPIC_AUTH_TOKEN"] = key
+        env["ANTHROPIC_API_KEY"] = ""
+        return env
+    if normalized == "anthropic":
+        key = str(cfg.find_vault_key("ANTHROPIC_API_KEY") or "").strip()
+        if not key:
+            raise typer.BadParameter("Missing ANTHROPIC_API_KEY in Armorer vault for anthropic workflow runs.")
+        env["ANTHROPIC_API_KEY"] = key
+        return env
+    raise typer.BadParameter(f"Unsupported workflow execution provider for Claude Code: {provider}")
+
+
+def _commit_issue_changes(*, worktree_path: Path, issue_number: int, title: str) -> str:
+    status = subprocess.run(
+        ["git", "status", "--short"],
+        cwd=worktree_path,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    if not str(status.stdout or "").strip():
+        return ""
+    subprocess.run(["git", "add", "-A"], cwd=worktree_path, capture_output=True, text=True, check=True)
+    commit = subprocess.run(
+        ["git", "commit", "-m", f"Implement issue #{issue_number}: {title}"],
+        cwd=worktree_path,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    rev = subprocess.run(["git", "rev-parse", "HEAD"], cwd=worktree_path, capture_output=True, text=True, check=True)
+    return str(rev.stdout or "").strip()
+
+
+def _push_branch(*, worktree_path: Path, branch_name: str) -> None:
+    subprocess.run(
+        ["git", "push", "-u", "origin", branch_name],
+        cwd=worktree_path,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+
+def _pr_body_for_issue(issue_number: int, dev_output: Path, *, verify_output: Path | None) -> str:
+    lines = [
+        "## Summary",
+        f"Automated Armorer GitHub workflow run for issue #{issue_number}.",
+        "",
+        "## Validation Artifacts",
+        f"- Development result: `{dev_output}`",
+    ]
+    if verify_output is not None:
+        lines.append(f"- Verification result: `{verify_output}`")
+    return "\n".join(lines)
 
 
 def _read_body_file(path_value: str) -> str:

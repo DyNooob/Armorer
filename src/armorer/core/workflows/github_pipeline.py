@@ -28,6 +28,7 @@ class GitHubIssueContext:
     url: str = ""
     state: str = ""
     labels: list[str] | None = None
+    created_at: str = ""
 
 
 def fetch_github_issue(repo_full_name: str, issue_number: int) -> GitHubIssueContext:
@@ -38,6 +39,265 @@ def fetch_github_issue(repo_full_name: str, issue_number: int) -> GitHubIssueCon
         except Exception:
             pass
     return _fetch_github_issue_via_gh(repo_full_name, issue_number)
+
+
+def list_github_issues(
+    repo_full_name: str,
+    *,
+    state: str = "open",
+    label: str = "",
+    limit: int = 20,
+) -> list[GitHubIssueContext]:
+    args = [
+        "gh",
+        "issue",
+        "list",
+        "--repo",
+        repo_full_name,
+        "--state",
+        state,
+        "--limit",
+        str(limit),
+        "--json",
+        "number,title,body,url,state,labels,createdAt",
+    ]
+    if str(label or "").strip():
+        args.extend(["--label", str(label).strip()])
+    result = subprocess.run(args, capture_output=True, text=True, check=True)
+    payload = json.loads(result.stdout)
+    issues: list[GitHubIssueContext] = []
+    for item in payload or []:
+        if not isinstance(item, dict):
+            continue
+        issues.append(
+            GitHubIssueContext(
+                repo_full_name=repo_full_name,
+                issue_number=int(item.get("number") or 0) or None,
+                title=str(item.get("title") or "").strip(),
+                body=str(item.get("body") or ""),
+                url=str(item.get("url") or "").strip(),
+                state=str(item.get("state") or "").strip(),
+                labels=[str(label_item.get("name") or "").strip() for label_item in (item.get("labels") or []) if isinstance(label_item, dict)],
+                created_at=str(item.get("createdAt") or "").strip(),
+            )
+        )
+    issues.sort(key=lambda issue: issue.created_at or "")
+    return issues
+
+
+def pick_next_github_issue(repo_full_name: str) -> GitHubIssueContext | None:
+    labeled = list_github_issues(repo_full_name, label="agent-ready", limit=50)
+    if labeled:
+        return labeled[0]
+    fallback = list_github_issues(repo_full_name, limit=50)
+    prefixed = [issue for issue in fallback if str(issue.title or "").startswith("[Agent]")]
+    return prefixed[0] if prefixed else None
+
+
+def update_issue_labels(
+    repo_full_name: str,
+    issue_number: int,
+    *,
+    add: list[str] | None = None,
+    remove: list[str] | None = None,
+) -> None:
+    args = ["gh", "issue", "edit", str(issue_number), "--repo", repo_full_name]
+    for label in add or []:
+        if str(label or "").strip():
+            args.extend(["--add-label", str(label).strip()])
+    for label in remove or []:
+        if str(label or "").strip():
+            args.extend(["--remove-label", str(label).strip()])
+    subprocess.run(args, capture_output=True, text=True, check=True)
+
+
+def ensure_repo_labels(repo_full_name: str, labels: list[str]) -> None:
+    color_map = {
+        "agent-ready": "0e8a16",
+        "agent-in-progress": "fbca04",
+        "agent-verifying": "1d76db",
+        "agent-blocked": "d73a4a",
+        "agent-awaiting-approval": "5319e7",
+    }
+    for label in labels:
+        name = str(label or "").strip()
+        if not name:
+            continue
+        subprocess.run(
+            [
+                "gh",
+                "label",
+                "create",
+                name,
+                "--repo",
+                repo_full_name,
+                "--color",
+                color_map.get(name, "ededed"),
+                "--force",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+
+
+def add_issue_comment(repo_full_name: str, issue_number: int, body: str) -> None:
+    subprocess.run(
+        [
+            "gh",
+            "issue",
+            "comment",
+            str(issue_number),
+            "--repo",
+            repo_full_name,
+            "--body",
+            body,
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+
+def issue_has_open_pr(repo_full_name: str, branch_name: str) -> str:
+    result = subprocess.run(
+        [
+            "gh",
+            "pr",
+            "list",
+            "--repo",
+            repo_full_name,
+            "--head",
+            branch_name,
+            "--state",
+            "open",
+            "--json",
+            "url",
+            "--limit",
+            "1",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    payload = json.loads(result.stdout)
+    if payload:
+        return str(payload[0].get("url") or "").strip()
+    return ""
+
+
+def create_pull_request(
+    repo_full_name: str,
+    *,
+    branch_name: str,
+    title: str,
+    body: str,
+    draft: bool = True,
+    base: str = "main",
+) -> str:
+    existing = issue_has_open_pr(repo_full_name, branch_name)
+    if existing:
+        return existing
+    args = [
+        "gh",
+        "pr",
+        "create",
+        "--repo",
+        repo_full_name,
+        "--base",
+        base,
+        "--head",
+        branch_name,
+        "--title",
+        title,
+        "--body",
+        body,
+    ]
+    if draft:
+        args.append("--draft")
+    result = subprocess.run(args, capture_output=True, text=True, check=True)
+    return str(result.stdout).strip()
+
+
+def create_issue_worktree(
+    *,
+    repo_root: str | Path,
+    branch_name: str,
+    base_ref: str = "origin/main",
+    worktrees_dir: str | Path | None = None,
+) -> Path:
+    root = Path(repo_root).resolve()
+    if worktrees_dir:
+        worktrees_root = Path(worktrees_dir).resolve()
+    elif root.parent.name == "armorer-worktrees":
+        worktrees_root = root.parent
+    else:
+        worktrees_root = root.parent / "armorer-worktrees"
+    worktrees_root.mkdir(parents=True, exist_ok=True)
+    leaf = branch_name.replace("/", "-")
+    worktree_path = worktrees_root / leaf
+    if worktree_path.exists():
+        return worktree_path
+    existing_worktree = _existing_worktree_for_branch(root, branch_name)
+    if existing_worktree is not None:
+        return existing_worktree
+    subprocess.run(["git", "fetch", "origin", "main"], cwd=root, capture_output=True, text=True, check=True)
+    subprocess.run(
+        ["git", "worktree", "add", str(worktree_path), "-b", branch_name, base_ref],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return worktree_path
+
+
+def _existing_worktree_for_branch(repo_root: Path, branch_name: str) -> Path | None:
+    result = subprocess.run(
+        ["git", "worktree", "list", "--porcelain"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    current_path = ""
+    current_branch = ""
+    for line in str(getattr(result, "stdout", "") or "").splitlines():
+        if line.startswith("worktree "):
+            if current_path and current_branch == f"refs/heads/{branch_name}":
+                return Path(current_path).resolve()
+            current_path = line.split(" ", 1)[1].strip()
+            current_branch = ""
+            continue
+        if line.startswith("branch "):
+            current_branch = line.split(" ", 1)[1].strip()
+            continue
+        if not line.strip() and current_path and current_branch == f"refs/heads/{branch_name}":
+            return Path(current_path).resolve()
+    if current_path and current_branch == f"refs/heads/{branch_name}":
+        return Path(current_path).resolve()
+    return None
+
+
+def write_issue_plan_artifacts(worktree_path: str | Path, plan: dict[str, Any]) -> dict[str, str]:
+    root = Path(worktree_path).resolve()
+    artifacts = root / ".artifacts"
+    artifacts.mkdir(parents=True, exist_ok=True)
+    issue_number = (plan.get("source_issue") or {}).get("issue_number") or "local"
+    plan_path = artifacts / f"github-issue-{issue_number}-plan.json"
+    dev_path = artifacts / f"github-issue-{issue_number}-development.txt"
+    verify_path = artifacts / f"github-issue-{issue_number}-verification.txt"
+    plan_path.write_text(json.dumps(plan, indent=2) + "\n")
+    stages = plan.get("stages") or []
+    if len(stages) > 0:
+        dev_path.write_text(str(stages[0].get("brief") or "").strip() + "\n")
+    if len(stages) > 1:
+        verify_path.write_text(str(stages[1].get("brief") or "").strip() + "\n")
+    return {
+        "plan_json": str(plan_path),
+        "development_handoff": str(dev_path),
+        "verification_handoff": str(verify_path),
+    }
 
 
 def build_github_issue_pipeline_plan(
@@ -188,6 +448,7 @@ def _fetch_github_issue_via_http(repo_full_name: str, issue_number: int, token: 
         url=str(payload.get("html_url") or "").strip(),
         state=str(payload.get("state") or "").strip(),
         labels=[str(item.get("name") or "").strip() for item in (payload.get("labels") or []) if isinstance(item, dict)],
+        created_at=str(payload.get("created_at") or payload.get("createdAt") or "").strip(),
     )
 
 
@@ -216,4 +477,5 @@ def _fetch_github_issue_via_gh(repo_full_name: str, issue_number: int) -> GitHub
         url=str(payload.get("url") or "").strip(),
         state=str(payload.get("state") or "").strip(),
         labels=[str(item.get("name") or "").strip() for item in (payload.get("labels") or []) if isinstance(item, dict)],
+        created_at=str(payload.get("createdAt") or "").strip(),
     )
