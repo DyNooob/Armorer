@@ -106,7 +106,7 @@ def _reconcile_runtime_override_file(install_dir: Path, run_env: Dict[str, str])
     if not isinstance(services, dict):
         return False
 
-    desired_image = openclaw_runtime_image(install_dir, run_env)
+    desired_image = _resolve_runtime_fallback_image(install_dir, run_env)
     source_rev = compose_source_revision(cwd=install_dir)
     changed = False
 
@@ -144,6 +144,7 @@ def openclaw_provider_models(
         return [], "OpenClaw install directory is unavailable."
 
     run_env = build_runtime_env(install_dir)
+    run_env["OPENCLAW_IMAGE"] = _resolve_runtime_fallback_image(install_dir, run_env)
     _reconcile_runtime_override_file(install_dir, run_env)
     compose_cmd = [
         "docker",
@@ -242,6 +243,7 @@ def openclaw_discovered_catalog(
         return [], "OpenClaw install directory is unavailable."
 
     run_env = build_runtime_env(install_dir)
+    run_env["OPENCLAW_IMAGE"] = _resolve_runtime_fallback_image(install_dir, run_env)
     _reconcile_runtime_override_file(install_dir, run_env)
     compose_cmd = [
         "docker",

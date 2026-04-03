@@ -95,3 +95,31 @@ def test_reconcile_runtime_override_file_preserves_current_armorer_image(tmp_pat
 
     assert changed is False
     assert override_path.read_text() == before
+
+
+def test_reconcile_runtime_override_file_prefers_current_running_image(tmp_path: Path, monkeypatch):
+    override_path = tmp_path / "docker-compose.override.yml"
+    override_path.write_text(
+        "services:\n"
+        "  openclaw-gateway:\n"
+        "    build:\n"
+        "      context: .\n"
+        "      dockerfile: .armorer/openclaw-runtime.Dockerfile\n"
+        "    image: openclaw:armorer-stale\n"
+        "  openclaw-cli:\n"
+        "    image: openclaw:armorer-stale\n"
+    )
+
+    monkeypatch.setattr(
+        "armorer.apps.openclaw.discovery._resolve_runtime_fallback_image",
+        lambda *_args, **_kwargs: "openclaw:armorer-current",
+    )
+    monkeypatch.setattr("armorer.installers.dynamic.local_images.compose_source_revision", lambda **_kwargs: "new-rev")
+    monkeypatch.setattr("armorer.installers.dynamic.local_images.docker_image_source_revision", lambda _image: "old-rev")
+
+    changed = _reconcile_runtime_override_file(tmp_path, {"OPENCLAW_IMAGE": "openclaw:local"})
+
+    assert changed is True
+    text = override_path.read_text()
+    assert "image: openclaw:armorer-current" in text
+    assert "openclaw:armorer-stale" not in text
