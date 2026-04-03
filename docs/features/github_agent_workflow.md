@@ -6,7 +6,7 @@ For the full architecture, security model, and GitHub Actions operating guide, s
 
 ## Flow
 
-1. Create an issue with the `Agent-Ready Change Request` template.
+1. Create an issue with either the `Agent-Ready Change Request` template or simple free text that includes what should happen and how to test it.
 2. A development agent takes the issue, works until every success criterion is satisfied, and records local validation.
 3. A separate verifier agent receives the issue plus verification steps, but not the development context.
 4. The verifier installs and sets up Armorer from a clean checkout and proves the feature end to end.
@@ -27,6 +27,47 @@ For the full architecture, security model, and GitHub Actions operating guide, s
   - success criteria
   - end-to-end verification steps
   - privacy or security constraints
+
+## Simple Issue Format
+
+The workflow no longer requires rigid markdown sections. This lighter format works well:
+
+```md
+What:
+Add a welcome print to the CLI.
+
+Expected:
+- Running `armorer` prints `Welcome to Armorer`.
+- Existing help still appears.
+
+How to test:
+- Run `armorer`.
+- Confirm the welcome message appears first.
+```
+
+Markdown headings like `## Summary`, `## Expected`, and `## How to test` still work too.
+
+## Status Reporting
+
+The workflow uses both labels and issue comments.
+
+Labels show machine-readable state:
+
+- `agent-in-progress`
+- `agent-verifying`
+- `agent-awaiting-approval`
+- `agent-blocked`
+
+Issue comments provide human-readable stage updates, including:
+
+- pickup details
+- development completion
+- verification start
+- verification result
+- PR-ready implementation summary
+- changed files
+- verifier evidence excerpt
+- PR creation warnings when applicable
 
 ## Why This Split Matters
 
@@ -61,6 +102,8 @@ This workflow can be started in three ways:
 - automatically from GitHub Actions on issue events or scheduled polling
 
 The GitHub Actions entrypoint lives at [`.github/workflows/github-agent-runner.yml`](/Users/daniel/Projects/armorer-worktrees/github-action-docs/.github/workflows/github-agent-runner.yml).
+
+In addition, every new agent-created PR can trigger an independent PR verifier run through [`.github/workflows/github-pr-verifier.yml`](/Users/daniel/Projects/armorer-worktrees/github-action-docs/.github/workflows/github-pr-verifier.yml). That workflow comments on the PR with the verification steps performed and a verifier output excerpt.
 
 That default is also reflected in the loader at [`src/armorer/core/workflows/github_pipeline_config.py`](/Users/daniel/Projects/armorer-worktrees/github-agent-workflow/src/armorer/core/workflows/github_pipeline_config.py), so future runner code can use one source of truth for planner, developer, verifier, and publisher model selection.
 

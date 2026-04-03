@@ -31,6 +31,18 @@ class GitHubIssueContext:
     created_at: str = ""
 
 
+@dataclass(slots=True)
+class GitHubPullRequestContext:
+    repo_full_name: str
+    pr_number: int
+    title: str
+    body: str
+    url: str = ""
+    state: str = ""
+    head_branch: str = ""
+    base_branch: str = ""
+
+
 def fetch_github_issue(repo_full_name: str, issue_number: int) -> GitHubIssueContext:
     token = _github_token_from_env()
     if token:
@@ -39,6 +51,35 @@ def fetch_github_issue(repo_full_name: str, issue_number: int) -> GitHubIssueCon
         except Exception:
             pass
     return _fetch_github_issue_via_gh(repo_full_name, issue_number)
+
+
+def fetch_github_pull_request(repo_full_name: str, pr_number: int) -> GitHubPullRequestContext:
+    result = subprocess.run(
+        [
+            "gh",
+            "pr",
+            "view",
+            str(pr_number),
+            "--repo",
+            repo_full_name,
+            "--json",
+            "number,title,body,url,state,headRefName,baseRefName",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    payload = json.loads(result.stdout)
+    return GitHubPullRequestContext(
+        repo_full_name=repo_full_name,
+        pr_number=int(payload.get("number") or pr_number),
+        title=str(payload.get("title") or "").strip(),
+        body=str(payload.get("body") or ""),
+        url=str(payload.get("url") or "").strip(),
+        state=str(payload.get("state") or "").strip(),
+        head_branch=str(payload.get("headRefName") or "").strip(),
+        base_branch=str(payload.get("baseRefName") or "").strip(),
+    )
 
 
 def list_github_issues(
@@ -148,6 +189,24 @@ def add_issue_comment(repo_full_name: str, issue_number: int, body: str) -> None
             "issue",
             "comment",
             str(issue_number),
+            "--repo",
+            repo_full_name,
+            "--body",
+            body,
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+
+def add_pull_request_comment(repo_full_name: str, pr_number: int, body: str) -> None:
+    subprocess.run(
+        [
+            "gh",
+            "pr",
+            "comment",
+            str(pr_number),
             "--repo",
             repo_full_name,
             "--body",

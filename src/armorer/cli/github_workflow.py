@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -12,10 +13,12 @@ import typer
 from armorer.config import ConfigManager
 from armorer.core.workflows.github_pipeline import (
     add_issue_comment,
+    add_pull_request_comment,
     build_github_issue_pipeline_plan,
     create_pull_request,
     create_issue_worktree,
     ensure_repo_labels,
+    fetch_github_pull_request,
     fetch_github_issue,
     issue_has_open_pr,
     pick_next_github_issue,
@@ -214,16 +217,15 @@ def github_run_issue(
         remove=["agent-ready", "agent-blocked", "agent-awaiting-approval"],
     )
     if comment:
-        add_issue_comment(
+        _post_issue_stage_update(
             picked.repo_full_name,
             int(picked.issue_number or 0),
-            "\n".join(
-                [
-                    "Starting Armorer GitHub workflow run.",
-                    f"Branch: `{plan.get('branch_name', '')}`",
-                    f"Worktree: `{worktree_path}`",
-                ]
-            ),
+            stage="picked_up",
+            lines=[
+                f"Branch: `{plan.get('branch_name', '')}`",
+                f"Worktree: `{worktree_path}`",
+                f"Plan: `{artifact_paths['plan_json']}`",
+            ],
         )
 
     dev_output = Path(artifact_paths["development_handoff"]).with_name(f"github-issue-{picked.issue_number}-development-result.txt")
@@ -244,28 +246,46 @@ def github_run_issue(
     )
     if not skip_push and commit_sha:
         _push_branch(worktree_path=worktree_path, branch_name=str(plan.get("branch_name") or ""))
+    if comment:
+        _post_issue_stage_update(
+            picked.repo_full_name,
+            int(picked.issue_number or 0),
+            stage="development_complete",
+            lines=[
+                f"Commit: `{commit_sha}`" if commit_sha else "No code changes were committed.",
+                f"Development summary: `{dev_output}`",
+                _summarize_output_file(dev_output),
+            ],
+        )
 
     pr_url = ""
+    pr_error = ""
     if skip_verify:
         if create_pr and commit_sha:
-            pr_url = create_pull_request(
+            pr_url, pr_error = _safe_create_pull_request(
                 picked.repo_full_name,
                 branch_name=str(plan.get("branch_name") or ""),
                 title=f"{picked.title}",
-                body=_pr_body_for_issue(int(picked.issue_number or 0), dev_output, verify_output=None),
+                body=_pr_body_for_issue(
+                    issue_number=int(picked.issue_number or 0),
+                    issue_title=picked.title,
+                    issue_spec=dict(plan.get("issue_spec") or {}),
+                    worktree_path=worktree_path,
+                    commit_sha=commit_sha,
+                    dev_output=dev_output,
+                    verify_output=None,
+                ),
                 draft=draft_pr,
             )
         if comment:
-            add_issue_comment(
+            _post_issue_stage_update(
                 picked.repo_full_name,
                 int(picked.issue_number or 0),
-                "\n".join(
-                    [
-                        "Development run completed.",
-                        f"Commit: `{commit_sha}`" if commit_sha else "No code changes were committed.",
-                        f"PR: {pr_url}" if pr_url else "PR creation skipped.",
-                    ]
-                ),
+                stage="workflow_complete",
+                lines=[
+                    f"Commit: `{commit_sha}`" if commit_sha else "No code changes were committed.",
+                    f"PR: {pr_url}" if pr_url else ("PR creation skipped." if not pr_error else f"PR creation warning: {pr_error}"),
+                ],
             )
         typer.echo(json.dumps({
             "issue_number": picked.issue_number,
@@ -273,6 +293,7 @@ def github_run_issue(
             "worktree_path": str(worktree_path),
             "commit_sha": commit_sha,
             "pr_url": pr_url,
+            "pr_error": pr_error,
             "verification": "skipped",
         }, indent=2))
         raise typer.Exit(code=0)
@@ -283,6 +304,15 @@ def github_run_issue(
         add=["agent-verifying"],
         remove=["agent-in-progress"],
     )
+    if comment:
+        _post_issue_stage_update(
+            picked.repo_full_name,
+            int(picked.issue_number or 0),
+            stage="verification_started",
+            lines=[
+                f"Verification brief: `{artifact_paths['verification_handoff']}`",
+            ],
+        )
     _run_claude_exec(
         worktree_path=worktree_path,
         prompt=str((plan.get("stages") or [None, {}])[1].get("brief") or ""),
@@ -297,25 +327,32 @@ def github_run_issue(
         remove=["agent-verifying"],
     )
     if create_pr and commit_sha:
-        pr_url = create_pull_request(
+        pr_url, pr_error = _safe_create_pull_request(
             picked.repo_full_name,
             branch_name=str(plan.get("branch_name") or ""),
             title=f"{picked.title}",
-            body=_pr_body_for_issue(int(picked.issue_number or 0), dev_output, verify_output=verify_output),
+            body=_pr_body_for_issue(
+                issue_number=int(picked.issue_number or 0),
+                issue_title=picked.title,
+                issue_spec=dict(plan.get("issue_spec") or {}),
+                worktree_path=worktree_path,
+                commit_sha=commit_sha,
+                dev_output=dev_output,
+                verify_output=verify_output,
+            ),
             draft=draft_pr,
         )
     if comment:
-        add_issue_comment(
+        _post_issue_stage_update(
             picked.repo_full_name,
             int(picked.issue_number or 0),
-            "\n".join(
-                [
-                    "Development and verification completed.",
-                    f"Commit: `{commit_sha}`" if commit_sha else "No code changes were committed.",
-                    f"PR: {pr_url}" if pr_url else "PR creation skipped.",
-                    "Issue moved to `agent-awaiting-approval`.",
-                ]
-            ),
+            stage="verification_complete",
+            lines=[
+                _summarize_output_file(verify_output),
+                f"Commit: `{commit_sha}`" if commit_sha else "No code changes were committed.",
+                f"PR: {pr_url}" if pr_url else ("PR creation skipped." if not pr_error else f"PR creation warning: {pr_error}"),
+                "Issue moved to `agent-awaiting-approval`.",
+            ],
         )
     typer.echo(json.dumps({
         "issue_number": picked.issue_number,
@@ -323,8 +360,86 @@ def github_run_issue(
         "worktree_path": str(worktree_path),
         "commit_sha": commit_sha,
         "pr_url": pr_url,
+        "pr_error": pr_error,
         "verification": "passed",
     }, indent=2))
+
+
+@github_app.command("verify-pr")
+def github_verify_pr(
+    repo: str = typer.Option("", "--repo", help="GitHub repository in owner/name format."),
+    pr_number: int = typer.Option(0, "--pr-number", help="Pull request number to verify."),
+    model: str = typer.Option("", "--model", help="Override the verifier model."),
+    comment: bool = typer.Option(True, "--comment/--no-comment", help="Post the verifier result to the pull request."),
+) -> None:
+    repo_root = Path.cwd()
+    repo_name = str(repo or "").strip() or _repo_name_from_git(repo_root)
+    if not repo_name:
+        raise typer.BadParameter("--repo is required when no GitHub remote can be inferred.")
+    if int(pr_number or 0) <= 0:
+        raise typer.BadParameter("--pr-number must be > 0.")
+
+    pull_request = fetch_github_pull_request(repo_name, int(pr_number))
+    issue_number = _issue_number_for_pull_request(pull_request)
+    if issue_number <= 0:
+        raise typer.BadParameter("Could not infer the source issue number for this pull request.")
+
+    issue = fetch_github_issue(repo_name, issue_number)
+    plan = build_github_issue_pipeline_plan(
+        repo_root=repo_root,
+        repo_full_name=issue.repo_full_name,
+        issue_number=issue.issue_number,
+        title=issue.title,
+        body=issue.body,
+        url=issue.url,
+        state=issue.state,
+        labels=issue.labels,
+    )
+    if model.strip():
+        for stage in plan.get("stages") or []:
+            if stage.get("owner") == "verifier":
+                stage["model"] = model.strip()
+
+    artifact_paths = write_issue_plan_artifacts(repo_root, plan)
+    verify_output = Path(artifact_paths["verification_handoff"]).with_name(f"github-pr-{pull_request.pr_number}-verification-result.txt")
+    if comment:
+        add_pull_request_comment(
+            pull_request.repo_full_name,
+            pull_request.pr_number,
+            "\n".join(
+                [
+                    "### Armorer PR Verification Started",
+                    f"Issue: #{issue_number}",
+                    f"Verification brief: `{artifact_paths['verification_handoff']}`",
+                ]
+            ),
+        )
+    _run_claude_exec(
+        worktree_path=repo_root,
+        prompt=str((plan.get("stages") or [None, {}])[1].get("brief") or ""),
+        provider=str((plan.get("stages") or [None, {}])[1].get("provider") or ""),
+        model=str((plan.get("stages") or [None, {}])[1].get("model") or ""),
+        output_last_message=verify_output,
+    )
+    verifier_comment = _verification_comment_for_pull_request(
+        pr_number=pull_request.pr_number,
+        issue_number=issue_number,
+        verification_steps=[str(item) for item in list((plan.get("issue_spec") or {}).get("verification_steps") or [])],
+        verify_output=verify_output,
+    )
+    if comment:
+        add_pull_request_comment(pull_request.repo_full_name, pull_request.pr_number, verifier_comment)
+    typer.echo(
+        json.dumps(
+            {
+                "pr_number": pull_request.pr_number,
+                "issue_number": issue_number,
+                "verification": "passed",
+                "verification_output": str(verify_output),
+            },
+            indent=2,
+        )
+    )
 
 
 def _pick_issue_for_run(repo_name: str, issue_number: int):
@@ -395,6 +510,63 @@ def _claude_exec_env(*, provider: str) -> dict[str, str]:
     raise typer.BadParameter(f"Unsupported workflow execution provider for Claude Code: {provider}")
 
 
+def _safe_create_pull_request(
+    repo_full_name: str,
+    *,
+    branch_name: str,
+    title: str,
+    body: str,
+    draft: bool,
+) -> tuple[str, str]:
+    try:
+        return (
+            create_pull_request(
+                repo_full_name,
+                branch_name=branch_name,
+                title=title,
+                body=body,
+                draft=draft,
+            ),
+            "",
+        )
+    except subprocess.CalledProcessError as exc:
+        message = str(exc.stderr or exc.stdout or str(exc)).strip()
+        return "", message
+
+
+def _post_issue_stage_update(repo_full_name: str, issue_number: int, *, stage: str, lines: list[str]) -> None:
+    headings = {
+        "picked_up": "Picked Up",
+        "development_complete": "Development Complete",
+        "verification_started": "Verification Started",
+        "verification_complete": "Verification Complete",
+        "workflow_complete": "Workflow Complete",
+    }
+    body_lines = [f"### Armorer Agent Update: {headings.get(stage, stage)}"]
+    body_lines.extend(line for line in lines if str(line or "").strip())
+    add_issue_comment(repo_full_name, issue_number, "\n".join(body_lines))
+
+
+def _summarize_output_file(path: Path) -> str:
+    if not path.exists():
+        return ""
+    text = str(path.read_text() or "").strip()
+    if not text:
+        return ""
+    first_line = text.splitlines()[0].strip()
+    return f"Result summary: {first_line[:400]}"
+
+
+def _issue_number_for_pull_request(pull_request) -> int:
+    branch_match = re.search(r"issue-(\d+)", str(getattr(pull_request, "head_branch", "") or ""))
+    if branch_match:
+        return int(branch_match.group(1))
+    body_match = re.search(r"issue\s+#(\d+)", str(getattr(pull_request, "body", "") or ""), re.IGNORECASE)
+    if body_match:
+        return int(body_match.group(1))
+    return 0
+
+
 def _commit_issue_changes(*, worktree_path: Path, issue_number: int, title: str) -> str:
     status = subprocess.run(
         ["git", "status", "--short"],
@@ -427,16 +599,122 @@ def _push_branch(*, worktree_path: Path, branch_name: str) -> None:
     )
 
 
-def _pr_body_for_issue(issue_number: int, dev_output: Path, *, verify_output: Path | None) -> str:
+def _pr_body_for_issue(
+    *,
+    issue_number: int,
+    issue_title: str,
+    issue_spec: dict[str, object],
+    worktree_path: Path,
+    commit_sha: str,
+    dev_output: Path,
+    verify_output: Path | None,
+) -> str:
+    changed_files = _files_changed_in_commit(worktree_path, commit_sha)
+    issue_summary = str(issue_spec.get("summary") or "").strip()
+    success_criteria = [str(item).strip() for item in list(issue_spec.get("success_criteria") or []) if str(item).strip()]
+    verification_steps = [str(item).strip() for item in list(issue_spec.get("verification_steps") or []) if str(item).strip()]
+    dev_excerpt = _format_output_excerpt(dev_output)
+    verify_excerpt = _format_output_excerpt(verify_output) if verify_output is not None else ""
+
     lines = [
         "## Summary",
-        f"Automated Armorer GitHub workflow run for issue #{issue_number}.",
+        f"Automated Armorer GitHub workflow run for issue #{issue_number}: {issue_title}.",
         "",
-        "## Validation Artifacts",
-        f"- Development result: `{dev_output}`",
+        "## Why",
+        issue_summary or "No structured issue summary was available.",
+        "",
     ]
+    if success_criteria:
+        lines.extend(["## Expected Outcome"])
+        lines.extend([f"- {item}" for item in success_criteria])
+        lines.append("")
+
+    lines.extend(
+        [
+            "## What Changed",
+            dev_excerpt or "Development output did not include a concise summary.",
+            "",
+        ]
+    )
+    if changed_files:
+        lines.extend(["## Files Changed"])
+        lines.extend([f"- `{path}`" for path in changed_files])
+        lines.append("")
+
+    lines.extend(["## Verification"])
+    if verification_steps:
+        lines.extend([f"- {item}" for item in verification_steps])
+    if verify_excerpt:
+        if verification_steps:
+            lines.append("")
+        lines.extend(["Verifier output:", "```text", verify_excerpt, "```"])
+    elif verify_output is None:
+        lines.append("- Verification was skipped for this run.")
+    else:
+        lines.append("- Verification completed, but no verifier summary was captured.")
+    lines.extend(
+        [
+            "",
+            "## Validation Artifacts",
+        ]
+    )
+    if dev_excerpt:
+        lines.append(f"- Development summary: `{dev_output}`")
+    else:
+        lines.append(f"- Development output: `{dev_output}`")
     if verify_output is not None:
         lines.append(f"- Verification result: `{verify_output}`")
+    return "\n".join(lines)
+
+
+def _files_changed_in_commit(worktree_path: Path, commit_sha: str) -> list[str]:
+    if not str(commit_sha or "").strip():
+        return []
+    result = subprocess.run(
+        ["git", "diff-tree", "--no-commit-id", "--name-only", "-r", commit_sha],
+        cwd=worktree_path,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return [line.strip() for line in str(result.stdout or "").splitlines() if line.strip()]
+
+
+def _format_output_excerpt(path: Path | None, *, max_lines: int = 8, max_chars: int = 1600) -> str:
+    if path is None or not path.exists():
+        return ""
+    text = str(path.read_text() or "").strip()
+    if not text:
+        return ""
+    lines = [line.rstrip() for line in text.splitlines()[:max_lines]]
+    excerpt = "\n".join(lines).strip()
+    if len(excerpt) > max_chars:
+        excerpt = excerpt[: max_chars - 3].rstrip() + "..."
+    if len(text.splitlines()) > max_lines and not excerpt.endswith("..."):
+        excerpt += "\n..."
+    return excerpt
+
+
+def _verification_comment_for_pull_request(
+    *,
+    pr_number: int,
+    issue_number: int,
+    verification_steps: list[str],
+    verify_output: Path,
+) -> str:
+    lines = [
+        "### Armorer PR Verification Complete",
+        f"PR: #{pr_number}",
+        f"Issue: #{issue_number}",
+    ]
+    if verification_steps:
+        lines.append("")
+        lines.append("Checks performed:")
+        lines.extend(f"- {step}" for step in verification_steps)
+    excerpt = _format_output_excerpt(verify_output)
+    if excerpt:
+        lines.extend(["", "Verifier output:", "```text", excerpt, "```"])
+    lines.extend(["", f"Artifact: `{verify_output}`"])
     return "\n".join(lines)
 
 

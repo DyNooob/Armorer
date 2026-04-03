@@ -41,6 +41,8 @@ GitHub labels provide visible lifecycle state:
 
 GitHub PRs remain the review and merge surface for humans.
 
+GitHub issue comments are the human-readable execution log. The runner posts updates as it moves through major stages so operators can follow progress without opening Actions logs.
+
 ### 2. Armorer as the orchestration layer
 
 Armorer owns the repo-specific workflow logic.
@@ -145,6 +147,34 @@ The verifier brief explicitly says:
 
 If verification completes successfully, the issue moves to `agent-awaiting-approval`.
 
+## Issue Authoring Model
+
+The parser supports both explicit markdown sections and lighter free-text issue bodies.
+
+Supported structured headings include:
+
+- `Summary`
+- `Expected`
+- `Success Criteria`
+- `How to test`
+- `Verification Steps`
+- `Constraints`
+
+Supported inline labels include:
+
+- `What:`
+- `Expected:`
+- `How to test:`
+- `Test:`
+- `Verify:`
+
+This means the workflow can accept more natural issues without forcing the author into a rigid template, while still extracting:
+
+- summary
+- acceptance criteria
+- verification steps
+- constraints
+
 ### Approval
 
 Manual approval is still required.
@@ -217,12 +247,14 @@ The blank `ANTHROPIC_API_KEY` is intentional so Claude Code does not accidentall
 The GitHub Action lives at:
 
 - [`.github/workflows/github-agent-runner.yml`](/Users/daniel/Projects/armorer-worktrees/github-action-docs/.github/workflows/github-agent-runner.yml)
+- [`.github/workflows/github-pr-verifier.yml`](/Users/daniel/Projects/armorer-worktrees/github-action-docs/.github/workflows/github-pr-verifier.yml)
 
 It can start runs from:
 
 - `issues` events
 - `workflow_dispatch`
 - a scheduled poll
+- `pull_request` events for agent-created PRs
 
 ### Triggers
 
@@ -269,6 +301,15 @@ The job:
 5. runs `armorer.main github run-issue`
 6. uploads the local `.artifacts` directory as a workflow artifact
 
+The PR verifier job:
+
+1. checks out the PR head commit
+2. installs Python, Node, `uv`, and Claude Code
+3. installs Python dependencies
+4. runs `armorer.main github verify-pr`
+5. comments on the PR with the verification steps and a verifier output excerpt
+6. uploads the verifier artifacts
+
 ## Monitoring and Operations
 
 ### Primary status surface
@@ -280,6 +321,14 @@ Status signals:
 - labels
 - comments
 - linked PRs
+
+Typical comments now include:
+
+- pickup details with branch and worktree
+- development completion with commit and summary
+- verification start
+- verification completion and outcome
+- PR creation warnings if GitHub Actions lacks permission
 
 ### Local or CI artifacts
 
@@ -328,6 +377,7 @@ Known limitations:
 - there is not yet a retry policy that automatically sends failed verification back into a new development pass
 - merge is intentionally manual
 - the scheduled poller is simple and does not yet do priority queues or fairness controls
+- stage comments are append-only; there is not yet a single rolling status comment that gets edited in place
 
 ## Why A GitHub Action Makes Sense
 
