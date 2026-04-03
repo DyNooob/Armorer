@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 from typer.testing import CliRunner
 
-from armorer.cli.github_workflow import github_app
+from armorer.cli.github_workflow import _claude_exec_env, github_app
 from armorer.core.workflows.github_pipeline import (
     build_github_issue_pipeline_plan,
     fetch_github_issue,
@@ -103,6 +103,7 @@ Add a print.
     result = runner.invoke(
         github_app,
         [
+            "plan",
             "--repo",
             "SecureNeural/Armorer",
             "--issue-number",
@@ -121,3 +122,21 @@ Add a print.
     assert payload["source_issue"]["issue_number"] == 321
     assert payload["source_issue"]["repo_full_name"] == "SecureNeural/Armorer"
     assert payload["stages"][1]["owner"] == "verifier"
+
+
+def test_claude_exec_env_adds_openrouter_credentials(monkeypatch):
+    monkeypatch.setattr("armorer.cli.github_workflow.ConfigManager.find_vault_key", lambda self, key: "sk-or-test")
+
+    env = _claude_exec_env(provider="openrouter")
+
+    assert env["ANTHROPIC_BASE_URL"] == "https://openrouter.ai/api"
+    assert env["ANTHROPIC_AUTH_TOKEN"] == "sk-or-test"
+    assert env["ANTHROPIC_API_KEY"] == ""
+
+
+def test_claude_exec_env_adds_anthropic_key(monkeypatch):
+    monkeypatch.setattr("armorer.cli.github_workflow.ConfigManager.find_vault_key", lambda self, key: "anthropic-key")
+
+    env = _claude_exec_env(provider="anthropic")
+
+    assert env["ANTHROPIC_API_KEY"] == "anthropic-key"
