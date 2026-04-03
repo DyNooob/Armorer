@@ -64,6 +64,9 @@ Issue comments provide human-readable stage updates, including:
 - development completion
 - verification start
 - verification result
+- PR-ready implementation summary
+- changed files
+- verifier evidence excerpt
 - PR creation warnings when applicable
 
 ## Why This Split Matters

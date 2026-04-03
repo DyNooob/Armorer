@@ -4,7 +4,14 @@ from types import SimpleNamespace
 
 from typer.testing import CliRunner
 
-from armorer.cli.github_workflow import _claude_exec_env, _safe_create_pull_request, _summarize_output_file, github_app
+from armorer.cli.github_workflow import (
+    _claude_exec_env,
+    _format_output_excerpt,
+    _pr_body_for_issue,
+    _safe_create_pull_request,
+    _summarize_output_file,
+    github_app,
+)
 from armorer.core.workflows.github_pipeline import (
     build_github_issue_pipeline_plan,
     fetch_github_issue,
@@ -174,3 +181,54 @@ def test_summarize_output_file_returns_first_line(tmp_path: Path):
     output.write_text("Line one\nLine two\n")
 
     assert _summarize_output_file(output) == "Result summary: Line one"
+
+
+def test_format_output_excerpt_truncates_to_requested_lines(tmp_path: Path):
+    output = tmp_path / "result.txt"
+    output.write_text("one\ntwo\nthree\nfour\n")
+
+    excerpt = _format_output_excerpt(output, max_lines=2)
+
+    assert excerpt == "one\ntwo\n..."
+
+
+def test_pr_body_for_issue_includes_change_and_verifier_details(tmp_path: Path, monkeypatch):
+    dev_output = tmp_path / "development.txt"
+    verify_output = tmp_path / "verification.txt"
+    dev_output.write_text("Updated the CLI banner and tests.\nAdded one new line.\n")
+    verify_output.write_text("Verified `armorer` prints the new line before help output.\nAll checks passed.\n")
+
+    monkeypatch.setattr(
+        "armorer.cli.github_workflow._files_changed_in_commit",
+        lambda worktree_path, commit_sha: ["src/armorer/main.py", "tests/test_main_run.py"],
+    )
+
+    body = _pr_body_for_issue(
+        issue_number=25,
+        issue_title="[Agent] Add sample startup line for workflow validation",
+        issue_spec={
+            "summary": "Add a small startup line to validate the automated workflow.",
+            "success_criteria": [
+                "Running `armorer` prints the new line.",
+                "Existing help output still appears.",
+            ],
+            "verification_steps": [
+                "Run `armorer` with no subcommand.",
+                "Confirm the new line appears before help output.",
+            ],
+        },
+        worktree_path=tmp_path,
+        commit_sha="abc123",
+        dev_output=dev_output,
+        verify_output=verify_output,
+    )
+
+    assert "## Why" in body
+    assert "Add a small startup line to validate the automated workflow." in body
+    assert "## What Changed" in body
+    assert "Updated the CLI banner and tests." in body
+    assert "## Files Changed" in body
+    assert "`src/armorer/main.py`" in body
+    assert "## Verification" in body
+    assert "Verifier output:" in body
+    assert "Verified `armorer` prints the new line before help output." in body

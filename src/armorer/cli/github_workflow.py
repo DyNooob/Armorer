@@ -263,7 +263,15 @@ def github_run_issue(
                 picked.repo_full_name,
                 branch_name=str(plan.get("branch_name") or ""),
                 title=f"{picked.title}",
-                body=_pr_body_for_issue(int(picked.issue_number or 0), dev_output, verify_output=None),
+                body=_pr_body_for_issue(
+                    issue_number=int(picked.issue_number or 0),
+                    issue_title=picked.title,
+                    issue_spec=dict(plan.get("issue_spec") or {}),
+                    worktree_path=worktree_path,
+                    commit_sha=commit_sha,
+                    dev_output=dev_output,
+                    verify_output=None,
+                ),
                 draft=draft_pr,
             )
         if comment:
@@ -320,7 +328,15 @@ def github_run_issue(
             picked.repo_full_name,
             branch_name=str(plan.get("branch_name") or ""),
             title=f"{picked.title}",
-            body=_pr_body_for_issue(int(picked.issue_number or 0), dev_output, verify_output=verify_output),
+            body=_pr_body_for_issue(
+                issue_number=int(picked.issue_number or 0),
+                issue_title=picked.title,
+                issue_spec=dict(plan.get("issue_spec") or {}),
+                worktree_path=worktree_path,
+                commit_sha=commit_sha,
+                dev_output=dev_output,
+                verify_output=verify_output,
+            ),
             draft=draft_pr,
         )
     if comment:
@@ -493,17 +509,100 @@ def _push_branch(*, worktree_path: Path, branch_name: str) -> None:
     )
 
 
-def _pr_body_for_issue(issue_number: int, dev_output: Path, *, verify_output: Path | None) -> str:
+def _pr_body_for_issue(
+    *,
+    issue_number: int,
+    issue_title: str,
+    issue_spec: dict[str, object],
+    worktree_path: Path,
+    commit_sha: str,
+    dev_output: Path,
+    verify_output: Path | None,
+) -> str:
+    changed_files = _files_changed_in_commit(worktree_path, commit_sha)
+    issue_summary = str(issue_spec.get("summary") or "").strip()
+    success_criteria = [str(item).strip() for item in list(issue_spec.get("success_criteria") or []) if str(item).strip()]
+    verification_steps = [str(item).strip() for item in list(issue_spec.get("verification_steps") or []) if str(item).strip()]
+    dev_excerpt = _format_output_excerpt(dev_output)
+    verify_excerpt = _format_output_excerpt(verify_output) if verify_output is not None else ""
+
     lines = [
         "## Summary",
-        f"Automated Armorer GitHub workflow run for issue #{issue_number}.",
+        f"Automated Armorer GitHub workflow run for issue #{issue_number}: {issue_title}.",
         "",
-        "## Validation Artifacts",
-        f"- Development result: `{dev_output}`",
+        "## Why",
+        issue_summary or "No structured issue summary was available.",
+        "",
     ]
+    if success_criteria:
+        lines.extend(["## Expected Outcome"])
+        lines.extend([f"- {item}" for item in success_criteria])
+        lines.append("")
+
+    lines.extend(
+        [
+            "## What Changed",
+            dev_excerpt or "Development output did not include a concise summary.",
+            "",
+        ]
+    )
+    if changed_files:
+        lines.extend(["## Files Changed"])
+        lines.extend([f"- `{path}`" for path in changed_files])
+        lines.append("")
+
+    lines.extend(["## Verification"])
+    if verification_steps:
+        lines.extend([f"- {item}" for item in verification_steps])
+    if verify_excerpt:
+        if verification_steps:
+            lines.append("")
+        lines.extend(["Verifier output:", "```text", verify_excerpt, "```"])
+    elif verify_output is None:
+        lines.append("- Verification was skipped for this run.")
+    else:
+        lines.append("- Verification completed, but no verifier summary was captured.")
+    lines.extend(
+        [
+            "",
+            "## Validation Artifacts",
+        ]
+    )
+    if dev_excerpt:
+        lines.append(f"- Development summary: `{dev_output}`")
+    else:
+        lines.append(f"- Development output: `{dev_output}`")
     if verify_output is not None:
         lines.append(f"- Verification result: `{verify_output}`")
     return "\n".join(lines)
+
+
+def _files_changed_in_commit(worktree_path: Path, commit_sha: str) -> list[str]:
+    if not str(commit_sha or "").strip():
+        return []
+    result = subprocess.run(
+        ["git", "diff-tree", "--no-commit-id", "--name-only", "-r", commit_sha],
+        cwd=worktree_path,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return [line.strip() for line in str(result.stdout or "").splitlines() if line.strip()]
+
+
+def _format_output_excerpt(path: Path | None, *, max_lines: int = 8, max_chars: int = 1600) -> str:
+    if path is None or not path.exists():
+        return ""
+    text = str(path.read_text() or "").strip()
+    if not text:
+        return ""
+    lines = [line.rstrip() for line in text.splitlines()[:max_lines]]
+    excerpt = "\n".join(lines).strip()
+    if len(excerpt) > max_chars:
+        excerpt = excerpt[: max_chars - 3].rstrip() + "..."
+    if len(text.splitlines()) > max_lines and not excerpt.endswith("..."):
+        excerpt += "\n..."
+    return excerpt
 
 
 def _read_body_file(path_value: str) -> str:
