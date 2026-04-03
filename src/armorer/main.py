@@ -3178,6 +3178,8 @@ def _armorer_cli_root(ctx: typer.Context) -> None:
     if ctx.args:
         return
 
+    console.print("Welcome to Armorer.")
+
     from armorer.cli import first_run as first_run_mod
 
     cfg_dir = _armorer_config_dir()
