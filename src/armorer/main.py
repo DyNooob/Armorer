@@ -3199,6 +3199,9 @@ def _armorer_cli_root(ctx: typer.Context) -> None:
         ctx.command.format_help(ctx, formatter)
         typer.echo(formatter.getvalue().rstrip("\n"))
 
+    # Agent workflow validation startup line
+    console.print("Sample workflow validation line")
+
     _print_root_workflow_hint()
 
     if dashboard_mod.should_use_dashboard():
