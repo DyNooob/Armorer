@@ -18,6 +18,7 @@ from armorer.cli.github_workflow import (
 from armorer.core.workflows.github_pipeline import (
     build_github_issue_pipeline_plan,
     fetch_github_issue,
+    pick_next_github_issue,
     suggested_branch_name,
 )
 
@@ -274,3 +275,16 @@ def test_workflow_context_lines_includes_run_url(monkeypatch):
     assert "- Workflow: `GitHub Agent Runner`" in lines
     assert "- Run: `123456` (attempt 2)" in lines
     assert "- Logs: https://github.com/SecureNeural/Armorer/actions/runs/123456" in lines
+
+
+def test_pick_next_github_issue_skips_already_in_progress(monkeypatch):
+    issues = [
+        SimpleNamespace(title="[Agent] First", labels=["agent-awaiting-approval"]),
+        SimpleNamespace(title="[Agent] Second", labels=[]),
+    ]
+
+    monkeypatch.setattr("armorer.core.workflows.github_pipeline.list_github_issues", lambda *args, **kwargs: issues)
+
+    picked = pick_next_github_issue("SecureNeural/Armorer")
+
+    assert picked.title == "[Agent] Second"

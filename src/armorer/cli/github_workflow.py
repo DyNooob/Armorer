@@ -277,6 +277,8 @@ def github_run_issue(
                 ),
                 draft=draft_pr,
             )
+        elif create_pr:
+            pr_url = issue_has_open_pr(picked.repo_full_name, str(plan.get("branch_name") or ""))
         if comment:
             _post_issue_stage_update(
                 picked.repo_full_name,
@@ -342,6 +344,8 @@ def github_run_issue(
             ),
             draft=draft_pr,
         )
+    elif create_pr:
+        pr_url = issue_has_open_pr(picked.repo_full_name, str(plan.get("branch_name") or ""))
     if comment:
         _post_issue_stage_update(
             picked.repo_full_name,

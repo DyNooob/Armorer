@@ -127,11 +127,17 @@ def list_github_issues(
 
 
 def pick_next_github_issue(repo_full_name: str) -> GitHubIssueContext | None:
+    blocked_labels = {"agent-in-progress", "agent-verifying", "agent-awaiting-approval", "agent-blocked"}
     labeled = list_github_issues(repo_full_name, label="agent-ready", limit=50)
+    labeled = [issue for issue in labeled if not blocked_labels.intersection(set(issue.labels or []))]
     if labeled:
         return labeled[0]
     fallback = list_github_issues(repo_full_name, limit=50)
-    prefixed = [issue for issue in fallback if str(issue.title or "").startswith("[Agent]")]
+    prefixed = [
+        issue
+        for issue in fallback
+        if str(issue.title or "").startswith("[Agent]") and not blocked_labels.intersection(set(issue.labels or []))
+    ]
     return prefixed[0] if prefixed else None
 
 
