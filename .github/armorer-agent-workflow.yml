@@ -1,0 +1,20 @@
+llm:
+  default:
+    provider: openrouter
+    model: qwen/qwen3.6-plus:free
+  planner:
+    provider: openrouter
+    model: qwen/qwen3.6-plus:free
+  developer:
+    provider: openrouter
+    model: qwen/qwen3.6-plus:free
+  verifier:
+    provider: openrouter
+    model: qwen/qwen3.6-plus:free
+  publisher:
+    provider: openrouter
+    model: qwen/qwen3.6-plus:free
+privacy:
+  private_repo_only: true
+  allow_public_forks: false
+manual_approval_required_by_default: true

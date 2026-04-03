@@ -1,0 +1,123 @@
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+from typer.testing import CliRunner
+
+from armorer.cli.github_workflow import github_app
+from armorer.core.workflows.github_pipeline import (
+    build_github_issue_pipeline_plan,
+    fetch_github_issue,
+    suggested_branch_name,
+)
+
+
+runner = CliRunner()
+
+
+def test_build_github_issue_pipeline_plan_uses_repo_config(tmp_path: Path):
+    github_dir = tmp_path / ".github"
+    github_dir.mkdir(parents=True, exist_ok=True)
+    (github_dir / "armorer-agent-workflow.yml").write_text(
+        """
+llm:
+  default:
+    provider: openrouter
+    model: qwen/qwen3.6-plus:free
+manual_approval_required_by_default: true
+""".strip()
+    )
+
+    plan = build_github_issue_pipeline_plan(
+        repo_root=tmp_path,
+        repo_full_name="SecureNeural/Armorer",
+        issue_number=123,
+        title="Add print when running armorer",
+        body="""
+## Summary
+Add an extra line when running armorer.
+
+## Success Criteria
+- Running `armorer` shows the new line.
+
+## Verification Steps
+- Run `armorer`.
+- Confirm the new line appears.
+""",
+    )
+
+    assert plan["branch_name"] == "codex/issue-123-add-print-when-running-armorer"
+    assert plan["llm"]["developer"]["provider"] == "openrouter"
+    assert plan["llm"]["verifier"]["model"] == "qwen/qwen3.6-plus:free"
+    assert plan["stages"][0]["name"] == "development"
+
+
+def test_suggested_branch_name_slugifies_title():
+    branch = suggested_branch_name(
+        SimpleNamespace(issue_number=9, title="Create an additional print when we run armorer!")
+    )
+
+    assert branch == "codex/issue-9-create-an-additional-print-when-we-run-armorer"
+
+
+def test_fetch_github_issue_falls_back_to_gh(monkeypatch):
+    payload = {
+        "number": 77,
+        "title": "Pipeline issue",
+        "body": "## Summary\nTest",
+        "url": "https://github.com/SecureNeural/Armorer/issues/77",
+        "state": "OPEN",
+        "labels": [{"name": "agent-ready"}],
+    }
+
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+
+    def _fake_run(*args, **kwargs):
+        return SimpleNamespace(stdout=json.dumps(payload))
+
+    monkeypatch.setattr("armorer.core.workflows.github_pipeline.subprocess.run", _fake_run)
+
+    issue = fetch_github_issue("SecureNeural/Armorer", 77)
+
+    assert issue.issue_number == 77
+    assert issue.title == "Pipeline issue"
+    assert issue.labels == ["agent-ready"]
+
+
+def test_github_plan_cli_supports_offline_issue_file(tmp_path: Path):
+    body_path = tmp_path / "issue.md"
+    body_path.write_text(
+        """
+## Summary
+Add a print.
+
+## Success Criteria
+- `armorer` prints a new line.
+
+## Verification Steps
+- Run `armorer`.
+""".strip()
+    )
+
+    result = runner.invoke(
+        github_app,
+        [
+            "--repo",
+            "SecureNeural/Armorer",
+            "--issue-number",
+            "321",
+            "--title",
+            "Add a print when running armorer",
+            "--body-file",
+            str(body_path),
+            "--format",
+            "json",
+        ],
+    )
+
+    assert result.exit_code == 0
+    payload = json.loads(result.stdout)
+    assert payload["source_issue"]["issue_number"] == 321
+    assert payload["source_issue"]["repo_full_name"] == "SecureNeural/Armorer"
+    assert payload["stages"][1]["owner"] == "verifier"

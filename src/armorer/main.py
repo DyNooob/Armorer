@@ -116,6 +116,7 @@ from armorer.cli import core_commands as cli_core_commands
 from armorer.cli import alerts as cli_alerts
 from armorer.cli import monitor as cli_monitor
 from armorer.cli import ebpf as cli_ebpf
+from armorer.cli.github_workflow import github_app
 
 _extract_run_cli_overrides = cli_run.extract_run_cli_overrides
 _repair_memory_path = cli_run.repair_memory_path
@@ -3164,6 +3165,7 @@ def app_configure(
 # --- Core Management ---
 app.add_typer(cli_core_commands.get_core_app(), name="core")
 app.add_typer(cli_gateway.get_gateway_app(), name="gateway")
+app.add_typer(github_app, name="github")
 
 
 @app.callback(invoke_without_command=True)
@@ -3183,10 +3185,19 @@ def _armorer_cli_root(ctx: typer.Context) -> None:
 
     from armorer.cli import dashboard as dashboard_mod
 
+    def _print_root_workflow_hint() -> None:
+        if sys.stdin.isatty():
+            return
+        console.print(
+            "[dim]Workflow tip: this build includes GitHub issue planning for agentic development.[/dim]"
+        )
+
     def _print_root_help_text() -> None:
         formatter = ctx.make_formatter()
         ctx.command.format_help(ctx, formatter)
         typer.echo(formatter.getvalue().rstrip("\n"))
+
+    _print_root_workflow_hint()
 
     if dashboard_mod.should_use_dashboard():
         auto_open_ui = str(os.getenv("ARMORER_UI_AUTO_OPEN", "true")).strip().lower() in {
