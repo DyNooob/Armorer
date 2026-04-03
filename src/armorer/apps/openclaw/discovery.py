@@ -85,6 +85,9 @@ def _resolve_runtime_fallback_image(install_dir: Path, run_env: Dict[str, str]) 
     if image_ref.startswith("openclaw:armorer-"):
         source_rev = compose_source_revision(cwd=install_dir)
         image_rev = docker_image_source_revision(image_ref)
+        default_exists = docker_runner.docker_image_inspect(default_image).returncode == 0
+        if not default_exists and docker_runner.docker_image_inspect(image_ref).returncode == 0:
+            return image_ref
         if source_rev and image_rev != source_rev:
             return default_image
     return image_ref
