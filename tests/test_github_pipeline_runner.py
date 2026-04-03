@@ -140,3 +140,12 @@ def test_claude_exec_env_adds_anthropic_key(monkeypatch):
     env = _claude_exec_env(provider="anthropic")
 
     assert env["ANTHROPIC_API_KEY"] == "anthropic-key"
+
+
+def test_claude_exec_env_prefers_process_environment(monkeypatch):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-env")
+    monkeypatch.setattr("armorer.cli.github_workflow.ConfigManager.find_vault_key", lambda self, key: "sk-or-vault")
+
+    env = _claude_exec_env(provider="openrouter")
+
+    assert env["ANTHROPIC_AUTH_TOKEN"] == "sk-or-env"

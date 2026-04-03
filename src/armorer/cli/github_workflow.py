@@ -379,17 +379,17 @@ def _claude_exec_env(*, provider: str) -> dict[str, str]:
     normalized = str(provider or "").strip().lower()
     cfg = ConfigManager()
     if normalized == "openrouter":
-        key = str(cfg.find_vault_key("OPENROUTER_API_KEY") or "").strip()
+        key = str(env.get("OPENROUTER_API_KEY") or cfg.find_vault_key("OPENROUTER_API_KEY") or "").strip()
         if not key:
-            raise typer.BadParameter("Missing OPENROUTER_API_KEY in Armorer vault for openrouter workflow runs.")
+            raise typer.BadParameter("Missing OPENROUTER_API_KEY for openrouter workflow runs.")
         env["ANTHROPIC_BASE_URL"] = "https://openrouter.ai/api"
         env["ANTHROPIC_AUTH_TOKEN"] = key
         env["ANTHROPIC_API_KEY"] = ""
         return env
     if normalized == "anthropic":
-        key = str(cfg.find_vault_key("ANTHROPIC_API_KEY") or "").strip()
+        key = str(env.get("ANTHROPIC_API_KEY") or cfg.find_vault_key("ANTHROPIC_API_KEY") or "").strip()
         if not key:
-            raise typer.BadParameter("Missing ANTHROPIC_API_KEY in Armorer vault for anthropic workflow runs.")
+            raise typer.BadParameter("Missing ANTHROPIC_API_KEY for anthropic workflow runs.")
         env["ANTHROPIC_API_KEY"] = key
         return env
     raise typer.BadParameter(f"Unsupported workflow execution provider for Claude Code: {provider}")
