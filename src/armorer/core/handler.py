@@ -701,12 +701,25 @@ class ArmorerCoreHandler(FileSystemEventHandler):
                 sort_keys=True,
             )
 
+    @staticmethod
+    def _should_reuse_conversation_session(source: str) -> bool:
+        return str(source or "").strip().lower() in {"telegram", "signal"}
+
+    def _agent_session_id_for_task(self, *, task_id: str, source: str, conversation_id: str) -> str:
+        if self._should_reuse_conversation_session(source) and str(conversation_id or "").strip():
+            return str(conversation_id).strip()
+        return f"armorer-core-{task_id}"
+
     def _build_run_context(self, *, task_id: str, source: str, conversation_id: str, prompt: str) -> ArmorerRunContext:
         runtime_snapshot = build_runtime_state_snapshot() if self._looks_like_runtime_access_question(prompt) else {}
         installed = runtime_snapshot.get("installed_agents", {}) if isinstance(runtime_snapshot, dict) else {}
         installed_agents_cache = list(installed.get("agents", []) or []) if isinstance(installed, dict) else []
         return ArmorerRunContext(
-            session_id=f"armorer-core-{task_id}",
+            session_id=self._agent_session_id_for_task(
+                task_id=task_id,
+                source=source,
+                conversation_id=conversation_id,
+            ),
             task_id=task_id,
             source=source,
             conversation_id=conversation_id,
@@ -1523,7 +1536,7 @@ class ArmorerCoreHandler(FileSystemEventHandler):
             ]
             agent.init_agent(
                 system_prompt=system_prompt,
-                session_id=f"armorer-core-{task_id}",
+                session_id=run_context.session_id,
                 agent_name="armorer:core:task",
                 hooks=hooks,
                 tools=self._tools_for_mode(base_tools, route_decision.mode)
