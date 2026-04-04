@@ -69,6 +69,10 @@ jobs:
           else
             TAG="${GITHUB_REF_NAME}"
           fi
+          if [[ -z "${TAG}" ]]; then
+            echo "Release tag is required." >&2
+            exit 1
+          fi
           EXTRA_ARGS=(--generate-notes)
           if [[ "${{ github.event_name }}" == "workflow_dispatch" && "${{ github.event.inputs.draft }}" == "true" ]]; then
             EXTRA_ARGS+=(--draft)
@@ -76,8 +80,16 @@ jobs:
           if [[ "${{ github.event_name }}" == "workflow_dispatch" && "${{ github.event.inputs.prerelease }}" == "true" ]]; then
             EXTRA_ARGS+=(--prerelease)
           fi
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            if ! git rev-parse "refs/tags/${TAG}" >/dev/null 2>&1; then
+              git config user.name "github-actions[bot]"
+              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+              git tag "${TAG}" "${GITHUB_SHA}"
+              git push origin "refs/tags/${TAG}"
+            fi
+          fi
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
           else
-            gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --title "$TAG" --target "$GITHUB_SHA" "${EXTRA_ARGS[@]}"
+            gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --title "$TAG" "${EXTRA_ARGS[@]}"
           fi
