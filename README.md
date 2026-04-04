@@ -167,6 +167,7 @@ Relevant areas of the codebase:
 - OpenClaw integration: `src/armorer/apps/openclaw/`
 - self-hosted UI: `web/armorer-ui-selfhost/`
 - CI and release pipeline: `docs/architecture/ci_release_pipeline.md`
+- Delivery pipeline spec: `specs/github_delivery_pipeline_spec.md`
 
 ## Notes
 
