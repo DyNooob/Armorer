@@ -12,8 +12,6 @@ on:
       - opened
       - reopened
       - labeled
-  schedule:
-    - cron: "*/30 * * * *"
 
 permissions:
   contents: write
@@ -28,7 +26,6 @@ jobs:
   run-issue:
     if: |
       github.event_name == 'workflow_dispatch' ||
-      github.event_name == 'schedule' ||
       (
         github.event_name == 'issues' &&
         (
