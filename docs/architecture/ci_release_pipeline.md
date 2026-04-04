@@ -34,6 +34,8 @@ The workflow contains three jobs:
 - `web-build`
 - `package-smoke`
 
+These three jobs are intended to become the standard required checks for ordinary pull requests, regardless of whether the author is a human or an automated agent.
+
 ### Python Integration
 
 The Python integration job runs the repo-owned smoke script at [`scripts/ci_integration_smoke.sh`](/Users/daniel/Projects/armorer-worktrees/pr-ci-release/scripts/ci_integration_smoke.sh).
