@@ -6,7 +6,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
-from typing import Optional
+from typing import Annotated, Optional
 
 import typer
 
@@ -33,12 +33,12 @@ github_app = typer.Typer(help="GitHub issue workflow helpers", no_args_is_help=T
 
 @github_app.command("plan")
 def github_plan(
-    repo: str = typer.Option("", "--repo", help="GitHub repository in owner/name format."),
-    issue_number: int = typer.Option(0, "--issue-number", help="GitHub issue number."),
-    title: str = typer.Option("", "--title", help="Issue title for offline planning."),
-    body_file: str = typer.Option("", "--body-file", help="Path to issue body markdown, or '-' for stdin."),
-    output: Optional[str] = typer.Option(None, "--output", help="Write the structured plan JSON to this file."),
-    format: str = typer.Option("text", "--format", help="Output format: text or json."),
+    repo: Annotated[str, typer.Option("--repo", help="GitHub repository in owner/name format.")] = "",
+    issue_number: Annotated[int, typer.Option("--issue-number", help="GitHub issue number.")] = 0,
+    title: Annotated[str, typer.Option("--title", help="Issue title for offline planning.")] = "",
+    body_file: Annotated[str, typer.Option("--body-file", help="Path to issue body markdown, or '-' for stdin.")] = "",
+    output: Annotated[Optional[str], typer.Option("--output", help="Write the structured plan JSON to this file.")] = None,
+    format: Annotated[str, typer.Option("--format", help="Output format: text or json.")] = "text",
 ) -> None:
     repo_root = Path.cwd()
     offline = bool(title.strip() or body_file.strip())
@@ -91,11 +91,11 @@ def github_plan(
 
 @github_app.command("pick")
 def github_pick(
-    repo: str = typer.Option("", "--repo", help="GitHub repository in owner/name format."),
-    issue_number: int = typer.Option(0, "--issue-number", help="Specific issue number to pick instead of auto-selection."),
-    worktrees_dir: str = typer.Option("", "--worktrees-dir", help="Optional directory for generated git worktrees."),
-    comment: bool = typer.Option(True, "--comment/--no-comment", help="Post a GitHub comment when the issue is picked."),
-    format: str = typer.Option("text", "--format", help="Output format: text or json."),
+    repo: Annotated[str, typer.Option("--repo", help="GitHub repository in owner/name format.")] = "",
+    issue_number: Annotated[int, typer.Option("--issue-number", help="Specific issue number to pick instead of auto-selection.")] = 0,
+    worktrees_dir: Annotated[str, typer.Option("--worktrees-dir", help="Optional directory for generated git worktrees.")] = "",
+    comment: Annotated[bool, typer.Option("--comment", help="Post a GitHub comment when the issue is picked.")] = True,
+    format: Annotated[str, typer.Option("--format", help="Output format: text or json.")] = "text",
 ) -> None:
     repo_root = Path.cwd()
     repo_name = str(repo or "").strip() or _repo_name_from_git(repo_root)
@@ -172,15 +172,15 @@ def github_pick(
 
 @github_app.command("run-issue")
 def github_run_issue(
-    repo: str = typer.Option("", "--repo", help="GitHub repository in owner/name format."),
-    issue_number: int = typer.Option(0, "--issue-number", help="Specific issue number to run instead of auto-selection."),
-    worktrees_dir: str = typer.Option("", "--worktrees-dir", help="Optional directory for generated git worktrees."),
-    model: str = typer.Option("", "--model", help="Override the developer and verifier model."),
-    create_pr: bool = typer.Option(True, "--create-pr/--no-create-pr", help="Open a draft PR after verification passes."),
-    draft_pr: bool = typer.Option(True, "--draft-pr/--ready-pr", help="Open the PR as a draft or ready PR."),
-    skip_verify: bool = typer.Option(False, "--skip-verify", help="Stop after development without running the verifier."),
-    skip_push: bool = typer.Option(False, "--skip-push", help="Do not push the branch after committing."),
-    comment: bool = typer.Option(True, "--comment/--no-comment", help="Post issue comments as the workflow progresses."),
+    repo: Annotated[str, typer.Option("--repo", help="GitHub repository in owner/name format.")] = "",
+    issue_number: Annotated[int, typer.Option("--issue-number", help="Specific issue number to run instead of auto-selection.")] = 0,
+    worktrees_dir: Annotated[str, typer.Option("--worktrees-dir", help="Optional directory for generated git worktrees.")] = "",
+    model: Annotated[str, typer.Option("--model", help="Override the developer and verifier model.")] = "",
+    create_pr: Annotated[bool, typer.Option("--create-pr", help="Open a draft PR after verification passes.")] = True,
+    draft_pr: Annotated[bool, typer.Option("--draft-pr", help="Open the PR as a draft PR when creating one.")] = True,
+    skip_verify: Annotated[bool, typer.Option("--skip-verify", help="Stop after development without running the verifier.")] = False,
+    skip_push: Annotated[bool, typer.Option("--skip-push", help="Do not push the branch after committing.")] = False,
+    comment: Annotated[bool, typer.Option("--comment", help="Post issue comments as the workflow progresses.")] = True,
 ) -> None:
     repo_root = Path.cwd()
     repo_name = str(repo or "").strip() or _repo_name_from_git(repo_root)
@@ -371,10 +371,10 @@ def github_run_issue(
 
 @github_app.command("verify-pr")
 def github_verify_pr(
-    repo: str = typer.Option("", "--repo", help="GitHub repository in owner/name format."),
-    pr_number: int = typer.Option(0, "--pr-number", help="Pull request number to verify."),
-    model: str = typer.Option("", "--model", help="Override the verifier model."),
-    comment: bool = typer.Option(True, "--comment/--no-comment", help="Post the verifier result to the pull request."),
+    repo: Annotated[str, typer.Option("--repo", help="GitHub repository in owner/name format.")] = "",
+    pr_number: Annotated[int, typer.Option("--pr-number", help="Pull request number to verify.")] = 0,
+    model: Annotated[str, typer.Option("--model", help="Override the verifier model.")] = "",
+    comment: Annotated[bool, typer.Option("--comment", help="Post the verifier result to the pull request.")] = True,
 ) -> None:
     repo_root = Path.cwd()
     repo_name = str(repo or "").strip() or _repo_name_from_git(repo_root)

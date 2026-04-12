@@ -14,7 +14,7 @@ import uuid
 import time
 import tempfile
 from pathlib import Path
-from typing import List, Optional, Dict, Any, Tuple
+from typing import Annotated, List, Optional, Dict, Any, Tuple
 from contextlib import contextmanager
 from rich.console import Console
 from rich.rule import Rule
@@ -2207,7 +2207,11 @@ def _pick_interactive_service(
 def run(
     ctx: typer.Context,
     agent: str,
-    change: bool = False,
+    change: bool = typer.Option(
+        False,
+        "--change",
+        help="Approve required runtime security changes for this run.",
+    ),
     mode: Optional[str] = None,
     approve_security_change: Optional[List[str]] = typer.Option(
         None,
@@ -2965,8 +2969,8 @@ def ebpf_plan():
 def install(
     ctx: typer.Context,
     agent: str,
-    yes: bool = False,
-    skip_scan: bool = False,
+    yes: bool = typer.Option(False, "--yes", help="Skip interactive confirmation prompts."),
+    skip_scan: bool = typer.Option(False, "--skip-scan", help="Skip pre-install scanning."),
     alias: Optional[str] = typer.Option(None, "--alias", "-a", help="Instance alias for this installation."),
     use: Optional[str] = typer.Option(None, "--use", help="Run an existing instance alias instead of installing."),
 ):
@@ -3130,14 +3134,14 @@ def _resolve_configure_target(agent: str) -> AppMetadata:
 @app_cli.command("config")
 def app_configure(
     agent: str,
-    provider: Optional[str] = typer.Option(None, "--provider", help="Primary model provider."),
-    model: Optional[str] = typer.Option(None, "--model", help="Exact model id."),
-    channel: Optional[List[str]] = typer.Option(None, "--channel", help="Enable exactly these channels."),
-    skill: Optional[List[str]] = typer.Option(None, "--skill", help="Enable exactly these skills."),
-    web_search_provider: Optional[str] = typer.Option(None, "--web-search-provider", help="Web search provider."),
-    secret: Optional[List[str]] = typer.Option(None, "--secret", help="Provide KEY=VALUE secrets."),
-    pairing_code: Optional[List[str]] = typer.Option(None, "--pairing-code", help="Provide CHANNEL=CODE pairing approvals."),
-    skip_bind: bool = typer.Option(False, "--skip-bind", help="Apply config without binding or verifying channels."),
+    provider: Annotated[Optional[str], typer.Option("--provider", help="Primary model provider.")] = None,
+    model: Annotated[Optional[str], typer.Option("--model", help="Exact model id.")] = None,
+    channel: Annotated[Optional[List[str]], typer.Option("--channel", help="Enable exactly these channels.")] = None,
+    skill: Annotated[Optional[List[str]], typer.Option("--skill", help="Enable exactly these skills.")] = None,
+    web_search_provider: Annotated[Optional[str], typer.Option("--web-search-provider", help="Web search provider.")] = None,
+    secret: Annotated[Optional[List[str]], typer.Option("--secret", help="Provide KEY=VALUE secrets.")] = None,
+    pairing_code: Annotated[Optional[List[str]], typer.Option("--pairing-code", help="Provide CHANNEL=CODE pairing approvals.")] = None,
+    skip_bind: Annotated[bool, typer.Option("--skip-bind", help="Apply config without binding or verifying channels.")] = False,
 ):
     app_configure_cli.run_app_configure(
         agent=agent,
