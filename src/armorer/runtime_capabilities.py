@@ -43,31 +43,10 @@ def device_supports_llm_guard() -> bool:
 
 
 def llm_guard_installed() -> bool:
-    return importlib.util.find_spec("llm_guard") is not None
+    return importlib.util.find_spec("armorer_guard") is not None
 
 
 def ensure_llm_guard_runtime_dependency() -> bool:
-    global _LMM_GUARD_INSTALL_ATTEMPTED
-
     if str(os.getenv("ARMORER_DISABLE_LLM_GUARD", "")).strip().lower() in {"1", "true", "yes", "on"}:
         return False
-    if llm_guard_installed():
-        return True
-    if not device_supports_llm_guard():
-        return False
-    if str(os.getenv("ARMORER_SKIP_LLM_GUARD_INSTALL", "")).strip().lower() in {"1", "true", "yes", "on"}:
-        return False
-    if _LMM_GUARD_INSTALL_ATTEMPTED:
-        return False
-
-    _LMM_GUARD_INSTALL_ATTEMPTED = True
-    try:
-        result = subprocess.run(
-            [sys.executable, "-m", "pip", "install", "llm-guard>=0.3.15"],
-            capture_output=True,
-            text=True,
-            timeout=600,
-        )
-    except Exception:
-        return False
-    return result.returncode == 0 and llm_guard_installed()
+    return llm_guard_installed()

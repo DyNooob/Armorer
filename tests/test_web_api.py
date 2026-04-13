@@ -688,7 +688,7 @@ def test_openclaw_chat_turn_persists_suspicious_ui_prompt(tmp_path, monkeypatch)
     (config_dir / "guard_settings.json").write_text(
         json.dumps(
             {
-                "llm_guard_enabled": False,
+                "guard_enabled": False,
                 "alerting_enabled": True,
                 "input_scanners": {},
                 "output_scanners": {},
@@ -738,7 +738,7 @@ def test_openclaw_chat_turn_stores_suspicious_reply_as_output_preview(tmp_path, 
     (config_dir / "guard_settings.json").write_text(
         json.dumps(
             {
-                "llm_guard_enabled": False,
+                "guard_enabled": False,
                 "alerting_enabled": True,
                 "input_scanners": {},
                 "output_scanners": {},

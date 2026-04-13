@@ -487,7 +487,7 @@ def _structured_settings_payload(cm: ConfigManager, non_secret: list[dict[str, A
             "shortcuts_error": str(telegram_shortcuts.get("last_error") or "").strip(),
         },
         "security": {
-            "llm_guard_enabled": bool(guard_settings.get("llm_guard_enabled", True)),
+            "guard_enabled": bool(guard_settings.get("guard_enabled", guard_settings.get("llm_guard_enabled", True))),
             "alerting_enabled": bool(guard_settings.get("alerting_enabled", True)),
             "proactive_security_enabled": bool(guard_settings.get("proactive_security_enabled", False)),
             "alert_confidence_threshold": guard_settings.get("alert_confidence_threshold", 0.0),
@@ -673,7 +673,7 @@ def update_settings(payload: dict[str, Any]) -> dict[str, Any]:
     security = payload.get("security")
     if isinstance(security, dict):
         for key_name in (
-            "llm_guard_enabled",
+            "guard_enabled",
             "alerting_enabled",
             "proactive_security_enabled",
             "alert_confidence_threshold",
@@ -686,6 +686,8 @@ def update_settings(payload: dict[str, Any]) -> dict[str, Any]:
         ):
             if key_name in security:
                 guard_settings[key_name] = security.get(key_name)
+        if "llm_guard_enabled" in security and "guard_enabled" not in security:
+            guard_settings["guard_enabled"] = security.get("llm_guard_enabled")
 
     guard.save_guard_settings(guard_settings)
     payload_out = settings_summary()
