@@ -49,6 +49,7 @@ class OpenClawSetupApplyRequest(BaseModel):
     model: str = Field(min_length=1)
     providerApiKey: str | None = None
     telegramEnabled: bool = True
+    telegramMode: str | None = "proxy-webhook"
     telegramBotToken: str | None = None
     reuseArmorerTelegramIdentity: bool = False
     enabledSkills: list[str] | None = None

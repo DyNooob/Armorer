@@ -88,6 +88,7 @@ except Exception:  # pragma: no cover
         if not original:
             return None
         patterns = [
+            (r"(?i)\b(ntn_[A-Za-z0-9]{24,})\b", "notion", "NOTION_API_KEY"),
             (r"(?i)\b(sk-or-v1-[A-Za-z0-9]{32,})\b", "openrouter", "OPENROUTER_API_KEY"),
             (r"(?i)\b(sk-(?:proj-)?[A-Za-z0-9_-]{20,})\b", "openai", "OPENAI_API_KEY"),
             (r"(?i)\b(AIza[0-9A-Za-z\-_]{20,})\b", "gemini", "GEMINI_API_KEY"),

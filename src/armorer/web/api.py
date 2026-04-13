@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 
 import httpx
 import websockets
@@ -41,6 +42,7 @@ from armorer.web.services import (
     openclaw_provider_auth_status,
     openclaw_setup_summary,
     openclaw_chat_history,
+    prepare_openclaw_telegram_webhook_relay,
     read_recent_jobs,
     reveal_secret_value,
     runtime_events_summary,
@@ -263,11 +265,47 @@ def get_openclaw_setup(agent: str = Query(min_length=1)) -> dict:
 
 
 @app.post("/api/openclaw/setup", dependencies=[Depends(require_ui_token)])
-def post_openclaw_setup(req: OpenClawSetupApplyRequest, agent: str = Query(min_length=1)) -> dict:
-    payload = apply_openclaw_setup(agent, req.model_dump(exclude_none=True))
+def post_openclaw_setup(request: Request, req: OpenClawSetupApplyRequest, agent: str = Query(min_length=1)) -> dict:
+    payload = apply_openclaw_setup(agent, req.model_dump(exclude_none=True), public_base_url=_request_origin(request))
     if payload.get("ok") is False:
         raise HTTPException(status_code=400, detail=payload.get("message", "Failed to apply OpenClaw setup"))
     return payload
+
+
+@app.post("/api/openclaw/telegram/{agent}/webhook")
+async def post_openclaw_telegram_webhook(request: Request, agent: str) -> Response:
+    try:
+        payload = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid Telegram webhook payload.")
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Telegram webhook payload must be a JSON object.")
+    relay = prepare_openclaw_telegram_webhook_relay(
+        agent,
+        headers={str(key).lower(): str(value) for key, value in request.headers.items()},
+        payload=payload,
+    )
+    if relay.get("ok") is False:
+        raise HTTPException(status_code=int(relay.get("status_code") or 400), detail=relay.get("message", "Webhook relay failed."))
+    if not relay.get("forward", False):
+        return Response(
+            content=json.dumps(relay.get("response_body") or {"ok": True}),
+            status_code=200,
+            media_type="application/json",
+        )
+    timeout = httpx.Timeout(20.0, connect=5.0)
+    async with httpx.AsyncClient(follow_redirects=False, timeout=timeout) as client:
+        upstream = await client.post(
+            str(relay.get("forward_url") or ""),
+            headers=dict(relay.get("forward_headers") or {}),
+            json=relay.get("forward_payload") or {},
+        )
+    response_headers = {
+        key: value
+        for key, value in upstream.headers.items()
+        if key.lower() not in _HOP_BY_HOP_HEADERS
+    }
+    return Response(content=upstream.content, status_code=upstream.status_code, headers=response_headers)
 
 
 @app.post("/api/openclaw/secret", dependencies=[Depends(require_ui_token)])

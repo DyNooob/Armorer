@@ -713,7 +713,7 @@ def test_apply_openclaw_instance_config_writes_env_and_json(mock_ports, mock_cfg
     assert data["tools"]["web"]["search"]["apiKey"] == "brave-key"
     assert data["skills"]["entries"]["filesystem"]["enabled"] is True
     assert data["skills"]["entries"]["filesystem"]["env"]["ROOT_DIR"] == "/tmp"
-    assert "armorer" not in data
+    assert data["armorer"]["telegramProxy"]["mode"] == "direct"
     assert result["channels_enabled"] == ["telegram"]
     assert result["compose_changed"] is True
     compose_text = (tmp_path / "docker-compose.yml").read_text()
@@ -1292,7 +1292,7 @@ def test_openclaw_chat_tools_context_validate_apply(
     env_text = (install_dir / ".env").read_text()
     data = json.loads((install_dir / ".openclaw" / "openclaw.json").read_text())
     assert "OPENCLAW_GATEWAY_BIND=lan" in env_text
-    assert "armorer" not in data
+    assert data["armorer"]["telegramProxy"]["mode"] == "direct"
     registry.add_app.assert_called_once()
 
 

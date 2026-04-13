@@ -8,6 +8,7 @@ from armorer.web.services import (
     _openclaw_dashboard_state,
     _structured_settings_payload,
     installed_agents_summary,
+    prepare_openclaw_telegram_webhook_relay,
     _sync_openclaw_control_ui_origin,
     urls_summary,
 )
@@ -40,6 +41,83 @@ def test_sync_openclaw_control_ui_origin_appends_new_origin(tmp_path):
         "http://127.0.0.1:18789",
         "https://armorer.local:8443",
     ]
+
+
+def test_prepare_openclaw_telegram_webhook_relay_rewrites_captured_credential(tmp_path, monkeypatch):
+    install_dir = tmp_path / "openclaw"
+    (install_dir / ".openclaw").mkdir(parents=True)
+    (install_dir / ".openclaw" / "openclaw.json").write_text(
+        json.dumps(
+            {
+                "armorer": {
+                    "telegramProxy": {
+                        "mode": "proxy-webhook",
+                        "publicWebhookUrl": "https://armorer.example.com/api/openclaw/telegram/openclaw/webhook",
+                        "internalWebhookUrl": "http://127.0.0.1:8787/telegram-webhook",
+                        "webhookSecret": "proxy-secret",
+                    }
+                }
+            }
+        )
+    )
+    monkeypatch.setattr(
+        "armorer.web.services._resolve_openclaw_install_dir",
+        lambda agent: (True, "", install_dir),
+    )
+    monkeypatch.setattr(
+        "armorer.web.services.cli_common.armorer_config_dir",
+        lambda: tmp_path / ".armorer",
+    )
+    result = prepare_openclaw_telegram_webhook_relay(
+        "openclaw",
+        headers={"x-telegram-bot-api-secret-token": "proxy-secret"},
+        payload={
+            "message": {
+                "message_id": 42,
+                "chat": {"id": "123"},
+                "from": {"id": "777"},
+                "text": "my notion key is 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",
+            }
+        },
+    )
+
+    assert result["ok"] is True
+    assert result["forward"] is True
+    assert result["forward_payload"]["message"]["text"].startswith(
+        "The requested credential has been securely stored for openclaw"
+    )
+
+
+def test_prepare_openclaw_telegram_webhook_relay_blocks_invalid_secret(tmp_path, monkeypatch):
+    install_dir = tmp_path / "openclaw"
+    (install_dir / ".openclaw").mkdir(parents=True)
+    (install_dir / ".openclaw" / "openclaw.json").write_text(
+        json.dumps(
+            {
+                "armorer": {
+                    "telegramProxy": {
+                        "mode": "proxy-webhook",
+                        "publicWebhookUrl": "https://armorer.example.com/api/openclaw/telegram/openclaw/webhook",
+                        "internalWebhookUrl": "http://127.0.0.1:8787/telegram-webhook",
+                        "webhookSecret": "proxy-secret",
+                    }
+                }
+            }
+        )
+    )
+    monkeypatch.setattr(
+        "armorer.web.services._resolve_openclaw_install_dir",
+        lambda agent: (True, "", install_dir),
+    )
+
+    result = prepare_openclaw_telegram_webhook_relay(
+        "openclaw",
+        headers={"x-telegram-bot-api-secret-token": "wrong"},
+        payload={"message": {"text": "hello"}},
+    )
+
+    assert result["ok"] is False
+    assert result["status_code"] == 403
 
 
 def test_openclaw_dashboard_state_uses_tailscale_https_for_remote_mode(monkeypatch):

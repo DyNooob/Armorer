@@ -104,6 +104,10 @@ class TelegramGateway(MessagingGateway):
             result = self._run(self._bot.set_my_commands(**p))
         elif method == "getMyCommands":
             result = self._run(self._bot.get_my_commands(**p))
+        elif method == "setWebhook":
+            result = self._run(self._bot.set_webhook(**p))
+        elif method == "getWebhookInfo":
+            result = self._run(self._bot.get_webhook_info(**p))
         else:
             raise RuntimeError(f"Unsupported Telegram API method: {method}")
         return {"ok": True, "result": self._to_result_dict(result)}
@@ -251,6 +255,30 @@ class TelegramGateway(MessagingGateway):
                 if command and description:
                     out.append({"command": command, "description": description})
         return out
+
+    def set_webhook(
+        self,
+        url: str,
+        *,
+        secret_token: str = "",
+        allowed_updates: Optional[list[str]] = None,
+        drop_pending_updates: bool = False,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"url": str(url or "").strip(), "drop_pending_updates": bool(drop_pending_updates)}
+        if secret_token:
+            payload["secret_token"] = str(secret_token).strip()
+        if allowed_updates:
+            payload["allowed_updates"] = list(allowed_updates)
+        data = self._api_post("setWebhook", payload)
+        return {"ok": bool(data.get("ok")), "provider": self.provider, "raw": data}
+
+    def get_webhook_info(self) -> dict[str, Any]:
+        data = self._api_post("getWebhookInfo", {})
+        result = data.get("result", {}) if isinstance(data, dict) else {}
+        if hasattr(result, "to_dict"):
+            converted = result.to_dict()
+            return converted if isinstance(converted, dict) else {}
+        return result if isinstance(result, dict) else {}
 
     def normalize_event(self, payload: Mapping[str, Any]) -> Optional[MessagingEvent]:
         update = dict(payload)

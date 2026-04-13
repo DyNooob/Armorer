@@ -9,6 +9,7 @@ from armorer.config import ConfigManager
 from armorer.security.guard_backend import detect_credential_text
 
 _KNOWN_APP_TARGETS = {"openclaw", "influencerpy"}
+_AMBIGUOUS_KEY_NAMES = {"API_KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD"}
 
 
 @dataclass(frozen=True)
@@ -42,7 +43,10 @@ def _load_json_dict(path: Path) -> dict[str, Any]:
     return raw if isinstance(raw, dict) else {}
 
 
-def _infer_app_scope(config_dir: Path, source: str, metadata: Mapping[str, Any], prompt: str) -> str:
+def _infer_app_scope(config_dir: Path, source: str, metadata: Mapping[str, Any], prompt: str, app_scope_hint: str = "") -> str:
+    hinted = str(app_scope_hint or "").strip().lower()
+    if hinted in _KNOWN_APP_TARGETS:
+        return hinted
     conversation_id = conversation_id_for_source(source, metadata)
     pending = _load_json_dict(config_dir / "pending_decisions.json").get(conversation_id)
     if isinstance(pending, dict) and str(pending.get("type") or "").strip() == "openclaw_setup":
@@ -74,20 +78,25 @@ def _infer_key_name(config_dir: Path, source: str, metadata: Mapping[str, Any], 
     return str(detected_key_name or "").strip()
 
 
+def _is_ambiguous_key_name(value: str) -> bool:
+    return str(value or "").strip().upper() in _AMBIGUOUS_KEY_NAMES
+
+
 def intercept_gateway_credential_submission(
     *,
     config_dir: Path,
     source: str,
     metadata: Mapping[str, Any],
     prompt: str,
+    app_scope_hint: str = "",
 ) -> CredentialInterceptionResult:
     capture = detect_credential_text(prompt)
     if capture is None:
         return CredentialInterceptionResult(handled=False, should_submit=True, prompt_for_core=prompt)
 
-    app_scope = _infer_app_scope(config_dir, source, metadata, prompt)
+    app_scope = _infer_app_scope(config_dir, source, metadata, prompt, app_scope_hint=app_scope_hint)
     key_name = _infer_key_name(config_dir, source, metadata, capture.suggested_key_name)
-    if not app_scope or not key_name:
+    if not app_scope or not key_name or _is_ambiguous_key_name(key_name):
         return CredentialInterceptionResult(
             handled=True,
             should_submit=False,

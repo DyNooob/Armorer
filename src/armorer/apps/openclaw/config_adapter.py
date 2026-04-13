@@ -15,6 +15,17 @@ from armorer.openclaw_config import (
     ensure_openclaw_instance_ports,
     resolve_openclaw_runtime_image,
 )
+from .telegram_proxy import (
+    DEFAULT_OPENCLAW_TELEGRAM_INTERNAL_HOST,
+    DEFAULT_OPENCLAW_TELEGRAM_INTERNAL_PATH,
+    DEFAULT_OPENCLAW_TELEGRAM_INTERNAL_PORT,
+    TELEGRAM_CHANNEL_MODE_DIRECT,
+    TELEGRAM_CHANNEL_MODE_PROXY_WEBHOOK,
+    build_openclaw_telegram_proxy_contract,
+    default_openclaw_internal_webhook_url,
+    normalize_openclaw_telegram_channel_mode,
+    read_openclaw_telegram_proxy_contract,
+)
 from .skills import discover_openclaw_skills
 
 
@@ -129,6 +140,10 @@ class OpenClawInstanceConfig:
     trusted_proxies: List[str] = field(default_factory=list)
     skill_settings: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     web_search_provider: str = "disabled"
+    telegram_channel_mode: str = TELEGRAM_CHANNEL_MODE_DIRECT
+    telegram_public_webhook_url: str = ""
+    telegram_internal_webhook_url: str = ""
+    telegram_webhook_secret: str = ""
 
 
 def _load_env_map(env_path: Path) -> Dict[str, str]:
@@ -479,6 +494,7 @@ def load_openclaw_instance_config(install_dir: Path, app_state: Dict[str, Any] |
                 enabled_channels.append(normalized_channel)
 
     armorer_cfg = data.get("armorer", {}) if isinstance(data.get("armorer"), dict) else {}
+    telegram_proxy = read_openclaw_telegram_proxy_contract(data)
     agent_cfg = data.get("agent", {}) if isinstance(data.get("agent"), dict) else {}
     agents_cfg = data.get("agents", {}) if isinstance(data.get("agents"), dict) else {}
     defaults_cfg = agents_cfg.get("defaults", {}) if isinstance(agents_cfg.get("defaults"), dict) else {}
@@ -532,6 +548,10 @@ def load_openclaw_instance_config(install_dir: Path, app_state: Dict[str, Any] |
         trusted_proxies=[str(v) for v in trusted_proxies] if isinstance(trusted_proxies, list) else [],
         skill_settings=skill_settings,
         web_search_provider=web_search_provider,
+        telegram_channel_mode=str(telegram_proxy.get("mode") or TELEGRAM_CHANNEL_MODE_DIRECT),
+        telegram_public_webhook_url=str(telegram_proxy.get("publicWebhookUrl") or "").strip(),
+        telegram_internal_webhook_url=str(telegram_proxy.get("internalWebhookUrl") or "").strip(),
+        telegram_webhook_secret=str(telegram_proxy.get("webhookSecret") or "").strip(),
     )
 
 
@@ -681,11 +701,30 @@ def apply_openclaw_instance_config(
         data["channels"] = channels_cfg
     managed_channels = set(_CHANNEL_ENV_KEYS.keys())
     selected_channels = set(config.enabled_channels)
+    telegram_mode = normalize_openclaw_telegram_channel_mode(config.telegram_channel_mode)
+    telegram_proxy_contract = build_openclaw_telegram_proxy_contract(
+        mode=telegram_mode,
+        public_webhook_url=config.telegram_public_webhook_url,
+        internal_webhook_url=config.telegram_internal_webhook_url or default_openclaw_internal_webhook_url(),
+        webhook_secret=config.telegram_webhook_secret,
+    )
     for channel in managed_channels:
         existing_channel_cfg = channels_cfg.get(channel)
         if channel in selected_channels:
             next_channel_cfg = dict(existing_channel_cfg) if isinstance(existing_channel_cfg, dict) else {}
             next_channel_cfg["enabled"] = True
+            if channel == "telegram" and telegram_mode == TELEGRAM_CHANNEL_MODE_PROXY_WEBHOOK:
+                next_channel_cfg["webhookUrl"] = str(telegram_proxy_contract.get("publicWebhookUrl") or "").strip()
+                next_channel_cfg["webhookSecret"] = str(telegram_proxy_contract.get("webhookSecret") or "").strip()
+                next_channel_cfg["webhookHost"] = (
+                    f"{DEFAULT_OPENCLAW_TELEGRAM_INTERNAL_HOST}:{DEFAULT_OPENCLAW_TELEGRAM_INTERNAL_PORT}"
+                )
+                next_channel_cfg["webhookPath"] = DEFAULT_OPENCLAW_TELEGRAM_INTERNAL_PATH
+            elif channel == "telegram":
+                next_channel_cfg.pop("webhookUrl", None)
+                next_channel_cfg.pop("webhookSecret", None)
+                next_channel_cfg.pop("webhookHost", None)
+                next_channel_cfg.pop("webhookPath", None)
             channels_cfg[channel] = next_channel_cfg
             continue
         if isinstance(existing_channel_cfg, dict):
@@ -734,7 +773,8 @@ def apply_openclaw_instance_config(
             if kimi_key:
                 search.setdefault("kimi", {})["apiKey"] = kimi_key
 
-    data.pop("armorer", None)
+    armorer_cfg = data.setdefault("armorer", {})
+    armorer_cfg["telegramProxy"] = telegram_proxy_contract
     _apply_openclaw_otel_diagnostics(data, install_dir.name)
 
     _save_json_dict(config_path, data)

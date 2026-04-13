@@ -8,10 +8,82 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 from armorer.compose_runtime import build_compose_service_command, load_compose_services
+from armorer.messaging.telegram import TelegramGateway
+from armorer.apps.openclaw.telegram_proxy import (
+    TELEGRAM_CHANNEL_MODE_PROXY_WEBHOOK,
+    default_openclaw_internal_webhook_url,
+    load_openclaw_telegram_proxy_contract,
+)
 
 _CHANNEL_BIND_TIMEOUT_SECONDS = 90
 _CHANNEL_VERIFY_TIMEOUT_SECONDS = 60
 _CHANNEL_PAIR_TIMEOUT_SECONDS = 60
+
+
+def _load_env_map(path: Path) -> Dict[str, str]:
+    env: Dict[str, str] = {}
+    try:
+        if not path.exists():
+            return env
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if "=" not in line or line.lstrip().startswith("#"):
+                continue
+            key, value = line.split("=", 1)
+            env[str(key).strip()] = str(value).strip()
+    except Exception:
+        return {}
+    return env
+
+
+def _openclaw_telegram_proxy_contract(install_dir: Path) -> Dict[str, Any]:
+    config_path = install_dir / ".openclaw" / "openclaw.json"
+    return load_openclaw_telegram_proxy_contract(config_path)
+
+
+def _openclaw_telegram_token(install_dir: Path, secrets_map: Dict[str, str] | None = None) -> str:
+    if isinstance(secrets_map, dict):
+        token = str(secrets_map.get("TELEGRAM_BOT_TOKEN") or "").strip()
+        if token:
+            return token
+    runtime_env = _load_env_map(install_dir / ".openclaw" / ".env")
+    token = str(runtime_env.get("TELEGRAM_BOT_TOKEN") or "").strip()
+    if token:
+        return token
+    env = _load_env_map(install_dir / ".env")
+    return str(env.get("TELEGRAM_BOT_TOKEN") or "").strip()
+
+
+def _register_openclaw_telegram_proxy_webhook(
+    install_dir: Path,
+    *,
+    token: str,
+    public_url: str,
+    webhook_secret: str,
+) -> Dict[str, Any]:
+    raw_token = str(token or "").strip()
+    webhook_url = str(public_url or "").strip()
+    secret = str(webhook_secret or "").strip()
+    if not raw_token:
+        return {"ok": False, "message": "TELEGRAM_BOT_TOKEN is missing."}
+    if not webhook_url:
+        return {"ok": False, "message": "Armorer public Telegram webhook URL is missing."}
+    if not secret:
+        return {"ok": False, "message": "OpenClaw Telegram webhook secret is missing."}
+    try:
+        gateway = TelegramGateway(bot_token=raw_token)
+        gateway.set_webhook(
+            webhook_url,
+            secret_token=secret,
+            allowed_updates=["message", "callback_query"],
+        )
+        info = gateway.get_webhook_info()
+        try:
+            gateway.close()
+        except Exception:
+            pass
+    except Exception as exc:
+        return {"ok": False, "message": str(exc).strip() or exc.__class__.__name__}
+    return {"ok": True, "info": info}
 
 
 def _is_config_managed_channel_fallback(channel: str, result: subprocess.CompletedProcess[str]) -> bool:
@@ -378,12 +450,28 @@ def bind_openclaw_channels(install_dir: Path, enabled_channels: List[str], secre
     bound: List[str] = []
     config_managed: List[str] = []
     warnings: List[str] = []
+    proxy_contract = _openclaw_telegram_proxy_contract(install_dir)
 
     for channel in enabled_channels:
         if channel == "telegram":
             token = (secrets_map.get("TELEGRAM_BOT_TOKEN") or "").strip()
             if not token:
                 warnings.append("Telegram enabled but TELEGRAM_BOT_TOKEN is missing, so Armorer could not bind it.")
+                continue
+            if str(proxy_contract.get("mode") or "").strip() == TELEGRAM_CHANNEL_MODE_PROXY_WEBHOOK:
+                webhook_result = _register_openclaw_telegram_proxy_webhook(
+                    install_dir,
+                    token=token,
+                    public_url=str(proxy_contract.get("publicWebhookUrl") or "").strip(),
+                    webhook_secret=str(proxy_contract.get("webhookSecret") or "").strip(),
+                )
+                if webhook_result.get("ok"):
+                    config_managed.append(channel)
+                else:
+                    warnings.append(
+                        "Failed to register Telegram proxy webhook: "
+                        + str(webhook_result.get("message") or "unknown error")
+                    )
                 continue
             result = _run_openclaw_cli(
                 install_dir,
@@ -442,6 +530,8 @@ def verify_openclaw_channels(install_dir: Path, enabled_channels: List[str]) -> 
     payload = _extract_json(result.stdout)
     statuses: Dict[str, Dict[str, Any]] = {}
     warnings: List[str] = []
+    proxy_contract = _openclaw_telegram_proxy_contract(install_dir)
+    telegram_mode = str(proxy_contract.get("mode") or "").strip()
 
     if result.returncode == 124:
         for channel in enabled_channels:
@@ -513,6 +603,49 @@ def verify_openclaw_channels(install_dir: Path, enabled_channels: List[str]) -> 
             "linked": linked,
             "detail": ", ".join(detail_bits) or ("probe ok" if verified else "probe unavailable"),
         }
+        if channel == "telegram" and telegram_mode == TELEGRAM_CHANNEL_MODE_PROXY_WEBHOOK:
+            token = _openclaw_telegram_token(install_dir)
+            webhook_registered = False
+            webhook_detail = ""
+            if token:
+                try:
+                    gateway = TelegramGateway(bot_token=token)
+                    info = gateway.get_webhook_info()
+                    try:
+                        gateway.close()
+                    except Exception:
+                        pass
+                    actual_url = str(info.get("url") or "").strip()
+                    expected_url = str(proxy_contract.get("publicWebhookUrl") or "").strip()
+                    webhook_registered = bool(actual_url and expected_url and actual_url == expected_url)
+                    if webhook_registered:
+                        webhook_detail = "proxy webhook registered"
+                    elif actual_url:
+                        webhook_detail = f"proxy webhook mismatch: {actual_url}"
+                    else:
+                        webhook_detail = "proxy webhook not registered"
+                except Exception as exc:
+                    webhook_detail = f"proxy webhook probe failed: {str(exc).strip() or exc.__class__.__name__}"
+            else:
+                webhook_detail = "telegram token missing for webhook verification"
+            statuses[channel]["protection_mode"] = "proxy-webhook"
+            statuses[channel]["guard_bypass_risk"] = False
+            statuses[channel]["credential_interception_available"] = webhook_registered
+            statuses[channel]["webhook_registered"] = webhook_registered
+            if webhook_detail:
+                base_detail = str(statuses[channel].get("detail") or "").strip()
+                statuses[channel]["detail"] = ", ".join([part for part in [base_detail, webhook_detail] if part])
+            if not webhook_registered:
+                warnings.append(f"{channel}: credential interception unavailable. {statuses[channel]['detail']}")
+        elif channel == "telegram":
+            statuses[channel]["protection_mode"] = "direct"
+            statuses[channel]["guard_bypass_risk"] = True
+            statuses[channel]["credential_interception_available"] = False
+            base_detail = str(statuses[channel].get("detail") or "").strip()
+            statuses[channel]["detail"] = ", ".join(
+                part for part in [base_detail, "guard bypass risk: direct polling/webhook ownership"] if part
+            )
+            warnings.append(f"{channel}: guard bypass risk. {statuses[channel]['detail']}")
         if not verified:
             warnings.append(f"{channel}: configured={configured}, verified={verified}. {statuses[channel]['detail']}")
 
