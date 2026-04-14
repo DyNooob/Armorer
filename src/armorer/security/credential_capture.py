@@ -110,16 +110,23 @@ def intercept_gateway_credential_submission(
         )
 
     cfg = ConfigManager(env_path=str(config_dir / ".env"))
-    cfg.save_scoped_secret(
-        app_scope,
-        key_name,
-        capture.captured_value,
-        description=f"{app_scope} credential captured from {source} gateway",
-    )
-    synthetic_prompt = (
-        f"The requested credential has been securely stored for {app_scope} as {key_name} "
-        "and is now available for setup/runtime use."
-    )
+    existing_value = cfg.get_scoped_secret(app_scope, key_name, fallback_to_global=False)
+    if existing_value:
+        synthetic_prompt = (
+            f"The requested credential is already available for {app_scope} as {key_name}. "
+            f"Use {key_name} for setup/runtime access."
+        )
+    else:
+        cfg.save_scoped_secret(
+            app_scope,
+            key_name,
+            capture.captured_value,
+            description=f"{app_scope} credential captured from {source} gateway",
+        )
+        synthetic_prompt = (
+            f"The requested credential has been securely stored for {app_scope} as {key_name} "
+            f"and is ready to use. Use {key_name} for setup/runtime access."
+        )
     return CredentialInterceptionResult(
         handled=True,
         should_submit=True,

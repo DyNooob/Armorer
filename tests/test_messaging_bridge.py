@@ -2506,6 +2506,7 @@ def test_telegram_core_bridge_intercepts_openclaw_credential_before_submit(tmp_p
     assert out == {"ok": True}
     forwarded_prompt = relay.submit_task.call_args.kwargs["prompt"]
     assert "securely stored for openclaw as OPENROUTER_API_KEY" in forwarded_prompt
+    assert "Use OPENROUTER_API_KEY for setup/runtime access." in forwarded_prompt
     assert secret not in forwarded_prompt
     cfg = ConfigManager(env_path=str(tmp_path / ".env"))
     assert cfg.get_scoped_secret("openclaw", "OPENROUTER_API_KEY", fallback_to_global=False) == secret
@@ -2571,9 +2572,52 @@ def test_signal_core_bridge_intercepts_openclaw_telegram_token_before_submit(tmp
     assert out == {"ok": True}
     forwarded_prompt = relay.submit_task.call_args.kwargs["prompt"]
     assert "securely stored for openclaw as TELEGRAM_BOT_TOKEN" in forwarded_prompt
+    assert "Use TELEGRAM_BOT_TOKEN for setup/runtime access." in forwarded_prompt
     assert secret not in forwarded_prompt
     cfg = ConfigManager(env_path=str(tmp_path / ".env"))
     assert cfg.get_scoped_secret("openclaw", "TELEGRAM_BOT_TOKEN", fallback_to_global=False) == secret
+
+
+def test_telegram_core_bridge_reuses_existing_openclaw_credential_name(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("ARMORER_CONFIG_DIR", str(tmp_path))
+    conversation_id = "telegram:777:9911"
+    (tmp_path / "pending_decisions.json").write_text(
+        json.dumps(
+            {
+                conversation_id: {
+                    "type": "openclaw_setup",
+                    "step": "provider_key",
+                    "state": {"provider": "openai", "provider_key_name": "OPENAI_API_KEY"},
+                }
+            }
+        )
+    )
+    cfg = ConfigManager(env_path=str(tmp_path / ".env"))
+    cfg.save_scoped_secret(
+        "openclaw",
+        "OPENAI_API_KEY",
+        "sk-existing-value-123",
+        description="existing openclaw credential",
+    )
+    gateway = MagicMock()
+    relay = MagicMock()
+    relay.config_dir = tmp_path
+    relay.last_submit_cleanup = []
+    relay.submit_task.return_value = "task-1"
+    relay.wait_for_response.return_value = {"id": "task-1", "message": "stored", "raw": {}}
+    gateway.send_message.return_value = {"ok": True}
+    bridge = TelegramCoreBridge(gateway=gateway, relay=relay, response_timeout=30)
+
+    new_secret = "sk-proj-abcdefghijklmnopqrstuvwxyz1234567890ABCD"
+    out = bridge._submit_to_core(channel_id="777", user_id="9911", prompt=new_secret, reply_to="42")
+
+    assert out == {"ok": True}
+    forwarded_prompt = relay.submit_task.call_args.kwargs["prompt"]
+    assert "already available for openclaw as OPENAI_API_KEY" in forwarded_prompt
+    assert "Use OPENAI_API_KEY for setup/runtime access." in forwarded_prompt
+    assert "securely stored" not in forwarded_prompt
+    assert new_secret not in forwarded_prompt
+    assert cfg.get_scoped_secret("openclaw", "OPENAI_API_KEY", fallback_to_global=False) == "sk-existing-value-123"
 
 
 def test_signal_core_bridge_run_once_recovers_when_normalize_event_also_fails(tmp_path: Path):
