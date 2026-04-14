@@ -9,11 +9,14 @@ from typing import Any, Dict, List
 
 from armorer.compose_runtime import build_compose_service_command, load_compose_services
 from armorer.messaging.telegram import TelegramGateway
+from armorer.registry import AppRegistry
 from armorer.apps.openclaw.telegram_proxy import (
     TELEGRAM_CHANNEL_MODE_PROXY_WEBHOOK,
+    build_openclaw_telegram_proxy_contract,
+    ensure_openclaw_telegram_webhook_secret,
     default_openclaw_internal_webhook_url,
-    load_openclaw_telegram_proxy_contract,
 )
+from armorer.openclaw_config import resolve_openclaw_registered_install_path
 
 _CHANNEL_BIND_TIMEOUT_SECONDS = 90
 _CHANNEL_VERIFY_TIMEOUT_SECONDS = 60
@@ -36,8 +39,36 @@ def _load_env_map(path: Path) -> Dict[str, str]:
 
 
 def _openclaw_telegram_proxy_contract(install_dir: Path) -> Dict[str, Any]:
-    config_path = install_dir / ".openclaw" / "openclaw.json"
-    return load_openclaw_telegram_proxy_contract(config_path)
+    try:
+        registry = AppRegistry()
+        for app in registry.list_apps():
+            candidate = Path(getattr(app, "install_path", "") or "").expanduser()
+            if not candidate:
+                continue
+            try:
+                resolved = resolve_openclaw_registered_install_path(candidate)
+            except Exception:
+                continue
+            if resolved == install_dir:
+                state = dict(getattr(app, "app_config_state", {}) or {})
+                contract = build_openclaw_telegram_proxy_contract(
+                    mode=state.get("telegram_channel_mode"),
+                    public_webhook_url=state.get("telegram_public_webhook_url") or "",
+                    internal_webhook_url=state.get("telegram_internal_webhook_url")
+                    or default_openclaw_internal_webhook_url(),
+                    webhook_secret=ensure_openclaw_telegram_webhook_secret(
+                        state.get("telegram_webhook_secret") or ""
+                    ),
+                )
+                return contract
+    except Exception:
+        pass
+    return build_openclaw_telegram_proxy_contract(
+        mode="direct",
+        public_webhook_url="",
+        internal_webhook_url=default_openclaw_internal_webhook_url(),
+        webhook_secret="",
+    )
 
 
 def _openclaw_telegram_token(install_dir: Path, secrets_map: Dict[str, str] | None = None) -> str:

@@ -44,9 +44,10 @@ from armorer.apps.openclaw import (
 from armorer.apps.openclaw.config_adapter import OPENCLAW_PROVIDER_ENV_KEYS
 from armorer.apps.openclaw.telegram_proxy import (
     TELEGRAM_CHANNEL_MODE_PROXY_WEBHOOK,
+    build_openclaw_telegram_proxy_contract,
     build_openclaw_public_webhook_url,
     default_openclaw_internal_webhook_url,
-    load_openclaw_telegram_proxy_contract,
+    ensure_openclaw_telegram_webhook_secret,
     normalize_openclaw_telegram_channel_mode,
 )
 from armorer.openclaw_config import resolve_openclaw_registered_install_path
@@ -1650,7 +1651,15 @@ def prepare_openclaw_telegram_webhook_relay(
     if not ok or install_dir is None:
         return {"ok": False, "status_code": 404, "message": message}
 
-    proxy_contract = load_openclaw_telegram_proxy_contract(install_dir / ".openclaw" / "openclaw.json")
+    registry = AppRegistry()
+    app = registry.get_app(agent)
+    app_state = dict(getattr(app, "app_config_state", {}) or {})
+    proxy_contract = build_openclaw_telegram_proxy_contract(
+        mode=app_state.get("telegram_channel_mode"),
+        public_webhook_url=app_state.get("telegram_public_webhook_url") or "",
+        internal_webhook_url=app_state.get("telegram_internal_webhook_url") or default_openclaw_internal_webhook_url(),
+        webhook_secret=ensure_openclaw_telegram_webhook_secret(app_state.get("telegram_webhook_secret") or ""),
+    )
     if str(proxy_contract.get("mode") or "").strip() != TELEGRAM_CHANNEL_MODE_PROXY_WEBHOOK:
         return {
             "ok": False,
