@@ -1003,6 +1003,44 @@ class ConversationGuard:
                 return txt[:400]
         return ""
 
+    def notify_credential_capture(
+        self,
+        *,
+        conversation_id: str,
+        source: str,
+        app_name: str,
+        key_name: str,
+        credential_type: str = "",
+        confidence: float = 0.95,
+    ) -> bool:
+        settings = self.get_guard_settings()
+        alert_chat_id = str(settings.get("telegram_alert_chat_id", "") or "").strip()
+        app_label = str(app_name or conversation_id or "unknown").strip()
+        key_label = str(key_name or "CREDENTIAL").strip()
+        credential_label = str(credential_type or "credential").strip()
+        input_preview = f"Credential captured for {app_label} as {key_label}."
+        output_preview = (
+            f"Armorer intercepted the {credential_label} and replaced the raw value with {key_label} "
+            "before forwarding it downstream."
+        )
+        snippet = f"Input: {input_preview}\nOutput: {output_preview}"
+        reasons = [
+            "heuristic:credentials",
+            f"credential_capture:{credential_label}",
+            f"credential_name:{key_label}",
+        ]
+        return self.notify_suspicious(
+            channel_id=alert_chat_id,
+            conversation_id=conversation_id,
+            source=source,
+            snippet=snippet,
+            reasons=reasons,
+            confidence=max(float(confidence or 0.0), 0.95),
+            app_name=app_label,
+            input_preview=input_preview,
+            output_preview=output_preview,
+        )
+
     def _load_controls(self) -> dict[str, Any]:
         if not self.controls_file.exists():
             return {}

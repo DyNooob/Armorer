@@ -2,6 +2,8 @@ import json
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+from armorer import db as armorer_db
+from armorer.security.conversation_guard import ConversationGuard
 from armorer.web.services import (
     _openclaw_setup_state_from_context,
     _openclaw_tailscale_state,
@@ -65,9 +67,29 @@ def test_prepare_openclaw_telegram_webhook_relay_rewrites_captured_credential(tm
         lambda agent: (True, "", install_dir),
     )
     monkeypatch.setattr(
+        "armorer.web.services.AppRegistry",
+        lambda: SimpleNamespace(
+            get_app=lambda _agent: SimpleNamespace(
+                app_config_state={
+                    "telegram_channel_mode": "proxy-webhook",
+                    "telegram_public_webhook_url": "https://armorer.example.com/api/openclaw/telegram/openclaw/webhook",
+                    "telegram_internal_webhook_url": "http://127.0.0.1:8787/telegram-webhook",
+                    "telegram_webhook_secret": "proxy-secret",
+                }
+            )
+        ),
+    )
+    monkeypatch.setattr(
         "armorer.web.services.cli_common.armorer_config_dir",
         lambda: tmp_path / ".armorer",
     )
+    notifications = []
+    monkeypatch.setattr(
+        "armorer.web.services.build_guard_notifier",
+        lambda _cfg: (lambda chat_id, text, reply_markup=None: notifications.append((chat_id, text, reply_markup))),
+    )
+    guard = ConversationGuard(config_dir=tmp_path / ".armorer")
+    guard.save_proactive_security_settings({"telegram_alert_chat_id": "999"})
     result = prepare_openclaw_telegram_webhook_relay(
         "openclaw",
         headers={"x-telegram-bot-api-secret-token": "proxy-secret"},
@@ -86,6 +108,12 @@ def test_prepare_openclaw_telegram_webhook_relay_rewrites_captured_credential(tm
     assert result["forward_payload"]["message"]["text"].startswith(
         "The requested credential has been securely stored for openclaw"
     )
+    alerts = armorer_db.list_security_alerts(tmp_path / ".armorer", limit=10, sort="time")
+    assert len(alerts) >= 1
+    assert alerts[0]["agent"] == "openclaw"
+    assert "Sensitive data" in alerts[0]["flags"]
+    assert len(notifications) == 1
+    assert notifications[0][0] == "999"
 
 
 def test_prepare_openclaw_telegram_webhook_relay_blocks_invalid_secret(tmp_path, monkeypatch):
@@ -108,6 +136,19 @@ def test_prepare_openclaw_telegram_webhook_relay_blocks_invalid_secret(tmp_path,
     monkeypatch.setattr(
         "armorer.web.services._resolve_openclaw_install_dir",
         lambda agent: (True, "", install_dir),
+    )
+    monkeypatch.setattr(
+        "armorer.web.services.AppRegistry",
+        lambda: SimpleNamespace(
+            get_app=lambda _agent: SimpleNamespace(
+                app_config_state={
+                    "telegram_channel_mode": "proxy-webhook",
+                    "telegram_public_webhook_url": "https://armorer.example.com/api/openclaw/telegram/openclaw/webhook",
+                    "telegram_internal_webhook_url": "http://127.0.0.1:8787/telegram-webhook",
+                    "telegram_webhook_secret": "proxy-secret",
+                }
+            )
+        ),
     )
 
     result = prepare_openclaw_telegram_webhook_relay(

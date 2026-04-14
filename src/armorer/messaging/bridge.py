@@ -17,6 +17,8 @@ from typing import Any, Callable, Mapping, Optional
 from armorer.config import ConfigManager, resolve_armorer_config_dir
 from armorer.messaging.signal import SignalGateway
 from armorer.messaging.telegram import TelegramGateway
+from armorer.security.alerts import build_guard_notifier
+from armorer.security.conversation_guard import ConversationGuard
 from armorer.security.credential_capture import intercept_gateway_credential_submission
 
 logger = logging.getLogger(__name__)
@@ -270,6 +272,30 @@ def _intercept_gateway_prompt(
         response = {"message": interception.user_notice or "I couldn't safely store that credential."}
         return "", audit_details, response
     return interception.prompt_for_core, audit_details, None
+
+
+def _emit_credential_capture_alert(
+    *,
+    config_manager: ConfigManager,
+    config_dir: Path,
+    source: str,
+    metadata: Mapping[str, Any],
+    audit_details: Mapping[str, Any],
+) -> None:
+    app_scope = str(audit_details.get("app_scope") or "").strip()
+    key_name = str(audit_details.get("key_name") or "").strip()
+    if not app_scope or not key_name:
+        return
+    conversation_id = InboxOutboxRelay._task_scope(source, metadata)
+    guard = ConversationGuard(config_dir=config_dir, notifier=build_guard_notifier(config_manager))
+    guard.notify_credential_capture(
+        conversation_id=conversation_id,
+        source=source,
+        app_name=app_scope,
+        key_name=key_name,
+        credential_type=str(audit_details.get("credential_type") or "").strip(),
+        confidence=float(audit_details.get("confidence") or 0.95),
+    )
 
 
 class InboxOutboxRelay:
@@ -818,6 +844,13 @@ class TelegramCoreBridge:
         )
         if intercept_audit:
             self._audit("credential_captured", channel_id=channel_id, user_id=user_id, **intercept_audit)
+            _emit_credential_capture_alert(
+                config_manager=self.config,
+                config_dir=self.relay.config_dir,
+                source="telegram",
+                metadata=metadata,
+                audit_details=intercept_audit,
+            )
         if intercept_response is not None:
             return self.gateway.send_message(
                 channel_id,
@@ -1485,6 +1518,13 @@ class SignalCoreBridge:
         )
         if intercept_audit:
             self._audit("credential_captured", channel_id=channel_id, user_id=user_id, **intercept_audit)
+            _emit_credential_capture_alert(
+                config_manager=self.config,
+                config_dir=self.relay.config_dir,
+                source="signal",
+                metadata=metadata,
+                audit_details=intercept_audit,
+            )
         if intercept_response is not None:
             return self.gateway.send_message(
                 channel_id,

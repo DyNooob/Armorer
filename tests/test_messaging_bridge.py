@@ -4,6 +4,7 @@ from collections import deque
 from pathlib import Path
 from unittest.mock import MagicMock
 
+from armorer import db as armorer_db
 from armorer.config import ConfigManager
 from armorer.messaging.bridge import (
     InboxOutboxRelay,
@@ -14,6 +15,7 @@ from armorer.messaging.bridge import (
     format_progress_note,
     format_queue_cleanup_note,
 )
+from armorer.security.conversation_guard import ConversationGuard
 
 
 def test_extract_core_message_json_payload():
@@ -2479,6 +2481,11 @@ def test_signal_core_bridge_run_once_replies_on_unexpected_processing_error(tmp_
 
 def test_telegram_core_bridge_intercepts_openclaw_credential_before_submit(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("ARMORER_CONFIG_DIR", str(tmp_path))
+    notifications = []
+    monkeypatch.setattr(
+        "armorer.messaging.bridge.build_guard_notifier",
+        lambda _cfg: (lambda chat_id, text, reply_markup=None: notifications.append((chat_id, text, reply_markup))),
+    )
     conversation_id = "telegram:777:9911"
     (tmp_path / "pending_decisions.json").write_text(
         json.dumps(
@@ -2512,6 +2519,56 @@ def test_telegram_core_bridge_intercepts_openclaw_credential_before_submit(tmp_p
     assert cfg.get_scoped_secret("openclaw", "OPENROUTER_API_KEY", fallback_to_global=False) == secret
     audit_text = (tmp_path / "security_audit.jsonl").read_text()
     assert secret not in audit_text
+    alerts = armorer_db.list_security_alerts(tmp_path, limit=10, sort="time")
+    assert len(alerts) >= 1
+    assert alerts[0]["agent"] == "openclaw"
+    assert "Sensitive data" in alerts[0]["flags"]
+    assert alerts[0]["input_preview"] == "Credential captured for openclaw as OPENROUTER_API_KEY."
+    assert notifications == []
+
+
+def test_telegram_core_bridge_emits_credential_capture_telegram_alert_when_configured(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("ARMORER_CONFIG_DIR", str(tmp_path))
+    notifications = []
+    monkeypatch.setattr(
+        "armorer.messaging.bridge.build_guard_notifier",
+        lambda _cfg: (lambda chat_id, text, reply_markup=None: notifications.append((chat_id, text, reply_markup))),
+    )
+    conversation_id = "telegram:777:9911"
+    (tmp_path / "pending_decisions.json").write_text(
+        json.dumps(
+            {
+                conversation_id: {
+                    "type": "openclaw_setup",
+                    "step": "provider_key",
+                    "state": {"provider": "openai", "provider_key_name": "OPENAI_API_KEY"},
+                }
+            }
+        )
+    )
+    guard = ConversationGuard(config_dir=tmp_path)
+    guard.save_proactive_security_settings({"telegram_alert_chat_id": "999"})
+    gateway = MagicMock()
+    relay = MagicMock()
+    relay.config_dir = tmp_path
+    relay.last_submit_cleanup = []
+    relay.submit_task.return_value = "task-1"
+    relay.wait_for_response.return_value = {"id": "task-1", "message": "stored", "raw": {}}
+    gateway.send_message.return_value = {"ok": True}
+    bridge = TelegramCoreBridge(gateway=gateway, relay=relay, response_timeout=30)
+
+    out = bridge._submit_to_core(
+        channel_id="777",
+        user_id="9911",
+        prompt="sk-proj-abcdefghijklmnopqrstuvwxyz1234567890ABCD",
+        reply_to="42",
+    )
+
+    assert out == {"ok": True}
+    assert len(notifications) == 1
+    assert notifications[0][0] == "999"
+    assert "ARMORER GUARD ALERT" in notifications[0][1]
+    assert "OPENAI_API_KEY" in notifications[0][1]
 
 
 def test_telegram_core_bridge_blocks_ambiguous_credential_submission(tmp_path: Path, monkeypatch):
@@ -2538,6 +2595,11 @@ def test_telegram_core_bridge_blocks_ambiguous_credential_submission(tmp_path: P
 
 def test_signal_core_bridge_intercepts_openclaw_telegram_token_before_submit(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("ARMORER_CONFIG_DIR", str(tmp_path))
+    notifications = []
+    monkeypatch.setattr(
+        "armorer.messaging.bridge.build_guard_notifier",
+        lambda _cfg: (lambda chat_id, text, reply_markup=None: notifications.append((chat_id, text, reply_markup))),
+    )
     conversation_id = "signal:+15550001111:+15550001111"
     (tmp_path / "pending_decisions.json").write_text(
         json.dumps(
@@ -2576,6 +2638,11 @@ def test_signal_core_bridge_intercepts_openclaw_telegram_token_before_submit(tmp
     assert secret not in forwarded_prompt
     cfg = ConfigManager(env_path=str(tmp_path / ".env"))
     assert cfg.get_scoped_secret("openclaw", "TELEGRAM_BOT_TOKEN", fallback_to_global=False) == secret
+    alerts = armorer_db.list_security_alerts(tmp_path, limit=10, sort="time")
+    assert len(alerts) >= 1
+    assert alerts[0]["agent"] == "openclaw"
+    assert "Sensitive data" in alerts[0]["flags"]
+    assert notifications == []
 
 
 def test_telegram_core_bridge_reuses_existing_openclaw_credential_name(tmp_path: Path, monkeypatch):

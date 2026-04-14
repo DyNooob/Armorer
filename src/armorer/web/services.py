@@ -28,6 +28,7 @@ from armorer.config import ConfigManager
 from armorer.core.telegram_setup import _discover_targets_from_updates, _recommended_ids_from_targets
 from armorer.messaging.telegram import TelegramGateway
 from armorer.registry import AppRegistry
+from armorer.security.alerts import build_guard_notifier
 from armorer.security.conversation_guard import ConversationGuard
 from armorer.tools.app_setup import apply_openclaw_config, get_openclaw_setup_context, set_openclaw_secret
 from armorer.apps.openclaw import (
@@ -1701,6 +1702,18 @@ def prepare_openclaw_telegram_webhook_relay(
                 channel_id=chat_id,
                 user_id=user_id,
                 app_scope=interception.app_scope,
+                key_name=interception.key_name,
+                credential_type=interception.credential_type,
+                confidence=interception.confidence,
+            )
+            guard = ConversationGuard(
+                config_dir=cli_common.armorer_config_dir(),
+                notifier=build_guard_notifier(ConfigManager()),
+            )
+            guard.notify_credential_capture(
+                conversation_id=f"telegram:{chat_id}:{user_id}" if chat_id and user_id else "telegram:openclaw-webhook",
+                source="telegram",
+                app_name=agent,
                 key_name=interception.key_name,
                 credential_type=interception.credential_type,
                 confidence=interception.confidence,
