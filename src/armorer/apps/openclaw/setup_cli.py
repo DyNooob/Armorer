@@ -566,15 +566,21 @@ def run_armorer_managed_openclaw_setup(
         name = str(skill.get("name") or key).strip()
         description = str(skill.get("description") or "").strip()
         ready = bool(skill.get("ready"))
-        suffix = "ready" if ready else "needs setup"
+        selectable = bool(skill.get("selectable", True))
+        status = str(skill.get("status") or "").strip()
+        reason = str(skill.get("reason") or "").strip()
+        suffix = "ready" if ready else (status.replace("_", " ") if status else "needs setup")
         title = f"{name}  ({suffix})"
         if description:
             title += f"  {description}"
+        if reason and not selectable:
+            title += f"  [{reason}]"
         skill_choices.append(
             ui_choice(
                 truncate_menu_text(title, 110),
                 key,
                 checked=key in current_enabled_skills,
+                disabled=reason if not selectable else False,
             )
         )
     if skill_choices:
@@ -589,6 +595,13 @@ def run_armorer_managed_openclaw_setup(
         }
         for skill_name in enabled_skills:
             skill = skill_meta.get(skill_name, {})
+            if not bool(skill.get("selectable", True)):
+                detail = str(skill.get("reason") or "").strip()
+                console.print(
+                    f"[red]{skill_name} is unavailable on this runtime.[/red]"
+                    + (f" {detail}" if detail else "")
+                )
+                return 1
             missing_env = [str(v).strip() for v in skill.get("missing_env") or [] if str(v).strip()]
             for key_name in missing_env:
                 if key_name in secrets:
@@ -600,40 +613,90 @@ def run_armorer_managed_openclaw_setup(
                         return 1
                     secrets[key_name] = str(token).strip()
 
-    with console.status("[bold cyan]Validating OpenClaw setup...[/bold cyan]"):
-        validation = validate_selection(
-            agent,
-            config_patch={
-                "primary_provider": provider,
-                "default_model": model,
-                "enabled_channels": enabled_channels,
-                "enabled_skills": enabled_skills,
-            },
-            secrets=secrets,
-        )
-    if not validation.get("ok"):
-        console.print(f"[red]{validation.get('message', 'OpenClaw setup validation failed.')}[/red]")
-        for msg in validation.get("errors") or []:
-            console.print(f"[red]- {msg}[/red]")
-        for msg in validation.get("warnings") or []:
-            console.print(f"[yellow]- {msg}[/yellow]")
-        for item in validation.get("missing_credentials") or []:
+    config_patch = {
+        "primary_provider": provider,
+        "default_model": model,
+        "enabled_channels": enabled_channels,
+        "enabled_skills": enabled_skills,
+    }
+    while True:
+        with console.status("[bold cyan]Validating OpenClaw setup...[/bold cyan]"):
+            validation = validate_selection(
+                agent,
+                config_patch=config_patch,
+                secrets=secrets,
+            )
+        if not validation.get("ok"):
+            console.print(f"[red]{validation.get('message', 'OpenClaw setup validation failed.')}[/red]")
+            for msg in validation.get("errors") or []:
+                console.print(f"[red]- {msg}[/red]")
+            for msg in validation.get("warnings") or []:
+                console.print(f"[yellow]- {msg}[/yellow]")
+            for item in validation.get("missing_credentials") or []:
+                key_name = str((item or {}).get("key") or "").strip()
+                if key_name:
+                    console.print(f"[yellow]- Missing credential: {key_name}[/yellow]")
+            return 1
+        missing_credentials = [
+            item
+            for item in (validation.get("missing_credentials") or [])
+            if str((item or {}).get("key") or "").strip()
+        ]
+        if not missing_credentials:
+            break
+        prompted_any = False
+        for item in missing_credentials:
+            key_name = str((item or {}).get("key") or "").strip()
+            if not key_name or key_name in secrets:
+                continue
+            reason = str((item or {}).get("reason") or "").strip()
+            if reason:
+                console.print(f"[yellow]{key_name} is still required: {reason}[/yellow]")
+            token = password_prompt(f"Enter {key_name}:")
+            if not token:
+                console.print(f"[red]{key_name} is required to continue setup.[/red]")
+                return 1
+            secrets[key_name] = str(token).strip()
+            prompted_any = True
+        if prompted_any:
+            continue
+        console.print("[red]OpenClaw setup still reports missing credentials even after prompting for them.[/red]")
+        for item in missing_credentials:
             key_name = str((item or {}).get("key") or "").strip()
             if key_name:
-                console.print(f"[yellow]- Missing credential: {key_name}[/yellow]")
+                console.print(f"[red]- {key_name}[/red]")
         return 1
+    pending_skill_decision = validation.get("pending_skill_decision") or {}
+    unready_skill_action = ""
+    if pending_skill_decision:
+        console.print(f"[yellow]{pending_skill_decision.get('message', 'Some selected skills could not be prepared.')}[/yellow]")
+        for item in pending_skill_decision.get("failed_skills") or []:
+            skill_name = str((item or {}).get("key") or "").strip()
+            reason = str((item or {}).get("reason") or "").strip()
+            if skill_name:
+                detail = f": {reason}" if reason else ""
+                console.print(f"[yellow]- {skill_name}{detail}[/yellow]")
+        choice = ui_select(
+            "How should setup continue?",
+            [
+                ui_choice("Continue without the failed skills", "continue_without_failed"),
+                ui_choice("Stop setup and revise the selected skills", "stop_and_revise"),
+                ui_choice("Retry later after fixing runtime/install support", "retry_after_runtime_changes"),
+            ],
+            "stop_and_revise",
+        )
+        unready_skill_action = str(choice or "stop_and_revise").strip()
+        if unready_skill_action != "continue_without_failed":
+            console.print("[yellow]OpenClaw setup stopped before writing config changes for the failed skills.[/yellow]")
+            return 1
 
     with console.status("[bold cyan]Applying OpenClaw setup...[/bold cyan]"):
         result = apply_config(
             agent,
-            config_patch={
-                "primary_provider": provider,
-                "default_model": model,
-                "enabled_channels": enabled_channels,
-                "enabled_skills": enabled_skills,
-            },
+            config_patch=config_patch,
             secrets=secrets,
             bind_channels=True,
+            unready_skill_action=unready_skill_action,
         )
     if not result.get("ok"):
         console.print(f"[red]{result.get('message', 'OpenClaw setup failed.')}[/red]")

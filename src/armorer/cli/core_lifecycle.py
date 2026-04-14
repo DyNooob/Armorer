@@ -384,6 +384,13 @@ def _read_text_file(path: Path) -> str:
         return ""
 
 
+def _docker_socket_group_id(socket_path: str = "/var/run/docker.sock") -> Optional[int]:
+    try:
+        return int(Path(socket_path).stat().st_gid)
+    except Exception:
+        return None
+
+
 def _terminate_pid(pid: int, *, wait_s: float = 3.0) -> None:
     if not is_pid_alive(pid):
         return
@@ -619,8 +626,12 @@ def list_running_telegram_gateway_pids(exclude_pid: Optional[int] = None, config
     return pids
 
 
-def list_running_host_core_pids(exclude_pid: Optional[int] = None) -> List[int]:
+def list_running_host_core_pids(
+    exclude_pid: Optional[int] = None,
+    config_dir: Optional[Path] = None,
+) -> List[int]:
     current_pid = int(exclude_pid or 0)
+    target_dir = Path(config_dir or armorer_config_dir())
     try:
         result = subprocess.run(
             ["ps", "-axo", "pid=,args="],
@@ -646,6 +657,8 @@ def list_running_host_core_pids(exclude_pid: Optional[int] = None) -> List[int]:
             continue
         if current_pid and pid == current_pid:
             continue
+        if not _process_matches_armorer_config_dir(pid, target_dir):
+            continue
         pids.append(pid)
     return pids
 
@@ -653,7 +666,17 @@ def list_running_host_core_pids(exclude_pid: Optional[int] = None) -> List[int]:
 @contextmanager
 def advisory_lock(lock_path: Path):
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    handle = lock_path.open("a+")
+    try:
+        handle = lock_path.open("a+")
+    except PermissionError:
+        # Recover from stale root-owned lock files left behind by older
+        # container launches when the parent directory is otherwise writable.
+        try:
+            if lock_path.exists():
+                lock_path.unlink()
+            handle = lock_path.open("a+")
+        except Exception:
+            raise
     try:
         try:
             import fcntl
@@ -1104,6 +1127,58 @@ def best_effort_core_autostarts() -> None:
             continue
 
 
+def inspect_armorer_core_runtime(config_dir: Optional[Path] = None) -> Dict[str, Any]:
+    """Report whether Armorer Core is active via Docker or host-process mode."""
+    target_dir = Path(config_dir or armorer_config_dir())
+    container_state = inspect_named_container("armorer-core")
+    if container_state.get("running"):
+        return {
+            "exists": True,
+            "running": True,
+            "mode": "docker",
+            "status": str(container_state.get("status") or "").strip(),
+        }
+
+    pid_file = target_dir / "core-host.pid"
+    try:
+        pid = int(_read_text_file(pid_file) or "0")
+    except Exception:
+        pid = 0
+    if pid and is_pid_alive(pid) and _process_matches_armorer_config_dir(pid, target_dir):
+        return {
+            "exists": True,
+            "running": True,
+            "mode": "host",
+            "status": f"Host process (PID {pid})",
+            "pid": pid,
+        }
+
+    running_pids = list_running_host_core_pids(config_dir=target_dir)
+    if running_pids:
+        active_pid = running_pids[0]
+        try:
+            pid_file.write_text(str(active_pid))
+        except Exception:
+            pass
+        return {
+            "exists": True,
+            "running": True,
+            "mode": "host",
+            "status": f"Host process (PID {active_pid})",
+            "pid": active_pid,
+        }
+
+    if container_state.get("exists"):
+        return {
+            "exists": True,
+            "running": False,
+            "mode": "docker",
+            "status": str(container_state.get("status") or "").strip(),
+        }
+
+    return {"exists": False, "running": False, "mode": "none", "status": ""}
+
+
 def ensure_armorer_core() -> None:
     """Ensure the Armorer Core background service is running and healthy."""
     if os.path.exists("/.dockerenv"):
@@ -1115,17 +1190,14 @@ def ensure_armorer_core() -> None:
     task_signing_key, generated_signing_key = ensure_task_signing_key(config_manager)
 
     host_pid = armorer_config_dir() / "core-host.pid"
-    if host_pid.exists():
-        try:
-            host_core_pid = int(host_pid.read_text().strip() or "0")
-        except Exception:
-            host_core_pid = 0
-        if is_pid_alive(host_core_pid):
-            if generated_signing_key:
-                stop_host_core_process()
-            else:
-                best_effort_core_autostarts()
-                return
+    current_core_state = inspect_armorer_core_runtime()
+    host_core_pid = int(current_core_state.get("pid") or 0)
+    if current_core_state.get("mode") == "host" and current_core_state.get("running"):
+        if generated_signing_key:
+            stop_host_core_process()
+        else:
+            best_effort_core_autostarts()
+            return
 
     core_state = inspect_named_container(core_name)
     image_status = docker_image_status(Path.cwd(), _SELF_DOCKER_IMAGE)
@@ -1176,9 +1248,10 @@ def ensure_armorer_core() -> None:
             "-v", "/var/run/docker.sock:/var/run/docker.sock",
             "-v", f"{project_root / 'src'}:/app/src:ro",
             "-v", f"{host_installed}:/app/installed:rw",
-            "-v", f"{host_config}:/root/.armorer:rw",
+            "-v", f"{host_config}:/armorer-config:rw",
             "-e", f"DOCKER_API_VERSION={docker_version}",
             "-e", f"HOST_PROJECT_ROOT={host_root}",
+            "-e", "ARMORER_CONFIG_DIR=/armorer-config",
             "-e", f"MODEL_PROVIDER={provider_env.get('MODEL_PROVIDER', 'openai')}",
             "-e", f"Armorer_MODEL={provider_env.get('Armorer_MODEL', '')}",
             "-e", f"LANGFUSE_ENABLED={config_manager.get_key('LANGFUSE_ENABLED') or 'false'}",
@@ -1199,6 +1272,11 @@ def ensure_armorer_core() -> None:
                 cmd.extend(["-e", f"{key_name}={provider_env[key_name]}"])
         if os.path.isabs(host_root):
             cmd.extend(["-v", f"{host_root}:{host_root}:rw"])
+        if hasattr(os, "getuid") and hasattr(os, "getgid"):
+            cmd.extend(["--user", f"{os.getuid()}:{os.getgid()}"])
+        docker_socket_gid = _docker_socket_group_id()
+        if docker_socket_gid is not None:
+            cmd.extend(["--group-add", str(docker_socket_gid)])
 
         ollama_url = provider_env.get("OLLAMA_BASE_URL")
         if ollama_url:

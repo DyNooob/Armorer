@@ -275,9 +275,10 @@ def test_openclaw_setup_get_accepts_valid_token(monkeypatch):
 
 def test_openclaw_setup_post_accepts_valid_token(monkeypatch):
     monkeypatch.setenv("ARMORER_UI_API_TOKEN", "secret-token")
+    seen = {}
     monkeypatch.setattr(
         "armorer.web.api.apply_openclaw_setup",
-        lambda agent, payload: {
+        lambda agent, payload, public_base_url="": seen.update({"agent": agent, "payload": payload, "public_base_url": public_base_url}) or {
             "ok": True,
             "message": f"Applied setup for {agent}",
             "setup": {"requires_setup": False},
@@ -293,10 +294,76 @@ def test_openclaw_setup_post_accepts_valid_token(monkeypatch):
             "reuseArmorerTelegramIdentity": True,
             "enabledSkills": ["blogwatcher"],
             "webSearchProvider": "disabled",
+            "extraSecrets": {"NOTION_API_KEY": "ntn-secret"},
         },
     )
     assert resp.status_code == 200
     assert resp.json()["setup"]["requires_setup"] is False
+    assert seen["payload"]["extraSecrets"]["NOTION_API_KEY"] == "ntn-secret"
+    assert seen["public_base_url"] == "http://testserver"
+
+
+def test_openclaw_telegram_webhook_proxy_route_forwards_payload(monkeypatch):
+    monkeypatch.setattr(
+        "armorer.web.api.prepare_openclaw_telegram_webhook_relay",
+        lambda agent, headers, payload: {
+            "ok": True,
+            "forward": True,
+            "forward_url": "http://127.0.0.1:8787/telegram-webhook",
+            "forward_headers": {"X-Telegram-Bot-Api-Secret-Token": "proxy-secret"},
+            "forward_payload": {"message": {"text": "safe"}},
+        },
+    )
+
+    class _Response:
+        status_code = 200
+        content = b'{"ok":true}'
+        headers = {"content-type": "application/json"}
+
+    class _Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, url, headers=None, json=None):
+            assert url == "http://127.0.0.1:8787/telegram-webhook"
+            assert headers == {"X-Telegram-Bot-Api-Secret-Token": "proxy-secret"}
+            assert json == {"message": {"text": "safe"}}
+            return _Response()
+
+    monkeypatch.setattr("armorer.web.api.httpx.AsyncClient", lambda **kwargs: _Client())
+
+    resp = client.post(
+        "/api/openclaw/telegram/openclaw/webhook",
+        headers={"X-Telegram-Bot-Api-Secret-Token": "proxy-secret"},
+        json={"message": {"text": "hello"}},
+    )
+
+    assert resp.status_code == 200
+    assert resp.json() == {"ok": True}
+
+
+def test_openclaw_secret_post_accepts_valid_token(monkeypatch):
+    monkeypatch.setenv("ARMORER_UI_API_TOKEN", "secret-token")
+    seen = {}
+    monkeypatch.setattr(
+        "armorer.web.api.save_openclaw_secret",
+        lambda agent, key, value: seen.update({"agent": agent, "key": key, "value": value}) or {
+            "ok": True,
+            "message": f"Saved {key} for {agent}",
+            "setup": {"requires_setup": True},
+        },
+    )
+    resp = client.post(
+        "/api/openclaw/secret?agent=openclaw",
+        headers={"X-ARMORER-UI-TOKEN": "secret-token"},
+        json={"key": "NOTION_API_KEY", "value": "ntn-secret"},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["message"] == "Saved NOTION_API_KEY for openclaw"
+    assert seen == {"agent": "openclaw", "key": "NOTION_API_KEY", "value": "ntn-secret"}
 
 
 def test_openclaw_native_ui_approve_requires_token(monkeypatch):
@@ -664,7 +731,7 @@ def test_openclaw_chat_turn_persists_suspicious_ui_prompt(tmp_path, monkeypatch)
     (config_dir / "guard_settings.json").write_text(
         json.dumps(
             {
-                "llm_guard_enabled": False,
+                "guard_enabled": False,
                 "alerting_enabled": True,
                 "input_scanners": {},
                 "output_scanners": {},
@@ -714,7 +781,7 @@ def test_openclaw_chat_turn_stores_suspicious_reply_as_output_preview(tmp_path, 
     (config_dir / "guard_settings.json").write_text(
         json.dumps(
             {
-                "llm_guard_enabled": False,
+                "guard_enabled": False,
                 "alerting_enabled": True,
                 "input_scanners": {},
                 "output_scanners": {},

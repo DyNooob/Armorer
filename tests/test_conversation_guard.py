@@ -63,7 +63,7 @@ def test_guard_creates_default_settings_file(tmp_path: Path):
     assert settings_file.exists()
 
     settings = guard.get_guard_settings()
-    assert isinstance(settings.get("llm_guard_enabled"), bool)
+    assert isinstance(settings.get("guard_enabled"), bool)
     assert isinstance(settings.get("input_scanners"), dict)
     assert isinstance(settings.get("output_scanners"), dict)
 
@@ -74,7 +74,7 @@ def test_guard_defaults_llm_guard_disabled_when_device_support_is_disabled(tmp_p
     guard = ConversationGuard(config_dir=tmp_path)
     settings = guard.get_guard_settings()
 
-    assert settings["llm_guard_enabled"] is False
+    assert settings["guard_enabled"] is False
 
 
 def test_guard_settings_persist_scanner_changes(tmp_path: Path):

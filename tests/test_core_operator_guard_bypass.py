@@ -64,3 +64,45 @@ def test_signal_conversation_id_scopes_history_by_channel_and_user(tmp_path: Pat
     )
 
     assert cid == "signal:group-1:+15550001111"
+
+
+def test_build_run_context_reuses_conversation_session_for_telegram(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("ARMORER_REQUIRE_REMOTE_TASK_SIGNATURES", "false")
+    config_dir = tmp_path / "armorer"
+    config_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(AppRegistry, "REGISTRY_FILE", config_dir / "registry.json")
+    monkeypatch.setattr(ConfigManager, "VAULT_FILE", config_dir / "vault.json")
+    monkeypatch.setattr(ConfigManager, "CONFIG_DIR", config_dir)
+    (config_dir / "vault.json").write_text(json.dumps({"keys": {}, "secrets": {}}, indent=2))
+
+    handler = ArmorerCoreHandler(config_dir=config_dir)
+
+    run_context = handler._build_run_context(
+        task_id="task-123",
+        source="telegram",
+        conversation_id="telegram:chat-7:user-9",
+        prompt="hello",
+    )
+
+    assert run_context.session_id == "telegram:chat-7:user-9"
+
+
+def test_build_run_context_keeps_task_scoped_session_for_cli(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("ARMORER_REQUIRE_REMOTE_TASK_SIGNATURES", "false")
+    config_dir = tmp_path / "armorer"
+    config_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(AppRegistry, "REGISTRY_FILE", config_dir / "registry.json")
+    monkeypatch.setattr(ConfigManager, "VAULT_FILE", config_dir / "vault.json")
+    monkeypatch.setattr(ConfigManager, "CONFIG_DIR", config_dir)
+    (config_dir / "vault.json").write_text(json.dumps({"keys": {}, "secrets": {}}, indent=2))
+
+    handler = ArmorerCoreHandler(config_dir=config_dir)
+
+    run_context = handler._build_run_context(
+        task_id="task-123",
+        source="cli",
+        conversation_id="cli:tty-1",
+        prompt="hello",
+    )
+
+    assert run_context.session_id == "armorer-core-task-123"

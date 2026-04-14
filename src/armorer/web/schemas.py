@@ -49,12 +49,19 @@ class OpenClawSetupApplyRequest(BaseModel):
     model: str = Field(min_length=1)
     providerApiKey: str | None = None
     telegramEnabled: bool = True
+    telegramMode: str | None = "proxy-webhook"
     telegramBotToken: str | None = None
     reuseArmorerTelegramIdentity: bool = False
     enabledSkills: list[str] | None = None
     webSearchProvider: str | None = "disabled"
     webSearchApiKey: str | None = None
+    extraSecrets: dict[str, str] | None = None
     pairingCode: str | None = None
+
+
+class OpenClawSecretSaveRequest(BaseModel):
+    key: str = Field(min_length=1)
+    value: str = Field(min_length=1)
 
 
 class OpenClawProviderAuthStartRequest(BaseModel):

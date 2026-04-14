@@ -173,7 +173,7 @@ def test_register_openclaw_tolerates_registry_save_failure(tmp_path, monkeypatch
     assert (install_dir / ".armorer_monitor.json").exists()
 
 
-def test_compose_runtime_env_defaults_openclaw_image_to_remote(tmp_path):
+def test_compose_runtime_env_defaults_openclaw_image_to_local(tmp_path):
     installer = _make_installer_for_env(tmp_path)
     installer.app_name = "openclaw"
     installer._compose_dir = tmp_path
@@ -181,7 +181,7 @@ def test_compose_runtime_env_defaults_openclaw_image_to_remote(tmp_path):
     with patch("armorer.openclaw_config._openclaw_local_image_exists", return_value=False):
         env = installer._compose_runtime_env()
 
-    assert env["OPENCLAW_IMAGE"] == "ghcr.io/openclaw/openclaw:main"
+    assert env["OPENCLAW_IMAGE"] == "openclaw:local"
 
 
 def test_ensure_local_compose_images_uses_runtime_env_image_override(tmp_path, monkeypatch):
@@ -209,7 +209,7 @@ def test_ensure_local_compose_images_uses_runtime_env_image_override(tmp_path, m
     assert inspected_images == []
 
 
-def test_openclaw_playbook_defaults_new_env_to_ghcr_main(tmp_path):
+def test_openclaw_playbook_defaults_new_env_to_local_build(tmp_path):
     playbook = resolve_playbook("openclaw")
     assert playbook is not None
 
@@ -229,8 +229,32 @@ def test_openclaw_playbook_defaults_new_env_to_ghcr_main(tmp_path):
 
     assert result.returncode == 0
     env_text = (tmp_path / ".env").read_text()
-    assert "OPENCLAW_IMAGE=ghcr.io/openclaw/openclaw:main" in env_text
-    assert "OPENCLAW_IMAGE=openclaw:local" not in env_text
+    assert "OPENCLAW_IMAGE=openclaw:local" in env_text
+
+
+def test_openclaw_playbook_generates_hardened_wrapper_from_local_image(tmp_path):
+    playbook = resolve_playbook("openclaw")
+    assert playbook is not None
+
+    dockerfile_step = next(
+        cmd for cmd in (playbook.commands or [])
+        if cmd.label == "Security hardening: generate hardened Dockerfile and Ansible playbook"
+    )
+
+    result = subprocess.run(
+        dockerfile_step.command,
+        cwd=tmp_path,
+        shell=True,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0
+    dockerfile_text = (tmp_path / "Dockerfile.armorer.hardened").read_text()
+    assert "ARG OPENCLAW_BASE_IMAGE=openclaw:local" in dockerfile_text
+    assert "FROM ${OPENCLAW_BASE_IMAGE}" in dockerfile_text
+    assert "ENV OPENCLAW_BUNDLED_PLUGINS_DIR=/app/extensions" in dockerfile_text
+    assert "COPY package.json" not in dockerfile_text
 
 
 def test_openclaw_optional_scanner_hook_stays_optional_through_loader_and_detection(tmp_path):

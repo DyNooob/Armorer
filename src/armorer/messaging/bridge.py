@@ -17,6 +17,7 @@ from typing import Any, Callable, Mapping, Optional
 from armorer.config import ConfigManager, resolve_armorer_config_dir
 from armorer.messaging.signal import SignalGateway
 from armorer.messaging.telegram import TelegramGateway
+from armorer.security.credential_capture import intercept_gateway_credential_submission
 
 logger = logging.getLogger(__name__)
 
@@ -242,6 +243,33 @@ def build_local_cli_task_metadata() -> dict[str, str]:
     except Exception:
         pass
     return {"channel_id": channel_id}
+
+
+def _intercept_gateway_prompt(
+    *,
+    config_dir: Path,
+    source: str,
+    metadata: Mapping[str, Any],
+    prompt: str,
+) -> tuple[str, dict[str, Any], dict[str, Any] | None]:
+    interception = intercept_gateway_credential_submission(
+        config_dir=config_dir,
+        source=source,
+        metadata=metadata,
+        prompt=prompt,
+    )
+    if not interception.handled:
+        return prompt, {}, None
+    audit_details = {
+        "app_scope": interception.app_scope,
+        "key_name": interception.key_name,
+        "credential_type": interception.credential_type,
+        "confidence": interception.confidence,
+    }
+    if not interception.should_submit:
+        response = {"message": interception.user_notice or "I couldn't safely store that credential."}
+        return "", audit_details, response
+    return interception.prompt_for_core, audit_details, None
 
 
 class InboxOutboxRelay:
@@ -782,6 +810,20 @@ class TelegramCoreBridge:
             "user_id": user_id,
             "message_id": reply_to,
         }
+        prompt, intercept_audit, intercept_response = _intercept_gateway_prompt(
+            config_dir=self.relay.config_dir,
+            source="telegram",
+            metadata=metadata,
+            prompt=prompt,
+        )
+        if intercept_audit:
+            self._audit("credential_captured", channel_id=channel_id, user_id=user_id, **intercept_audit)
+        if intercept_response is not None:
+            return self.gateway.send_message(
+                channel_id,
+                str(intercept_response.get("message") or "I couldn't safely store that credential."),
+                reply_to=reply_to,
+            )
         try:
             task_id = self.relay.submit_task(prompt=prompt, source="telegram", metadata=metadata)
         except Exception as exc:
@@ -1435,6 +1477,20 @@ class SignalCoreBridge:
             "user_id": user_id,
             "message_id": message_id,
         }
+        prompt, intercept_audit, intercept_response = _intercept_gateway_prompt(
+            config_dir=self.relay.config_dir,
+            source="signal",
+            metadata=metadata,
+            prompt=prompt,
+        )
+        if intercept_audit:
+            self._audit("credential_captured", channel_id=channel_id, user_id=user_id, **intercept_audit)
+        if intercept_response is not None:
+            return self.gateway.send_message(
+                channel_id,
+                str(intercept_response.get("message") or "I couldn't safely store that credential."),
+                reply_to=message_id,
+            )
         try:
             task_id = self.relay.submit_task(prompt=prompt, source="signal", metadata=metadata)
         except Exception as exc:

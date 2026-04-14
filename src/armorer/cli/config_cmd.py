@@ -21,7 +21,7 @@ def config_impl(print_logo: Callable[[], None], armorer_config_dir: Callable[[],
     choices = [
         "Change Model",
         "Update API Keys",
-        "Configure Guard (LLM Guard)",
+        "Configure Guard",
         "Configure Daily Reports",
         "Configure Langfuse",
         "View Current Config",
@@ -203,23 +203,23 @@ def config_impl(print_logo: Callable[[], None], armorer_config_dir: Callable[[],
                         f"[green]✓ Langfuse base URL updated[/green]"
                     )
 
-        elif choice == "Configure Guard (LLM Guard)":
+        elif choice == "Configure Guard":
             from armorer.security.conversation_guard import ConversationGuard
 
             guard = ConversationGuard(config_dir=armorer_config_dir())
 
             while True:
                 settings = guard.get_guard_settings()
-                status = guard.llm_guard_status()
-                enabled = bool(settings.get("llm_guard_enabled", True))
+                status = guard.guard_status()
+                enabled = bool(settings.get("guard_enabled", settings.get("llm_guard_enabled", True)))
                 state_label = "on" if enabled else "off"
                 available_label = (
                     "available" if status.get("available") else "not installed"
                 )
                 sub_choice = questionary.select(
-                    f"Guard settings (LLM Guard is {state_label}, package {available_label}):",
+                    f"Guard settings (Armorer Guard is {state_label}, backend {available_label}):",
                     choices=[
-                        "Toggle LLM Guard",
+                        "Toggle Guard",
                         "Configure Input Scanners",
                         "Configure Output Scanners",
                         "View Guard Status",
@@ -230,11 +230,11 @@ def config_impl(print_logo: Callable[[], None], armorer_config_dir: Callable[[],
                 if not sub_choice or sub_choice == "Back":
                     break
 
-                if sub_choice == "Toggle LLM Guard":
-                    settings["llm_guard_enabled"] = not enabled
+                if sub_choice == "Toggle Guard":
+                    settings["guard_enabled"] = not enabled
                     guard.save_guard_settings(settings)
                     cli_common.console.print(
-                        f"[green]✓ LLM Guard {'enabled' if settings['llm_guard_enabled'] else 'disabled'} in guard settings.[/green]"
+                        f"[green]✓ Guard {'enabled' if settings['guard_enabled'] else 'disabled'} in guard settings.[/green]"
                     )
                     continue
 
@@ -469,9 +469,9 @@ def config_impl(print_logo: Callable[[], None], armorer_config_dir: Callable[[],
 
                 if sub_choice == "View Guard Status":
                     settings = guard.get_guard_settings()
-                    status = guard.llm_guard_status()
+                    status = guard.guard_status()
                     table = Table(
-                        title="Guard / LLM Guard Status", border_style="cyan"
+                        title="Armorer Guard Status", border_style="cyan"
                     )
                     table.add_column("Key", style="bold")
                     table.add_column("Value")
@@ -479,10 +479,14 @@ def config_impl(print_logo: Callable[[], None], armorer_config_dir: Callable[[],
                         "settings_file", str(status.get("settings_file", ""))
                     )
                     table.add_row(
-                        "llm_guard_available", str(status.get("available"))
+                        "guard_available", str(status.get("available"))
                     )
                     table.add_row(
-                        "llm_guard_enabled", str(status.get("enabled"))
+                        "guard_enabled", str(status.get("enabled"))
+                    )
+                    table.add_row(
+                        "backend",
+                        str(status.get("backend") or "-"),
                     )
                     table.add_row(
                         "scanners_ready", str(status.get("scanners_ready"))

@@ -1,7 +1,5 @@
 """Core sub-app: status, logs, restart. Uses core_lifecycle and common."""
 
-import subprocess
-
 import typer
 
 from rich.rule import Rule
@@ -15,17 +13,19 @@ def get_core_app() -> typer.Typer:
 
     @core_app.command("status")
     def core_status():
-        result = subprocess.run(
-            ["docker", "ps", "-a", "--filter", "name=armorer-core", "--format", "{{.Status}}"],
-            capture_output=True, text=True,
-        )
-        status = (result.stdout or "").strip()
+        state = cli_lifecycle.inspect_armorer_core_runtime()
+        status = str(state.get("status") or "").strip()
+        mode = str(state.get("mode") or "none").strip()
         cli_common.console.print(Rule("Armorer Core Status", style="cyan"))
-        if not status:
+        if not state.get("exists"):
             cli_common.console.print("[yellow]Core is not installed.[/yellow]")
+        elif state.get("running") and mode == "host":
+            cli_common.console.print(f"[green]● Active[/green] ({status}; host mode)")
+        elif state.get("running"):
+            cli_common.console.print(f"[green]● Active[/green] ({status})")
         else:
             cli_common.console.print(
-                f"{'[green]● Active[/green]' if 'Up' in status else '[red]○ Inactive[/red]'} ({status})"
+                f"[red]○ Inactive[/red] ({status or 'not running'})"
             )
 
     @core_app.command("logs")

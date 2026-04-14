@@ -9,10 +9,12 @@ from typing import Any, Dict, List, Optional
 from armorer.agent_sdk import tool
 from armorer.apps.openclaw import (
     OpenClawInstanceConfig,
+    assess_openclaw_skill_feasibility,
     apply_openclaw_instance_config,
     approve_openclaw_pairings,
     bind_openclaw_channels,
     check_openclaw_skill,
+    describe_openclaw_runtime,
     discover_openclaw_skills,
     ensure_openclaw_skill_runtime_dependencies,
     load_openclaw_instance_config,
@@ -332,14 +334,16 @@ def _list_skill_metadata(
     staged_secrets: Optional[Dict[str, str]] = None,
 ) -> List[Dict[str, Any]]:
     staged = staged_secrets or {}
+    runtime = describe_openclaw_runtime(install_dir)
 
     def env_lookup(name: str) -> Optional[str]:
         return staged.get(name) or _secret_value(cfg, agent, name)
 
     skills: List[Dict[str, Any]] = []
     for skill in discover_openclaw_skills(install_dir):
-        check = check_openclaw_skill(
+        feasibility = assess_openclaw_skill_feasibility(
             skill,
+            runtime,
             env_lookup=env_lookup,
             bin_lookup=lambda name: runtime_openclaw_bin_exists(install_dir, name),
         )
@@ -356,10 +360,17 @@ def _list_skill_metadata(
                     if env_name and env_lookup(env_name)
                 ],
                 "required_bins": list(skill.required_bins),
-                "ready": check.ready,
-                "missing_env": list(check.missing_env),
-                "missing_bins": list(check.missing_bins),
-                "install_help": list(check.install_help),
+                "ready": feasibility.ready,
+                "selectable": feasibility.selectable,
+                "status": feasibility.status,
+                "reason": feasibility.reason,
+                "missing_env": list(feasibility.missing_env),
+                "missing_bins": list(feasibility.missing_bins),
+                "install_help": list(feasibility.install_help),
+                "supported_installers": list(feasibility.supported_installers),
+                "auto_install_supported": bool(feasibility.auto_install_supported),
+                "runtime_support": dict(feasibility.runtime_support),
+                "runtime": dict(feasibility.runtime),
             }
         )
     return skills
@@ -394,38 +405,47 @@ def _prepare_skill_settings(
     cfg: ConfigManager,
     selected_skills: List[str],
     staged_secrets: Dict[str, str],
-) -> tuple[List[str], Dict[str, Dict[str, Any]], List[str]]:
+) -> tuple[List[str], Dict[str, Dict[str, Any]], List[str], Dict[str, Dict[str, Any]]]:
     catalog = {skill.key: skill for skill in discover_openclaw_skills(install_dir)}
     ready_skills: List[str] = []
     skill_settings: Dict[str, Dict[str, Any]] = {}
     warnings: List[str] = []
+    skill_outcomes: Dict[str, Dict[str, Any]] = {}
     selected_skill_objs = [catalog[name] for name in selected_skills if name in catalog]
 
     def env_lookup(name: str) -> Optional[str]:
         return staged_secrets.get(name) or _secret_value(cfg, agent, name)
 
-    runtime_result = ensure_openclaw_skill_runtime_dependencies(install_dir, selected_skill_objs)
+    runtime_result = ensure_openclaw_skill_runtime_dependencies(install_dir, selected_skill_objs, env_lookup=env_lookup)
     warnings.extend(runtime_result.get("warnings", []))
+    runtime_skills = runtime_result.get("skills") or {}
 
     for skill_name in selected_skills:
         skill = catalog.get(skill_name)
         if not skill:
             warnings.append(f"Unknown skill '{skill_name}' was skipped.")
             continue
-        result = check_openclaw_skill(
-            skill,
-            env_lookup=env_lookup,
-            bin_lookup=lambda name: runtime_openclaw_bin_exists(install_dir, name),
-        )
-        if not result.ready:
-            parts: List[str] = []
-            if result.missing_env:
-                parts.append(f"missing credentials: {', '.join(result.missing_env)}")
-            if result.missing_bins:
-                parts.append(f"missing binaries: {', '.join(result.missing_bins)}")
-            if result.install_help:
-                parts.append(f"available installers: {', '.join(result.install_help)}")
-            warnings.append(f"Skill '{skill_name}' not enabled because " + "; ".join(parts))
+        runtime_state = runtime_skills.get(skill_name) or {}
+        skill_outcomes[skill_name] = {
+            "key": skill_name,
+            "ready": bool(runtime_state.get("ready")),
+            "selectable": bool(runtime_state.get("selectable")),
+            "status": str(runtime_state.get("status") or ""),
+            "reason": str(runtime_state.get("reason") or ""),
+            "missing_env": list(runtime_state.get("missing_env") or []),
+            "missing_bins": list(runtime_state.get("missing_bins") or []),
+            "install_help": list(runtime_state.get("install_help") or []),
+            "supported_installers": list(runtime_state.get("supported_installers") or []),
+            "auto_install_supported": bool(runtime_state.get("auto_install_supported")),
+            "runtime_support": dict(runtime_state.get("runtime_support") or {}),
+            "runtime": dict(runtime_state.get("runtime") or {}),
+            "unsupported_installers": list(runtime_state.get("unsupported_installers") or []),
+            "runtime_verify_failed": bool(runtime_state.get("runtime_verify_failed")),
+            "install_attempted": bool(runtime_state.get("install_attempted")),
+            "installed": bool(runtime_state.get("installed")),
+            "selected_installer": str(runtime_state.get("selected_installer") or "").strip(),
+        }
+        if not runtime_state.get("ready"):
             continue
         ready_skills.append(skill_name)
         entry: Dict[str, Any] = {"enabled": True}
@@ -439,7 +459,70 @@ def _prepare_skill_settings(
         if extra_env:
             entry["env"] = extra_env
         skill_settings[skill_name] = entry
-    return ready_skills, skill_settings, warnings
+    return ready_skills, skill_settings, warnings, skill_outcomes
+
+
+def _format_skill_decision_reason(outcome: Dict[str, Any]) -> str:
+    explicit_reason = str(outcome.get("reason") or "").strip()
+    if explicit_reason:
+        return explicit_reason
+    parts: List[str] = []
+    missing_bins = [str(v).strip() for v in outcome.get("missing_bins") or [] if str(v).strip()]
+    unsupported = [str(v).strip() for v in outcome.get("unsupported_installers") or [] if str(v).strip()]
+    if outcome.get("runtime_verify_failed") and missing_bins:
+        parts.append("runtime verification failed for " + ", ".join(missing_bins))
+    elif missing_bins:
+        parts.append("runtime binaries still missing: " + ", ".join(missing_bins))
+    if unsupported:
+        parts.append("no supported runtime installer (" + ", ".join(unsupported) + ")")
+    installer = str(outcome.get("selected_installer") or "").strip()
+    if installer and outcome.get("install_attempted") and not outcome.get("installed"):
+        parts.append(f"installer attempted: {installer}")
+    return "; ".join(parts) or "runtime setup is incomplete"
+
+
+def _build_pending_skill_decision(
+    selected_skills: List[str],
+    ready_skills: List[str],
+    skill_outcomes: Dict[str, Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    failed: List[Dict[str, Any]] = []
+    ready_set = set(ready_skills)
+    for skill_name in selected_skills:
+        if skill_name in ready_set:
+            continue
+        outcome = dict(skill_outcomes.get(skill_name) or {})
+        if not outcome or outcome.get("missing_env") or not outcome.get("selectable", True):
+            continue
+        if not outcome.get("missing_bins") and not outcome.get("runtime_verify_failed") and not outcome.get("unsupported_installers"):
+            continue
+        failed.append(
+            {
+                "key": skill_name,
+                "reason": _format_skill_decision_reason(outcome),
+                "missing_bins": list(outcome.get("missing_bins") or []),
+                "unsupported_installers": list(outcome.get("unsupported_installers") or []),
+                "runtime_verify_failed": bool(outcome.get("runtime_verify_failed")),
+                "install_attempted": bool(outcome.get("install_attempted")),
+                "selected_installer": str(outcome.get("selected_installer") or "").strip(),
+            }
+        )
+    if not failed:
+        return None
+    failed_keys = ", ".join(item["key"] for item in failed)
+    return {
+        "message": (
+            "Some selected skills could not be prepared in the OpenClaw runtime. "
+            f"Continue without them? Failed skills: {failed_keys}."
+        ),
+        "failed_skills": failed,
+        "continue_with_skills": list(ready_skills),
+        "options": [
+            "continue_without_failed",
+            "stop_and_revise",
+            "retry_after_runtime_changes",
+        ],
+    }
 
 
 def _collect_effective_secrets(
@@ -497,6 +580,7 @@ def get_openclaw_setup_context(agent: str) -> Dict[str, Any]:
     tailscale = _openclaw_tailscale_state(current)
     provider_catalog = _openclaw_provider_catalog(agent, install_dir)
     provider_auth_statuses = _provider_runtime_auth_statuses(agent, install_dir)
+    runtime = describe_openclaw_runtime(install_dir)
 
     required_credentials: Dict[str, Dict[str, Any]] = {}
     for provider, env_key in _PROVIDER_ENV_KEYS.items():
@@ -630,6 +714,13 @@ def get_openclaw_setup_context(agent: str) -> Dict[str, Any]:
                 or {provider: [_default_model(provider)] for provider in _PROVIDER_CHOICES}
             ),
             "provider_discovery_error": str(provider_catalog.get("discovery_error") or ""),
+            "skill_runtime": {
+                "execution_mode": runtime.execution_mode,
+                "os_family": runtime.os_family,
+                "architecture": runtime.architecture,
+                "package_managers": list(runtime.package_managers),
+                "supports_host_integration": bool(runtime.supports_host_integration),
+            },
             "web_search_providers": list(_WEB_CHOICES),
             "channels": list(_CHANNEL_CHOICES),
             "access_modes": ["local", "remote_tailscale"],
@@ -714,7 +805,7 @@ def validate_openclaw_selection(
     if invalid_skills:
         errors.append(f"Unknown skills selected: {', '.join(invalid_skills)}.")
 
-    ready_skills, skill_settings, skill_warnings = _prepare_skill_settings(
+    ready_skills, skill_settings, skill_warnings, skill_outcomes = _prepare_skill_settings(
         agent,
         install_dir,
         cfg,
@@ -722,10 +813,33 @@ def validate_openclaw_selection(
         staged_secrets,
     )
     warnings.extend(skill_warnings)
-    if ready_skills != list(proposed.enabled_skills):
-        blocked = [skill for skill in proposed.enabled_skills if skill not in ready_skills]
-        if blocked:
-            warnings.append(f"Some selected skills are not ready and would be skipped: {', '.join(blocked)}.")
+    for skill_name in proposed.enabled_skills:
+        outcome = skill_outcomes.get(skill_name) or {}
+        if not outcome.get("selectable", True):
+            reason = str(outcome.get("reason") or "").strip() or "This skill is unavailable on the current runtime."
+            errors.append(f"Skill '{skill_name}' is unavailable on this runtime. {reason}")
+            continue
+        for env_key in outcome.get("missing_env") or []:
+            missing_credentials.append(
+                {
+                    "key": env_key,
+                    "reason": f"Required for skill '{skill_name}'.",
+                    "help": _credential_hint(env_key),
+                }
+            )
+        if outcome.get("missing_bins") and not outcome.get("auto_install_supported") and not outcome.get("runtime_verify_failed"):
+            reason = str(outcome.get("reason") or "").strip()
+            if reason:
+                errors.append(f"Skill '{skill_name}' is not ready on this runtime. {reason}")
+            else:
+                errors.append(
+                    f"Skill '{skill_name}' is not ready on this runtime because required binaries are missing: {', '.join(outcome.get('missing_bins') or [])}."
+                )
+    pending_skill_decision = _build_pending_skill_decision(
+        list(proposed.enabled_skills),
+        ready_skills,
+        skill_outcomes,
+    )
 
     if proposed.access_mode == "remote_tailscale":
         if not tailscale.get("remote_available"):
@@ -755,6 +869,8 @@ def validate_openclaw_selection(
         "missing_credentials": missing_credentials,
         "prepared_skills": ready_skills,
         "skill_settings": skill_settings,
+        "skill_outcomes": skill_outcomes,
+        "pending_skill_decision": pending_skill_decision,
         "message": "Validation complete." if not errors else errors[0],
     }
 
@@ -766,6 +882,7 @@ def apply_openclaw_config(
     secrets: Optional[Dict[str, str]] = None,
     bind_channels: bool = True,
     pairing_codes: Optional[Dict[str, str]] = None,
+    unready_skill_action: str = "",
 ) -> Dict[str, Any]:
     """Apply an OpenClaw config patch and persist any provided secrets."""
     registry, app_meta, resolved = _resolve_app(agent)
@@ -823,6 +940,19 @@ def apply_openclaw_config(
             "warnings": list(validation.get("warnings") or []),
             "missing_credentials": list(validation.get("missing_credentials") or []),
             "prepared_skills": list(validation.get("prepared_skills") or []),
+        }
+    pending_skill_decision = validation.get("pending_skill_decision") or {}
+    if pending_skill_decision and unready_skill_action != "continue_without_failed":
+        return {
+            "ok": False,
+            "requires_confirmation": True,
+            "message": str(pending_skill_decision.get("message") or "Some selected skills could not be prepared in the OpenClaw runtime."),
+            "errors": [],
+            "warnings": list(validation.get("warnings") or []),
+            "missing_credentials": [],
+            "prepared_skills": list(validation.get("prepared_skills") or []),
+            "skill_outcomes": dict(validation.get("skill_outcomes") or {}),
+            "pending_skill_decision": pending_skill_decision,
         }
 
     validated_proposed = validation.get("proposed_config")
@@ -950,6 +1080,10 @@ def apply_openclaw_config(
     registry.add_app(app_meta)
 
     warnings = list(validation.get("warnings") or [])
+    if pending_skill_decision and unready_skill_action == "continue_without_failed":
+        failed = [str(item.get("key") or "").strip() for item in pending_skill_decision.get("failed_skills") or [] if str(item.get("key") or "").strip()]
+        if failed:
+            warnings.append("Continuing without failed skills: " + ", ".join(failed) + ".")
     warnings.extend(runtime_restart.get("warnings", []))
     warnings.extend(channel_bind.get("warnings", []))
     warnings.extend(channel_verify.get("warnings", []))

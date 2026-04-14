@@ -114,7 +114,7 @@ setup:
     - label: Set secure OpenClaw defaults in .env
       command: >-
         bash -lc 'set -euo pipefail;
-        IMG="ghcr.io/openclaw/openclaw:main";
+        IMG="openclaw:local";
         generate_token() {
           if command -v python3 >/dev/null 2>&1; then
             python3 -c "import secrets; print(secrets.token_hex(32))"
@@ -184,7 +184,7 @@ setup:
             if not isinstance(gateway_env, dict):
                 gateway_env = {}
                 gateway["environment"] = gateway_env
-            gateway_env["OPENCLAW_BUNDLED_PLUGINS_DIR"] = "/app/dist/extensions"
+            gateway_env["OPENCLAW_BUNDLED_PLUGINS_DIR"] = "/app/extensions"
             gateway["read_only"] = True
             gateway["privileged"] = False
             gateway["security_opt"] = ["no-new-privileges:true"]
@@ -197,7 +197,7 @@ setup:
             if not isinstance(cli_env, dict):
                 cli_env = {}
                 cli["environment"] = cli_env
-            cli_env["OPENCLAW_BUNDLED_PLUGINS_DIR"] = "/app/dist/extensions"
+            cli_env["OPENCLAW_BUNDLED_PLUGINS_DIR"] = "/app/extensions"
             cli["read_only"] = True
             cli["privileged"] = False
             cli["security_opt"] = ["no-new-privileges:true"]
@@ -221,65 +221,16 @@ setup:
         mkdir -p ops/ansible
         cat > Dockerfile.armorer.hardened <<'DOCKERFILE'
         # syntax=docker/dockerfile:1.8
-        ARG NODE_VERSION=22
+        ARG OPENCLAW_BASE_IMAGE=openclaw:local
+        FROM ${OPENCLAW_BASE_IMAGE}
 
-        FROM node:${NODE_VERSION}-bookworm AS builder
-        ENV NODE_ENV=production
-        WORKDIR /src
-
+        USER root
         RUN apt-get update \
-         && apt-get install -y --no-install-recommends ca-certificates git python3 make g++ \
+         && apt-get install -y --no-install-recommends curl git lsof openssl procps \
          && rm -rf /var/lib/apt/lists/*
 
-        COPY package.json package-lock.json* bun.lock* bun.lockb* pnpm-lock.yaml* yarn.lock* ./
-        RUN set -eux; \
-            if [ -f package-lock.json ]; then \
-              npm ci; \
-            elif [ -f bun.lock ] || [ -f bun.lockb ]; then \
-              npm install -g bun && bun install --frozen-lockfile; \
-            elif [ -f pnpm-lock.yaml ]; then \
-              corepack enable && pnpm install --frozen-lockfile; \
-            elif [ -f yarn.lock ]; then \
-              corepack enable && yarn install --frozen-lockfile; \
-            else \
-              npm install; \
-            fi
-
-        COPY . .
-        RUN set -eux; \
-            if [ -f package-lock.json ]; then \
-              npm run build; \
-              npm prune --omit=dev; \
-            elif [ -f bun.lock ] || [ -f bun.lockb ]; then \
-              bun run build; \
-            elif [ -f pnpm-lock.yaml ]; then \
-              pnpm build; \
-            elif [ -f yarn.lock ]; then \
-              yarn build; \
-            else \
-              npm run build; \
-            fi
-
-        FROM node:${NODE_VERSION}-bookworm-slim AS runtime
-        ENV NODE_ENV=production HOME=/home/node
-
-        RUN if ! id -u node >/dev/null 2>&1; then useradd --create-home --shell /usr/sbin/nologin node; fi \
-         && mkdir -p /home/node/openclaw \
-         && chown -R node:node /home/node
-
+        ENV OPENCLAW_BUNDLED_PLUGINS_DIR=/app/extensions
         USER node
-        WORKDIR /home/node/openclaw
-
-        COPY --chown=node:node --from=builder /src/dist ./dist
-        COPY --chown=node:node --from=builder /src/node_modules ./node_modules
-        COPY --chown=node:node --from=builder /src/package.json ./package.json
-
-        EXPOSE 18789 18790
-
-        HEALTHCHECK --interval=30s --timeout=5s --retries=5 --start-period=20s \
-          CMD ["node", "dist/index.js", "healthcheck"]
-
-        CMD ["node", "dist/index.js", "gateway", "--bind", "loopback", "--port", "18789"]
         DOCKERFILE
 
         cat > ops/ansible/openclaw-hardened.yml <<'PLAYBOOK'
@@ -288,7 +239,7 @@ setup:
           hosts: openclaw_hosts
           become: true
           vars:
-            openclaw_image: "ghcr.io/openclaw/openclaw:main"
+            openclaw_image: "openclaw:local"
             openclaw_config_dir: "/opt/openclaw/config"
             openclaw_workspace_dir: "/opt/openclaw/workspace"
             openclaw_gateway_port: 18789

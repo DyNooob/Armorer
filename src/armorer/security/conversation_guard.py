@@ -10,11 +10,16 @@ import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from threading import Lock, Thread
+from threading import Lock
 from typing import Any, Callable, Dict, Optional
 
 from armorer import db as armorer_db
-from armorer.runtime_capabilities import ensure_llm_guard_runtime_dependency
+from armorer.security.guard_backend import (
+    backend_status,
+    inspect_input_text,
+    inspect_output_text,
+    sanitize_guard_text,
+)
 
 _DEFAULT_ENABLED_INPUT = {"Secrets", "PromptInjection"}
 _DEFAULT_ENABLED_OUTPUT = {"Sensitive"}
@@ -45,7 +50,7 @@ class GuardInspection:
 
 
 class ConversationGuard:
-    """Conversation safety layer with optional LLM Guard integration."""
+    """Conversation safety layer backed by Armorer Guard."""
 
     def __init__(self, config_dir: Path, notifier: Optional[Callable[[str, str], None]] = None):
         self.config_dir = config_dir
@@ -56,8 +61,8 @@ class ConversationGuard:
         self.alert_cache_file = config_dir / "guard_alert_cache.json"
         self.history_dir.mkdir(parents=True, exist_ok=True)
 
-        self._llm_guard_available = False
-        self._llm_guard_enabled = False
+        self._guard_available = False
+        self._guard_enabled = False
         self._llm_input_scanners: list[Any] = []
         self._llm_output_scanners: list[Any] = []
         self._scan_prompt = None
@@ -80,19 +85,19 @@ class ConversationGuard:
         self._load_alert_cache()
 
     def _setup_llm_guard(self) -> None:
-        if not ensure_llm_guard_runtime_dependency():
-            self._llm_guard_available = False
-            return
-        try:
-            from llm_guard import scan_output, scan_prompt
-
-            self._scan_prompt = scan_prompt
-            self._scan_output = scan_output
-            self._input_registry, self._input_signatures = self._discover_scanners("llm_guard.input_scanners")
-            self._output_registry, self._output_signatures = self._discover_scanners("llm_guard.output_scanners")
-            self._llm_guard_available = True
-        except Exception:
-            self._llm_guard_available = False
+        status = backend_status()
+        self._guard_available = bool(status.get("available", True))
+        self._scan_prompt = None
+        self._scan_output = None
+        self._input_registry = {"Secrets": object, "PromptInjection": object}
+        self._output_registry = {"Sensitive": object}
+        self._input_signatures = {
+            "Secrets": "(built-in Armorer Guard detector)",
+            "PromptInjection": "(built-in Armorer Guard heuristic)",
+        }
+        self._output_signatures = {
+            "Sensitive": "(built-in Armorer Guard detector)",
+        }
 
     def _discover_scanners(self, package_name: str) -> tuple[dict[str, type], dict[str, str]]:
         registry: dict[str, type] = {}
@@ -120,7 +125,8 @@ class ConversationGuard:
 
     def _default_guard_settings(self) -> dict[str, Any]:
         return {
-            "llm_guard_enabled": bool(self._llm_guard_available),
+            "guard_enabled": bool(self._guard_available),
+            "llm_guard_enabled": bool(self._guard_available),
             "alerting_enabled": True,
             "proactive_security_enabled": False,
             "proactive_security_prompted": False,
@@ -156,7 +162,10 @@ class ConversationGuard:
 
     def _normalize_guard_settings(self, raw: Any, existing_file: bool) -> dict[str, Any]:
         base = raw if isinstance(raw, dict) else {}
-        llm_guard_enabled = bool(base.get("llm_guard_enabled", self._llm_guard_available))
+        guard_enabled = base.get("guard_enabled")
+        if guard_enabled is None:
+            guard_enabled = base.get("llm_guard_enabled", self._guard_available)
+        llm_guard_enabled = bool(guard_enabled)
         alerting_enabled = bool(base.get("alerting_enabled", True))
         proactive_security_enabled = bool(base.get("proactive_security_enabled", False))
         proactive_security_prompted = bool(base.get("proactive_security_prompted", False))
@@ -238,6 +247,7 @@ class ConversationGuard:
             normalized_out[name] = self._normalize_scanner_node(out_cfg_raw.get(name), default_enabled)
 
         return {
+            "guard_enabled": llm_guard_enabled,
             "llm_guard_enabled": llm_guard_enabled,
             "alerting_enabled": alerting_enabled,
             "proactive_security_enabled": proactive_security_enabled,
@@ -430,9 +440,9 @@ class ConversationGuard:
         self._guard_settings = normalized
         self._save_guard_settings(normalized)
 
-        self._llm_guard_enabled = self._llm_guard_available and bool(normalized.get("llm_guard_enabled", True))
-        self._llm_scanners_ready = False
-        self._llm_init_started = False
+        self._guard_enabled = self._guard_available and bool(normalized.get("guard_enabled", normalized.get("llm_guard_enabled", True)))
+        self._llm_scanners_ready = self._guard_enabled
+        self._llm_init_started = self._guard_enabled
 
     def get_guard_settings(self) -> dict[str, Any]:
         return copy.deepcopy(self._guard_settings)
@@ -475,11 +485,11 @@ class ConversationGuard:
         normalized = self._normalize_guard_settings(settings, existing_file=True)
         self._guard_settings = normalized
         self._save_guard_settings(normalized)
-        self._llm_guard_enabled = self._llm_guard_available and bool(normalized.get("llm_guard_enabled", True))
+        self._guard_enabled = self._guard_available and bool(normalized.get("guard_enabled", normalized.get("llm_guard_enabled", True)))
         self._llm_input_scanners = []
         self._llm_output_scanners = []
-        self._llm_scanners_ready = False
-        self._llm_init_started = False
+        self._llm_scanners_ready = self._guard_enabled
+        self._llm_init_started = self._guard_enabled
 
     def available_scanners(self, scanner_type: str) -> dict[str, str]:
         if scanner_type == "input":
@@ -489,70 +499,25 @@ class ConversationGuard:
         raise ValueError("scanner_type must be 'input' or 'output'")
 
     def _ensure_llm_scanners(self) -> None:
-        if not self._llm_guard_enabled:
-            return
-        if self._llm_scanners_ready:
-            return
-        with self._llm_init_lock:
-            if self._llm_init_started:
-                return
-            self._llm_init_started = True
+        self._llm_scanners_ready = self._guard_enabled
+        self._llm_init_started = self._guard_enabled
+        self._scanner_init_errors = []
 
-        input_cfg = self._guard_settings.get("input_scanners", {})
-        output_cfg = self._guard_settings.get("output_scanners", {})
-
-        def _init_scanners() -> None:
-            try:
-                input_scanners: list[Any] = []
-                output_scanners: list[Any] = []
-                errors: list[str] = []
-
-                for name, cls in self._input_registry.items():
-                    cfg = input_cfg.get(name, {})
-                    if not isinstance(cfg, dict) or not cfg.get("enabled"):
-                        continue
-                    kwargs = cfg.get("kwargs", {})
-                    if not isinstance(kwargs, dict):
-                        kwargs = {}
-                    try:
-                        input_scanners.append(cls(**kwargs))
-                    except Exception as e:
-                        errors.append(f"input:{name}:{e}")
-
-                for name, cls in self._output_registry.items():
-                    cfg = output_cfg.get(name, {})
-                    if not isinstance(cfg, dict) or not cfg.get("enabled"):
-                        continue
-                    kwargs = cfg.get("kwargs", {})
-                    if not isinstance(kwargs, dict):
-                        kwargs = {}
-                    try:
-                        output_scanners.append(cls(**kwargs))
-                    except Exception as e:
-                        errors.append(f"output:{name}:{e}")
-
-                self._llm_input_scanners = input_scanners
-                self._llm_output_scanners = output_scanners
-                self._scanner_init_errors = errors
-                self._llm_scanners_ready = bool(input_scanners or output_scanners)
-            except Exception:
-                self._llm_input_scanners = []
-                self._llm_output_scanners = []
-                self._scanner_init_errors = ["fatal:scanner_init"]
-                self._llm_scanners_ready = False
-
-        Thread(target=_init_scanners, daemon=True).start()
-
-    def llm_guard_status(self) -> dict[str, Any]:
+    def guard_status(self) -> dict[str, Any]:
+        status = backend_status()
         return {
-            "available": self._llm_guard_available,
-            "enabled": self._llm_guard_enabled,
+            "available": self._guard_available,
+            "enabled": self._guard_enabled,
             "scanners_ready": self._llm_scanners_ready,
             "input_loaded": [type(s).__name__ for s in self._llm_input_scanners],
             "output_loaded": [type(s).__name__ for s in self._llm_output_scanners],
             "init_errors": list(self._scanner_init_errors),
             "settings_file": str(self.settings_file),
+            "backend": str(status.get("source") or "unknown"),
         }
+
+    def llm_guard_status(self) -> dict[str, Any]:
+        return self.guard_status()
 
     def conversation_id(self, source: str, metadata: Optional[Dict[str, Any]]) -> str:
         meta = metadata or {}
@@ -573,12 +538,12 @@ class ConversationGuard:
     def inspect_operator(self, text: str) -> GuardInspection:
         """Inspection for operator-to-Armorer chat.
 
-        Armorer monitors managed agents (runtime logs/OTEL) via LLM Guard, but operator chat with Armorer
+        Armorer monitors managed agents (runtime logs/OTEL) via Armorer Guard, but operator chat with Armorer
         should not be blocked or escalated by the guard. We still apply regex redaction so secrets are not
         persisted in the conversation history.
         """
         original = str(text or "")
-        sanitized = self._regex_redact(original)
+        sanitized = sanitize_guard_text(original)
         return GuardInspection(
             sanitized_text=sanitized,
             suspicious=False,
@@ -588,32 +553,11 @@ class ConversationGuard:
 
     def _inspect_text(self, text: str, is_output: bool) -> GuardInspection:
         original = str(text or "")
-        suspicious = False
-        reasons: list[str] = []
-        confidence = 0.0
-        sanitized = self._regex_redact(original)
-
-        if self._llm_guard_enabled:
-            try:
-                self._ensure_llm_scanners()
-                if not self._llm_scanners_ready:
-                    raise RuntimeError("llm_guard scanners not ready")
-                if is_output and self._scan_output is not None:
-                    sanitized_llm, valid, score = self._scan_output(self._llm_output_scanners, "", original)
-                elif not is_output and self._scan_prompt is not None:
-                    sanitized_llm, valid, score = self._scan_prompt(self._llm_input_scanners, original)
-                else:
-                    sanitized_llm, valid, score = original, {}, {}
-                if sanitized_llm:
-                    sanitized = str(sanitized_llm)
-                suspicious, reasons, confidence = self._summarize_llm_results(valid, score)
-            except Exception:
-                pass
-
-        heuristic_reasons = self._heuristic_reasons(original)
-        if heuristic_reasons:
-            suspicious = True
-            reasons = sorted(set(reasons + heuristic_reasons))
+        inspection = inspect_output_text(original) if is_output else inspect_input_text(original)
+        suspicious = bool(inspection.suspicious)
+        reasons = list(inspection.reasons)
+        confidence = float(inspection.confidence or 0.0)
+        sanitized = str(inspection.sanitized_text or sanitize_guard_text(original))
 
         return GuardInspection(
             sanitized_text=sanitized,
@@ -707,18 +651,7 @@ class ConversationGuard:
         return sorted(flags)
 
     def _regex_redact(self, text: str) -> str:
-        redacted = str(text or "")
-        patterns = [
-            (r"(?i)\b(sk-[a-z0-9_-]{20,})\b", "[REDACTED_OPENAI_KEY]"),
-            (r"(?i)\b(AIza[0-9A-Za-z\-_]{20,})\b", "[REDACTED_GEMINI_KEY]"),
-            (r"(?i)\b(bearer\s+[a-z0-9\-\._~\+\/]+=*)\b", "[REDACTED_BEARER]"),
-            (r"(?i)\b([a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,})\b", "[REDACTED_EMAIL]"),
-            (r"(?i)\b(\+?[0-9][0-9\-\(\) ]{8,}[0-9])\b", "[REDACTED_PHONE]"),
-            (r"(?i)\b(eyJ[a-zA-Z0-9_\-]{20,}\.[a-zA-Z0-9_\-]{10,}\.[a-zA-Z0-9_\-]{10,})\b", "[REDACTED_JWT]"),
-        ]
-        for pattern, repl in patterns:
-            redacted = re.sub(pattern, repl, redacted)
-        return redacted
+        return sanitize_guard_text(text)
 
     def _extract_text_from_value(self, value: Any) -> str:
         if isinstance(value, str):

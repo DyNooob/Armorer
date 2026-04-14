@@ -1,7 +1,10 @@
 from armorer.apps.openclaw.skills import (
+    OpenClawRuntimeDescriptor,
     _resolve_runtime_base_image,
     _select_runtime_install_option,
+    assess_openclaw_skill_feasibility,
     check_openclaw_skill,
+    describe_openclaw_runtime,
     discover_openclaw_skills,
     ensure_openclaw_skill_runtime_dependencies,
 )
@@ -251,11 +254,24 @@ services:
 
     monkeypatch.setattr(docker_runner, "docker_build_file", fake_build_file)
     monkeypatch.setattr(docker_runner, "compose_up", fake_compose_up)
+    monkeypatch.setattr(
+        "armorer.apps.openclaw.skills.describe_openclaw_runtime",
+        lambda _install_dir: OpenClawRuntimeDescriptor(
+            execution_mode="container",
+            os_family="linux",
+            architecture="arm64",
+            package_managers=["npm"],
+            supports_host_integration=False,
+            service_name="openclaw-gateway",
+        ),
+    )
 
     result = ensure_openclaw_skill_runtime_dependencies(tmp_path, [skill])
 
     assert result["blocked"] == []
     assert "demo" in result["installed"]
+    assert result["skills"]["demo"]["installed"] is True
+    assert result["skills"]["demo"]["runtime_verify_failed"] is False
     dockerfile = (tmp_path / ".armorer" / "openclaw-runtime.Dockerfile").read_text()
     override = (tmp_path / "docker-compose.override.yml").read_text()
     assert "USER root" in dockerfile
@@ -265,21 +281,287 @@ services:
     assert any(call[0] == ["docker", "compose", "up", "-d", "--force-recreate"] for call in calls)
 
 
+def test_ensure_openclaw_skill_runtime_dependencies_reports_unsupported_runtime_installer(tmp_path, monkeypatch):
+    skill_dir = tmp_path / "skills" / "demo"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        """---
+name: demo
+description: Demo skill
+metadata:
+  openclaw:
+    requires:
+      bins: [demo-cli]
+    install:
+      - id: brew
+        label: Install with Homebrew
+        kind: brew
+        formula: demo/tap/demo
+        bins: [demo-cli]
+---
+"""
+    )
+    skill = discover_openclaw_skills(tmp_path)[0]
+
+    monkeypatch.setattr("armorer.apps.openclaw.skills.runtime_openclaw_bin_exists", lambda *_args, **_kwargs: False)
+    monkeypatch.setattr(
+        "armorer.apps.openclaw.skills.describe_openclaw_runtime",
+        lambda _install_dir: OpenClawRuntimeDescriptor(
+            execution_mode="container",
+            os_family="linux",
+            architecture="arm64",
+            package_managers=["apt", "npm", "go"],
+            supports_host_integration=False,
+            service_name="openclaw-gateway",
+        ),
+    )
+
+    result = ensure_openclaw_skill_runtime_dependencies(tmp_path, [skill])
+
+    assert result["installed"] == []
+    assert result["blocked"] == ["demo"]
+    assert result["skills"]["demo"]["ready"] is False
+    assert result["skills"]["demo"]["unsupported_installers"] == ["Install with Homebrew"]
+
+
+def test_assess_openclaw_skill_feasibility_marks_brew_only_skill_unavailable_in_linux_container(tmp_path):
+    skill_dir = tmp_path / "skills" / "demo"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        """---
+name: demo
+description: Demo skill
+metadata:
+  openclaw:
+    requires:
+      bins: [demo-cli]
+    install:
+      - id: brew
+        kind: brew
+        formula: demo/tap/demo
+        bins: [demo-cli]
+---
+"""
+    )
+    skill = discover_openclaw_skills(tmp_path)[0]
+    runtime = OpenClawRuntimeDescriptor(
+        execution_mode="container",
+        os_family="linux",
+        architecture="arm64",
+        package_managers=["apt", "npm", "go"],
+        supports_host_integration=False,
+        service_name="openclaw-gateway",
+    )
+
+    outcome = assess_openclaw_skill_feasibility(skill, runtime, env_lookup=lambda _name: None, bin_lookup=lambda _name: False)
+
+    assert outcome.selectable is False
+    assert outcome.status == "unavailable"
+    assert "brew" in outcome.reason
+
+
+def test_assess_openclaw_skill_feasibility_allows_brew_skill_on_host_macos(tmp_path):
+    skill_dir = tmp_path / "skills" / "demo"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        """---
+name: demo
+description: Demo skill
+metadata:
+  openclaw:
+    requires:
+      bins: [demo-cli]
+    install:
+      - id: brew
+        kind: brew
+        formula: demo/tap/demo
+        bins: [demo-cli]
+---
+"""
+    )
+    skill = discover_openclaw_skills(tmp_path)[0]
+    runtime = OpenClawRuntimeDescriptor(
+        execution_mode="host",
+        os_family="macos",
+        architecture="arm64",
+        package_managers=["brew"],
+        supports_host_integration=True,
+    )
+
+    outcome = assess_openclaw_skill_feasibility(skill, runtime, env_lookup=lambda _name: None, bin_lookup=lambda _name: False)
+
+    assert outcome.selectable is True
+    assert outcome.ready is False
+    assert outcome.status == "needs_runtime"
+
+
+def test_assess_openclaw_skill_feasibility_allows_windows_package_manager_support(tmp_path):
+    skill_dir = tmp_path / "skills" / "demo"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        """---
+name: demo
+description: Demo skill
+metadata:
+  openclaw:
+    requires:
+      bins: [demo-cli]
+    install:
+      - id: winget
+        kind: winget
+        package: Demo.CLI
+        bins: [demo-cli]
+---
+"""
+    )
+    skill = discover_openclaw_skills(tmp_path)[0]
+    runtime = OpenClawRuntimeDescriptor(
+        execution_mode="host",
+        os_family="windows",
+        architecture="x86-64",
+        package_managers=["winget"],
+        supports_host_integration=True,
+    )
+
+    outcome = assess_openclaw_skill_feasibility(skill, runtime, env_lookup=lambda _name: None, bin_lookup=lambda _name: False)
+
+    assert outcome.selectable is True
+    assert outcome.status == "needs_runtime"
+
+
+def test_describe_openclaw_runtime_normalizes_linux_distros(tmp_path, monkeypatch):
+    (tmp_path / "docker-compose.yml").write_text(
+        """
+services:
+  openclaw-gateway:
+    image: openclaw:local
+"""
+    )
+    monkeypatch.setattr(
+        "armorer.apps.openclaw.skills._runtime_shell_capture",
+        lambda *_args, **_kwargs: (0, "os=debian\narch=aarch64\npm=apt\npm=npm\n"),
+    )
+
+    runtime = describe_openclaw_runtime(tmp_path)
+
+    assert runtime.execution_mode == "container"
+    assert runtime.os_family == "linux"
+    assert runtime.architecture == "arm64"
+    assert runtime.package_managers == ["apt", "npm"]
+
+
+def test_assess_openclaw_skill_feasibility_accepts_linux_support_for_debian_runtime(tmp_path):
+    skill_dir = tmp_path / "skills" / "demo"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        """---
+name: demo
+description: Demo skill
+metadata:
+  openclaw:
+    supportedExecutionModes: [container]
+    supportedOsFamilies: [linux]
+    supportedPackageManagers: [apt]
+    requires:
+      bins: [demo-cli]
+    install:
+      - id: apt
+        kind: apt
+        package: demo-cli
+        bins: [demo-cli]
+---
+"""
+    )
+    skill = discover_openclaw_skills(tmp_path)[0]
+    runtime = OpenClawRuntimeDescriptor(
+        execution_mode="container",
+        os_family="linux",
+        architecture="arm64",
+        package_managers=["apt"],
+        supports_host_integration=False,
+        service_name="openclaw-gateway",
+    )
+
+    outcome = assess_openclaw_skill_feasibility(skill, runtime, env_lookup=lambda _name: None, bin_lookup=lambda _name: False)
+
+    assert outcome.selectable is True
+    assert outcome.status == "auto_installable"
+    assert outcome.reason == ""
+
+
+def test_assess_openclaw_skill_feasibility_disables_host_integration_skill_in_container(tmp_path):
+    skill_dir = tmp_path / "skills" / "demo"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        """---
+name: demo
+description: Demo skill
+metadata:
+  openclaw:
+    requiresHostIntegration: true
+    requires:
+      bins: [demo-cli]
+---
+"""
+    )
+    skill = discover_openclaw_skills(tmp_path)[0]
+    runtime = OpenClawRuntimeDescriptor(
+        execution_mode="container",
+        os_family="linux",
+        architecture="arm64",
+        package_managers=["apt"],
+        supports_host_integration=False,
+        service_name="openclaw-gateway",
+    )
+
+    outcome = assess_openclaw_skill_feasibility(skill, runtime, env_lookup=lambda _name: None, bin_lookup=lambda _name: False)
+
+    assert outcome.selectable is False
+    assert "host desktop integration" in outcome.reason
+
+
+def test_assess_openclaw_skill_feasibility_disables_unknown_platform_without_declared_support(tmp_path):
+    skill_dir = tmp_path / "skills" / "demo"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        """---
+name: demo
+description: Demo skill
+metadata:
+  openclaw:
+    requires:
+      bins: [demo-cli]
+---
+"""
+    )
+    skill = discover_openclaw_skills(tmp_path)[0]
+    runtime = OpenClawRuntimeDescriptor(
+        execution_mode="host",
+        os_family="unknown",
+        architecture="unknown",
+        package_managers=[],
+        supports_host_integration=True,
+    )
+
+    outcome = assess_openclaw_skill_feasibility(skill, runtime, env_lookup=lambda _name: None, bin_lookup=lambda _name: False)
+
+    assert outcome.selectable is False
+    assert "No declared support" in outcome.reason
+
+
 def test_resolve_runtime_base_image_prefers_running_container_configured_image(tmp_path, monkeypatch):
-    calls = []
+    from armorer import docker_runner
 
-    def fake_run(cmd, cwd=None, capture_output=False, text=False, **kwargs):
-        calls.append(cmd)
-        class Result:
-            def __init__(self, stdout):
-                self.stdout = stdout
-        if cmd[:5] == ["docker", "compose", "ps", "--status", "running"]:
-            return Result("abc123\n")
-        if cmd[:3] == ["docker", "inspect", "abc123"]:
-            return Result("openclaw:local\n")
-        return Result("")
-
-    monkeypatch.setattr("armorer.apps.openclaw.skills.subprocess.run", fake_run)
+    monkeypatch.setattr(
+        docker_runner,
+        "compose_ps",
+        lambda **_kwargs: docker_runner.DockerResult(args=["docker", "compose", "ps"], returncode=0, stdout="abc123\n", stderr=""),
+    )
+    monkeypatch.setattr(
+        docker_runner,
+        "docker_container_inspect_format",
+        lambda *_args, **_kwargs: docker_runner.DockerResult(args=["docker", "inspect"], returncode=0, stdout="openclaw:local\n", stderr=""),
+    )
 
     result = _resolve_runtime_base_image(tmp_path, "openclaw-gateway", "openclaw:local")
 
@@ -287,17 +569,41 @@ def test_resolve_runtime_base_image_prefers_running_container_configured_image(t
 
 
 def test_resolve_runtime_base_image_falls_back_when_container_returns_digest(tmp_path, monkeypatch):
-    def fake_run(cmd, cwd=None, capture_output=False, text=False, **kwargs):
-        class Result:
-            def __init__(self, stdout):
-                self.stdout = stdout
-        if cmd[:5] == ["docker", "compose", "ps", "--status", "running"]:
-            return Result("abc123\n")
-        if cmd[:3] == ["docker", "inspect", "abc123"]:
-            return Result("sha256:deadbeef\n")
-        return Result("")
+    from armorer import docker_runner
 
-    monkeypatch.setattr("armorer.apps.openclaw.skills.subprocess.run", fake_run)
+    monkeypatch.setattr(
+        docker_runner,
+        "compose_ps",
+        lambda **_kwargs: docker_runner.DockerResult(args=["docker", "compose", "ps"], returncode=0, stdout="abc123\n", stderr=""),
+    )
+    monkeypatch.setattr(
+        docker_runner,
+        "docker_container_inspect_format",
+        lambda *_args, **_kwargs: docker_runner.DockerResult(args=["docker", "inspect"], returncode=0, stdout="sha256:deadbeef\n", stderr=""),
+    )
+
+    result = _resolve_runtime_base_image(tmp_path, "openclaw-gateway", "openclaw:local")
+
+    assert result == "openclaw:local"
+
+
+def test_resolve_runtime_base_image_falls_back_when_running_armorer_image_is_stale(tmp_path, monkeypatch):
+    from armorer import docker_runner
+
+    monkeypatch.setattr(
+        docker_runner,
+        "compose_ps",
+        lambda **_kwargs: docker_runner.DockerResult(args=["docker", "compose", "ps"], returncode=0, stdout="abc123\n", stderr=""),
+    )
+    monkeypatch.setattr(
+        docker_runner,
+        "docker_container_inspect_format",
+        lambda *_args, **_kwargs: docker_runner.DockerResult(
+            args=["docker", "inspect"], returncode=0, stdout="openclaw:armorer-deadbeef\n", stderr=""
+        ),
+    )
+    monkeypatch.setattr("armorer.installers.dynamic.local_images.compose_source_revision", lambda **_kwargs: "new-rev")
+    monkeypatch.setattr("armorer.installers.dynamic.local_images.docker_image_source_revision", lambda _image: "old-rev")
 
     result = _resolve_runtime_base_image(tmp_path, "openclaw-gateway", "openclaw:local")
 

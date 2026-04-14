@@ -28,6 +28,37 @@ def test_bind_openclaw_channels_telegram(mock_run, tmp_path):
     assert kwargs["cwd"] == tmp_path
 
 
+@patch("armorer.apps.openclaw.channels.TelegramGateway")
+def test_bind_openclaw_channels_telegram_proxy_registers_webhook(mock_gateway_cls, tmp_path):
+    (tmp_path / ".openclaw").mkdir(parents=True)
+    (tmp_path / ".openclaw" / "openclaw.json").write_text(
+        json.dumps(
+            {
+                "armorer": {
+                    "telegramProxy": {
+                        "mode": "proxy-webhook",
+                        "publicWebhookUrl": "https://armorer.example.com/api/openclaw/telegram/openclaw/webhook",
+                        "internalWebhookUrl": "http://127.0.0.1:8787/telegram-webhook",
+                        "webhookSecret": "proxy-secret",
+                    }
+                }
+            }
+        )
+    )
+    gateway = mock_gateway_cls.return_value
+    gateway.get_webhook_info.return_value = {"url": "https://armorer.example.com/api/openclaw/telegram/openclaw/webhook"}
+
+    result = bind_openclaw_channels(
+        tmp_path,
+        ["telegram"],
+        {"TELEGRAM_BOT_TOKEN": "123:abc"},
+    )
+
+    assert result["bound_channels"] == []
+    assert result["config_managed_channels"] == ["telegram"]
+    gateway.set_webhook.assert_called_once()
+
+
 @patch("armorer.apps.openclaw.channels.subprocess.run")
 def test_bind_openclaw_channels_prefers_exec_delegate_when_available(mock_run, tmp_path):
     (tmp_path / "docker-compose.yml").write_text(
@@ -119,7 +150,57 @@ def test_verify_openclaw_channels_reports_probe_state(mock_run, tmp_path):
     assert result["ok"] is True
     assert result["statuses"]["telegram"]["configured"] is True
     assert result["statuses"]["telegram"]["verified"] is True
-    assert result["warnings"] == []
+    assert result["statuses"]["telegram"]["guard_bypass_risk"] is True
+    assert result["warnings"]
+
+
+@patch("armorer.apps.openclaw.channels.TelegramGateway")
+@patch("armorer.apps.openclaw.channels.subprocess.run")
+def test_verify_openclaw_channels_proxy_reports_webhook_status(mock_run, mock_gateway_cls, tmp_path):
+    (tmp_path / ".openclaw").mkdir(parents=True)
+    (tmp_path / ".openclaw" / "openclaw.json").write_text(
+        json.dumps(
+            {
+                "armorer": {
+                    "telegramProxy": {
+                        "mode": "proxy-webhook",
+                        "publicWebhookUrl": "https://armorer.example.com/api/openclaw/telegram/openclaw/webhook",
+                        "internalWebhookUrl": "http://127.0.0.1:8787/telegram-webhook",
+                        "webhookSecret": "proxy-secret",
+                    }
+                }
+            }
+        )
+    )
+    (tmp_path / ".openclaw" / ".env").write_text("TELEGRAM_BOT_TOKEN=123:abc\n")
+    mock_run.return_value = MagicMock(
+        returncode=0,
+        stdout=json.dumps(
+            {
+                "channelAccounts": {
+                    "telegram": [
+                        {
+                            "configured": True,
+                            "connected": True,
+                            "running": True,
+                            "probe": {"ok": True},
+                        }
+                    ]
+                }
+            }
+        ),
+        stderr="",
+    )
+    mock_gateway_cls.return_value.get_webhook_info.return_value = {
+        "url": "https://armorer.example.com/api/openclaw/telegram/openclaw/webhook"
+    }
+
+    result = verify_openclaw_channels(tmp_path, ["telegram"])
+
+    assert result["ok"] is True
+    assert result["statuses"]["telegram"]["protection_mode"] == "proxy-webhook"
+    assert result["statuses"]["telegram"]["guard_bypass_risk"] is False
+    assert result["statuses"]["telegram"]["credential_interception_available"] is True
 
 
 @patch("armorer.apps.openclaw.channels.subprocess.run")

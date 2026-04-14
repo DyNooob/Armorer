@@ -18,7 +18,7 @@ def _make_handler(tmp_path: Path, monkeypatch) -> ArmorerCoreHandler:
     (config_dir / "guard_settings.json").write_text(
         json.dumps(
             {
-                "llm_guard_enabled": False,
+                "guard_enabled": False,
                 "input_scanners": {},
                 "output_scanners": {},
             },

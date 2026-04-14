@@ -4,6 +4,7 @@ from collections import deque
 from pathlib import Path
 from unittest.mock import MagicMock
 
+from armorer.config import ConfigManager
 from armorer.messaging.bridge import (
     InboxOutboxRelay,
     SignalCoreBridge,
@@ -2474,6 +2475,105 @@ def test_signal_core_bridge_run_once_replies_on_unexpected_processing_error(tmp_
         "Armorer hit an internal error while processing this request: boom",
         reply_to="1710000000000",
     )
+
+
+def test_telegram_core_bridge_intercepts_openclaw_credential_before_submit(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("ARMORER_CONFIG_DIR", str(tmp_path))
+    conversation_id = "telegram:777:9911"
+    (tmp_path / "pending_decisions.json").write_text(
+        json.dumps(
+            {
+                conversation_id: {
+                    "type": "openclaw_setup",
+                    "step": "provider_key",
+                    "state": {"provider": "openrouter", "provider_key_name": "OPENROUTER_API_KEY"},
+                }
+            }
+        )
+    )
+    gateway = MagicMock()
+    relay = MagicMock()
+    relay.config_dir = tmp_path
+    relay.last_submit_cleanup = []
+    relay.submit_task.return_value = "task-1"
+    relay.wait_for_response.return_value = {"id": "task-1", "message": "stored", "raw": {}}
+    gateway.send_message.return_value = {"ok": True}
+    bridge = TelegramCoreBridge(gateway=gateway, relay=relay, response_timeout=30)
+
+    secret = "sk-or-v1-abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    out = bridge._submit_to_core(channel_id="777", user_id="9911", prompt=secret, reply_to="42")
+
+    assert out == {"ok": True}
+    forwarded_prompt = relay.submit_task.call_args.kwargs["prompt"]
+    assert "securely stored for openclaw as OPENROUTER_API_KEY" in forwarded_prompt
+    assert secret not in forwarded_prompt
+    cfg = ConfigManager(env_path=str(tmp_path / ".env"))
+    assert cfg.get_scoped_secret("openclaw", "OPENROUTER_API_KEY", fallback_to_global=False) == secret
+    audit_text = (tmp_path / "security_audit.jsonl").read_text()
+    assert secret not in audit_text
+
+
+def test_telegram_core_bridge_blocks_ambiguous_credential_submission(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("ARMORER_CONFIG_DIR", str(tmp_path))
+    gateway = MagicMock()
+    relay = MagicMock()
+    relay.config_dir = tmp_path
+    relay.last_submit_cleanup = []
+    gateway.send_message.return_value = {"ok": True}
+    bridge = TelegramCoreBridge(gateway=gateway, relay=relay, response_timeout=30)
+
+    secret = "sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
+    out = bridge._submit_to_core(channel_id="777", user_id="9911", prompt=f"my key is {secret}", reply_to="42")
+
+    assert out == {"ok": True}
+    relay.submit_task.assert_not_called()
+    sent_message = gateway.send_message.call_args.args[1]
+    assert "couldn't safely tell which app and field" in sent_message
+    cfg = ConfigManager(env_path=str(tmp_path / ".env"))
+    assert cfg.find_vault_key("OPENAI_API_KEY") is None
+    audit_text = (tmp_path / "security_audit.jsonl").read_text()
+    assert secret not in audit_text
+
+
+def test_signal_core_bridge_intercepts_openclaw_telegram_token_before_submit(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("ARMORER_CONFIG_DIR", str(tmp_path))
+    conversation_id = "signal:+15550001111:+15550001111"
+    (tmp_path / "pending_decisions.json").write_text(
+        json.dumps(
+            {
+                conversation_id: {
+                    "type": "openclaw_setup",
+                    "step": "telegram_token",
+                    "state": {"provider": "openrouter"},
+                }
+            }
+        )
+    )
+    gateway = MagicMock()
+    relay = MagicMock()
+    relay.config_dir = tmp_path
+    relay.last_submit_cleanup = []
+    relay.submit_task.return_value = "task-1"
+    relay.wait_for_response.return_value = {"id": "task-1", "message": "stored", "raw": {}}
+    gateway.send_message.return_value = {"ok": True}
+    bridge = SignalCoreBridge(gateway=gateway, relay=relay, response_timeout=30)
+    bridge._allow_unconfigured_admins = True
+
+    secret = "123456:ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijk"
+    out = bridge._submit_to_core(
+        channel_id="+15550001111",
+        user_id="+15550001111",
+        prompt=secret,
+        event_id="evt-1",
+        message_id="171000",
+    )
+
+    assert out == {"ok": True}
+    forwarded_prompt = relay.submit_task.call_args.kwargs["prompt"]
+    assert "securely stored for openclaw as TELEGRAM_BOT_TOKEN" in forwarded_prompt
+    assert secret not in forwarded_prompt
+    cfg = ConfigManager(env_path=str(tmp_path / ".env"))
+    assert cfg.get_scoped_secret("openclaw", "TELEGRAM_BOT_TOKEN", fallback_to_global=False) == secret
 
 
 def test_signal_core_bridge_run_once_recovers_when_normalize_event_also_fails(tmp_path: Path):
