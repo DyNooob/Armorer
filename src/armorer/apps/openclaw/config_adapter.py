@@ -494,19 +494,40 @@ def load_openclaw_instance_config(install_dir: Path, app_state: Dict[str, Any] |
                 enabled_channels.append(normalized_channel)
 
     armorer_cfg = data.get("armorer", {}) if isinstance(data.get("armorer"), dict) else {}
+    state_has_telegram_proxy = any(
+        str(state.get(key) or "").strip()
+        for key in (
+            "telegram_channel_mode",
+            "telegram_public_webhook_url",
+            "telegram_internal_webhook_url",
+            "telegram_webhook_secret",
+        )
+    )
     telegram_proxy = build_openclaw_telegram_proxy_contract(
         mode=state.get("telegram_channel_mode"),
         public_webhook_url=state.get("telegram_public_webhook_url") or "",
         internal_webhook_url=state.get("telegram_internal_webhook_url") or "",
         webhook_secret=state.get("telegram_webhook_secret") or "",
     )
+    if not state_has_telegram_proxy:
+        telegram_proxy = read_openclaw_telegram_proxy_contract(data)
     if (
         str(telegram_proxy.get("mode") or "").strip() == TELEGRAM_CHANNEL_MODE_DIRECT
         and not str(telegram_proxy.get("publicWebhookUrl") or "").strip()
-        and not str(telegram_proxy.get("internalWebhookUrl") or "").strip()
-        and not str(telegram_proxy.get("webhookSecret") or "").strip()
     ):
-        telegram_proxy = read_openclaw_telegram_proxy_contract(data)
+        telegram_cfg = channels_cfg.get("telegram", {}) if isinstance(channels_cfg.get("telegram"), dict) else {}
+        webhook_url = str(telegram_cfg.get("webhookUrl") or "").strip()
+        webhook_secret = str(telegram_cfg.get("webhookSecret") or "").strip()
+        webhook_host = str(telegram_cfg.get("webhookHost") or "").strip() or DEFAULT_OPENCLAW_TELEGRAM_INTERNAL_HOST
+        webhook_port = int(telegram_cfg.get("webhookPort") or DEFAULT_OPENCLAW_TELEGRAM_INTERNAL_PORT)
+        webhook_path = str(telegram_cfg.get("webhookPath") or "").strip() or DEFAULT_OPENCLAW_TELEGRAM_INTERNAL_PATH
+        if webhook_url and webhook_secret:
+            telegram_proxy = build_openclaw_telegram_proxy_contract(
+                mode=TELEGRAM_CHANNEL_MODE_PROXY_WEBHOOK,
+                public_webhook_url=webhook_url,
+                internal_webhook_url=f"http://{webhook_host}:{webhook_port}{webhook_path}",
+                webhook_secret=webhook_secret,
+            )
     agent_cfg = data.get("agent", {}) if isinstance(data.get("agent"), dict) else {}
     agents_cfg = data.get("agents", {}) if isinstance(data.get("agents"), dict) else {}
     defaults_cfg = agents_cfg.get("defaults", {}) if isinstance(agents_cfg.get("defaults"), dict) else {}

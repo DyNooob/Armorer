@@ -468,7 +468,9 @@ def test_apply_openclaw_instance_config_persists_telegram_proxy_contract(mock_po
     data = json.loads((tmp_path / ".openclaw" / "openclaw.json").read_text())
     assert data["channels"]["telegram"]["webhookUrl"] == "https://armorer.example.com/api/openclaw/telegram/openclaw/webhook"
     assert data["channels"]["telegram"]["webhookSecret"] == "proxy-secret"
-    assert data["armorer"]["telegramProxy"]["mode"] == "proxy-webhook"
+    assert data["channels"]["telegram"]["webhookHost"] == "127.0.0.1"
+    assert data["channels"]["telegram"]["webhookPort"] == 8787
+    assert data["channels"]["telegram"]["webhookPath"] == "/telegram-webhook"
 
 
 def test_load_openclaw_instance_config_reads_telegram_proxy_contract(tmp_path):
@@ -476,12 +478,14 @@ def test_load_openclaw_instance_config_reads_telegram_proxy_contract(tmp_path):
     (tmp_path / ".openclaw" / "openclaw.json").write_text(
         json.dumps(
             {
-                "armorer": {
-                    "telegramProxy": {
-                        "mode": "proxy-webhook",
-                        "publicWebhookUrl": "https://armorer.example.com/api/openclaw/telegram/openclaw/webhook",
-                        "internalWebhookUrl": "http://127.0.0.1:8787/telegram-webhook",
+                "channels": {
+                    "telegram": {
+                        "enabled": True,
+                        "webhookUrl": "https://armorer.example.com/api/openclaw/telegram/openclaw/webhook",
                         "webhookSecret": "proxy-secret",
+                        "webhookHost": "127.0.0.1",
+                        "webhookPort": 8787,
+                        "webhookPath": "/telegram-webhook",
                     }
                 }
             }

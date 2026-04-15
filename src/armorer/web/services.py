@@ -1655,6 +1655,35 @@ def prepare_openclaw_telegram_webhook_relay(
     registry = AppRegistry()
     app = registry.get_app(agent)
     app_state = dict(getattr(app, "app_config_state", {}) or {})
+    if not any(
+        str(app_state.get(key) or "").strip()
+        for key in (
+            "telegram_channel_mode",
+            "telegram_public_webhook_url",
+            "telegram_internal_webhook_url",
+            "telegram_webhook_secret",
+        )
+    ):
+        try:
+            openclaw_cfg = json.loads((install_dir / ".openclaw" / "openclaw.json").read_text(encoding="utf-8"))
+        except Exception:
+            openclaw_cfg = {}
+        telegram_cfg = openclaw_cfg.get("channels", {}).get("telegram", {}) if isinstance(openclaw_cfg, dict) else {}
+        if isinstance(telegram_cfg, dict):
+            webhook_url = str(telegram_cfg.get("webhookUrl") or "").strip()
+            webhook_secret = str(telegram_cfg.get("webhookSecret") or "").strip()
+            webhook_host = str(telegram_cfg.get("webhookHost") or "").strip() or DEFAULT_OPENCLAW_TELEGRAM_INTERNAL_HOST
+            webhook_port = int(telegram_cfg.get("webhookPort") or DEFAULT_OPENCLAW_TELEGRAM_INTERNAL_PORT)
+            webhook_path = str(telegram_cfg.get("webhookPath") or "").strip() or DEFAULT_OPENCLAW_TELEGRAM_INTERNAL_PATH
+            if webhook_url and webhook_secret:
+                app_state.update(
+                    {
+                        "telegram_channel_mode": TELEGRAM_CHANNEL_MODE_PROXY_WEBHOOK,
+                        "telegram_public_webhook_url": webhook_url,
+                        "telegram_internal_webhook_url": f"http://{webhook_host}:{webhook_port}{webhook_path}",
+                        "telegram_webhook_secret": webhook_secret,
+                    }
+                )
     proxy_contract = build_openclaw_telegram_proxy_contract(
         mode=app_state.get("telegram_channel_mode"),
         public_webhook_url=app_state.get("telegram_public_webhook_url") or "",
