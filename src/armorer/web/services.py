@@ -1612,6 +1612,14 @@ def _telegram_update_message_target(payload: dict[str, Any]) -> tuple[str, str]:
     return str(chat.get("id") or "").strip(), str(message.get("message_id") or "").strip()
 
 
+def _telegram_update_message(payload: dict[str, Any]) -> dict[str, Any]:
+    for key in ("message", "edited_message"):
+        candidate = payload.get(key)
+        if isinstance(candidate, dict):
+            return candidate
+    return {}
+
+
 def _telegram_update_text(payload: dict[str, Any]) -> str:
     for key in ("message", "edited_message"):
         candidate = payload.get(key)
@@ -1640,6 +1648,45 @@ def _telegram_update_user_id(payload: dict[str, Any]) -> str:
         if value:
             return value
     return ""
+
+
+def _telegram_update_chat_type(payload: dict[str, Any]) -> str:
+    message = _telegram_update_message(payload)
+    chat = message.get("chat") if isinstance(message.get("chat"), dict) else {}
+    return str(chat.get("type") or "").strip().lower()
+
+
+def _telegram_update_thread_id(payload: dict[str, Any]) -> str:
+    message = _telegram_update_message(payload)
+    return str(message.get("message_thread_id") or "").strip()
+
+
+def _telegram_update_is_command(payload: dict[str, Any]) -> bool:
+    text = _telegram_update_text(payload).strip()
+    if not text.startswith("/"):
+        return False
+    entities = _telegram_update_message(payload).get("entities")
+    if isinstance(entities, list):
+        for item in entities:
+            if isinstance(item, dict) and str(item.get("type") or "").strip() == "bot_command" and int(item.get("offset") or 0) == 0:
+                return True
+    return True
+
+
+def build_openclaw_telegram_session_id(payload: dict[str, Any]) -> str:
+    chat_id, _reply_to = _telegram_update_message_target(payload)
+    user_id = _telegram_update_user_id(payload)
+    chat_type = _telegram_update_chat_type(payload)
+    thread_id = _telegram_update_thread_id(payload)
+    if chat_type in {"group", "supergroup"}:
+        session_id = f"telegram:group:{chat_id or 'unknown'}"
+    elif chat_type == "channel":
+        session_id = f"telegram:channel:{chat_id or 'unknown'}"
+    else:
+        session_id = f"telegram:dm:{chat_id or user_id or 'unknown'}"
+    if thread_id:
+        session_id = f"{session_id}:topic:{thread_id}"
+    return session_id
 
 
 def prepare_openclaw_telegram_webhook_relay(
@@ -1707,6 +1754,7 @@ def prepare_openclaw_telegram_webhook_relay(
     if prompt:
         chat_id, reply_to = _telegram_update_message_target(payload)
         user_id = _telegram_update_user_id(payload)
+        thread_id = _telegram_update_thread_id(payload)
         interception = intercept_gateway_credential_submission(
             config_dir=cli_common.armorer_config_dir(),
             source="telegram",
@@ -1755,6 +1803,7 @@ def prepare_openclaw_telegram_webhook_relay(
                         chat_id,
                         interception.user_notice or "I couldn't safely store that credential.",
                         reply_to=reply_to or None,
+                        message_thread_id=thread_id or None,
                     )
                     try:
                         gateway.close()
@@ -1765,6 +1814,40 @@ def prepare_openclaw_telegram_webhook_relay(
             return {"ok": True, "forward": False, "response_body": {"ok": True, "blocked": True}}
         if interception.handled:
             forwarded_payload = _rewrite_telegram_update_text(payload, interception.prompt_for_core)
+
+        if token and chat_id and not _telegram_update_is_command(forwarded_payload):
+            session_id = build_openclaw_telegram_session_id(forwarded_payload)
+            gateway = None
+            try:
+                gateway = TelegramGateway(bot_token=token)
+                result = run_openclaw_chat_turn(_telegram_update_text(forwarded_payload), session_id=session_id)
+                reply_text = str(result.get("message") or "").strip() or "No response generated."
+                gateway.send_message(
+                    chat_id,
+                    reply_text,
+                    reply_to=reply_to or None,
+                    message_thread_id=thread_id or None,
+                )
+                try:
+                    gateway.close()
+                except Exception:
+                    pass
+                return {
+                    "ok": True,
+                    "forward": False,
+                    "response_body": {"ok": True, "delivered": True, "session_id": session_id},
+                }
+            except Exception as exc:
+                try:
+                    if gateway is not None:
+                        gateway.close()
+                except Exception:
+                    pass
+                return {
+                    "ok": False,
+                    "status_code": 502,
+                    "message": f"OpenClaw Telegram relay failed: {str(exc).strip() or exc.__class__.__name__}",
+                }
 
     return {
         "ok": True,

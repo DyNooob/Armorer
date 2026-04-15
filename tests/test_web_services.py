@@ -9,6 +9,7 @@ from armorer.web.services import (
     _openclaw_tailscale_state,
     _openclaw_dashboard_state,
     _structured_settings_payload,
+    build_openclaw_telegram_session_id,
     installed_agents_summary,
     prepare_openclaw_telegram_webhook_relay,
     _sync_openclaw_control_ui_origin,
@@ -159,6 +160,161 @@ def test_prepare_openclaw_telegram_webhook_relay_blocks_invalid_secret(tmp_path,
 
     assert result["ok"] is False
     assert result["status_code"] == 403
+
+
+def test_build_openclaw_telegram_session_id_is_stable_for_dm_threads():
+    payload = {
+        "message": {
+            "message_id": 42,
+            "message_thread_id": 9,
+            "chat": {"id": "123", "type": "private"},
+            "from": {"id": "777"},
+            "text": "hello",
+        }
+    }
+
+    assert build_openclaw_telegram_session_id(payload) == "telegram:dm:123:topic:9"
+
+
+def test_prepare_openclaw_telegram_webhook_relay_handles_plain_chat_via_pinned_session(tmp_path, monkeypatch):
+    install_dir = tmp_path / "openclaw"
+    (install_dir / ".openclaw").mkdir(parents=True)
+    monkeypatch.setattr(
+        "armorer.web.services._resolve_openclaw_install_dir",
+        lambda agent: (True, "", install_dir),
+    )
+    monkeypatch.setattr(
+        "armorer.web.services.AppRegistry",
+        lambda: SimpleNamespace(
+            get_app=lambda _agent: SimpleNamespace(
+                app_config_state={
+                    "telegram_channel_mode": "proxy-webhook",
+                    "telegram_public_webhook_url": "https://armorer.example.com/api/openclaw/telegram/openclaw/webhook",
+                    "telegram_internal_webhook_url": "http://127.0.0.1:8787/telegram-webhook",
+                    "telegram_webhook_secret": "proxy-secret",
+                }
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        "armorer.web.services.ConfigManager",
+        lambda *args, **kwargs: SimpleNamespace(get_scoped_secret=lambda *a, **k: "bot-token"),
+    )
+    monkeypatch.setattr(
+        "armorer.web.services.cli_common.armorer_config_dir",
+        lambda: tmp_path / ".armorer",
+    )
+    monkeypatch.setattr(
+        "armorer.web.services.intercept_gateway_credential_submission",
+        lambda **kwargs: SimpleNamespace(
+            handled=False,
+            should_submit=True,
+            prompt_for_core=kwargs["prompt"],
+            user_notice="",
+            app_scope="openclaw",
+            key_name="",
+            credential_type="",
+            confidence=0.0,
+        ),
+    )
+    calls: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        "armorer.web.services.run_openclaw_chat_turn",
+        lambda prompt, session_id: calls.append((prompt, session_id)) or {"ok": True, "message": "hi back"},
+    )
+    sent: list[dict[str, str | None]] = []
+
+    class _FakeGateway:
+        def __init__(self, bot_token: str):
+            assert bot_token == "bot-token"
+
+        def send_message(self, channel_id, text, reply_to=None, message_thread_id=None, **kwargs):
+            sent.append(
+                {
+                    "channel_id": channel_id,
+                    "text": text,
+                    "reply_to": reply_to,
+                    "message_thread_id": message_thread_id,
+                }
+            )
+            return {"ok": True}
+
+        def close(self):
+            return None
+
+    monkeypatch.setattr("armorer.web.services.TelegramGateway", _FakeGateway)
+
+    result = prepare_openclaw_telegram_webhook_relay(
+        "openclaw",
+        headers={"x-telegram-bot-api-secret-token": "proxy-secret"},
+        payload={
+            "message": {
+                "message_id": 42,
+                "chat": {"id": "123", "type": "private"},
+                "from": {"id": "777"},
+                "text": "hello there",
+            }
+        },
+    )
+
+    assert result["ok"] is True
+    assert result["forward"] is False
+    assert result["response_body"]["session_id"] == "telegram:dm:123"
+    assert calls == [("hello there", "telegram:dm:123")]
+    assert sent == [{"channel_id": "123", "text": "hi back", "reply_to": "42", "message_thread_id": None}]
+
+
+def test_prepare_openclaw_telegram_webhook_relay_preserves_slash_commands_for_openclaw(tmp_path, monkeypatch):
+    install_dir = tmp_path / "openclaw"
+    (install_dir / ".openclaw").mkdir(parents=True)
+    monkeypatch.setattr(
+        "armorer.web.services._resolve_openclaw_install_dir",
+        lambda agent: (True, "", install_dir),
+    )
+    monkeypatch.setattr(
+        "armorer.web.services.AppRegistry",
+        lambda: SimpleNamespace(
+            get_app=lambda _agent: SimpleNamespace(
+                app_config_state={
+                    "telegram_channel_mode": "proxy-webhook",
+                    "telegram_public_webhook_url": "https://armorer.example.com/api/openclaw/telegram/openclaw/webhook",
+                    "telegram_internal_webhook_url": "http://127.0.0.1:8787/telegram-webhook",
+                    "telegram_webhook_secret": "proxy-secret",
+                }
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        "armorer.web.services.intercept_gateway_credential_submission",
+        lambda **kwargs: SimpleNamespace(
+            handled=False,
+            should_submit=True,
+            prompt_for_core=kwargs["prompt"],
+            user_notice="",
+            app_scope="openclaw",
+            key_name="",
+            credential_type="",
+            confidence=0.0,
+        ),
+    )
+
+    result = prepare_openclaw_telegram_webhook_relay(
+        "openclaw",
+        headers={"x-telegram-bot-api-secret-token": "proxy-secret"},
+        payload={
+            "message": {
+                "message_id": 42,
+                "chat": {"id": "123", "type": "private"},
+                "from": {"id": "777"},
+                "text": "/pair pending",
+                "entities": [{"type": "bot_command", "offset": 0, "length": 5}],
+            }
+        },
+    )
+
+    assert result["ok"] is True
+    assert result["forward"] is True
+    assert result["forward_payload"]["message"]["text"] == "/pair pending"
 
 
 def test_openclaw_dashboard_state_uses_tailscale_https_for_remote_mode(monkeypatch):

@@ -138,10 +138,13 @@ class TelegramGateway(MessagingGateway):
         reply_to: Optional[str] = None,
         reply_markup: Optional[Mapping[str, Any]] = None,
         parse_mode: Optional[str] = None,
+        message_thread_id: Optional[str] = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {"chat_id": channel_id, "text": text}
         if reply_to:
             payload["reply_to_message_id"] = int(reply_to)
+        if message_thread_id:
+            payload["message_thread_id"] = int(message_thread_id)
         if reply_markup:
             payload["reply_markup"] = dict(reply_markup)
         if parse_mode:
