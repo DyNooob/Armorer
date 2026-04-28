@@ -35,7 +35,6 @@ class ConfigManager:
     LEGACY_TELEGRAM_BOT_TOKEN_KEY = "TELEGRAM_BOT_TOKEN"
 
     def __init__(self, env_path: str = ".env"):
-        self.env_path = Path(env_path)
         class_config_dir = Path(type(self).CONFIG_DIR)
         class_vault_file = Path(type(self).VAULT_FILE)
         config_dir_override = armorer_config_dir_override()
@@ -45,7 +44,14 @@ class ConfigManager:
             if config_dir_override
             else class_vault_file.expanduser()
         )
+        env_candidate = Path(env_path)
+        self.env_path = (
+            self.CONFIG_DIR / env_candidate.name
+            if config_dir_override and not env_candidate.is_absolute() and env_path == ".env"
+            else env_candidate
+        )
         # Create .env if it doesn't exist
+        self.env_path.parent.mkdir(parents=True, exist_ok=True)
         if not self.env_path.exists():
             with open(self.env_path, "w") as f:
                 f.write("# Armorer Configuration\n")

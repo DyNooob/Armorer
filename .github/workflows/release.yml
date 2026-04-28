@@ -1,0 +1,114 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  packages: write
+  id-token: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: web/armorer-ui-selfhost/package-lock.json
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Read release metadata
+        id: meta
+        run: |
+          python scripts/ci/release_metadata.py > /tmp/release.json
+          echo "version=$(python -c 'import json; print(json.load(open(\"/tmp/release.json\"))[\"version\"])')" >> "$GITHUB_OUTPUT"
+          echo "tag=$(python -c 'import json; print(json.load(open(\"/tmp/release.json\"))[\"tag\"])')" >> "$GITHUB_OUTPUT"
+          echo "ghcr_image=$(python -c 'import json; print(json.load(open(\"/tmp/release.json\"))[\"ghcr_image\"])')" >> "$GITHUB_OUTPUT"
+          echo "ghcr_latest=$(python -c 'import json; print(json.load(open(\"/tmp/release.json\"))[\"ghcr_latest\"])')" >> "$GITHUB_OUTPUT"
+
+      - name: Verify tag matches project version
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          test "${GITHUB_REF_NAME}" = "${{ steps.meta.outputs.tag }}"
+
+      - name: Install Python dependencies
+        run: uv sync --dev
+
+      - name: Run release verification tests
+        run: uv run pytest tests/test_app_configure.py tests/test_openclaw_config.py tests/test_daily_report.py -q
+
+      - name: Build Python distributions
+        run: uv build
+
+      - name: Validate Python distributions
+        run: uvx twine check dist/*
+
+      - name: Build self-hosted UI
+        working-directory: web/armorer-ui-selfhost
+        run: |
+          npm ci
+          npm run build -- --webpack
+
+      - name: Package UI artifact
+        run: |
+          tar -czf "dist/armorer-ui-selfhost-${{ steps.meta.outputs.version }}.tar.gz" \
+            -C web/armorer-ui-selfhost .next public package.json package-lock.json next.config.ts
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push container image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          push: true
+          platforms: linux/amd64,linux/arm64
+          tags: |
+            ${{ steps.meta.outputs.ghcr_image }}
+            ${{ steps.meta.outputs.ghcr_latest }}
+
+      - name: Publish package to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist
+          skip-existing: true
+
+      - name: Create GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            dist/armorer-*.tar.gz
+            dist/armorer-*.whl
+            dist/armorer-ui-selfhost-*.tar.gz
+          body: |
+            Recommended install channels:
+            - Docker / GHCR: `${{ steps.meta.outputs.ghcr_image }}`
+            - Python CLI: `pipx install armorer==${{ steps.meta.outputs.version }}`
+            - Web UI bundle: attached as `armorer-ui-selfhost-${{ steps.meta.outputs.version }}.tar.gz`
+

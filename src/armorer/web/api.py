@@ -479,10 +479,11 @@ def post_chat(req: ChatRequest) -> dict:
 def get_openclaw_chat_history(
     session_id: str = Query(alias="sessionId", min_length=1),
     limit: int = Query(default=60, ge=1, le=200),
+    agent: str = Query(default="openclaw"),
 ) -> dict:
-    return openclaw_chat_history(session_id=session_id, limit=limit)
+    return openclaw_chat_history(session_id=session_id, limit=limit, agent=agent)
 
 
 @app.post("/api/openclaw/chat", dependencies=[Depends(require_ui_token)])
 def post_openclaw_chat(req: OpenClawChatRequest) -> dict:
-    return run_openclaw_chat_turn(prompt=req.prompt, session_id=req.sessionId)
+    return run_openclaw_chat_turn(prompt=req.prompt, session_id=req.sessionId, agent=req.agent or "openclaw")

@@ -104,6 +104,10 @@ class TelegramGateway(MessagingGateway):
             result = self._run(self._bot.set_my_commands(**p))
         elif method == "getMyCommands":
             result = self._run(self._bot.get_my_commands(**p))
+        elif method == "setWebhook":
+            result = self._run(self._bot.set_webhook(**p))
+        elif method == "getWebhookInfo":
+            result = self._run(self._bot.get_webhook_info(**p))
         else:
             raise RuntimeError(f"Unsupported Telegram API method: {method}")
         return {"ok": True, "result": self._to_result_dict(result)}
@@ -132,12 +136,15 @@ class TelegramGateway(MessagingGateway):
         channel_id: str,
         text: str,
         reply_to: Optional[str] = None,
+        message_thread_id: Optional[str] = None,
         reply_markup: Optional[Mapping[str, Any]] = None,
         parse_mode: Optional[str] = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {"chat_id": channel_id, "text": text}
         if reply_to:
             payload["reply_to_message_id"] = int(reply_to)
+        if message_thread_id:
+            payload["message_thread_id"] = int(message_thread_id)
         if reply_markup:
             payload["reply_markup"] = dict(reply_markup)
         if parse_mode:
@@ -251,6 +258,28 @@ class TelegramGateway(MessagingGateway):
                 if command and description:
                     out.append({"command": command, "description": description})
         return out
+
+    def set_webhook(
+        self,
+        url: str,
+        secret_token: Optional[str] = None,
+        drop_pending_updates: bool = False,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "url": str(url or "").strip(),
+            "drop_pending_updates": bool(drop_pending_updates),
+        }
+        if secret_token:
+            payload["secret_token"] = str(secret_token)
+        data = self._api_post("setWebhook", payload)
+        return {"ok": bool(data.get("ok")), "provider": self.provider, "raw": data}
+
+    def get_webhook_info(self) -> dict[str, Any]:
+        data = self._api_post("getWebhookInfo", {})
+        result = data.get("result", {}) if isinstance(data, dict) else {}
+        if hasattr(result, "to_dict"):
+            result = result.to_dict()
+        return result if isinstance(result, dict) else {}
 
     def normalize_event(self, payload: Mapping[str, Any]) -> Optional[MessagingEvent]:
         update = dict(payload)

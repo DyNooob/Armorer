@@ -1254,30 +1254,38 @@ class ArmorerCoreHandler(FileSystemEventHandler):
                 return
             prompt = openclaw_prompt
 
-            setup_sec_prompt, setup_sec_payload = self._setup_security_preflight(
-                conversation_id=conversation_id,
-                prompt=prompt,
-            )
-            if setup_sec_payload is not None:
-                result_path = self.outbox / f"{task_id}.json"
-                with open(result_path, "w") as f:
-                    json.dump({"id": task_id, "response": json.dumps(setup_sec_payload), "timestamp": time.time()}, f, indent=4)
-                self.last_processed[str(task_path)] = time.time()
-                self._unlink_if_exists(task_path)
-                self._audit("task_paused_setup_security_profile", task_id=task_id, source=source, conversation_id=conversation_id)
-                return
-            prompt = setup_sec_prompt
+            # Do not initiate parser-driven confirmation/setup prompts for new
+            # natural-language chat requests. These preflights now only resume
+            # an already-active decision flow; new requests continue to Core's
+            # natural-language router and action/tool layers.
+            pending_type = str((self._pending_decisions.get(conversation_id, {}) or {}).get("type") or "").strip()
+            if pending_type == "setup_security_profile":
+                setup_sec_prompt, setup_sec_payload = self._setup_security_preflight(
+                    conversation_id=conversation_id,
+                    prompt=prompt,
+                )
+                if setup_sec_payload is not None:
+                    result_path = self.outbox / f"{task_id}.json"
+                    with open(result_path, "w") as f:
+                        json.dump({"id": task_id, "response": json.dumps(setup_sec_payload), "timestamp": time.time()}, f, indent=4)
+                    self.last_processed[str(task_path)] = time.time()
+                    self._unlink_if_exists(task_path)
+                    self._audit("task_paused_setup_security_profile", task_id=task_id, source=source, conversation_id=conversation_id)
+                    return
+                prompt = setup_sec_prompt
 
-            preflight_prompt, preflight_payload = self._secure_decision_preflight(conversation_id=conversation_id, prompt=prompt)
-            if preflight_payload is not None:
-                result_path = self.outbox / f"{task_id}.json"
-                with open(result_path, "w") as f:
-                    json.dump({"id": task_id, "response": json.dumps(preflight_payload), "timestamp": time.time()}, f, indent=4)
-                self.last_processed[str(task_path)] = time.time()
-                self._unlink_if_exists(task_path)
-                self._audit("task_paused_secure_decision", task_id=task_id, source=source, conversation_id=conversation_id)
-                return
-            prompt = preflight_prompt
+            pending_type = str((self._pending_decisions.get(conversation_id, {}) or {}).get("type") or "").strip()
+            if pending_type in {"confirm_high_risk", "select_target"}:
+                preflight_prompt, preflight_payload = self._secure_decision_preflight(conversation_id=conversation_id, prompt=prompt)
+                if preflight_payload is not None:
+                    result_path = self.outbox / f"{task_id}.json"
+                    with open(result_path, "w") as f:
+                        json.dump({"id": task_id, "response": json.dumps(preflight_payload), "timestamp": time.time()}, f, indent=4)
+                    self.last_processed[str(task_path)] = time.time()
+                    self._unlink_if_exists(task_path)
+                    self._audit("task_paused_secure_decision", task_id=task_id, source=source, conversation_id=conversation_id)
+                    return
+                prompt = preflight_prompt
 
             if source in {"cli", "telegram", "signal"} and not self._guard_scan_operator_enabled():
                 in_scan = self.guard.inspect_operator(prompt)
@@ -1353,6 +1361,7 @@ class ArmorerCoreHandler(FileSystemEventHandler):
                     get_agent_setup_state, get_dashboard_urls, get_installed_agents_snapshot,
                     get_recent_jobs_snapshot, get_runtime_access_snapshot, get_status_snapshot,
                 )
+                from armorer.tools.app_setup import get_openclaw_setup_context, set_openclaw_secret, update_openclaw_setup, validate_openclaw_selection
                 from armorer.tools.workflow import workflow
                 from armorer.tools.think import think
 
@@ -1361,6 +1370,7 @@ class ArmorerCoreHandler(FileSystemEventHandler):
                     install_agent, run_agent, stop_agent, uninstall_agent, list_agents, armorer_cli,
                     get_runtime_access_snapshot, get_status_snapshot, get_installed_agents_snapshot,
                     get_dashboard_urls, get_recent_jobs_snapshot, get_agent_setup_state,
+                    get_openclaw_setup_context, validate_openclaw_selection, update_openclaw_setup, set_openclaw_secret,
                     recall_memory_facts, list_durable_memory, store_verified_memory,
                     search_knowledge, get_knowledge_topic, list_knowledge_topics,
                     workflow, think,
@@ -1516,6 +1526,7 @@ class ArmorerCoreHandler(FileSystemEventHandler):
                 get_agent_setup_state, get_dashboard_urls, get_installed_agents_snapshot,
                 get_recent_jobs_snapshot, get_runtime_access_snapshot, get_status_snapshot,
             )
+            from armorer.tools.app_setup import get_openclaw_setup_context, set_openclaw_secret, update_openclaw_setup, validate_openclaw_selection
             from armorer.tools.workflow import workflow
             from armorer.tools.think import think
 
@@ -1529,6 +1540,7 @@ class ArmorerCoreHandler(FileSystemEventHandler):
                 install_agent, run_agent, stop_agent, uninstall_agent, list_agents, armorer_cli,
                 get_runtime_access_snapshot, get_status_snapshot, get_installed_agents_snapshot,
                 get_dashboard_urls, get_recent_jobs_snapshot, get_agent_setup_state,
+                get_openclaw_setup_context, validate_openclaw_selection, update_openclaw_setup, set_openclaw_secret,
                 recall_memory_facts, list_durable_memory, store_verified_memory,
                 runtime_access_specialist, setup_state_specialist, repair_specialist,
                 search_knowledge, get_knowledge_topic, list_knowledge_topics,

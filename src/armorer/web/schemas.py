@@ -30,6 +30,7 @@ class ChatRequest(BaseModel):
 class OpenClawChatRequest(BaseModel):
     prompt: str = Field(min_length=1)
     sessionId: str = Field(min_length=1)
+    agent: str | None = None
 
 
 class SettingsUpdateRequest(BaseModel):

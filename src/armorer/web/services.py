@@ -6,8 +6,12 @@ import json
 import os
 import re
 import subprocess
+import sys
 import time
+import uuid
+from copy import deepcopy
 from pathlib import Path
+from threading import Event, Lock, Thread
 from typing import Any
 from urllib.parse import quote, urlparse
 from urllib.error import HTTPError
@@ -26,6 +30,7 @@ from armorer.cli.telegram_admin import load_recent_telegram_targets_cache
 from armorer.config import ConfigManager
 from armorer.core.telegram_setup import _discover_targets_from_updates, _recommended_ids_from_targets
 from armorer.messaging.telegram import TelegramGateway
+from armorer.messaging.telegram import escape_markdown_v2
 from armorer.registry import AppRegistry
 from armorer.security.conversation_guard import ConversationGuard
 from armorer.tools.app_setup import apply_openclaw_config, get_openclaw_setup_context, set_openclaw_secret
@@ -41,7 +46,44 @@ from armorer.apps.openclaw import (
     verify_openclaw_channels,
 )
 from armorer.apps.openclaw.config_adapter import OPENCLAW_PROVIDER_ENV_KEYS
+from armorer.apps.openclaw.telegram_proxy import (
+    TELEGRAM_CHANNEL_MODE_PROXY_WEBHOOK,
+    build_openclaw_telegram_proxy_contract,
+    build_openclaw_public_webhook_url,
+    default_openclaw_internal_webhook_url,
+    ensure_openclaw_telegram_webhook_secret,
+    load_openclaw_telegram_proxy_contract,
+    normalize_openclaw_telegram_channel_mode,
+)
+
+DEFAULT_OPENCLAW_TELEGRAM_INTERNAL_HOST = "openclaw-gateway"
+DEFAULT_OPENCLAW_TELEGRAM_INTERNAL_PORT = 3000
+DEFAULT_OPENCLAW_TELEGRAM_INTERNAL_PATH = "/api/telegram/webhook"
+_OPENCLAW_WEB_GUARD: ConversationGuard | None = None
+_OPENCLAW_WEB_GUARD_LOCK = Lock()
+_OPENCLAW_GATEWAY_OPERATOR_SCOPES = [
+    "operator.admin",
+    "operator.read",
+    "operator.write",
+    "operator.approvals",
+    "operator.pairing",
+    "operator.talk.secrets",
+]
+
 from armorer.openclaw_config import resolve_openclaw_registered_install_path
+try:
+    from armorer.security.credential_capture import intercept_gateway_credential_submission
+except ModuleNotFoundError:
+    class _CredentialInterception:
+        handled = False
+        should_submit = True
+        app_scope = ""
+        key_name = ""
+        credential_type = ""
+        confidence = 0.0
+
+    def intercept_gateway_credential_submission(*args: Any, **kwargs: Any) -> _CredentialInterception:
+        return _CredentialInterception()
 from armorer.tailscale import tailscale_host_is_local_machine, tailscale_serve_status_summary, tailscale_status_summary
 from armorer.tools.orchestrator import list_agents_structured
 
@@ -54,11 +96,327 @@ _SECRET_PATTERNS = (
 )
 
 
+def build_guard_notifier(config_manager: ConfigManager):
+    def _notify(chat_id: str, text: str, reply_markup: dict[str, Any] | None = None) -> None:
+        token = str(config_manager.get_armorer_telegram_bot_token() or "").strip()
+        if not token or not chat_id:
+            return
+        gateway = TelegramGateway(bot_token=token)
+        gateway.send_message(
+            str(chat_id),
+            escape_markdown_v2(text),
+            reply_markup=reply_markup,
+            parse_mode="MarkdownV2",
+        )
+
+    return _notify
+
+
+def _openclaw_web_guard(config_dir: Path) -> ConversationGuard:
+    """Reuse scanner state across Telegram turns instead of rewarming per request."""
+    global _OPENCLAW_WEB_GUARD
+    with _OPENCLAW_WEB_GUARD_LOCK:
+        if _OPENCLAW_WEB_GUARD is None or _OPENCLAW_WEB_GUARD.config_dir != config_dir:
+            _OPENCLAW_WEB_GUARD = ConversationGuard(config_dir=config_dir)
+        return _OPENCLAW_WEB_GUARD
+
+
 def _redact_text(text: str) -> str:
     out = str(text or "")
     for patt in _SECRET_PATTERNS:
         out = patt.sub(r"\1***REDACTED***", out)
     return out
+
+
+def _read_env_file_values(path: Path) -> dict[str, str]:
+    values: dict[str, str] = {}
+    if not path.exists():
+        return values
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except Exception:
+        return values
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if key:
+            values[key] = value
+    return values
+
+
+def _openclaw_gateway_runtime(install_dir: Path) -> dict[str, str]:
+    env_values = _read_env_file_values(install_dir / ".env")
+    port = env_values.get("OPENCLAW_GATEWAY_PORT") or "18789"
+    token = env_values.get("OPENCLAW_GATEWAY_TOKEN") or ""
+    config_path = install_dir / ".openclaw" / "openclaw.json"
+    try:
+        cfg = json.loads(config_path.read_text(encoding="utf-8"))
+    except Exception:
+        cfg = {}
+    if isinstance(cfg, dict):
+        gateway = cfg.get("gateway")
+        if isinstance(gateway, dict):
+            auth = gateway.get("auth")
+            if isinstance(auth, dict):
+                token = str(auth.get("token") or token or "").strip()
+            remote = gateway.get("remote")
+            if isinstance(remote, dict):
+                token = str(token or remote.get("token") or "").strip()
+    return {
+        "url": f"ws://127.0.0.1:{port}",
+        "token": token,
+    }
+
+
+def _openclaw_explicit_session_key(session_id: str) -> str:
+    normalized = str(session_id or "").strip()
+    if normalized.startswith("agent:"):
+        return normalized
+    return f"agent:main:explicit:{normalized}"
+
+
+def _base64_url(data: bytes) -> str:
+    import base64
+
+    return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
+
+
+def _openclaw_gateway_device_auth(install_dir: Path, *, nonce: str, token: str) -> dict[str, Any] | None:
+    identity_path = install_dir / ".openclaw" / "identity" / "device.json"
+    try:
+        identity = json.loads(identity_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(identity, dict):
+        return None
+    device_id = str(identity.get("deviceId") or "").strip()
+    public_key_pem = str(identity.get("publicKeyPem") or "").strip()
+    private_key_pem = str(identity.get("privateKeyPem") or "").strip()
+    if not device_id or not public_key_pem or not private_key_pem:
+        return None
+    try:
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+
+        private_key = serialization.load_pem_private_key(private_key_pem.encode("utf-8"), password=None)
+        public_key = serialization.load_pem_public_key(public_key_pem.encode("utf-8"))
+        if not isinstance(private_key, Ed25519PrivateKey) or not isinstance(public_key, Ed25519PublicKey):
+            return None
+        public_raw = public_key.public_bytes(
+            encoding=serialization.Encoding.Raw,
+            format=serialization.PublicFormat.Raw,
+        )
+        signed_at_ms = int(time.time() * 1000)
+        platform = sys.platform.lower()
+        scopes_text = ",".join(_OPENCLAW_GATEWAY_OPERATOR_SCOPES)
+        client_id = "gateway-client"
+        client_mode = "backend"
+        payload = "|".join(
+            [
+                "v3",
+                device_id,
+                client_id,
+                client_mode,
+                "operator",
+                scopes_text,
+                str(signed_at_ms),
+                token,
+                nonce,
+                platform,
+                "",
+            ]
+        )
+        signature = private_key.sign(payload.encode("utf-8"))
+        return {
+            "id": device_id,
+            "publicKey": _base64_url(public_raw),
+            "signature": _base64_url(signature),
+            "signedAt": signed_at_ms,
+            "nonce": nonce,
+        }
+    except Exception:
+        return None
+
+
+def _openclaw_gateway_request(
+    *,
+    method: str,
+    params: dict[str, Any] | None,
+    timeout: float,
+    expect_final: bool = False,
+    install_dir: Path | None = None,
+) -> dict[str, Any]:
+    try:
+        from websockets.sync.client import connect
+    except Exception as exc:  # pragma: no cover - exercised by fallback path in minimal envs.
+        raise RuntimeError(f"OpenClaw gateway client unavailable: {exc}") from exc
+
+    install_dir = install_dir or _openclaw_install_dir()
+    runtime = _openclaw_gateway_runtime(install_dir)
+    token = runtime.get("token", "").strip()
+    if not token:
+        raise RuntimeError("OpenClaw gateway token is not configured.")
+    url = runtime.get("url", "ws://127.0.0.1:18789")
+    if not url.startswith("ws://127.0.0.1:") and not url.startswith("ws://localhost:"):
+        raise RuntimeError("Refusing plaintext OpenClaw gateway access outside loopback.")
+
+    deadline = time.monotonic() + max(1.0, float(timeout))
+
+    def _remaining() -> float:
+        return max(0.1, deadline - time.monotonic())
+
+    def _recv_json(ws: Any) -> dict[str, Any]:
+        raw = ws.recv(timeout=_remaining())
+        if not isinstance(raw, str):
+            raw = raw.decode("utf-8", errors="replace")
+        parsed = json.loads(raw)
+        if not isinstance(parsed, dict):
+            raise RuntimeError("OpenClaw gateway returned an invalid frame.")
+        return parsed
+
+    with connect(
+        url,
+        open_timeout=min(10.0, _remaining()),
+        max_size=25 * 1024 * 1024,
+        ping_interval=None,
+    ) as ws:
+        nonce = ""
+        while _remaining() > 0:
+            frame = _recv_json(ws)
+            if frame.get("type") == "event" and frame.get("event") == "connect.challenge":
+                payload = frame.get("payload")
+                if isinstance(payload, dict):
+                    nonce = str(payload.get("nonce") or "").strip()
+                break
+        if not nonce:
+            raise RuntimeError("OpenClaw gateway did not send a connect challenge.")
+
+        connect_id = str(uuid.uuid4())
+        # Armorer is the local control plane, not a user-facing OpenClaw device.
+        # Use OpenClaw's trusted backend client path so Armorer-internal RPCs do
+        # not require browser/CLI device pairing.
+        connect_params: dict[str, Any] = {
+            "minProtocol": 3,
+            "maxProtocol": 3,
+            "client": {
+                "id": "gateway-client",
+                "version": "armorer",
+                "platform": sys.platform,
+                "mode": "backend",
+                "instanceId": str(uuid.uuid4()),
+            },
+            "caps": [],
+            "role": "operator",
+            "scopes": _OPENCLAW_GATEWAY_OPERATOR_SCOPES,
+            "auth": {"token": token},
+        }
+        device_auth = _openclaw_gateway_device_auth(install_dir, nonce=nonce, token=token)
+        if device_auth:
+            connect_params["device"] = device_auth
+        ws.send(
+            json.dumps(
+                {
+                    "type": "req",
+                    "id": connect_id,
+                    "method": "connect",
+                    "params": connect_params,
+                }
+            )
+        )
+        while _remaining() > 0:
+            frame = _recv_json(ws)
+            if frame.get("type") != "res" or frame.get("id") != connect_id:
+                continue
+            if not frame.get("ok"):
+                err = frame.get("error") if isinstance(frame.get("error"), dict) else {}
+                raise RuntimeError(str(err.get("message") or "OpenClaw gateway connect failed."))
+            break
+        else:
+            raise RuntimeError("OpenClaw gateway connect timed out.")
+
+        request_id = str(uuid.uuid4())
+        ws.send(
+            json.dumps(
+                {
+                    "type": "req",
+                    "id": request_id,
+                    "method": method,
+                    "params": params or {},
+                }
+            )
+        )
+        while _remaining() > 0:
+            frame = _recv_json(ws)
+            if frame.get("type") != "res" or frame.get("id") != request_id:
+                continue
+            payload = frame.get("payload")
+            if expect_final and isinstance(payload, dict) and payload.get("status") == "accepted":
+                continue
+            if frame.get("ok"):
+                return payload if isinstance(payload, dict) else {"result": payload}
+            err = frame.get("error") if isinstance(frame.get("error"), dict) else {}
+            raise RuntimeError(str(err.get("message") or "OpenClaw gateway request failed."))
+    raise RuntimeError("OpenClaw gateway request timed out.")
+
+
+def _is_transient_openclaw_gateway_error(exc: Exception) -> bool:
+    text = str(exc).strip().lower()
+    return any(
+        marker in text
+        for marker in (
+            "connection refused",
+            "connection reset",
+            "connection closed",
+            "did not send a connect challenge",
+            "connect timed out",
+            "request timed out",
+            "gateway request timed out",
+            "timed out",
+            "pairing required",
+            "device is not approved",
+        )
+    )
+
+
+def _run_openclaw_agent_via_gateway(
+    prompt: str,
+    session_id: str,
+    *,
+    install_dir: Path | None = None,
+    timeout_seconds: int = 180,
+) -> dict[str, Any]:
+    deadline = time.monotonic() + max(1.0, float(timeout_seconds))
+    last_exc: Exception | None = None
+    idempotency_key = str(uuid.uuid4())
+    while time.monotonic() < deadline:
+        remaining = max(1, int(deadline - time.monotonic()))
+        try:
+            return _openclaw_gateway_request(
+                method="agent",
+                params={
+                    "message": prompt,
+                    "sessionId": session_id,
+                    "sessionKey": _openclaw_explicit_session_key(session_id),
+                    "thinking": "off",
+                    "idempotencyKey": idempotency_key,
+                    "timeout": remaining,
+                },
+                timeout=min(remaining, 60),
+                expect_final=True,
+                install_dir=install_dir,
+            )
+        except Exception as exc:
+            last_exc = exc
+            if not _is_transient_openclaw_gateway_error(exc):
+                raise
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(2.0)
+    raise RuntimeError(str(last_exc or "OpenClaw gateway request timed out."))
 
 
 def sanitize_job_payload(payload: dict[str, Any]) -> dict[str, Any]:
@@ -487,7 +845,7 @@ def _structured_settings_payload(cm: ConfigManager, non_secret: list[dict[str, A
             "shortcuts_error": str(telegram_shortcuts.get("last_error") or "").strip(),
         },
         "security": {
-            "llm_guard_enabled": bool(guard_settings.get("llm_guard_enabled", True)),
+            "guard_enabled": bool(guard_settings.get("guard_enabled", guard_settings.get("alerting_enabled", True))),
             "alerting_enabled": bool(guard_settings.get("alerting_enabled", True)),
             "proactive_security_enabled": bool(guard_settings.get("proactive_security_enabled", False)),
             "alert_confidence_threshold": guard_settings.get("alert_confidence_threshold", 0.0),
@@ -673,7 +1031,7 @@ def update_settings(payload: dict[str, Any]) -> dict[str, Any]:
     security = payload.get("security")
     if isinstance(security, dict):
         for key_name in (
-            "llm_guard_enabled",
+            "guard_enabled",
             "alerting_enabled",
             "proactive_security_enabled",
             "alert_confidence_threshold",
@@ -1521,6 +1879,7 @@ def openclaw_setup_summary(agent: str) -> dict[str, Any]:
     if app:
         install_dir = resolve_openclaw_registered_install_path(app.install_path)
         cfg = ConfigManager()
+        telegram_enabled = "telegram" in list(setup.get("enabled_channels") or [])
         telegram_bot_identity = _telegram_bot_identity(
             str(cfg.get_scoped_secret(agent, "TELEGRAM_BOT_TOKEN", fallback_to_global=False) or "").strip()
         )
@@ -1528,17 +1887,23 @@ def openclaw_setup_summary(agent: str) -> dict[str, Any]:
             setup["telegram_bot_handle"] = telegram_bot_identity.get("handle", "")
             setup["telegram_bot_username"] = telegram_bot_identity.get("username", "")
             setup["telegram_bot_name"] = telegram_bot_identity.get("name", "")
+        if telegram_enabled:
+            try:
+                pending_pairings = discover_openclaw_pairing_requests(install_dir, "telegram")
+            except Exception:
+                pending_pairings = []
         try:
-            pending_pairings = discover_openclaw_pairing_requests(install_dir, "telegram")
-        except Exception:
-            pending_pairings = []
-        try:
-            if "telegram" in list(setup.get("enabled_channels") or []):
+            if telegram_enabled:
                 telegram_status = (verify_openclaw_channels(install_dir, ["telegram"]).get("statuses") or {}).get("telegram") or {}
                 setup["telegram_configured"] = bool(telegram_status.get("configured"))
                 setup["telegram_verified"] = bool(telegram_status.get("verified"))
                 setup["telegram_linked"] = bool(telegram_status.get("linked"))
                 setup["telegram_detail"] = str(telegram_status.get("detail") or "").strip()
+                setup["telegram_protection_mode"] = str(telegram_status.get("protection_mode") or "").strip()
+                setup["telegram_guard_bypass_risk"] = bool(telegram_status.get("guard_bypass_risk"))
+                setup["telegram_credential_interception_available"] = bool(
+                    telegram_status.get("credential_interception_available")
+                )
         except Exception:
             pass
         try:
@@ -1570,6 +1935,390 @@ def _resolve_openclaw_install_dir(agent: str) -> tuple[bool, str, Path | None]:
     if not install_dir.exists():
         return False, f"Install path no longer exists: {install_dir}", None
     return True, "", install_dir
+
+
+def _append_security_audit_event(config_dir: Path, event: str, **details: Any) -> None:
+    row = {"ts": time.time(), "provider": "telegram", "event": event, "details": details}
+    audit_file = config_dir / "security_audit.jsonl"
+    try:
+        audit_file.parent.mkdir(parents=True, exist_ok=True)
+        with audit_file.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(row, sort_keys=True) + "\n")
+    except Exception:
+        return
+
+
+def _telegram_update_message_target(payload: dict[str, Any]) -> tuple[str, str]:
+    if isinstance(payload.get("message"), dict):
+        message = payload.get("message") or {}
+    elif isinstance(payload.get("edited_message"), dict):
+        message = payload.get("edited_message") or {}
+    else:
+        message = {}
+    chat = message.get("chat") if isinstance(message.get("chat"), dict) else {}
+    return str(chat.get("id") or "").strip(), str(message.get("message_id") or "").strip()
+
+
+def _telegram_update_message(payload: dict[str, Any]) -> dict[str, Any]:
+    for key in ("message", "edited_message"):
+        candidate = payload.get(key)
+        if isinstance(candidate, dict):
+            return candidate
+    return {}
+
+
+def _telegram_update_text(payload: dict[str, Any]) -> str:
+    for key in ("message", "edited_message"):
+        candidate = payload.get(key)
+        if isinstance(candidate, dict) and isinstance(candidate.get("text"), str):
+            return str(candidate.get("text") or "")
+    return ""
+
+
+def _rewrite_telegram_update_text(payload: dict[str, Any], text: str) -> dict[str, Any]:
+    updated = deepcopy(payload)
+    for key in ("message", "edited_message"):
+        candidate = updated.get(key)
+        if isinstance(candidate, dict) and isinstance(candidate.get("text"), str):
+            candidate["text"] = str(text or "")
+            break
+    return updated
+
+
+def _telegram_update_user_id(payload: dict[str, Any]) -> str:
+    for key in ("message", "edited_message"):
+        candidate = payload.get(key)
+        if not isinstance(candidate, dict):
+            continue
+        sender = candidate.get("from") if isinstance(candidate.get("from"), dict) else {}
+        value = str(sender.get("id") or "").strip()
+        if value:
+            return value
+    return ""
+
+
+def _telegram_update_chat_type(payload: dict[str, Any]) -> str:
+    message = _telegram_update_message(payload)
+    chat = message.get("chat") if isinstance(message.get("chat"), dict) else {}
+    return str(chat.get("type") or "").strip().lower()
+
+
+def _telegram_update_thread_id(payload: dict[str, Any]) -> str:
+    message = _telegram_update_message(payload)
+    return str(message.get("message_thread_id") or "").strip()
+
+
+def _telegram_update_is_command(payload: dict[str, Any]) -> bool:
+    text = _telegram_update_text(payload).strip()
+    if not text.startswith("/"):
+        return False
+    entities = _telegram_update_message(payload).get("entities")
+    if isinstance(entities, list):
+        for item in entities:
+            if isinstance(item, dict) and str(item.get("type") or "").strip() == "bot_command" and int(item.get("offset") or 0) == 0:
+                return True
+    return True
+
+
+def _start_telegram_typing_refresher(
+    gateway: TelegramGateway,
+    chat_id: str,
+    *,
+    interval_s: float = 4.0,
+) -> Any:
+    stop = Event()
+
+    def _run() -> None:
+        while not stop.is_set():
+            try:
+                gateway.send_chat_action(chat_id, action="typing")
+            except Exception:
+                pass
+            stop.wait(max(float(interval_s or 0), 0.1))
+
+    thread = Thread(target=_run, name="openclaw-telegram-typing", daemon=True)
+    thread.start()
+
+    def _stop() -> None:
+        stop.set()
+        thread.join(timeout=1.0)
+
+    return _stop
+
+
+def build_openclaw_telegram_session_id(payload: dict[str, Any]) -> str:
+    chat_id, _reply_to = _telegram_update_message_target(payload)
+    user_id = _telegram_update_user_id(payload)
+    chat_type = _telegram_update_chat_type(payload)
+    thread_id = _telegram_update_thread_id(payload)
+    if chat_type in {"group", "supergroup"}:
+        session_id = f"telegram:group:{chat_id or 'unknown'}"
+    elif chat_type == "channel":
+        session_id = f"telegram:channel:{chat_id or 'unknown'}"
+    else:
+        session_id = f"telegram:dm:{chat_id or user_id or 'unknown'}"
+    if thread_id:
+        session_id = f"{session_id}:topic:{thread_id}"
+    return session_id
+
+
+def prepare_openclaw_telegram_webhook_relay(
+    agent: str,
+    *,
+    headers: dict[str, str] | None,
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    started_at = time.perf_counter()
+    timings: dict[str, float] = {}
+
+    def _mark(stage: str) -> None:
+        timings[stage] = round((time.perf_counter() - started_at) * 1000, 2)
+
+    ok, message, install_dir = _resolve_openclaw_install_dir(agent)
+    _mark("resolve_install")
+    if not ok or install_dir is None:
+        _mark("total")
+        return {"ok": False, "status_code": 404, "message": message, "timings_ms": timings}
+
+    registry = AppRegistry()
+    app = registry.get_app(agent)
+    app_state = dict(getattr(app, "app_config_state", {}) or {})
+    if not any(
+        str(app_state.get(key) or "").strip()
+        for key in (
+            "telegram_channel_mode",
+            "telegram_public_webhook_url",
+            "telegram_internal_webhook_url",
+            "telegram_webhook_secret",
+        )
+    ):
+        contract = load_openclaw_telegram_proxy_contract(install_dir / ".openclaw" / "openclaw.json")
+        if str(contract.get("mode") or "").strip() == TELEGRAM_CHANNEL_MODE_PROXY_WEBHOOK:
+            app_state.update(
+                {
+                    "telegram_channel_mode": TELEGRAM_CHANNEL_MODE_PROXY_WEBHOOK,
+                    "telegram_public_webhook_url": str(contract.get("publicWebhookUrl") or "").strip(),
+                    "telegram_internal_webhook_url": str(contract.get("internalWebhookUrl") or "").strip(),
+                    "telegram_webhook_secret": str(contract.get("webhookSecret") or "").strip(),
+                }
+            )
+    if not any(
+        str(app_state.get(key) or "").strip()
+        for key in (
+            "telegram_channel_mode",
+            "telegram_public_webhook_url",
+            "telegram_internal_webhook_url",
+            "telegram_webhook_secret",
+        )
+    ):
+        try:
+            openclaw_cfg = json.loads((install_dir / ".openclaw" / "openclaw.json").read_text(encoding="utf-8"))
+        except Exception:
+            openclaw_cfg = {}
+        telegram_cfg = openclaw_cfg.get("channels", {}).get("telegram", {}) if isinstance(openclaw_cfg, dict) else {}
+        if isinstance(telegram_cfg, dict):
+            webhook_url = str(telegram_cfg.get("webhookUrl") or "").strip()
+            webhook_secret = str(telegram_cfg.get("webhookSecret") or "").strip()
+            webhook_host = str(telegram_cfg.get("webhookHost") or "").strip() or DEFAULT_OPENCLAW_TELEGRAM_INTERNAL_HOST
+            webhook_port = int(telegram_cfg.get("webhookPort") or DEFAULT_OPENCLAW_TELEGRAM_INTERNAL_PORT)
+            webhook_path = str(telegram_cfg.get("webhookPath") or "").strip() or DEFAULT_OPENCLAW_TELEGRAM_INTERNAL_PATH
+            if webhook_url and webhook_secret:
+                app_state.update(
+                    {
+                        "telegram_channel_mode": TELEGRAM_CHANNEL_MODE_PROXY_WEBHOOK,
+                        "telegram_public_webhook_url": webhook_url,
+                        "telegram_internal_webhook_url": f"http://{webhook_host}:{webhook_port}{webhook_path}",
+                        "telegram_webhook_secret": webhook_secret,
+                    }
+                )
+    _mark("load_proxy_contract")
+    proxy_contract = build_openclaw_telegram_proxy_contract(
+        mode=app_state.get("telegram_channel_mode"),
+        public_webhook_url=app_state.get("telegram_public_webhook_url") or "",
+        internal_webhook_url=app_state.get("telegram_internal_webhook_url") or default_openclaw_internal_webhook_url(),
+        webhook_secret=ensure_openclaw_telegram_webhook_secret(app_state.get("telegram_webhook_secret") or ""),
+    )
+    if str(proxy_contract.get("mode") or "").strip() != TELEGRAM_CHANNEL_MODE_PROXY_WEBHOOK:
+        _mark("total")
+        return {
+            "ok": False,
+            "status_code": 409,
+            "message": "OpenClaw Telegram is not using Armorer proxy-webhook mode.",
+            "timings_ms": timings,
+        }
+
+    expected_secret = str(proxy_contract.get("webhookSecret") or "").strip()
+    incoming_secret = str((headers or {}).get("x-telegram-bot-api-secret-token") or "").strip()
+    if expected_secret and incoming_secret != expected_secret:
+        _mark("validate_secret")
+        _mark("total")
+        return {"ok": False, "status_code": 403, "message": "Invalid Telegram webhook secret.", "timings_ms": timings}
+    _mark("validate_secret")
+
+    prompt = _telegram_update_text(payload)
+    forwarded_payload = dict(payload)
+    if prompt:
+        chat_id, reply_to = _telegram_update_message_target(payload)
+        user_id = _telegram_update_user_id(payload)
+        thread_id = _telegram_update_thread_id(payload)
+        chat_type = _telegram_update_chat_type(payload)
+        # Private DMs do not need reply threading, and removing it avoids losing
+        # the whole response if Telegram rejects a stale reply target.
+        reply_target = reply_to if chat_type in {"group", "supergroup", "channel"} else ""
+        interception = intercept_gateway_credential_submission(
+            config_dir=cli_common.armorer_config_dir(),
+            source="telegram",
+            metadata={
+                "provider": "telegram",
+                "channel_id": chat_id,
+                "user_id": user_id,
+            },
+            prompt=prompt,
+            app_scope_hint="openclaw",
+        )
+        _mark("armorer_guard")
+        token = str(
+            ConfigManager(env_path=str(install_dir / ".env")).get_scoped_secret(
+                agent, "TELEGRAM_BOT_TOKEN", fallback_to_global=False
+            )
+            or ""
+        ).strip()
+        _mark("load_bot_token")
+        if interception.handled:
+            _append_security_audit_event(
+                cli_common.armorer_config_dir(),
+                "credential_captured",
+                channel_id=chat_id,
+                user_id=user_id,
+                app_scope=interception.app_scope,
+                key_name=interception.key_name,
+                credential_type=interception.credential_type,
+                confidence=interception.confidence,
+            )
+            guard = ConversationGuard(
+                config_dir=cli_common.armorer_config_dir(),
+                notifier=build_guard_notifier(ConfigManager()),
+            )
+            guard.notify_credential_capture(
+                conversation_id=f"telegram:{chat_id}:{user_id}" if chat_id and user_id else "telegram:openclaw-webhook",
+                source="telegram",
+                app_name=agent,
+                key_name=interception.key_name,
+                credential_type=interception.credential_type,
+                confidence=interception.confidence,
+            )
+        if interception.handled and not interception.should_submit and not interception.prompt_for_core:
+            if token and chat_id:
+                try:
+                    gateway = TelegramGateway(bot_token=token)
+                    gateway.send_message(
+                        chat_id,
+                        interception.user_notice or "I couldn't safely store that credential.",
+                        reply_to=reply_target or None,
+                        message_thread_id=thread_id or None,
+                    )
+                    try:
+                        gateway.close()
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
+            _mark("blocked_notice")
+            _mark("total")
+            return {"ok": True, "forward": False, "response_body": {"ok": True, "blocked": True, "timings_ms": timings}}
+        if interception.handled:
+            forwarded_payload = _rewrite_telegram_update_text(payload, interception.prompt_for_core)
+
+        if token and chat_id and not _telegram_update_is_command(forwarded_payload):
+            session_id = build_openclaw_telegram_session_id(forwarded_payload)
+            gateway = None
+            stop_typing = lambda: None
+            try:
+                gateway = TelegramGateway(bot_token=token)
+                stop_typing = _start_telegram_typing_refresher(gateway, chat_id)
+                _mark("typing_started")
+                result = run_openclaw_chat_turn(
+                    _telegram_update_text(forwarded_payload),
+                    session_id=session_id,
+                    agent=agent,
+                )
+                _mark("openclaw_turn")
+                reply_text = str(result.get("message") or "").strip() or "No response generated."
+                gateway.send_message(
+                    chat_id,
+                    reply_text,
+                    reply_to=reply_target or None,
+                    message_thread_id=thread_id or None,
+                )
+                _mark("telegram_send")
+                stop_typing()
+                try:
+                    gateway.close()
+                except Exception:
+                    pass
+                _mark("total")
+                try:
+                    armorer_db.insert_runtime_event(
+                        cli_common.armorer_config_dir(),
+                        {
+                            "ts": time.time(),
+                            "agent_alias": agent,
+                            "agent_id": "openclaw",
+                            "event_type": "messaging",
+                            "subtype": "telegram_proxy_timing",
+                            "severity": "info",
+                            "verdict": "delivered",
+                            "raw": {
+                                "provider": "telegram",
+                                "session_id": session_id,
+                                "chat_type": chat_type,
+                                "timings_ms": timings,
+                                "openclaw_timings_ms": dict(result.get("timings_ms") or {}),
+                                "typing_refresh": {"interval_s": 4.0},
+                            },
+                        },
+                    )
+                except Exception:
+                    pass
+                return {
+                    "ok": True,
+                    "forward": False,
+                    "response_body": {
+                        "ok": True,
+                        "delivered": True,
+                        "session_id": session_id,
+                        "timings_ms": timings,
+                        "openclaw_timings_ms": dict(result.get("timings_ms") or {}),
+                    },
+                }
+            except Exception as exc:
+                _mark("relay_error")
+                _mark("total")
+                stop_typing()
+                try:
+                    if gateway is not None:
+                        gateway.close()
+                except Exception:
+                    pass
+                return {
+                    "ok": False,
+                    "status_code": 502,
+                    "message": f"OpenClaw Telegram relay failed: {str(exc).strip() or exc.__class__.__name__}",
+                    "timings_ms": timings,
+                }
+            finally:
+                stop_typing()
+
+    _mark("forward_upstream")
+    _mark("total")
+    return {
+        "ok": True,
+        "forward": True,
+        "forward_url": str(proxy_contract.get("internalWebhookUrl") or "").strip() or default_openclaw_internal_webhook_url(),
+        "forward_headers": {"X-Telegram-Bot-Api-Secret-Token": expected_secret},
+        "forward_payload": forwarded_payload,
+        "timings_ms": timings,
+    }
 
 
 def openclaw_provider_auth_status(agent: str, provider: str) -> dict[str, Any]:
@@ -1619,7 +2368,7 @@ def cancel_openclaw_provider_auth(agent: str, provider: str, session_id: str = "
     return payload
 
 
-def apply_openclaw_setup(agent: str, payload: dict[str, Any]) -> dict[str, Any]:
+def apply_openclaw_setup(agent: str, payload: dict[str, Any], *, public_base_url: str = "") -> dict[str, Any]:
     access_mode = str(payload.get("accessMode") or "local").strip().lower()
     if access_mode != "remote_tailscale":
         access_mode = "local"
@@ -1627,6 +2376,9 @@ def apply_openclaw_setup(agent: str, payload: dict[str, Any]) -> dict[str, Any]:
     provider = str(payload.get("provider") or "").strip().lower()
     model = str(payload.get("model") or "").strip()
     telegram_enabled = bool(payload.get("telegramEnabled", True))
+    telegram_mode = normalize_openclaw_telegram_channel_mode(
+        payload.get("telegramMode") or (TELEGRAM_CHANNEL_MODE_PROXY_WEBHOOK if telegram_enabled else "")
+    )
     reuse_identity = bool(payload.get("reuseArmorerTelegramIdentity"))
     enabled_skills = [str(item or "").strip() for item in (payload.get("enabledSkills") or []) if str(item or "").strip()]
     web_search_provider = str(payload.get("webSearchProvider") or "disabled").strip() or "disabled"
@@ -1649,6 +2401,13 @@ def apply_openclaw_setup(agent: str, payload: dict[str, Any]) -> dict[str, Any]:
         "enabled_channels": ["telegram"] if telegram_enabled else [],
         "enabled_skills": enabled_skills,
         "web_search_provider": web_search_provider,
+        "telegram_channel_mode": telegram_mode,
+        "telegram_public_webhook_url": build_openclaw_public_webhook_url(public_base_url, agent)
+        if telegram_enabled and telegram_mode == TELEGRAM_CHANNEL_MODE_PROXY_WEBHOOK
+        else "",
+        "telegram_internal_webhook_url": default_openclaw_internal_webhook_url()
+        if telegram_enabled and telegram_mode == TELEGRAM_CHANNEL_MODE_PROXY_WEBHOOK
+        else "",
     }
     secrets: dict[str, str] = {}
 
@@ -1723,6 +2482,7 @@ def apply_openclaw_setup(agent: str, payload: dict[str, Any]) -> dict[str, Any]:
         secrets=secrets,
         bind_channels=True,
         pairing_codes=pairing_codes,
+        unready_skill_action="continue_without_failed",
     )
     if result.get("ok") and telegram_enabled and reuse_identity:
         identity = _armorer_telegram_identity()
@@ -1777,15 +2537,30 @@ def save_openclaw_secret(agent: str, key: str, value: str) -> dict[str, Any]:
     return payload
 
 
-def _openclaw_install_dir() -> Path:
-    install_dir = Path.cwd() / "installed" / "openclaw"
-    if not install_dir.exists():
-        raise FileNotFoundError("OpenClaw install directory not found.")
-    return install_dir
+def _openclaw_install_dir(agent: str = "openclaw") -> Path:
+    normalized_agent = str(agent or "").strip() or "openclaw"
+    ok, message, install_dir = _resolve_openclaw_install_dir(normalized_agent)
+    if ok and install_dir is not None:
+        return install_dir
+    if normalized_agent == "openclaw":
+        fallback = Path.cwd() / "installed" / "openclaw"
+        if fallback.exists():
+            return fallback
+        registry = AppRegistry()
+        candidates = [
+            app
+            for app in registry.list_apps()
+            if str(app.agent_id or app.name or "").strip().lower() == "openclaw"
+        ]
+        existing = [resolve_openclaw_registered_install_path(app.install_path) for app in candidates]
+        existing = [path for path in existing if path.exists()]
+        if len(existing) == 1:
+            return existing[0]
+    raise FileNotFoundError(message or f"OpenClaw install directory not found for '{normalized_agent}'.")
 
 
-def _openclaw_sessions_dir() -> Path:
-    return _openclaw_install_dir() / ".openclaw" / "agents" / "main" / "sessions"
+def _openclaw_sessions_dir(install_dir: Path) -> Path:
+    return install_dir / ".openclaw" / "agents" / "main" / "sessions"
 
 
 def _strip_final_tags(text: str) -> str:
@@ -1811,13 +2586,39 @@ def _extract_openclaw_message_text(entry: dict[str, Any]) -> str:
     return _strip_final_tags("\n".join(parts).strip())
 
 
-def openclaw_chat_history(session_id: str, limit: int = 60) -> dict[str, Any]:
+def _resolve_openclaw_explicit_session_id(session_id: str, install_dir: Path) -> str:
+    normalized_session = str(session_id or "").strip()
+    if not normalized_session:
+        return ""
+    store_path = _openclaw_sessions_dir(install_dir) / "sessions.json"
+    if not store_path.exists():
+        return normalized_session
+    try:
+        store_text = store_path.read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        return normalized_session
+
+    escaped = re.escape(f"agent:main:explicit:{normalized_session}")
+    pattern = re.compile(
+        rf'"{escaped}"\s*:\s*\{{.*?"sessionId"\s*:\s*"([^"]+)"',
+        re.DOTALL,
+    )
+    match = pattern.search(store_text)
+    if not match:
+        return normalized_session
+    resolved = str(match.group(1) or "").strip()
+    return resolved or normalized_session
+
+
+def openclaw_chat_history(session_id: str, limit: int = 60, agent: str = "openclaw") -> dict[str, Any]:
     normalized_session = str(session_id or "").strip()
     if not normalized_session:
         raise ValueError("session_id is required")
-    transcript_path = _openclaw_sessions_dir() / f"{normalized_session}.jsonl"
+    install_dir = _openclaw_install_dir(agent)
+    effective_session = _resolve_openclaw_explicit_session_id(normalized_session, install_dir)
+    transcript_path = _openclaw_sessions_dir(install_dir) / f"{effective_session}.jsonl"
     if not transcript_path.exists():
-        return {"ok": True, "session_id": normalized_session, "messages": []}
+        return {"ok": True, "session_id": effective_session, "messages": []}
 
     messages: list[dict[str, Any]] = []
     for raw_line in transcript_path.read_text(encoding="utf-8").splitlines():
@@ -1845,20 +2646,31 @@ def openclaw_chat_history(session_id: str, limit: int = 60) -> dict[str, Any]:
             }
         )
     trimmed = messages[-max(1, min(int(limit), 500)) :]
-    return {"ok": True, "session_id": normalized_session, "messages": trimmed}
+    return {"ok": True, "session_id": effective_session, "messages": trimmed}
 
 
-def run_openclaw_chat_turn(prompt: str, session_id: str) -> dict[str, Any]:
+def run_openclaw_chat_turn(prompt: str, session_id: str, agent: str = "openclaw") -> dict[str, Any]:
+    started_at = time.perf_counter()
+    timings: dict[str, float] = {}
+
+    def _mark(stage: str) -> None:
+        timings[stage] = round((time.perf_counter() - started_at) * 1000, 2)
+
     normalized_prompt = str(prompt or "").strip()
     normalized_session = str(session_id or "").strip()
     if not normalized_prompt:
         raise ValueError("prompt is required")
     if not normalized_session:
         raise ValueError("session_id is required")
+    normalized_agent = str(agent or "").strip() or "openclaw"
+    install_dir = _openclaw_install_dir(normalized_agent)
+    effective_session = _resolve_openclaw_explicit_session_id(normalized_session, install_dir)
+    _mark("resolve_session")
     config_dir = cli_common.armorer_config_dir()
-    guard = ConversationGuard(config_dir=config_dir)
+    guard = _openclaw_web_guard(config_dir)
     conversation_id = f"openclaw:web:{normalized_session}"
     in_scan = guard.inspect_input(normalized_prompt)
+    _mark("input_guard")
     guard.append_history(
         conversation_id=conversation_id,
         role="user",
@@ -1869,14 +2681,14 @@ def run_openclaw_chat_turn(prompt: str, session_id: str) -> dict[str, Any]:
         config_dir,
         {
             "ts": time.time(),
-            "agent_alias": "openclaw",
+            "agent_alias": normalized_agent,
             "agent_id": "openclaw",
             "event_type": "chat",
             "subtype": "user_prompt",
             "severity": "warn" if in_scan.suspicious else "info",
             "verdict": "suspicious" if in_scan.suspicious else "observed",
             "raw": {
-                "session_id": normalized_session,
+                "session_id": effective_session,
                 "text": in_scan.sanitized_text[:400],
                 "reasons": in_scan.reasons,
                 "confidence": in_scan.confidence,
@@ -1891,43 +2703,22 @@ def run_openclaw_chat_turn(prompt: str, session_id: str) -> dict[str, Any]:
             snippet=normalized_prompt,
             reasons=in_scan.reasons,
             confidence=in_scan.confidence,
-            app_name="openclaw",
+            app_name=normalized_agent,
             input_preview=in_scan.sanitized_text,
         )
 
-    completed = subprocess.run(
-        [
-            "docker",
-            "compose",
-            "-f",
-            "docker-compose.yml",
-            "exec",
-            "-T",
-            "openclaw-gateway",
-            "node",
-            "dist/index.js",
-            "agent",
-            "--message",
+    try:
+        payload = _run_openclaw_agent_via_gateway(
             normalized_prompt,
-            "--session-id",
-            normalized_session,
-            "--json",
-        ],
-        cwd=str(_openclaw_install_dir()),
-        capture_output=True,
-        text=True,
-        timeout=180,
-        check=False,
-    )
-    if completed.returncode != 0:
-        detail = (completed.stderr or completed.stdout or "OpenClaw chat command failed.").strip()
-        raise RuntimeError(detail)
-
-    stdout = str(completed.stdout or "").strip()
-    json_start = stdout.find("{")
-    if json_start < 0:
-        raise RuntimeError("OpenClaw chat command returned non-JSON output.")
-    payload = json.loads(stdout[json_start:])
+            effective_session,
+            install_dir=install_dir,
+            timeout_seconds=270,
+        )
+        _mark("openclaw_gateway")
+    except Exception as gateway_exc:
+        _mark("openclaw_gateway_failed")
+        raise RuntimeError(str(gateway_exc))
+    _mark("parse_openclaw_json")
     result = payload.get("result") if isinstance(payload, dict) else {}
     payloads = result.get("payloads") if isinstance(result, dict) else []
     reply_text = ""
@@ -1940,6 +2731,7 @@ def run_openclaw_chat_turn(prompt: str, session_id: str) -> dict[str, Any]:
                 reply_text = text
                 break
     out_scan = guard.inspect_output(reply_text)
+    _mark("output_guard")
     guard.append_history(
         conversation_id=conversation_id,
         role="assistant",
@@ -1950,14 +2742,14 @@ def run_openclaw_chat_turn(prompt: str, session_id: str) -> dict[str, Any]:
         config_dir,
         {
             "ts": time.time(),
-            "agent_alias": "openclaw",
+            "agent_alias": normalized_agent,
             "agent_id": "openclaw",
             "event_type": "chat",
             "subtype": "assistant_reply",
             "severity": "warn" if out_scan.suspicious else "info",
             "verdict": "suspicious" if out_scan.suspicious else "observed",
             "raw": {
-                "session_id": normalized_session,
+                "session_id": effective_session,
                 "text": out_scan.sanitized_text[:400],
                 "reasons": out_scan.reasons,
                 "confidence": out_scan.confidence,
@@ -1972,15 +2764,18 @@ def run_openclaw_chat_turn(prompt: str, session_id: str) -> dict[str, Any]:
             snippet=reply_text,
             reasons=out_scan.reasons,
             confidence=out_scan.confidence,
-            app_name="openclaw",
+            app_name=normalized_agent,
             output_preview=out_scan.sanitized_text,
         )
 
-    history = openclaw_chat_history(normalized_session, limit=60)
+    history = openclaw_chat_history(effective_session, limit=60, agent=normalized_agent)
+    _mark("history_load")
+    _mark("total")
     return {
         "ok": True,
-        "session_id": normalized_session,
+        "session_id": effective_session,
         "message": out_scan.sanitized_text,
         "raw": payload,
         "history": history.get("messages", []),
+        "timings_ms": timings,
     }

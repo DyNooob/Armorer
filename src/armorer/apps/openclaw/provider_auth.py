@@ -45,6 +45,7 @@ _INPUT_PROMPTS = (
 )
 _AUTH_SESSIONS: Dict[str, "ProviderAuthSession"] = {}
 _AUTH_LOCK = threading.Lock()
+PROVIDER_AUTH_STATUS_TIMEOUT_SECONDS = 1
 
 
 def _display_command(args: list[str]) -> str:
@@ -150,7 +151,12 @@ def _extract_openclaw_json(text: str) -> Dict[str, Any]:
     return {}
 
 
-def _run_openclaw_cli_json(install_dir: Path, args: list[str], *, timeout: int = 45) -> subprocess.CompletedProcess[str]:
+def _run_openclaw_cli_json(
+    install_dir: Path,
+    args: list[str],
+    *,
+    timeout: int = PROVIDER_AUTH_STATUS_TIMEOUT_SECONDS,
+) -> subprocess.CompletedProcess[str]:
     services = load_compose_services(install_dir)
     built = build_compose_service_command(
         install_dir,

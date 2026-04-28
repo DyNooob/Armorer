@@ -22,6 +22,13 @@ def test_install_request_routes_to_workflow():
     assert decision.mode == ExecutionMode.WORKFLOW
 
 
+def test_setup_mutation_request_routes_to_workflow():
+    decision = deterministic_route("add github skills to openclaw and use this GH_TOKEN")
+    assert decision is not None
+    assert decision.mode == ExecutionMode.WORKFLOW
+    assert "setup" in decision.required_tool_groups
+
+
 def test_debug_request_routes_to_agent():
     decision = deterministic_route("debug why openclaw keeps failing to start")
     assert decision is not None

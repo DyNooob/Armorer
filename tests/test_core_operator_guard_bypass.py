@@ -7,7 +7,7 @@ from armorer.registry import AppRegistry
 from armorer.security.conversation_guard import ConversationGuard
 
 
-def test_operator_chat_bypasses_llm_guard_scanning(tmp_path: Path, monkeypatch):
+def test_operator_chat_bypasses_armorer_guard_blocking(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("ARMORER_REQUIRE_REMOTE_TASK_SIGNATURES", "false")
     config_dir = tmp_path / "armorer"
     config_dir.mkdir(parents=True, exist_ok=True)

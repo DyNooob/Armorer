@@ -21,6 +21,11 @@ theme:
 nav:
   - Home: index.md
   - Installation: installation.md
+  - Testing Strategy: testing_strategy.md
+  - Self-Hosted E2E: e2e_self_hosted.md
+  - Windows WSL Runner: windows_wsl_runner.md
+  - Releasing: releasing.md
+  - Symphony: symphony.md
   - Usage: usage.md
   - Security Baseline: security_baseline.md
   - Features:

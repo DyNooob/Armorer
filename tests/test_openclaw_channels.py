@@ -119,7 +119,9 @@ def test_verify_openclaw_channels_reports_probe_state(mock_run, tmp_path):
     assert result["ok"] is True
     assert result["statuses"]["telegram"]["configured"] is True
     assert result["statuses"]["telegram"]["verified"] is True
-    assert result["warnings"] == []
+    assert result["warnings"] == [
+        "telegram: direct channel mode can bypass Armorer credential interception."
+    ]
 
 
 @patch("armorer.apps.openclaw.channels.subprocess.run")

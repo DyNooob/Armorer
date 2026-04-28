@@ -29,6 +29,23 @@ def test_guard_redacts_sk_proj_style_openai_key(tmp_path: Path):
     assert leaked_key not in result.sanitized_text
 
 
+def test_guard_redacts_common_github_and_assignment_tokens(tmp_path: Path):
+    guard = ConversationGuard(config_dir=tmp_path)
+    text = "GH_TOKEN=dummyGithubToken123456789 and TELEGRAM_BOT_TOKEN=123456:telegram_test_token_value"
+    result = guard.inspect_input(text)
+    assert "[REDACTED_SECRET_VALUE]" in result.sanitized_text
+    assert "dummyGithubToken123456789" not in result.sanitized_text
+    assert "123456:telegram_test_token_value" not in result.sanitized_text
+
+
+def test_guard_redacts_notion_tokens_in_free_text(tmp_path: Path):
+    guard = ConversationGuard(config_dir=tmp_path)
+    token = "ntn_testSecretToken1234567890abcdef"
+    result = guard.inspect_input(f"add this notion api {token}")
+    assert "[REDACTED_NOTION_KEY]" in result.sanitized_text
+    assert token not in result.sanitized_text
+
+
 def test_guard_controls_shutdown_and_resume(tmp_path: Path):
     guard = ConversationGuard(config_dir=tmp_path)
     cid = "telegram:123"
@@ -63,18 +80,20 @@ def test_guard_creates_default_settings_file(tmp_path: Path):
     assert settings_file.exists()
 
     settings = guard.get_guard_settings()
-    assert isinstance(settings.get("llm_guard_enabled"), bool)
+    assert isinstance(settings.get("alerting_enabled"), bool)
     assert isinstance(settings.get("input_scanners"), dict)
     assert isinstance(settings.get("output_scanners"), dict)
 
 
-def test_guard_defaults_llm_guard_disabled_when_device_support_is_disabled(tmp_path: Path, monkeypatch):
-    monkeypatch.setenv("ARMORER_DISABLE_LLM_GUARD", "1")
-
+def test_guard_always_uses_armorer_guard_only(tmp_path: Path):
     guard = ConversationGuard(config_dir=tmp_path)
-    settings = guard.get_guard_settings()
+    status = guard.armorer_guard_status()
 
-    assert settings["llm_guard_enabled"] is False
+    assert status["available"] is True
+    assert status["enabled"] is True
+    assert status["input_loaded"] == ["RustArmorerGuard"]
+    assert status["output_loaded"] == ["RustArmorerGuard"]
+    assert status["backend"] == "rust:regex+heuristics"
 
 
 def test_guard_settings_persist_scanner_changes(tmp_path: Path):
@@ -190,6 +209,55 @@ def test_guard_alert_message_is_readable(tmp_path: Path):
     ]
     assert "Ignore" in buttons
     assert "Resume" not in buttons
+
+
+def test_guard_credential_capture_alert_omits_containment_actions(tmp_path: Path):
+    payload: dict[str, object] = {}
+
+    def _notifier(channel_id: str, text: str, reply_markup=None):
+        payload["channel_id"] = channel_id
+        payload["text"] = text
+        payload["reply_markup"] = reply_markup
+
+    guard = ConversationGuard(config_dir=tmp_path, notifier=_notifier)
+    sent = guard.notify_suspicious(
+        "123",
+        "agent:openclaw",
+        "telegram:openclaw",
+        '\n'.join(
+            [
+                '{"type":"user","role":"user","content":"add this notion api ntn_testSecretToken1234567890abcdef"}',
+                '{"type":"assistant","role":"assistant","final":"Armorer intercepted the notion and replaced the raw value with NOTION_API_KEY before forwarding it downstream."}',
+            ]
+        ),
+        ["heuristic:credentials"],
+        0.99,
+        app_name="openclaw",
+    )
+    assert sent is True
+    text = str(payload["text"])
+    assert "⚠️ ARMORER GUARD ALERT" in text
+    assert "Detected: Sensitive data" in text
+    assert "Signal: credentials" in text
+    assert "Status:" in text
+    assert "Credential captured successfully." in text
+    assert "forwarded only the vault name downstream." in text
+    assert "Actions:" not in text
+    assert "/guard steer" not in text
+    assert "/guard shutdown" not in text
+    assert payload["reply_markup"] is None
+
+
+def test_alert_action_metadata_marks_handled_credential_capture():
+    metadata = ConversationGuard.alert_action_metadata(
+        flags=["Sensitive data"],
+        reasons=["heuristic:credentials"],
+        output_preview="Armorer intercepted the notion and replaced the raw value with NOTION_API_KEY before forwarding it downstream.",
+    )
+
+    assert metadata["mode"] == "handled"
+    assert metadata["title"] == "Credential captured"
+    assert metadata["recommended_actions"] == []
 
 
 def test_guard_persists_alert_history_in_sqlite(tmp_path: Path):

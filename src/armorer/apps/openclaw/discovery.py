@@ -1,13 +1,19 @@
 from __future__ import annotations
 
 import json
+import os
+import signal
 import subprocess
+import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import yaml
 
 from armorer.openclaw_config import resolve_openclaw_runtime_image_from_compose_dir
+
+
+MODEL_DISCOVERY_TIMEOUT_SECONDS = 1
 
 
 def extract_json_object(text: str) -> Optional[Any]:
@@ -43,6 +49,50 @@ def openclaw_runtime_mount_path(install_dir: Path, run_env: Dict[str, str], env_
 
 def openclaw_runtime_image(install_dir: Path, run_env: Dict[str, str]) -> str:
     return resolve_openclaw_runtime_image_from_compose_dir(install_dir, run_env)
+
+
+def _run_discovery_command(
+    cmd: List[str],
+    *,
+    cwd: Path,
+    env: Dict[str, str],
+    timeout: int,
+    cleanup_container: str = "",
+) -> subprocess.CompletedProcess[str]:
+    popen_kwargs: Dict[str, Any] = {}
+    if os.name != "nt":
+        popen_kwargs["start_new_session"] = True
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        **popen_kwargs,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        if proc.poll() is None:
+            try:
+                if os.name != "nt":
+                    os.killpg(proc.pid, signal.SIGKILL)
+                else:
+                    proc.kill()
+            except Exception:
+                proc.kill()
+        stdout, stderr = proc.communicate()
+        if cleanup_container:
+            subprocess.run(
+                ["docker", "rm", "-f", cleanup_container],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                check=False,
+            )
+        raise subprocess.TimeoutExpired(cmd, timeout, output=stdout, stderr=stderr) from exc
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
 
 def _runtime_service_name(install_dir: Path) -> str:
@@ -111,12 +161,25 @@ def _reconcile_runtime_override_file(install_dir: Path, run_env: Dict[str, str])
 
     desired_image = _resolve_runtime_fallback_image(install_dir, run_env)
     source_rev = compose_source_revision(cwd=install_dir)
+    desired_bind = str(run_env.get("OPENCLAW_GATEWAY_BIND") or "lan").strip().lower() or "lan"
     changed = False
 
     for service_name in ("openclaw-gateway", "openclaw-cli"):
         service = services.get(service_name)
         if not isinstance(service, dict):
             continue
+        if service_name == "openclaw-gateway" and desired_bind != "loopback":
+            command = service.get("command")
+            if isinstance(command, list):
+                lowered = [str(item).strip().lower() for item in command]
+                if "--bind" in lowered:
+                    bind_index = lowered.index("--bind")
+                    if bind_index + 1 < len(lowered) and lowered[bind_index + 1] == "loopback":
+                        service.pop("command", None)
+                        changed = True
+            elif isinstance(command, str) and "loopback" in command.lower():
+                service.pop("command", None)
+                changed = True
         image_ref = str(service.get("image") or "").strip()
         if not image_ref.startswith("openclaw:armorer-"):
             continue
@@ -149,6 +212,7 @@ def openclaw_provider_models(
     run_env = build_runtime_env(install_dir)
     run_env["OPENCLAW_IMAGE"] = _resolve_runtime_fallback_image(install_dir, run_env)
     _reconcile_runtime_override_file(install_dir, run_env)
+    cleanup_container = f"armorer-openclaw-model-discovery-{os.getpid()}-{uuid.uuid4().hex[:8]}"
     compose_cmd = [
         "docker",
         "compose",
@@ -156,6 +220,8 @@ def openclaw_provider_models(
         "--rm",
         "-T",
         "--no-deps",
+        "--name",
+        cleanup_container,
         "openclaw-cli",
         "models",
         "list",
@@ -166,13 +232,12 @@ def openclaw_provider_models(
     ]
 
     def _run_models(cmd: List[str]) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
+        return _run_discovery_command(
             cmd,
             cwd=install_dir,
             env=run_env,
-            capture_output=True,
-            text=True,
-            timeout=120,
+            timeout=MODEL_DISCOVERY_TIMEOUT_SECONDS,
+            cleanup_container=cleanup_container,
         )
 
     try:
@@ -248,6 +313,7 @@ def openclaw_discovered_catalog(
     run_env = build_runtime_env(install_dir)
     run_env["OPENCLAW_IMAGE"] = _resolve_runtime_fallback_image(install_dir, run_env)
     _reconcile_runtime_override_file(install_dir, run_env)
+    cleanup_container = f"armorer-openclaw-catalog-discovery-{os.getpid()}-{uuid.uuid4().hex[:8]}"
     compose_cmd = [
         "docker",
         "compose",
@@ -255,6 +321,8 @@ def openclaw_discovered_catalog(
         "--rm",
         "-T",
         "--no-deps",
+        "--name",
+        cleanup_container,
         "openclaw-cli",
         "models",
         "list",
@@ -263,13 +331,12 @@ def openclaw_discovered_catalog(
     ]
 
     def _run_models(cmd: List[str]) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
+        return _run_discovery_command(
             cmd,
             cwd=install_dir,
             env=run_env,
-            capture_output=True,
-            text=True,
-            timeout=120,
+            timeout=MODEL_DISCOVERY_TIMEOUT_SECONDS,
+            cleanup_container=cleanup_container,
         )
 
     try:

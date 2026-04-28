@@ -480,6 +480,10 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
     () => payload?.context.options.skills.filter((skill) => skill.ready).length || 0,
     [payload],
   );
+  const autoInstallableSkillCount = useMemo(
+    () => payload?.context.options.skills.filter((skill) => skill.status === "auto_installable").length || 0,
+    [payload],
+  );
   const unavailableSkillCount = useMemo(
     () => payload?.context.options.skills.filter((skill) => skill.selectable === false).length || 0,
     [payload],
@@ -1570,13 +1574,13 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
                 <div className="mt-2 text-2xl font-semibold text-emerald-100">{readySkillCount}</div>
                 <div className="mt-1 text-xs leading-6 text-emerald-100/70">Skills that can be enabled immediately</div>
               </div>
-              <div className="rounded-[22px] border border-zinc-800/80 bg-zinc-950/55 p-4">
-                <div className="text-[11px] uppercase tracking-[0.24em] text-zinc-500">Selected</div>
-                <div className="mt-2 text-2xl font-semibold text-zinc-100">{form.enabledSkills.length}</div>
-                <div className="mt-1 text-xs leading-6 text-zinc-500">Only selected skills will be turned on</div>
+              <div className="rounded-[22px] border border-sky-500/20 bg-sky-500/10 p-4">
+                <div className="text-[11px] uppercase tracking-[0.24em] text-sky-300/80">Auto-installable</div>
+                <div className="mt-2 text-2xl font-semibold text-sky-100">{autoInstallableSkillCount}</div>
+                <div className="mt-1 text-xs leading-6 text-sky-100/70">Skills Armorer can prepare in the container for you</div>
               </div>
               <div className="rounded-[22px] border border-amber-500/20 bg-amber-500/10 p-4">
-                <div className="text-[11px] uppercase tracking-[0.24em] text-amber-300/80">Needs setup</div>
+                <div className="text-[11px] uppercase tracking-[0.24em] text-amber-300/80">Unavailable</div>
                 <div className="mt-2 text-2xl font-semibold text-amber-100">{unavailableSkillCount}</div>
                 <div className="mt-1 text-xs leading-6 text-amber-100/70">Skills unavailable on this runtime</div>
               </div>

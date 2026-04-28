@@ -875,6 +875,10 @@ class DynamicInstaller(BaseInstaller):
         env_vars = _load_dotenv_kv(env_path)
 
         for key, val in env_vars.items():
+            if key in env and str(env.get(key) or "").strip():
+                # Match Docker Compose precedence: process environment overrides
+                # values loaded from .env interpolation defaults.
+                continue
             raw = str(val or "").strip()
             if not raw:
                 continue

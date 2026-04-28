@@ -1,7 +1,12 @@
+import base64
+import hashlib
 import json
 import os
+import platform
 import secrets
+import socket
 import stat
+import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List
@@ -79,6 +84,15 @@ _OPENCLAW_RUNTIME_UID = 1000
 _OPENCLAW_RUNTIME_GID = 1000
 _OTEL_HOST_ALIAS = "host.docker.internal"
 _OTEL_DEFAULT_PORT = "4318"
+_TELEGRAM_CHANNEL_MODE_PROXY_WEBHOOK = "proxy-webhook"
+_ARMORER_DISABLED_DEFAULT_PLUGIN_IDS = {
+    "acpx",
+    "bonjour",
+    "browser",
+    "device-pair",
+    "phone-control",
+    "talk-voice",
+}
 
 
 def _qualified_model(provider: str, model: str) -> str:
@@ -125,6 +139,10 @@ class OpenClawInstanceConfig:
     primary_provider: str = "openai"
     default_model: str = "gpt-4o"
     enabled_channels: List[str] = field(default_factory=list)
+    telegram_channel_mode: str = ""
+    telegram_public_webhook_url: str = ""
+    telegram_internal_webhook_url: str = ""
+    telegram_webhook_secret: str = ""
     enabled_skills: List[str] = field(default_factory=list)
     trusted_proxies: List[str] = field(default_factory=list)
     skill_settings: Dict[str, Dict[str, Any]] = field(default_factory=dict)
@@ -225,6 +243,180 @@ def _save_json_dict(path: Path, data: Dict[str, Any]) -> None:
     path.write_text(json.dumps(data, indent=2) + "\n")
 
 
+def _seed_openclaw_agent_auth_profile(
+    install_dir: Path,
+    *,
+    provider: str,
+    env_key: str,
+    secret_present: bool,
+) -> bool:
+    if not secret_present:
+        return False
+    provider_id = _PROVIDER_WRITE_ALIASES.get(str(provider or "").strip(), str(provider or "").strip())
+    if not provider_id or not env_key:
+        return False
+    auth_path = install_dir / ".openclaw" / "agents" / "main" / "agent" / "auth-profiles.json"
+    previous_text = auth_path.read_text() if auth_path.exists() else ""
+    store = _load_json_dict(auth_path)
+    store["version"] = int(store.get("version") or 1)
+    profiles = store.get("profiles")
+    if not isinstance(profiles, dict):
+        profiles = {}
+        store["profiles"] = profiles
+    profile_id = f"{provider_id}:default"
+    profiles[profile_id] = {
+        "type": "api_key",
+        "provider": provider_id,
+        "keyRef": {
+            "source": "env",
+            "provider": "default",
+            "id": env_key,
+        },
+    }
+    _save_json_dict(auth_path, store)
+    return previous_text != auth_path.read_text()
+
+
+def _base64_url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
+
+
+def _openclaw_public_key_raw(public_key_pem: str) -> bytes | None:
+    try:
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+        public_key = serialization.load_pem_public_key(public_key_pem.encode("utf-8"))
+        if not isinstance(public_key, Ed25519PublicKey):
+            return None
+        return public_key.public_bytes(
+            encoding=serialization.Encoding.Raw,
+            format=serialization.PublicFormat.Raw,
+        )
+    except Exception:
+        return None
+
+
+def _load_or_create_openclaw_device_identity(identity_path: Path) -> Dict[str, Any] | None:
+    existing = _load_json_dict(identity_path)
+    public_key_pem = str(existing.get("publicKeyPem") or "").strip()
+    private_key_pem = str(existing.get("privateKeyPem") or "").strip()
+    public_raw = _openclaw_public_key_raw(public_key_pem)
+    if public_raw and private_key_pem:
+        device_id = hashlib.sha256(public_raw).hexdigest()
+        if existing.get("deviceId") != device_id:
+            existing["deviceId"] = device_id
+            _save_json_dict(identity_path, existing)
+        return existing
+
+    try:
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+        private_key = Ed25519PrivateKey.generate()
+        public_key = private_key.public_key()
+        public_key_pem = public_key.public_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PublicFormat.SubjectPublicKeyInfo,
+        ).decode("ascii")
+        private_key_pem = private_key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.NoEncryption(),
+        ).decode("ascii")
+        public_raw = public_key.public_bytes(
+            encoding=serialization.Encoding.Raw,
+            format=serialization.PublicFormat.Raw,
+        )
+    except Exception:
+        return None
+
+    identity = {
+        "version": 1,
+        "deviceId": hashlib.sha256(public_raw).hexdigest(),
+        "publicKeyPem": public_key_pem,
+        "privateKeyPem": private_key_pem,
+        "createdAtMs": int(time.time() * 1000),
+    }
+    _save_json_dict(identity_path, identity)
+    try:
+        identity_path.chmod(0o600)
+    except Exception:
+        pass
+    return identity
+
+
+def _seed_openclaw_armorer_operator_device(install_dir: Path) -> bool:
+    identity_path = install_dir / ".openclaw" / "identity" / "device.json"
+    paired_path = install_dir / ".openclaw" / "devices" / "paired.json"
+    previous_identity_text = identity_path.read_text() if identity_path.exists() else ""
+    previous_paired_text = paired_path.read_text() if paired_path.exists() else ""
+
+    identity = _load_or_create_openclaw_device_identity(identity_path)
+    if not identity:
+        return False
+    public_raw = _openclaw_public_key_raw(str(identity.get("publicKeyPem") or ""))
+    if not public_raw:
+        return False
+    device_id = str(identity.get("deviceId") or "").strip()
+    if not device_id:
+        return False
+
+    paired = _load_json_dict(paired_path)
+    now_ms = int(time.time() * 1000)
+    operator_scopes = [
+        "operator.admin",
+        "operator.read",
+        "operator.write",
+        "operator.approvals",
+        "operator.pairing",
+        "operator.talk.secrets",
+    ]
+    existing = paired.get(device_id)
+    if not isinstance(existing, dict):
+        existing = {}
+    tokens = existing.get("tokens")
+    if not isinstance(tokens, dict):
+        tokens = {}
+    operator_token = tokens.get("operator")
+    if not isinstance(operator_token, dict) or operator_token.get("revokedAtMs"):
+        operator_token = {
+            "token": secrets.token_urlsafe(32),
+            "role": "operator",
+            "scopes": operator_scopes,
+            "createdAtMs": now_ms,
+        }
+    else:
+        operator_token = dict(operator_token)
+        operator_token["role"] = "operator"
+        operator_token["scopes"] = operator_scopes
+        operator_token.pop("revokedAtMs", None)
+    tokens["operator"] = operator_token
+    existing.update(
+        {
+            "deviceId": device_id,
+            "publicKey": _base64_url(public_raw),
+            "displayName": "Armorer managed OpenClaw operator",
+            "platform": platform.system().lower() or "unknown",
+            "clientId": "gateway-client",
+            "clientMode": "backend",
+            "role": "operator",
+            "roles": ["operator"],
+            "scopes": operator_scopes,
+            "approvedScopes": operator_scopes,
+            "tokens": tokens,
+            "createdAtMs": int(existing.get("createdAtMs") or now_ms),
+            "approvedAtMs": int(existing.get("approvedAtMs") or now_ms),
+        }
+    )
+    paired[device_id] = existing
+    _save_json_dict(paired_path, paired)
+    return (
+        previous_identity_text != (identity_path.read_text() if identity_path.exists() else "")
+        or previous_paired_text != (paired_path.read_text() if paired_path.exists() else "")
+    )
+
+
 def _runtime_user_can_read(path: Path) -> bool:
     try:
         st = path.stat()
@@ -295,6 +487,12 @@ def _repair_openclaw_runtime_access(install_dir: Path, config_path: Path, runtim
         if required_path.exists():
             _touch_permissions(required_path, 0o644)
 
+    if platform.system() == "Darwin":
+        # Docker Desktop bind mounts do not expose Linux UID/GID semantics on
+        # the macOS host. The host-side POSIX check below can report false
+        # negatives even when the node runtime can read the mounted files.
+        return []
+
     if not _runtime_user_can_enter_dir(config_dir):
         issues.append(f"OpenClaw runtime cannot enter config directory {config_dir}.")
     if config_path.exists() and not _runtime_user_can_read(config_path):
@@ -314,7 +512,7 @@ def _find_compose_path(install_dir: Path) -> Path | None:
     return None
 
 
-def _ensure_openclaw_runtime_host_alias(install_dir: Path) -> bool:
+def _ensure_openclaw_runtime_host_alias(install_dir: Path, config: OpenClawInstanceConfig | None = None) -> bool:
     compose_path = _find_compose_path(install_dir)
     if compose_path is None:
         return False
@@ -337,6 +535,30 @@ def _ensure_openclaw_runtime_host_alias(install_dir: Path) -> bool:
         service = services.get(service_name)
         if not isinstance(service, dict):
             continue
+        service_env = service.get("environment")
+        if not isinstance(service_env, dict):
+            service_env = {}
+            service["environment"] = service_env
+            changed = True
+        managed_env = {
+            "OPENCLAW_BUNDLED_PLUGINS_DIR": "/app/dist/extensions",
+            "OPENCLAW_PLUGIN_STAGE_DIR": "/app/dist/extensions",
+            "OPENCLAW_DEFER_STARTUP_SIDECARS": "1",
+        }
+        for key, value in managed_env.items():
+            if service_env.get(key) != value:
+                service_env[key] = value
+                changed = True
+        for key in (
+            "OPENCLAW_SKIP_BROWSER_CONTROL_SERVER",
+            "OPENCLAW_SKIP_CANVAS_HOST",
+            "OPENCLAW_SKIP_CHANNELS",
+            "OPENCLAW_SKIP_GMAIL_WATCHER",
+            "OPENCLAW_SKIP_CRON",
+        ):
+            if key in service_env:
+                service_env.pop(key, None)
+                changed = True
         if str(service.get("network_mode") or "").strip():
             if service.get("extra_hosts"):
                 service.pop("extra_hosts", None)
@@ -379,15 +601,50 @@ def _normalize_openclaw_otel_runtime_endpoint(endpoint: str) -> str:
     return urlunsplit(parsed).rstrip("/")
 
 
+def _endpoint_reachable(endpoint: str, timeout: float = 0.75) -> bool:
+    parsed = urlsplit(str(endpoint or "").strip())
+    host = parsed.hostname
+    if not host:
+        return False
+    port = parsed.port
+    if port is None:
+        port = 443 if parsed.scheme == "https" else 80
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _openclaw_otel_enabled(endpoint: str) -> bool:
+    override = os.getenv("ARMORER_OPENCLAW_OTEL_ENABLED", "").strip().lower()
+    if override in {"1", "true", "yes", "on"}:
+        return _endpoint_reachable(endpoint)
+    if override in {"0", "false", "no", "off"}:
+        return False
+    cfg = ConfigManager()
+    config_override = str(cfg.get_key("ARMORER_OPENCLAW_OTEL_ENABLED") or "").strip().lower()
+    if config_override in {"1", "true", "yes", "on"}:
+        return _endpoint_reachable(endpoint)
+    if config_override in {"0", "false", "no", "off"}:
+        return False
+    collector_enabled = str(cfg.get_key("ARMORER_OTEL_COLLECTOR_ENABLED") or "").strip().lower()
+    if collector_enabled in {"0", "false", "no", "off"}:
+        return False
+    return False
+
+
 def _apply_openclaw_otel_diagnostics(data: Dict[str, Any], app_name: str) -> None:
+    endpoint_base = _collector_endpoint_base()
+    enabled = _openclaw_otel_enabled(endpoint_base)
     diagnostics = data.get("diagnostics")
     if not isinstance(diagnostics, dict):
         diagnostics = {}
         data["diagnostics"] = diagnostics
-    diagnostics["enabled"] = True
+    diagnostics["enabled"] = enabled
     diagnostics["otel"] = {
-        "enabled": True,
-        "endpoint": _normalize_openclaw_otel_runtime_endpoint(_collector_endpoint_base()),
+        "enabled": enabled,
+        "endpoint": _normalize_openclaw_otel_runtime_endpoint(endpoint_base),
         "protocol": "http/protobuf",
         "serviceName": str(app_name or "openclaw").strip() or "openclaw",
         "traces": True,
@@ -407,8 +664,41 @@ def _apply_openclaw_otel_diagnostics(data: Dict[str, Any], app_name: str) -> Non
     entry = entries.get("diagnostics-otel")
     if not isinstance(entry, dict):
         entry = {}
-    entry["enabled"] = True
+    entry["enabled"] = enabled
     entries["diagnostics-otel"] = entry
+
+
+def _apply_openclaw_minimal_plugin_defaults(data: Dict[str, Any]) -> None:
+    plugins = data.get("plugins")
+    if not isinstance(plugins, dict):
+        plugins = {}
+        data["plugins"] = plugins
+    plugins["enabled"] = True
+    slots = plugins.get("slots")
+    if not isinstance(slots, dict):
+        slots = {}
+        plugins["slots"] = slots
+    # Keep Armorer-managed first-run setup lean and deterministic. OpenClaw's
+    # default memory plugin can do expensive startup work before the dashboard
+    # responds, so users can opt into memory after the base agent is healthy.
+    slots.setdefault("memory", "none")
+    entries = plugins.get("entries")
+    if not isinstance(entries, dict):
+        entries = {}
+        plugins["entries"] = entries
+    memory_entry = entries.get("memory-core")
+    if not isinstance(memory_entry, dict):
+        memory_entry = {}
+    if slots.get("memory") == "none" and memory_entry.get("enabled") is not True:
+        memory_entry["enabled"] = False
+        entries["memory-core"] = memory_entry
+    for plugin_id in sorted(_ARMORER_DISABLED_DEFAULT_PLUGIN_IDS):
+        entry = entries.get(plugin_id)
+        if not isinstance(entry, dict):
+            entry = {}
+        if entry.get("enabled") is not True:
+            entry["enabled"] = False
+        entries[plugin_id] = entry
 
 
 def _infer_remote_tailscale_origin(data: dict[str, Any]) -> str:
@@ -459,6 +749,10 @@ def load_openclaw_instance_config(install_dir: Path, app_state: Dict[str, Any] |
     primary_provider = str(state.get("primary_provider") or "openai")
     default_model = str(state.get("default_model") or "gpt-4o")
     enabled_channels = list(state.get("enabled_channels") or [])
+    telegram_channel_mode = str(state.get("telegram_channel_mode") or "").strip()
+    telegram_public_webhook_url = str(state.get("telegram_public_webhook_url") or "").strip()
+    telegram_internal_webhook_url = str(state.get("telegram_internal_webhook_url") or "").strip()
+    telegram_webhook_secret = str(state.get("telegram_webhook_secret") or "").strip()
     enabled_skills = list(state.get("enabled_skills") or [])
     skill_settings = dict(state.get("skill_settings") or {})
     web_search_provider = str(state.get("web_search_provider") or "disabled")
@@ -477,6 +771,20 @@ def load_openclaw_instance_config(install_dir: Path, app_state: Dict[str, Any] |
             normalized_channel = str(channel or "").strip()
             if normalized_channel and normalized_channel not in enabled_channels:
                 enabled_channels.append(normalized_channel)
+    telegram_cfg = channels_cfg.get("telegram") if isinstance(channels_cfg.get("telegram"), dict) else {}
+    if isinstance(telegram_cfg, dict):
+        webhook_url = str(telegram_cfg.get("webhookUrl") or "").strip()
+        webhook_secret = str(telegram_cfg.get("webhookSecret") or "").strip()
+        webhook_host = str(telegram_cfg.get("webhookHost") or "").strip()
+        webhook_port = str(telegram_cfg.get("webhookPort") or "").strip()
+        webhook_path = str(telegram_cfg.get("webhookPath") or "").strip()
+        if webhook_url and webhook_secret:
+            telegram_channel_mode = _TELEGRAM_CHANNEL_MODE_PROXY_WEBHOOK
+            telegram_public_webhook_url = telegram_public_webhook_url or webhook_url
+            if not telegram_internal_webhook_url and webhook_host and webhook_path:
+                suffix = f":{webhook_port}" if webhook_port else ""
+                telegram_internal_webhook_url = f"http://{webhook_host}{suffix}{webhook_path}"
+            telegram_webhook_secret = telegram_webhook_secret or webhook_secret
 
     armorer_cfg = data.get("armorer", {}) if isinstance(data.get("armorer"), dict) else {}
     agent_cfg = data.get("agent", {}) if isinstance(data.get("agent"), dict) else {}
@@ -528,6 +836,10 @@ def load_openclaw_instance_config(install_dir: Path, app_state: Dict[str, Any] |
         primary_provider=primary_provider,
         default_model=default_model,
         enabled_channels=enabled_channels,
+        telegram_channel_mode=telegram_channel_mode,
+        telegram_public_webhook_url=telegram_public_webhook_url,
+        telegram_internal_webhook_url=telegram_internal_webhook_url,
+        telegram_webhook_secret=telegram_webhook_secret,
         enabled_skills=enabled_skills,
         trusted_proxies=[str(v) for v in trusted_proxies] if isinstance(trusted_proxies, list) else [],
         skill_settings=skill_settings,
@@ -575,17 +887,28 @@ def apply_openclaw_instance_config(
 
     _save_env_map(env_path, env)
 
+    runtime_env_path = install_dir / ".openclaw" / ".env"
+    existing_runtime_env = _load_env_map(runtime_env_path)
     runtime_env_updates: Dict[str, str] = {}
     runtime_env_managed_keys: List[str] = list(OPENCLAW_PROVIDER_ENV_KEYS.values()) + list(_WEB_ENV_KEYS.values())
     provider_key = OPENCLAW_PROVIDER_ENV_KEYS.get(config.primary_provider)
     if provider_key:
-        provider_secret = str(secrets_map.get(provider_key) or env.get(provider_key) or "").strip()
+        provider_secret = str(
+            secrets_map.get(provider_key) or env.get(provider_key) or existing_runtime_env.get(provider_key) or ""
+        ).strip()
         if provider_secret:
             runtime_env_updates[provider_key] = provider_secret
     if config.primary_provider == "ollama":
         runtime_env_managed_keys.extend(["OLLAMA_BASE_URL", "OLLAMA_API_KEY"])
-        ollama_base = str(secrets_map.get("OLLAMA_BASE_URL") or env.get("OLLAMA_BASE_URL") or "").strip()
-        ollama_key = str(env.get("OLLAMA_API_KEY") or "ollama-local").strip()
+        ollama_base = str(
+            secrets_map.get("OLLAMA_BASE_URL")
+            or env.get("OLLAMA_BASE_URL")
+            or existing_runtime_env.get("OLLAMA_BASE_URL")
+            or ""
+        ).strip()
+        ollama_key = str(
+            env.get("OLLAMA_API_KEY") or existing_runtime_env.get("OLLAMA_API_KEY") or "ollama-local"
+        ).strip()
         if ollama_base:
             runtime_env_updates["OLLAMA_BASE_URL"] = ollama_base
         if ollama_key:
@@ -594,12 +917,16 @@ def apply_openclaw_instance_config(
         for key_name in _CHANNEL_ENV_KEYS.get(channel, []):
             runtime_env_managed_keys.append(key_name)
             if channel in config.enabled_channels:
-                channel_secret = str(secrets_map.get(key_name) or env.get(key_name) or "").strip()
+                channel_secret = str(
+                    secrets_map.get(key_name) or env.get(key_name) or existing_runtime_env.get(key_name) or ""
+                ).strip()
                 if channel_secret:
                     runtime_env_updates[key_name] = channel_secret
     web_env_key = _WEB_ENV_KEYS.get(config.web_search_provider)
     if web_env_key:
-        web_secret = str(secrets_map.get(web_env_key) or env.get(web_env_key) or "").strip()
+        web_secret = str(
+            secrets_map.get(web_env_key) or env.get(web_env_key) or existing_runtime_env.get(web_env_key) or ""
+        ).strip()
         if web_secret:
             runtime_env_updates[web_env_key] = web_secret
     for skill in discover_openclaw_skills(install_dir):
@@ -618,15 +945,24 @@ def apply_openclaw_instance_config(
             skill_secret = str(
                 secrets_map.get(key_name)
                 or env.get(key_name)
+                or existing_runtime_env.get(key_name)
                 or skill_env.get(key_name)
                 or ""
             ).strip()
             if skill_secret:
                 runtime_env_updates[key_name] = skill_secret
-    runtime_env_path = install_dir / ".openclaw" / ".env"
     previous_runtime_env = runtime_env_path.read_text() if runtime_env_path.exists() else ""
     _sync_env_map(runtime_env_path, runtime_env_updates, runtime_env_managed_keys)
     current_runtime_env = runtime_env_path.read_text() if runtime_env_path.exists() else ""
+    auth_profiles_changed = False
+    if provider_key:
+        auth_profiles_changed = _seed_openclaw_agent_auth_profile(
+            install_dir,
+            provider=config.primary_provider,
+            env_key=provider_key,
+            secret_present=bool(runtime_env_updates.get(provider_key)),
+        )
+    operator_device_changed = _seed_openclaw_armorer_operator_device(install_dir)
 
     config_path = install_dir / ".openclaw" / "openclaw.json"
     previous_config_text = config_path.read_text() if config_path.exists() else ""
@@ -686,6 +1022,27 @@ def apply_openclaw_instance_config(
         if channel in selected_channels:
             next_channel_cfg = dict(existing_channel_cfg) if isinstance(existing_channel_cfg, dict) else {}
             next_channel_cfg["enabled"] = True
+            if channel == "telegram":
+                if env.get("TELEGRAM_BOT_TOKEN"):
+                    next_channel_cfg["botToken"] = env["TELEGRAM_BOT_TOKEN"]
+                if str(config.telegram_channel_mode or "").strip() == _TELEGRAM_CHANNEL_MODE_PROXY_WEBHOOK:
+                    public_url = str(config.telegram_public_webhook_url or "").strip()
+                    secret_value = str(config.telegram_webhook_secret or "").strip()
+                    internal_url = str(config.telegram_internal_webhook_url or "").strip()
+                    parsed_internal = urlsplit(internal_url)
+                    if public_url:
+                        next_channel_cfg["webhookUrl"] = public_url
+                    if secret_value:
+                        next_channel_cfg["webhookSecret"] = secret_value
+                    if parsed_internal.hostname:
+                        next_channel_cfg["webhookHost"] = parsed_internal.hostname
+                    if parsed_internal.port:
+                        next_channel_cfg["webhookPort"] = parsed_internal.port
+                    if parsed_internal.path:
+                        next_channel_cfg["webhookPath"] = parsed_internal.path
+                else:
+                    for field_name in ("webhookUrl", "webhookSecret", "webhookHost", "webhookPort", "webhookPath"):
+                        next_channel_cfg.pop(field_name, None)
             channels_cfg[channel] = next_channel_cfg
             continue
         if isinstance(existing_channel_cfg, dict):
@@ -736,20 +1093,28 @@ def apply_openclaw_instance_config(
 
     data.pop("armorer", None)
     _apply_openclaw_otel_diagnostics(data, install_dir.name)
+    _apply_openclaw_minimal_plugin_defaults(data)
 
     _save_json_dict(config_path, data)
     ensure_openclaw_bootstrap_config(config_path, install_dir)
     current_config_text = config_path.read_text() if config_path.exists() else ""
-    compose_changed = _ensure_openclaw_runtime_host_alias(install_dir)
+    compose_changed = _ensure_openclaw_runtime_host_alias(install_dir, config)
 
     access_issues = _repair_openclaw_runtime_access(install_dir, config_path, runtime_env_path)
 
     return {
         "app_config_state": asdict(config),
-        "managed_files": [".env", ".openclaw/.env", ".openclaw/openclaw.json"],
+        "managed_files": [
+            ".env",
+            ".openclaw/.env",
+            ".openclaw/openclaw.json",
+            ".openclaw/agents/main/agent/auth-profiles.json",
+            ".openclaw/identity/device.json",
+            ".openclaw/devices/paired.json",
+        ],
         "channels_enabled": list(config.enabled_channels),
         "skills_enabled": list(config.enabled_skills),
-        "runtime_env_changed": previous_runtime_env != current_runtime_env,
+        "runtime_env_changed": previous_runtime_env != current_runtime_env or auth_profiles_changed or operator_device_changed,
         "bootstrap_config_changed": previous_config_text != current_config_text,
         "compose_changed": compose_changed,
         "runtime_access_issues": access_issues,

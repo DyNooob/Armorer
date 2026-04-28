@@ -22,6 +22,7 @@ from .skills import (
     describe_openclaw_runtime,
     discover_openclaw_skills,
     ensure_openclaw_skill_runtime_dependencies,
+    runtime_openclaw_bin_map,
     runtime_openclaw_bin_exists,
 )
 from .provider_auth import (
@@ -52,6 +53,7 @@ __all__ = [
     "describe_openclaw_runtime",
     "discover_openclaw_skills",
     "ensure_openclaw_skill_runtime_dependencies",
+    "runtime_openclaw_bin_map",
     "runtime_openclaw_bin_exists",
     "provider_auth_statuses",
     "provider_auth_session_status",

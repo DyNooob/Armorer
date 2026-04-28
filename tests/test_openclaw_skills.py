@@ -7,6 +7,7 @@ from armorer.apps.openclaw.skills import (
     describe_openclaw_runtime,
     discover_openclaw_skills,
     ensure_openclaw_skill_runtime_dependencies,
+    runtime_openclaw_bin_map,
 )
 
 
@@ -450,6 +451,25 @@ services:
     assert runtime.package_managers == ["apt", "npm"]
 
 
+def test_runtime_openclaw_bin_map_batches_results(tmp_path, monkeypatch):
+    (tmp_path / "docker-compose.yml").write_text(
+        """
+services:
+  openclaw-gateway:
+    image: openclaw:local
+"""
+    )
+
+    monkeypatch.setattr(
+        "armorer.apps.openclaw.skills._runtime_shell_capture",
+        lambda *_args, **_kwargs: (0, "gh=1\nxurl=0\n"),
+    )
+
+    result = runtime_openclaw_bin_map(tmp_path, ["gh", "xurl", "gh"])
+
+    assert result == {"gh": True, "xurl": False}
+
+
 def test_assess_openclaw_skill_feasibility_accepts_linux_support_for_debian_runtime(tmp_path):
     skill_dir = tmp_path / "skills" / "demo"
     skill_dir.mkdir(parents=True)
@@ -487,6 +507,42 @@ metadata:
     assert outcome.selectable is True
     assert outcome.status == "auto_installable"
     assert outcome.reason == ""
+
+
+def test_assess_openclaw_skill_feasibility_treats_node_installer_as_npm_support(tmp_path):
+    skill_dir = tmp_path / "skills" / "demo"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        """---
+name: demo
+description: Demo skill
+metadata:
+  openclaw:
+    requires:
+      bins: [demo-cli]
+    install:
+      - id: node
+        kind: node
+        package: demo-cli
+        bins: [demo-cli]
+---
+"""
+    )
+    skill = discover_openclaw_skills(tmp_path)[0]
+    runtime = OpenClawRuntimeDescriptor(
+        execution_mode="container",
+        os_family="linux",
+        architecture="arm64",
+        package_managers=["npm"],
+        supports_host_integration=False,
+        service_name="openclaw-gateway",
+    )
+
+    outcome = assess_openclaw_skill_feasibility(skill, runtime, env_lookup=lambda _name: None, bin_lookup=lambda _name: False)
+
+    assert outcome.selectable is True
+    assert outcome.status == "auto_installable"
+    assert outcome.supported_installers == ["node"]
 
 
 def test_assess_openclaw_skill_feasibility_disables_host_integration_skill_in_container(tmp_path):

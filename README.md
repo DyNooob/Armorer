@@ -7,7 +7,26 @@ It combines:
 - a self-hosted web UI for day-to-day operations
 - security controls around remote channels, approvals, runtime inspection, and agent guardrails
 
+## Distribution
+
+Armorer is distributed through three channels:
+
+- GitHub Releases for release notes and downloadable artifacts
+- GHCR container images for the full application runtime
+- PyPI for the Python CLI and automation workflows
+
+Recommended default:
+
+- Full self-hosted app: use the container image from the latest GitHub Release
+- Developer CLI: use `pipx install armorer`
+
 ## Install
+
+```bash
+pipx install armorer
+```
+
+Or:
 
 ```bash
 pip install armorer
@@ -166,6 +185,35 @@ Relevant areas of the codebase:
 - web API: `src/armorer/web/`
 - OpenClaw integration: `src/armorer/apps/openclaw/`
 - self-hosted UI: `web/armorer-ui-selfhost/`
+
+## Self-Hosted E2E
+
+Armorer now has an official expanding E2E foundation for install/setup
+verification:
+
+- workflow: [`.github/workflows/e2e-selfhosted.yml`](.github/workflows/e2e-selfhosted.yml)
+- harness: [`scripts/e2e/run_armorer_stack.py`](scripts/e2e/run_armorer_stack.py)
+- docs: [`docs/e2e_self_hosted.md`](docs/e2e_self_hosted.md)
+- Windows runner guide: [`docs/windows_wsl_runner.md`](docs/windows_wsl_runner.md)
+- strategy: [`docs/testing_strategy.md`](docs/testing_strategy.md)
+
+## Symphony
+
+This repository includes repo-side Symphony configuration so it can be driven by
+the upstream Symphony Elixir orchestrator for Linear-based issue execution.
+
+See [`docs/symphony.md`](docs/symphony.md) for setup and run instructions.
+
+## Releasing
+
+Release automation lives in [`.github/workflows/release.yml`](.github/workflows/release.yml).
+
+The release workflow publishes:
+- a PyPI package
+- a multi-arch GHCR container image
+- a GitHub Release with Python and self-hosted UI artifacts
+
+Detailed release steps are in [`docs/releasing.md`](docs/releasing.md).
 
 ## Notes
 

@@ -25,7 +25,6 @@ from urllib.error import URLError, HTTPError
 
 from armorer.config import ConfigManager
 from armorer import docker_runner
-from armorer.runtime_capabilities import device_supports_llm_guard
 
 from armorer.cli.common import armorer_config_dir, console, docker_daemon_unavailable, probe_docker_daemon, ui_confirm
 
@@ -64,7 +63,15 @@ _UI_API_REBUILD_PATHS: tuple[str, ...] = (
     "src/armorer/tools/orchestrator.py",
 )
 _LOCAL_UI_API_HOSTS = {"127.0.0.1", "localhost", "0.0.0.0", "::1", "::"}
-_HOST_MANAGED_COMMANDS = {"install", "uninstall", "rebuild", "ui-api", "ui-token", "gateway"}
+_HOST_MANAGED_COMMANDS = {
+    "install",
+    "uninstall",
+    "rebuild",
+    "ui-api",
+    "ui-token",
+    "gateway",
+    "core",
+}
 
 
 @dataclass
@@ -653,7 +660,10 @@ def list_running_host_core_pids(
         except Exception:
             continue
         normalized_args = " ".join(args.split())
-        if "src/armorer/core.py" not in normalized_args:
+        if (
+            "src/armorer/core.py" not in normalized_args
+            and " -m armorer.core" not in normalized_args
+        ):
             continue
         if current_pid and pid == current_pid:
             continue
@@ -1099,8 +1109,6 @@ def ensure_self_docker_image(project_root: Optional[Path] = None, *, force_rebui
         "build",
         "-t",
         _SELF_DOCKER_IMAGE,
-        "--build-arg",
-        f"ARMORER_ENABLE_LLM_GUARD={'1' if device_supports_llm_guard() else '0'}",
     ]
     fingerprint = _docker_build_fingerprint(root, _SELF_DOCKER_IMAGE)
     if fingerprint:

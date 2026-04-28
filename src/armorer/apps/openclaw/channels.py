@@ -8,10 +8,35 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 from armorer.compose_runtime import build_compose_service_command, load_compose_services
+from armorer.apps.openclaw.telegram_proxy import (
+    TELEGRAM_CHANNEL_MODE_PROXY_WEBHOOK,
+    load_openclaw_telegram_proxy_contract,
+)
+from armorer.messaging.telegram import TelegramGateway
 
 _CHANNEL_BIND_TIMEOUT_SECONDS = 90
 _CHANNEL_VERIFY_TIMEOUT_SECONDS = 60
 _CHANNEL_PAIR_TIMEOUT_SECONDS = 60
+
+
+def _read_dotenv_value(path: Path, key: str) -> str:
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except Exception:
+        return ""
+    prefix = f"{key}="
+    for line in lines:
+        if not line.startswith(prefix):
+            continue
+        value = line[len(prefix) :].strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+            value = value[1:-1]
+        return value
+    return ""
+
+
+def _telegram_proxy_contract(install_dir: Path) -> Dict[str, Any]:
+    return load_openclaw_telegram_proxy_contract(install_dir / ".openclaw" / "openclaw.json")
 
 
 def _is_config_managed_channel_fallback(channel: str, result: subprocess.CompletedProcess[str]) -> bool:
@@ -385,6 +410,25 @@ def bind_openclaw_channels(install_dir: Path, enabled_channels: List[str], secre
             if not token:
                 warnings.append("Telegram enabled but TELEGRAM_BOT_TOKEN is missing, so Armorer could not bind it.")
                 continue
+            contract = _telegram_proxy_contract(install_dir)
+            if str(contract.get("mode") or "").strip() == TELEGRAM_CHANNEL_MODE_PROXY_WEBHOOK:
+                public_url = str(contract.get("publicWebhookUrl") or "").strip()
+                if not public_url:
+                    warnings.append("Telegram proxy-webhook mode is enabled but the public webhook URL is missing.")
+                    continue
+                gateway = TelegramGateway(bot_token=token)
+                try:
+                    gateway.set_webhook(
+                        public_url,
+                        secret_token=str(contract.get("webhookSecret") or "").strip() or None,
+                    )
+                    config_managed.append(channel)
+                finally:
+                    try:
+                        gateway.close()
+                    except Exception:
+                        pass
+                continue
             result = _run_openclaw_cli(
                 install_dir,
                 ["channels", "add", "--channel", "telegram", "--token", token],
@@ -479,6 +523,7 @@ def verify_openclaw_channels(install_dir: Path, enabled_channels: List[str]) -> 
         }
 
     accounts = payload.get("channelAccounts", {}) if isinstance(payload.get("channelAccounts"), dict) else {}
+    telegram_contract = _telegram_proxy_contract(install_dir)
     for channel in enabled_channels:
         raw_accounts = accounts.get(channel)
         if not isinstance(raw_accounts, list) or not raw_accounts:
@@ -507,12 +552,41 @@ def verify_openclaw_channels(install_dir: Path, enabled_channels: List[str]) -> 
         if isinstance(probe.get("error"), str) and probe.get("error"):
             detail_bits.append(f"probe: {probe['error']}")
 
-        statuses[channel] = {
+        status = {
             "configured": configured,
             "verified": verified,
             "linked": linked,
             "detail": ", ".join(detail_bits) or ("probe ok" if verified else "probe unavailable"),
         }
+        if channel == "telegram":
+            proxy_enabled = str(telegram_contract.get("mode") or "").strip() == TELEGRAM_CHANNEL_MODE_PROXY_WEBHOOK
+            status["protection_mode"] = TELEGRAM_CHANNEL_MODE_PROXY_WEBHOOK if proxy_enabled else "direct"
+            status["guard_bypass_risk"] = not proxy_enabled
+            status["credential_interception_available"] = proxy_enabled
+            if proxy_enabled:
+                token = _read_dotenv_value(install_dir / ".openclaw" / ".env", "TELEGRAM_BOT_TOKEN")
+                public_url = str(telegram_contract.get("publicWebhookUrl") or "").strip()
+                if token and public_url:
+                    gateway = None
+                    try:
+                        gateway = TelegramGateway(bot_token=token)
+                        webhook = gateway.get_webhook_info()
+                        status["webhook_url"] = str(webhook.get("url") or "").strip()
+                        status["webhook_verified"] = status["webhook_url"] == public_url
+                    except Exception as exc:
+                        status["webhook_verified"] = False
+                        detail_bits.append(f"webhook: {str(exc).strip() or exc.__class__.__name__}")
+                    finally:
+                        try:
+                            if gateway is not None:
+                                gateway.close()
+                        except Exception:
+                            pass
+                else:
+                    status["webhook_verified"] = False
+            else:
+                warnings.append("telegram: direct channel mode can bypass Armorer credential interception.")
+        statuses[channel] = status
         if not verified:
             warnings.append(f"{channel}: configured={configured}, verified={verified}. {statuses[channel]['detail']}")
 

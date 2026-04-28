@@ -5,23 +5,41 @@ from armorer.core import ArmorerCoreHandler
 from armorer.core.router_models import ExecutionMode, RouteDecision
 
 
-def test_workflow_mode_uses_orchestrator_executor_and_verifier(tmp_path):
+def test_new_chat_request_does_not_start_parser_confirmation_preflights(tmp_path):
     config_dir = tmp_path / ".armorer"
     config_dir.mkdir(exist_ok=True)
     for name in ("inbox", "outbox", "status"):
         (config_dir / name).mkdir()
 
-    orchestrator = MagicMock()
+    prompt = "can you install chromium on my openclaw. look at its conversation to understand what i want to do"
+    handler = ArmorerCoreHandler(config_dir)
+    with patch.object(handler, "_focus_mode_preflight", return_value=(prompt, None)), patch.object(
+        handler, "_handle_telegram_setup_flow", return_value=(prompt, None)
+    ), patch.object(handler, "_handle_openclaw_setup_flow", return_value=(prompt, None)), patch.object(
+        handler, "_setup_security_preflight", side_effect=AssertionError("setup security preflight should not initiate")
+    ), patch.object(
+        handler, "_secure_decision_preflight", side_effect=AssertionError("secure decision preflight should not initiate")
+    ), patch.object(handler, "_route_execution_mode", side_effect=RuntimeError("routed")) as route:
+        task_path = config_dir / "inbox" / "task.json"
+        task_path.write_text(json.dumps({"id": "task-1", "prompt": prompt, "source": "cli"}))
+        handler._process_inbox_task(str(task_path))
+
+    route.assert_called_once()
+    result = json.loads((config_dir / "outbox" / "task-1.json").read_text())
+    payload = json.loads(result["response"])
+    assert "routed" in payload["message"]
+
+
+def test_workflow_mode_uses_deterministic_plan_executor_and_verifier(tmp_path):
+    config_dir = tmp_path / ".armorer"
+    config_dir.mkdir(exist_ok=True)
+    for name in ("inbox", "outbox", "status"):
+        (config_dir / name).mkdir()
+
     executor = MagicMock()
     verifier = MagicMock()
-    agent_side_effect = [orchestrator, executor, verifier]
+    agent_side_effect = [executor]
 
-    orchestrator.run.return_value = {
-        "route": "execute",
-        "task_brief": "Install openclaw",
-        "execution_mode": "async",
-        "acceptance_criteria": ["A background install job is started and trackable."],
-    }
     executor.run.return_value = {
         "message": "Installing openclaw...",
         "ui_action": {
@@ -61,9 +79,11 @@ def test_workflow_mode_uses_orchestrator_executor_and_verifier(tmp_path):
             task_path.write_text(json.dumps({"id": "task-1", "prompt": "install openclaw", "source": "cli"}))
             handler._process_inbox_task(str(task_path))
 
-    assert orchestrator.run.call_args.kwargs["user_input"] == [{"role": "user", "content": "install openclaw"}]
     assert "install openclaw" in executor.run.call_args.kwargs["user_input"].lower()
+    assert "handle exactly this armorer workflow request" in executor.run.call_args.kwargs["user_input"].lower()
+    assert executor.init_agent.call_args.kwargs["max_turns"] == 10
     assert "track_job" in executor.init_agent.call_args.kwargs["system_prompt"]
+    assert "at most four tool calls" in executor.init_agent.call_args.kwargs["system_prompt"]
     assert "Do not trust executor claims" in verifier.init_agent.call_args.kwargs["system_prompt"]
     assert verifier.run.call_args.kwargs["structured_output_model"].__name__ == "VerificationResult"
 
@@ -79,17 +99,10 @@ def test_workflow_mode_retries_executor_once_when_verifier_rejects(tmp_path):
     for name in ("inbox", "outbox", "status"):
         (config_dir / name).mkdir()
 
-    orchestrator = MagicMock()
     executor = MagicMock()
     verifier = MagicMock()
-    agent_side_effect = [orchestrator, executor]
+    agent_side_effect = [executor]
 
-    orchestrator.run.return_value = {
-        "route": "execute",
-        "task_brief": "Check whether openclaw is running",
-        "execution_mode": "sync",
-        "acceptance_criteria": ["Return a concrete verified status for openclaw."],
-    }
     executor.run.side_effect = [
         {"message": "I'll take a closer look:"},
         {"message": "OpenClaw is running."},
@@ -141,3 +154,44 @@ def test_workflow_mode_retries_executor_once_when_verifier_rejects(tmp_path):
     result = json.loads((config_dir / "outbox" / "task-1.json").read_text())
     payload = json.loads(result["response"])
     assert payload["message"] == "OpenClaw is running."
+
+
+def test_workflow_mode_returns_controlled_message_when_executor_hits_turn_budget(tmp_path):
+    config_dir = tmp_path / ".armorer"
+    config_dir.mkdir(exist_ok=True)
+    for name in ("inbox", "outbox", "status"):
+        (config_dir / name).mkdir()
+
+    prompt = "can you install chromium on my openclaw. look at its conversation to understand what i want to do"
+    executor = MagicMock()
+    agent_side_effect = [executor]
+    executor.run.side_effect = RuntimeError("Max turns (10) exceeded")
+
+    with patch("armorer.core.workflows.bounded.BaseAgent", side_effect=agent_side_effect):
+        handler = ArmorerCoreHandler(config_dir)
+        with patch.object(handler, "_focus_mode_preflight", return_value=(prompt, None)), patch.object(
+            handler, "_handle_telegram_setup_flow", return_value=(prompt, None)
+        ), patch.object(
+            handler, "_handle_openclaw_setup_flow", return_value=(prompt, None)
+        ), patch.object(
+            handler, "_setup_security_preflight", return_value=(prompt, None)
+        ), patch.object(
+            handler, "_secure_decision_preflight", return_value=(prompt, None)
+        ), patch.object(handler, "_route_execution_mode") as route:
+            route.return_value = RouteDecision(
+                mode=ExecutionMode.WORKFLOW,
+                reason="Bounded install task.",
+                confidence=0.91,
+                required_tool_groups=["runtime_state", "lifecycle", "setup"],
+            )
+
+            task_path = config_dir / "inbox" / "task.json"
+            task_path.write_text(json.dumps({"id": "task-1", "prompt": prompt, "source": "cli"}))
+            handler._process_inbox_task(str(task_path))
+
+    assert executor.run.call_count == 1
+    result = json.loads((config_dir / "outbox" / "task-1.json").read_text())
+    payload = json.loads(result["response"])
+    assert payload["status"] == "needs_rephrase"
+    assert "workflow turn budget" in payload["message"].lower()
+    assert "did not make any changes" in payload["message"].lower()

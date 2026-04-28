@@ -110,6 +110,7 @@ def _normalize_installer_kind(value: object) -> str:
     aliases = {
         "apt-get": "apt",
         "homebrew": "brew",
+        "node": "npm",
         "pip": "pip",
         "pip3": "pip",
         "python": "pip",
@@ -514,6 +515,38 @@ def runtime_openclaw_bin_exists(install_dir: Path, bin_name: str, service_name: 
     return code == 0
 
 
+def runtime_openclaw_bin_map(
+    install_dir: Path,
+    bin_names: Iterable[str],
+    service_name: Optional[str] = None,
+) -> Dict[str, bool]:
+    service = service_name or _runtime_service_name(install_dir)
+    ordered_names = _dedupe_preserve(str(name).strip() for name in bin_names if str(name).strip())
+    if not ordered_names:
+        return {}
+    shell_lines = [
+        f'for bin in {" ".join(shlex.quote(name) for name in ordered_names)}; do',
+        '  if command -v "$bin" >/dev/null 2>&1; then',
+        '    printf "%s=1\\n" "$bin"',
+        "  else",
+        '    printf "%s=0\\n" "$bin"',
+        "  fi",
+        "done",
+    ]
+    code, stdout = _runtime_shell_capture(install_dir, "\n".join(shell_lines), service_name=service)
+    results: Dict[str, bool] = {}
+    if code == 0:
+        for raw_line in stdout.splitlines():
+            name, _sep, present = raw_line.partition("=")
+            normalized = name.strip()
+            if not normalized:
+                continue
+            results[normalized] = present.strip() == "1"
+    for name in ordered_names:
+        results.setdefault(name, False)
+    return results
+
+
 def _select_runtime_install_option(
     skill: OpenClawSkill,
     runtime: Optional[OpenClawRuntimeDescriptor] = None,
@@ -669,11 +702,24 @@ def _runtime_overlay_paths(install_dir: Path) -> tuple[Path, Path]:
     return armorer_dir / "openclaw-runtime.Dockerfile", install_dir / "docker-compose.override.yml"
 
 
+_OPENCLAW_COMMON_RUNTIME_NPM_PACKAGES = [
+    "@anthropic-ai/sdk@0.91.0",
+    "@anthropic-ai/vertex-sdk@^0.16.0",
+    "@aws/bedrock-token-generator@^1.1.0",
+    "@google/genai@^1.50.1",
+    "@mariozechner/pi-agent-core@0.70.2",
+    "@mariozechner/pi-ai@0.70.2",
+    "typebox@1.1.32",
+    "ws@^8.20.0",
+]
+
+
 def _render_runtime_overlay(
     base_image: str,
     image_tag: str,
     apt_packages: List[str],
     npm_packages: List[str],
+    root_npm_packages: List[str],
     go_modules: List[str],
     runtime_user: str = "",
 ) -> tuple[str, str]:
@@ -688,8 +734,9 @@ def _render_runtime_overlay(
                 "",
             ]
         )
-    dockerfile_lines.append(f"FROM {base_image}")
-    needs_root = bool(apt_packages or npm_packages)
+    dockerfile_lines.append(f"ARG OPENCLAW_IMAGE={base_image}")
+    dockerfile_lines.append("FROM ${OPENCLAW_IMAGE}")
+    needs_root = bool(apt_packages or npm_packages or root_npm_packages)
     normalized_user = _normalize_metadata_value(runtime_user)
     if needs_root:
         dockerfile_lines.append("USER root")
@@ -701,6 +748,11 @@ def _render_runtime_overlay(
         )
     if npm_packages:
         dockerfile_lines.append("RUN npm install -g " + " ".join(npm_packages))
+    if root_npm_packages:
+        dockerfile_lines.append(
+            "RUN cd /app && npm install --no-save --no-fund --no-audit "
+            + " ".join(root_npm_packages)
+        )
     if go_modules:
         dockerfile_lines.append("COPY --from=armorer_go_builder /opt/armorer/bin/ /usr/local/bin/")
     if needs_root and normalized_user and normalized_user not in {"root", "0"}:
@@ -713,6 +765,9 @@ def _render_runtime_overlay(
                 "build": {
                     "context": ".",
                     "dockerfile": ".armorer/openclaw-runtime.Dockerfile",
+                    "args": {
+                        "OPENCLAW_IMAGE": base_image,
+                    },
                 },
                 "image": image_tag,
             },
@@ -730,8 +785,6 @@ def ensure_openclaw_skill_runtime_dependencies(
     env_lookup: Optional[Callable[[str], Optional[str]]] = None,
 ) -> Dict[str, Any]:
     selected = [skill for skill in selected_skills if isinstance(skill, OpenClawSkill)]
-    if not selected:
-        return {"installed": [], "warnings": [], "blocked": [], "skills": {}, "runtime": {}}
 
     runtime = describe_openclaw_runtime(install_dir)
     missing_runtime: List[tuple[OpenClawSkill, OpenClawSkillFeasibility]] = []
@@ -819,12 +872,13 @@ def ensure_openclaw_skill_runtime_dependencies(
             skill_state["unsupported_installers"] = [option.label]
             skill_state["auto_install_supported"] = False
 
-    if not apt_packages and not npm_packages and not go_modules:
+    root_npm_packages = sorted(set(_OPENCLAW_COMMON_RUNTIME_NPM_PACKAGES))
+    if not apt_packages and not npm_packages and not go_modules and not root_npm_packages:
         for skill_key in blocked:
             skill_results.setdefault(skill_key, {}).setdefault("ready", False)
         return {"installed": [], "warnings": warnings, "blocked": blocked, "skills": skill_results, "runtime": _runtime_descriptor_payload(runtime)}
 
-    key_parts = [base_image, *sorted(apt_packages), *sorted(npm_packages), *sorted(go_modules)]
+    key_parts = [base_image, *sorted(apt_packages), *sorted(npm_packages), *root_npm_packages, *sorted(go_modules)]
     image_hash = hashlib.sha256("|".join(key_parts).encode()).hexdigest()[:12]
     image_tag = f"openclaw:armorer-{image_hash}"
     dockerfile_path, override_path = _runtime_overlay_paths(install_dir)
@@ -834,6 +888,7 @@ def ensure_openclaw_skill_runtime_dependencies(
         image_tag=image_tag,
         apt_packages=sorted(set(apt_packages)),
         npm_packages=sorted(set(npm_packages)),
+        root_npm_packages=root_npm_packages,
         go_modules=sorted(set(go_modules)),
         runtime_user=runtime_user,
     )

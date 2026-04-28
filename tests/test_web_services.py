@@ -8,6 +8,7 @@ from armorer.web.services import (
     _openclaw_dashboard_state,
     _structured_settings_payload,
     installed_agents_summary,
+    openclaw_setup_summary,
     _sync_openclaw_control_ui_origin,
     urls_summary,
 )
@@ -230,6 +231,53 @@ def test_openclaw_setup_state_still_requires_setup_when_provider_auth_is_missing
     assert setup["provider_auth_ready"] is False
     assert setup["provider_ready"] is False
     assert setup["requires_setup"] is True
+
+
+@patch("armorer.web.services._telegram_bot_identity")
+@patch("armorer.web.services.discover_openclaw_pairing_requests")
+@patch("armorer.web.services.ConfigManager")
+@patch("armorer.web.services.resolve_openclaw_registered_install_path")
+@patch("armorer.web.services.AppRegistry")
+@patch("armorer.web.services.get_openclaw_setup_context")
+def test_openclaw_setup_summary_skips_pairing_lookup_when_telegram_disabled(
+    mock_get_context,
+    mock_registry_cls,
+    mock_resolve_install,
+    mock_cfg_cls,
+    mock_discover_pairings,
+    mock_telegram_identity,
+):
+    mock_get_context.return_value = {
+        "ok": True,
+        "current_config": {
+            "primary_provider": "openai",
+            "default_model": "gpt-4o",
+            "enabled_channels": [],
+            "enabled_skills": [],
+        },
+        "state_summary": {
+            "provider_credential_present": False,
+            "channel_state": {"telegram": {"missing_keys": []}},
+        },
+        "options": {"provider_auth_statuses": {}},
+        "tailscale": {},
+    }
+    registry = MagicMock()
+    registry.get_app.return_value = SimpleNamespace(
+        agent_id="openclaw",
+        name="openclaw",
+        install_path="/tmp/openclaw",
+        app_config_state={},
+    )
+    mock_registry_cls.return_value = registry
+    mock_resolve_install.return_value = "/tmp/openclaw"
+    mock_cfg_cls.return_value = MagicMock()
+    mock_telegram_identity.return_value = {}
+
+    result = openclaw_setup_summary("openclaw")
+
+    assert result["ok"] is True
+    mock_discover_pairings.assert_not_called()
 
 
 @patch("armorer.web.services.load_openclaw_instance_config")

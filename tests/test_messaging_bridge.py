@@ -2046,7 +2046,42 @@ def test_telegram_core_bridge_does_not_treat_alert_chat_as_admin(tmp_path: Path)
     assert bridge._is_admin("u1", "-100alerts") is False
 
 
-def test_telegram_core_bridge_requires_confirmation_for_dangerous_prompt():
+def test_telegram_core_bridge_submits_armorer_chat_without_bridge_confirmation():
+    gateway = MagicMock()
+    relay = MagicMock()
+    bridge = TelegramCoreBridge(gateway=gateway, relay=relay, response_timeout=30)
+    bridge._allow_unconfigured_admins = True
+    bridge._admin_user_ids = set()
+    bridge._admin_chat_ids = set()
+    relay.submit_task.return_value = "task-1"
+    relay.wait_for_response.return_value = {"id": "task-1", "message": "ok", "raw": {}}
+
+    event = MagicMock()
+    event.text = "can you install chromium on my openclaw. look at its conversation to understand what i want to do"
+    event.event_id = "1001"
+    event.channel_id = "777"
+    event.user_id = "9911"
+    event.message_id = "42"
+    gateway.normalize_event.return_value = event
+    gateway.send_message.return_value = {"ok": True}
+
+    out = bridge.process_update({"update_id": 1001})
+    assert out == {"ok": True}
+    assert bridge._pending_confirmations == {}
+    relay.submit_task.assert_called_once_with(
+        prompt=event.text,
+        source="telegram",
+        metadata={
+            "provider": "telegram",
+            "channel_id": "777",
+            "user_id": "9911",
+            "message_id": "42",
+        },
+    )
+    gateway.send_message.assert_called_once_with("777", "ok", reply_to="42")
+
+
+def test_telegram_core_bridge_requires_confirmation_for_guard_destructive_command():
     gateway = MagicMock()
     relay = MagicMock()
     bridge = TelegramCoreBridge(gateway=gateway, relay=relay, response_timeout=30)
@@ -2055,7 +2090,7 @@ def test_telegram_core_bridge_requires_confirmation_for_dangerous_prompt():
     bridge._admin_chat_ids = set()
 
     event = MagicMock()
-    event.text = "please shutdown openclaw"
+    event.text = "/guard agent-shutdown openclaw"
     event.event_id = "1001"
     event.channel_id = "777"
     event.user_id = "9911"

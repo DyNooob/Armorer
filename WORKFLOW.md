@@ -1,6 +1,7 @@
 ---
 tracker:
   kind: linear
+  api_key: $LINEAR_API_KEY
   project_slug: "24143fa0149b"
   active_states:
     - Todo
@@ -17,9 +18,9 @@ workspace:
   root: ~/code/symphony-workspaces/armorer
 hooks:
   after_create: |
-    git clone --depth 1 https://github.com/SecureNeural/Armorer.git .
-    git fetch origin experimental/setup
-    git checkout experimental/setup
+    git clone --depth 1 "${SOURCE_REPO_URL:-https://github.com/SecureNeural/Armorer.git}" .
+    git fetch origin "${SOURCE_REPO_BRANCH:-main}"
+    git checkout "${SOURCE_REPO_BRANCH:-main}"
     if command -v uv >/dev/null 2>&1; then
       uv sync || true
     fi
@@ -62,5 +63,6 @@ Requirements:
 6. When the work is ready for human validation, move the issue to `In Review`.
 7. If the issue is already `In Review`, verify current state, address review feedback if any, and keep the issue in `In Review` unless you must move it back to `In Progress` to reflect additional implementation work.
 8. Final response must summarize completed work, validation run, and blockers only.
+9. Read and follow `AGENTS.md` plus the repo-local Codex skills before making changes.
 
 Use Linear through the available tooling in-session when needed.

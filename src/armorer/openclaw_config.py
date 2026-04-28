@@ -50,10 +50,11 @@ def resolve_openclaw_runtime_image(env: Dict[str, str], fallback: Optional[str] 
 
 def resolve_openclaw_runtime_image_from_compose_dir(compose_dir: Path, run_env: Dict[str, str]) -> str:
     """Resolve runtime image using env precedence, normalizing legacy local fallback."""
-    merged = run_env.copy()
+    merged: Dict[str, str] = {}
     env_path = Path(compose_dir) / ".env"
     if env_path.exists():
         merged.update(_load_env_map(env_path))
+    merged.update(run_env)
     return resolve_openclaw_runtime_image(merged)
 
 
@@ -450,7 +451,11 @@ def ensure_openclaw_runtime_bootstrap(compose_dir: Path) -> Dict[str, Path]:
     env = _load_env_map(env_path)
     env, changed = canonicalize_openclaw_mount_env_paths(runtime_dir, env)
 
-    runtime_image = resolve_openclaw_runtime_image(env)
+    process_image = str(os.environ.get("OPENCLAW_IMAGE") or "").strip()
+    runtime_image_env = dict(env)
+    if process_image:
+        runtime_image_env["OPENCLAW_IMAGE"] = process_image
+    runtime_image = resolve_openclaw_runtime_image(runtime_image_env)
     if str(env.get("OPENCLAW_IMAGE") or "").strip() != runtime_image:
         env["OPENCLAW_IMAGE"] = runtime_image
         changed = True

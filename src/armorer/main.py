@@ -100,6 +100,7 @@ _ensure_telegram_gateway_autostart = cli_lifecycle.ensure_telegram_gateway_autos
 _write_otel_collector_config = cli_lifecycle.write_otel_collector_config
 _ensure_otel_bridge_autostart = cli_lifecycle.ensure_otel_bridge_autostart
 _ensure_self_docker_image = cli_lifecycle.ensure_self_docker_image
+_check_self_dockerize = cli_lifecycle.check_self_dockerize
 _best_effort_core_autostarts = cli_lifecycle.best_effort_core_autostarts
 _ensure_armorer_core = cli_lifecycle.ensure_armorer_core
 _ensure_armorer_ui_container = cli_lifecycle.ensure_armorer_ui_container
@@ -113,6 +114,56 @@ from armorer.cli import config_cmd as cli_config_cmd
 from armorer.cli import chat as cli_chat
 from armorer.cli import gateway as cli_gateway
 from armorer.cli import core_commands as cli_core_commands
+
+_parse_chat_response_result = cli_chat.parse_chat_response_result
+_wait_for_chat_result = cli_chat.wait_for_chat_result
+_cli_chat_run_classic_chat_interactive_command = (
+    cli_chat.run_classic_chat_interactive_command
+)
+_cli_chat_prompt_for_classic_chat_ui_action = cli_chat.prompt_for_classic_chat_ui_action
+_cli_chat_run_classic_chat_task = cli_chat.run_classic_chat_task
+
+
+def _run_classic_chat_interactive_command(command: str) -> str:
+    return _cli_chat_run_classic_chat_interactive_command(command)
+
+
+def _prompt_for_classic_chat_ui_action(action: Dict[str, Any]) -> Optional[str]:
+    original_runner = cli_chat.run_classic_chat_interactive_command
+    cli_chat.run_classic_chat_interactive_command = _run_classic_chat_interactive_command
+    try:
+        return _cli_chat_prompt_for_classic_chat_ui_action(action)
+    finally:
+        cli_chat.run_classic_chat_interactive_command = original_runner
+
+
+def _run_classic_chat_task(
+    relay: InboxOutboxRelay,
+    task_id: str,
+    *,
+    ui_width: int,
+    metadata: Optional[Dict[str, Any]] = None,
+) -> None:
+    original_parse = cli_chat.parse_chat_response_result
+    original_wait = cli_chat.wait_for_chat_result
+    original_prompt = cli_chat.prompt_for_classic_chat_ui_action
+    original_markdown = cli_chat.Markdown
+    cli_chat.parse_chat_response_result = _parse_chat_response_result
+    cli_chat.wait_for_chat_result = _wait_for_chat_result
+    cli_chat.prompt_for_classic_chat_ui_action = _prompt_for_classic_chat_ui_action
+    cli_chat.Markdown = Markdown
+    try:
+        return _cli_chat_run_classic_chat_task(
+            relay,
+            task_id,
+            ui_width=ui_width,
+            metadata=metadata,
+        )
+    finally:
+        cli_chat.parse_chat_response_result = original_parse
+        cli_chat.wait_for_chat_result = original_wait
+        cli_chat.prompt_for_classic_chat_ui_action = original_prompt
+        cli_chat.Markdown = original_markdown
 from armorer.cli import alerts as cli_alerts
 from armorer.cli import monitor as cli_monitor
 from armorer.cli import ebpf as cli_ebpf
@@ -1767,6 +1818,36 @@ def _is_openclaw_gateway_action(agent: str, cmd_meta: Dict[str, Any], run_args: 
     )
 
 
+def _resolve_openclaw_gateway_action(
+    _ctx: Any,
+    _registry: AppRegistry,
+    _app_meta: AppMetadata,
+    agent: str,
+    compose_dir: Path,
+    label: str,
+    run_args: List[str],
+) -> Optional[Dict[str, bool]]:
+    """Compatibility wrapper for older tests around the OpenClaw gateway shortcut."""
+    cmd_meta = {"label": label, "command": " ".join(run_args)}
+    if not _is_openclaw_gateway_action(agent, cmd_meta, run_args):
+        return None
+    result = subprocess.run(
+        ["docker", "compose", "ps", "-q", "openclaw-gateway"],
+        cwd=compose_dir,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode == 0 and str(result.stdout or "").strip():
+        subprocess.run(
+            ["docker", "compose", "stop", "openclaw-gateway"],
+            cwd=compose_dir,
+            capture_output=True,
+            text=True,
+        )
+        return {"handled": True}
+    return None
+
+
 def _openclaw_stop_hint(alias: Optional[str] = None) -> str:
     return openclaw_runtime_cli.openclaw_stop_hint(alias)
 
@@ -2200,6 +2281,27 @@ def _pick_interactive_service(
     if not choice:
         raise typer.Exit()
     return str(choice)
+
+
+@app.command()
+def chat():
+    original_relay = cli_chat.InboxOutboxRelay
+    original_metadata = cli_chat.build_local_cli_task_metadata
+    original_task = cli_chat.run_classic_chat_task
+    cli_chat.InboxOutboxRelay = InboxOutboxRelay
+    cli_chat.build_local_cli_task_metadata = build_local_cli_task_metadata
+    cli_chat.run_classic_chat_task = _run_classic_chat_task
+    try:
+        cli_chat.chat_command_impl(
+            ensure_armorer_core=_ensure_armorer_core,
+            check_notifications=_check_notifications,
+            print_logo=_print_logo,
+            armorer_config_dir=_armorer_config_dir,
+        )
+    finally:
+        cli_chat.InboxOutboxRelay = original_relay
+        cli_chat.build_local_cli_task_metadata = original_metadata
+        cli_chat.run_classic_chat_task = original_task
 
 
 @app.command(context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
