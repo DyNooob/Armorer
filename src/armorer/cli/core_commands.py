@@ -1,5 +1,7 @@
 """Core sub-app: status, logs, restart. Uses core_lifecycle and common."""
 
+import subprocess
+
 import typer
 
 from rich.rule import Rule

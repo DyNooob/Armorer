@@ -72,12 +72,12 @@ function makeSessionId(): string {
 
 function bubbleClass(role: ChatMessage["role"]): string {
   if (role === "user") {
-    return "ml-auto max-w-[85%] rounded-[22px] rounded-br-md bg-emerald-600 px-4 py-3 text-sm text-white shadow-lg shadow-emerald-950/30";
+    return "ml-auto max-w-[82%] rounded-[26px] rounded-br-lg bg-zinc-100 px-5 py-3.5 text-sm text-zinc-950 shadow-[0_12px_40px_rgba(0,0,0,0.18)]";
   }
   if (role === "assistant") {
-    return "max-w-[90%] rounded-[22px] rounded-bl-md border border-zinc-700 bg-zinc-800/90 px-4 py-3 text-sm text-zinc-100";
+    return "max-w-[90%] rounded-[26px] rounded-bl-lg border border-zinc-800/80 bg-zinc-900/85 px-5 py-4 text-sm text-zinc-100 shadow-[0_8px_28px_rgba(0,0,0,0.22)]";
   }
-  return "mx-auto max-w-[92%] rounded-2xl border border-zinc-800 bg-zinc-900/80 px-4 py-3 text-sm text-zinc-300";
+  return "mx-auto max-w-[92%] rounded-3xl border border-zinc-800/80 bg-zinc-950/85 px-5 py-4 text-sm text-zinc-300";
 }
 
 function newAgentThread(alias: string): AgentThreadState {
@@ -126,11 +126,27 @@ function relativeTimeLabel(timestamp: number): string {
 }
 
 function historyButtonClass(active: boolean) {
-  return `w-full rounded-2xl border px-3 py-3 text-left transition ${
+  return `w-full rounded-3xl border px-4 py-3.5 text-left transition ${
     active
-      ? "border-emerald-500/50 bg-emerald-950/20 text-white"
-      : "border-zinc-800 bg-zinc-950/70 text-zinc-300 hover:bg-zinc-900"
+      ? "border-emerald-500/50 bg-emerald-950/20 text-white shadow-[0_12px_24px_rgba(16,185,129,0.12)]"
+      : "border-zinc-800/80 bg-zinc-950/70 text-zinc-300 hover:border-zinc-700 hover:bg-zinc-900"
   }`;
+}
+
+function surfaceButtonClass(active: boolean) {
+  return `w-full rounded-3xl border px-4 py-3.5 text-left transition ${
+    active
+      ? "border-emerald-500/50 bg-[linear-gradient(180deg,rgba(6,95,70,0.38),rgba(6,78,59,0.18))] text-white shadow-[0_16px_32px_rgba(16,185,129,0.12)]"
+      : "border-zinc-800/80 bg-zinc-950/75 text-zinc-300 hover:border-zinc-700 hover:bg-zinc-900"
+  }`;
+}
+
+function panelClass() {
+  return "rounded-[32px] border border-zinc-800/80 bg-[linear-gradient(180deg,rgba(24,24,27,0.92),rgba(9,9,11,0.92))] shadow-[0_24px_80px_rgba(0,0,0,0.38)]";
+}
+
+function composerClass() {
+  return "rounded-[28px] border border-zinc-800/80 bg-zinc-950/90 px-5 py-4 shadow-[0_20px_40px_rgba(0,0,0,0.28)]";
 }
 
 function extractThinkingSegments(text: string): { thinking: string[]; reply: string } {
@@ -159,11 +175,11 @@ function MessageBubble({
   const showMainBubble = Boolean(reply) || !thinking.length;
 
   return (
-    <div className={`flex flex-col gap-2 ${role === "user" ? "items-end" : "items-start"}`}>
+    <div className={`flex flex-col gap-2.5 ${role === "user" ? "items-end" : "items-start"}`}>
       {thinking.map((segment, index) => (
         <div
           key={`${speaker}-thinking-${index}`}
-          className="max-w-[86%] rounded-[20px] border border-sky-500/20 bg-sky-950/20 px-4 py-3 text-sm text-sky-50 shadow-lg shadow-sky-950/10"
+          className="max-w-[88%] rounded-[24px] border border-sky-500/20 bg-sky-950/20 px-5 py-4 text-sm text-sky-50 shadow-lg shadow-sky-950/10"
         >
           <div className="mb-2 inline-flex items-center gap-2 text-[10px] font-semibold uppercase tracking-[0.24em] text-sky-200/80">
             <Brain className="h-3.5 w-3.5" />
@@ -174,7 +190,7 @@ function MessageBubble({
       ))}
       {showMainBubble ? (
         <div className={bubbleClass(role)}>
-          <div className="mb-1 text-[10px] font-semibold uppercase tracking-[0.24em] text-zinc-400/80">{speaker}</div>
+          <div className={`mb-1.5 text-[10px] font-semibold uppercase tracking-[0.24em] ${role === "user" ? "text-zinc-600" : "text-zinc-400/80"}`}>{speaker}</div>
           <div className="whitespace-pre-wrap leading-6">{reply || text}</div>
         </div>
       ) : null}
@@ -624,43 +640,50 @@ export default function ChatPage() {
     })),
   ];
   const visibleManagerHistory = managerSessions.filter((entry) => entry.messages?.length);
+  const viewportPanelClass = "h-[calc(100vh-7.5rem)] min-h-[680px]";
 
   return (
-    <div className="grid gap-6 xl:grid-cols-[280px_minmax(0,1fr)]">
-      <aside className="space-y-4">
-        <section className="overflow-hidden rounded-[28px] border border-zinc-800 bg-zinc-900/70">
-          <div className="border-b border-zinc-800 bg-[radial-gradient(circle_at_top_left,_rgba(16,185,129,0.22),_transparent_50%),linear-gradient(180deg,rgba(24,24,27,0.95),rgba(24,24,27,0.7))] p-5">
-            <p className="text-xs uppercase tracking-[0.28em] text-emerald-400/80">Control Plane</p>
-            <h1 className="mt-2 text-3xl font-semibold tracking-tight">Agent Workspace</h1>
-            <p className="mt-2 text-sm text-zinc-300">Switch between Armorer as manager and installed agents without leaving the same workspace.</p>
+    <div className="grid gap-6 xl:grid-cols-[320px_minmax(0,1fr)]">
+      <aside className="space-y-4 xl:sticky xl:top-6 xl:max-h-[calc(100vh-7.5rem)] xl:self-start xl:overflow-y-auto xl:pr-1">
+        <section className={`${panelClass()} overflow-hidden`}>
+          <div className="border-b border-zinc-800/80 bg-[radial-gradient(circle_at_top_left,_rgba(16,185,129,0.16),_transparent_44%),linear-gradient(180deg,rgba(24,24,27,0.96),rgba(24,24,27,0.82))] p-6">
+            <p className="text-[11px] uppercase tracking-[0.32em] text-emerald-400/80">Armorer Chat</p>
+            <h1 className="mt-3 text-[2rem] font-semibold tracking-tight text-white">Conversations</h1>
+            <p className="mt-2 max-w-sm text-sm leading-6 text-zinc-300">
+              A cleaner shared workspace for orchestration, agent threads, and OpenClaw’s live chat surface.
+            </p>
           </div>
           <div className="space-y-3 p-4">
+            <button
+              type="button"
+              onClick={startFresh}
+              className="inline-flex w-full items-center justify-center gap-2 rounded-3xl bg-emerald-600 px-4 py-3 text-sm font-medium text-white transition hover:bg-emerald-500"
+            >
+              <Plus className="h-4 w-4" />
+              New Manager Chat
+            </button>
             {surfaces.map((surface) => (
               <button
                 key={surface.key}
                 type="button"
                 onClick={() => setSelectedSurface(surface.key)}
-                className={`w-full rounded-2xl border px-4 py-3 text-left transition ${
-                  selectedSurface === surface.key
-                    ? "border-emerald-500/60 bg-emerald-950/20 text-white"
-                    : "border-zinc-800 bg-zinc-950/70 text-zinc-300 hover:bg-zinc-900"
-                }`}
+                className={surfaceButtonClass(selectedSurface === surface.key)}
               >
                 <div className="text-sm font-semibold">{surface.label}</div>
-                <div className="text-xs text-zinc-400">{surface.subtitle}</div>
+                <div className="mt-1 text-xs text-zinc-400">{surface.subtitle}</div>
               </button>
             ))}
           </div>
         </section>
 
-        <section className="rounded-[28px] border border-zinc-800 bg-zinc-900/70 p-5">
-          <div className="rounded-2xl border border-zinc-800 bg-zinc-950/80 p-4 text-sm leading-6 text-zinc-400">
+        <section className={`${panelClass()} p-5`}>
+          <div className="rounded-3xl border border-zinc-800/80 bg-zinc-950/80 p-4 text-sm leading-6 text-zinc-400">
             Chat authentication is managed automatically. If you ever need a manual UI token override, use{" "}
             <Link href="/settings?tab=advanced" className="text-emerald-300 hover:text-emerald-200">
               Advanced settings
             </Link>.
           </div>
-          <div className="mt-4 rounded-2xl border border-zinc-800 bg-zinc-950/80 p-4">
+          <div className="mt-4 rounded-3xl border border-zinc-800/80 bg-zinc-950/80 p-4">
             <p className="text-xs uppercase tracking-[0.22em] text-zinc-500">Manager Session</p>
             <p className="mt-2 break-all font-mono text-xs text-zinc-300">{sessionId || "initializing..."}</p>
             <div className="mt-3 flex flex-wrap gap-2">
@@ -675,16 +698,9 @@ export default function ChatPage() {
               >
                 {copied ? "Copied" : "Copy Session ID"}
               </button>
-              <button
-                type="button"
-                onClick={startFresh}
-                className="rounded-full border border-zinc-700 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800"
-              >
-                New Manager Chat
-              </button>
             </div>
           </div>
-          <div className="mt-4 rounded-2xl border border-zinc-800 bg-zinc-950/80 p-4">
+          <div className="mt-4 rounded-3xl border border-zinc-800/80 bg-zinc-950/80 p-4">
             <div className="flex items-center gap-2 text-xs uppercase tracking-[0.22em] text-zinc-500">
               <Clock3 className="h-3.5 w-3.5" />
               Recent Manager Chats
@@ -706,7 +722,7 @@ export default function ChatPage() {
                   </button>
                 ))
               ) : (
-                <div className="rounded-2xl border border-dashed border-zinc-800 px-3 py-4 text-sm text-zinc-500">
+                <div className="rounded-3xl border border-dashed border-zinc-800 px-4 py-5 text-sm text-zinc-500">
                   Your recent manager conversations will appear here.
                 </div>
               )}
@@ -727,23 +743,15 @@ export default function ChatPage() {
       </aside>
 
       {selectedSurface === "manager" ? (
-        <section className="flex min-h-[74vh] flex-col overflow-hidden rounded-[32px] border border-zinc-800 bg-zinc-900/60 shadow-2xl shadow-black/30">
-          <div className="border-b border-zinc-800 bg-[linear-gradient(180deg,rgba(39,39,42,0.92),rgba(24,24,27,0.82))] px-5 py-4">
+        <section className={`flex ${viewportPanelClass} flex-col overflow-hidden ${panelClass()}`}>
+          <div className="border-b border-zinc-800/80 bg-[linear-gradient(180deg,rgba(39,39,42,0.92),rgba(24,24,27,0.82))] px-6 py-5">
             <div className="flex items-center justify-between gap-4">
               <div>
                 <p className="text-xs uppercase tracking-[0.28em] text-zinc-500">Manager</p>
-                <h2 className="mt-1 text-xl font-semibold text-white">Armorer Manager</h2>
-                <p className="mt-1 text-sm text-zinc-300">Armorer coordinates the system and routes you toward the right agent or action.</p>
+                <h2 className="mt-1 text-2xl font-semibold text-white">Armorer Manager</h2>
+                <p className="mt-1 text-sm text-zinc-300">A general-purpose control thread for status, setup, repair, and multi-agent coordination.</p>
               </div>
               <div className="flex items-center gap-3">
-                <button
-                  type="button"
-                  onClick={startFresh}
-                  className="inline-flex items-center gap-2 rounded-full border border-zinc-700 bg-zinc-950/70 px-3 py-2 text-xs font-medium text-zinc-100 hover:bg-zinc-800"
-                >
-                  <Plus className="h-3.5 w-3.5" />
-                  New Chat
-                </button>
                 <div className="flex items-center gap-2 text-xs text-zinc-400">
                   <span className={`h-2.5 w-2.5 rounded-full ${managerBusy ? "bg-amber-400" : "bg-emerald-400"}`} />
                   {managerBusy ? "Replying" : "Ready"}
@@ -760,134 +768,139 @@ export default function ChatPage() {
                 {pendingAction ? "Waiting for your input" : "Free-form orchestration"}
               </span>
             </div>
-          </div>
-
-          <div ref={feedRef} className="flex-1 space-y-4 overflow-y-auto bg-[linear-gradient(180deg,rgba(10,10,10,0.15),rgba(10,10,10,0.35))] px-5 py-5">
-            {managerMessages.map((message, index) => (
-              <div key={`${message.role}-${index}`} className={message.role === "user" ? "flex justify-end" : "flex justify-start"}>
-                <MessageBubble
-                  role={message.role}
-                  speaker={message.role === "user" ? "You" : message.role === "assistant" ? "Armorer" : "System"}
-                  text={message.text}
-                />
-              </div>
-            ))}
-
-            {pendingAction ? (
-              <div className="flex justify-start">
-                <div className="max-w-[92%] rounded-[22px] rounded-bl-md border border-emerald-700/40 bg-emerald-950/20 px-4 py-4 text-sm text-zinc-100">
-                  <div className="mb-2 text-[10px] font-semibold uppercase tracking-[0.24em] text-emerald-300/80">Pending Action</div>
-                  <p className="whitespace-pre-wrap text-zinc-200">{actionPrompt}</p>
-                  {actionLabel === "select" && actionOptions.length ? (
-                    <div className="mt-3 flex flex-wrap gap-2">
-                      {actionOptions.map((option) => (
-                        <button
-                          key={option}
-                          type="button"
-                          onClick={() => {
-                            setPendingAction(null);
-                            void sendManagerPrompt(`UI selection: ${option}`);
-                          }}
-                          className="rounded-full border border-emerald-700/40 bg-zinc-950/70 px-3 py-2 text-xs font-medium text-zinc-100 hover:bg-zinc-900"
-                        >
-                          {option}
-                        </button>
-                      ))}
-                    </div>
-                  ) : null}
-                  {actionLabel === "confirm" ? (
-                    <div className="mt-3 flex flex-wrap gap-2">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setPendingAction(null);
-                          void sendManagerPrompt("UI confirmation: yes");
-                        }}
-                        className="rounded-full bg-emerald-600 px-4 py-2 text-xs font-medium text-white hover:bg-emerald-500"
-                      >
-                        Yes
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setPendingAction(null);
-                          void sendManagerPrompt("UI confirmation: no");
-                        }}
-                        className="rounded-full border border-zinc-700 px-4 py-2 text-xs font-medium text-zinc-100 hover:bg-zinc-800"
-                      >
-                        No
-                      </button>
-                    </div>
-                  ) : null}
-                </div>
-              </div>
-            ) : null}
-          </div>
-
-          <div className="border-t border-zinc-800 bg-zinc-950/90 p-4">
-            <div className="mb-3 flex flex-wrap gap-2">
+            <div className="mt-4 flex flex-wrap gap-2">
               {STARTER_PROMPTS.map((starter) => (
                 <button
                   key={starter}
                   type="button"
                   onClick={() => void sendManagerPrompt(starter)}
                   disabled={managerBusy}
-                  className="rounded-full border border-zinc-700 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-50"
+                  className="rounded-full border border-zinc-700 bg-zinc-950/60 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   {starter}
                 </button>
               ))}
             </div>
-            {actionLabel === "text" ? (
-              <div className="mb-3 rounded-2xl border border-amber-700/40 bg-amber-950/20 px-4 py-3 text-sm text-amber-100">
-                Armorer is waiting for input: {actionPrompt}
-              </div>
-            ) : null}
-            <form
-              onSubmit={(event) => {
-                event.preventDefault();
-                void sendManagerPrompt(managerPrompt);
-              }}
-              className="flex flex-col gap-3"
-            >
-              <div className="rounded-[26px] border border-zinc-700 bg-zinc-900 px-4 py-3 shadow-inner shadow-black/20">
-                <textarea
-                  className="min-h-24 w-full resize-none bg-transparent text-sm leading-6 text-zinc-100 outline-none placeholder:text-zinc-500"
-                  value={managerPrompt}
-                    onChange={(e) => setManagerPrompt(e.target.value)}
-                    onKeyDown={(event) => {
-                      if (event.key === "Enter" && !event.shiftKey) {
-                        event.preventDefault();
-                        if (!managerBusy) void sendManagerPrompt(managerPrompt);
-                      }
-                    }}
-                  placeholder={
-                    actionLabel === "text"
-                      ? "Type the value Armorer requested and press Enter"
-                      : "Ask Armorer to inspect, configure, repair, or coordinate agents."
-                  }
-                />
-              </div>
-              <div className="flex justify-end">
-                <button
-                  disabled={managerBusy || !managerPrompt.trim()}
-                  className="rounded-full bg-emerald-600 px-5 py-2.5 text-sm font-medium text-white hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-50"
-                >
-                  {managerBusy ? "Sending..." : actionLabel === "text" ? "Submit Reply" : "Send Message"}
-                </button>
-              </div>
-            </form>
+          </div>
+
+          <div ref={feedRef} className="flex-1 overflow-y-auto bg-[radial-gradient(circle_at_top,_rgba(16,185,129,0.08),_transparent_26%),linear-gradient(180deg,rgba(10,10,10,0.06),rgba(10,10,10,0.28))] px-4 py-6 sm:px-6">
+            <div className="flex w-full flex-col gap-5">
+              {managerMessages.map((message, index) => (
+                <div key={`${message.role}-${index}`} className={message.role === "user" ? "flex justify-end" : "flex justify-start"}>
+                  <MessageBubble
+                    role={message.role}
+                    speaker={message.role === "user" ? "You" : message.role === "assistant" ? "Armorer" : "System"}
+                    text={message.text}
+                  />
+                </div>
+              ))}
+
+              {pendingAction ? (
+                <div className="flex justify-start">
+                  <div className="max-w-[92%] rounded-[26px] rounded-bl-lg border border-emerald-700/40 bg-emerald-950/20 px-5 py-4 text-sm text-zinc-100">
+                    <div className="mb-2 text-[10px] font-semibold uppercase tracking-[0.24em] text-emerald-300/80">Pending Action</div>
+                    <p className="whitespace-pre-wrap leading-6 text-zinc-200">{actionPrompt}</p>
+                    {actionLabel === "select" && actionOptions.length ? (
+                      <div className="mt-4 flex flex-wrap gap-2">
+                        {actionOptions.map((option) => (
+                          <button
+                            key={option}
+                            type="button"
+                            onClick={() => {
+                              setPendingAction(null);
+                              void sendManagerPrompt(`UI selection: ${option}`);
+                            }}
+                            className="rounded-full border border-emerald-700/40 bg-zinc-950/70 px-3 py-2 text-xs font-medium text-zinc-100 hover:bg-zinc-900"
+                          >
+                            {option}
+                          </button>
+                        ))}
+                      </div>
+                    ) : null}
+                    {actionLabel === "confirm" ? (
+                      <div className="mt-4 flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPendingAction(null);
+                            void sendManagerPrompt("UI confirmation: yes");
+                          }}
+                          className="rounded-full bg-emerald-600 px-4 py-2 text-xs font-medium text-white hover:bg-emerald-500"
+                        >
+                          Yes
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPendingAction(null);
+                            void sendManagerPrompt("UI confirmation: no");
+                          }}
+                          className="rounded-full border border-zinc-700 px-4 py-2 text-xs font-medium text-zinc-100 hover:bg-zinc-800"
+                        >
+                          No
+                        </button>
+                      </div>
+                    ) : null}
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          </div>
+
+          <div className="border-t border-zinc-800/80 bg-zinc-950/92 px-4 py-5 sm:px-6">
+            <div className="w-full">
+              {actionLabel === "text" ? (
+                <div className="mb-3 rounded-3xl border border-amber-700/40 bg-amber-950/20 px-4 py-3 text-sm text-amber-100">
+                  Armorer is waiting for input: {actionPrompt}
+                </div>
+              ) : null}
+              <form
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  void sendManagerPrompt(managerPrompt);
+                }}
+                className="flex flex-col gap-3"
+              >
+                <div className={composerClass()}>
+                  <textarea
+                    className="min-h-28 w-full resize-none bg-transparent text-[15px] leading-7 text-zinc-100 outline-none placeholder:text-zinc-500"
+                    value={managerPrompt}
+                      onChange={(e) => setManagerPrompt(e.target.value)}
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter" && !event.shiftKey) {
+                          event.preventDefault();
+                          if (!managerBusy) void sendManagerPrompt(managerPrompt);
+                        }
+                      }}
+                    placeholder={
+                      actionLabel === "text"
+                        ? "Type the value Armorer requested and press Enter"
+                        : "Message Armorer about setup, repairs, agent coordination, or runtime questions."
+                    }
+                  />
+                  <div className="mt-3 flex items-center justify-between gap-3">
+                    <p className="text-xs text-zinc-500">Enter sends. Shift+Enter adds a new line.</p>
+                    <button
+                      disabled={managerBusy || !managerPrompt.trim()}
+                      className="rounded-full bg-emerald-600 px-5 py-2.5 text-sm font-medium text-white hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      {managerBusy ? "Sending..." : actionLabel === "text" ? "Submit Reply" : "Send Message"}
+                    </button>
+                  </div>
+                </div>
+              </form>
+            </div>
           </div>
         </section>
       ) : isOpenClawSurface && selectedAgent ? (
-        <section className="grid min-h-[74vh] gap-6 xl:grid-cols-[minmax(0,1.4fr)_360px]">
-          <div className="flex flex-col overflow-hidden rounded-[32px] border border-zinc-800 bg-zinc-900/60 shadow-2xl shadow-black/30">
-            <div className="border-b border-zinc-800 bg-[linear-gradient(180deg,rgba(39,39,42,0.92),rgba(24,24,27,0.82))] px-5 py-4">
+        <section className={`grid ${viewportPanelClass} gap-6 xl:grid-cols-[minmax(0,1.45fr)_340px]`}>
+          <div className={`flex min-h-0 flex-col overflow-hidden ${panelClass()}`}>
+            <div className="border-b border-zinc-800/80 bg-[linear-gradient(180deg,rgba(39,39,42,0.92),rgba(24,24,27,0.82))] px-6 py-5">
               <div className="flex items-center justify-between gap-4">
                 <div>
                   <p className="text-xs uppercase tracking-[0.28em] text-zinc-500">Agent Chat</p>
-                  <h2 className="mt-1 text-xl font-semibold text-white">OpenClaw</h2>
-                  <p className="mt-1 text-sm text-zinc-300">Real conversation turns executed through OpenClaw’s gateway-backed agent command, with transcript history loaded from the mounted session store.</p>
+                  <h2 className="mt-1 text-2xl font-semibold text-white">OpenClaw</h2>
+                  <p className="mt-1 text-sm text-zinc-300">A direct live thread backed by OpenClaw’s real session store, with the native dashboard still one click away.</p>
                 </div>
                 <div className="flex items-center gap-3">
                   <button
@@ -906,33 +919,36 @@ export default function ChatPage() {
               </div>
             </div>
 
-            <div ref={feedRef} className="flex-1 space-y-4 overflow-y-auto bg-[linear-gradient(180deg,rgba(10,10,10,0.15),rgba(10,10,10,0.35))] px-5 py-5">
-              {openclawMessages.map((message, index) => (
-                <div key={`openclaw-${message.role}-${index}`} className={message.role === "user" ? "flex justify-end" : "flex justify-start"}>
-                  <MessageBubble
-                    role={message.role}
-                    speaker={message.role === "user" ? "You" : message.role === "assistant" ? "OpenClaw" : "System"}
-                    text={message.text}
-                  />
-                </div>
-              ))}
-              {openclawBusy ? (
-                <div className="flex justify-start">
-                  <div className="rounded-[22px] rounded-bl-md border border-zinc-700 bg-zinc-800/90 px-4 py-3 text-sm text-zinc-200">
-                    <div className="mb-1 text-[10px] font-semibold uppercase tracking-[0.24em] text-zinc-400/80">OpenClaw</div>
-                    <div className="flex items-center gap-2">
-                      <span className="h-2 w-2 animate-pulse rounded-full bg-emerald-400" />
-                      <span className="h-2 w-2 animate-pulse rounded-full bg-emerald-400 [animation-delay:160ms]" />
-                      <span className="h-2 w-2 animate-pulse rounded-full bg-emerald-400 [animation-delay:320ms]" />
+            <div ref={feedRef} className="flex-1 overflow-y-auto bg-[radial-gradient(circle_at_top,_rgba(16,185,129,0.08),_transparent_26%),linear-gradient(180deg,rgba(10,10,10,0.06),rgba(10,10,10,0.28))] px-4 py-6 sm:px-6">
+              <div className="flex w-full flex-col gap-5">
+                {openclawMessages.map((message, index) => (
+                  <div key={`openclaw-${message.role}-${index}`} className={message.role === "user" ? "flex justify-end" : "flex justify-start"}>
+                    <MessageBubble
+                      role={message.role}
+                      speaker={message.role === "user" ? "You" : message.role === "assistant" ? "OpenClaw" : "System"}
+                      text={message.text}
+                    />
+                  </div>
+                ))}
+                {openclawBusy ? (
+                  <div className="flex justify-start">
+                    <div className="rounded-[26px] rounded-bl-lg border border-zinc-700 bg-zinc-900/90 px-5 py-4 text-sm text-zinc-200">
+                      <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-[0.24em] text-zinc-400/80">OpenClaw</div>
+                      <div className="flex items-center gap-2">
+                        <span className="h-2 w-2 animate-pulse rounded-full bg-emerald-400" />
+                        <span className="h-2 w-2 animate-pulse rounded-full bg-emerald-400 [animation-delay:160ms]" />
+                        <span className="h-2 w-2 animate-pulse rounded-full bg-emerald-400 [animation-delay:320ms]" />
+                      </div>
                     </div>
                   </div>
-                </div>
-              ) : null}
+                ) : null}
+              </div>
             </div>
 
-            <div className="border-t border-zinc-800 bg-zinc-950/90 p-4">
+            <div className="border-t border-zinc-800/80 bg-zinc-950/92 px-4 py-5 sm:px-6">
+              <div className="w-full">
               {openclawError ? (
-                <div className="mb-3 rounded-2xl border border-red-900/60 bg-red-950/20 px-4 py-3 text-sm text-red-200">
+                <div className="mb-3 rounded-3xl border border-red-900/60 bg-red-950/20 px-4 py-3 text-sm text-red-200">
                   {openclawError}
                 </div>
               ) : null}
@@ -943,9 +959,9 @@ export default function ChatPage() {
                 }}
                 className="flex flex-col gap-3"
               >
-                <div className="rounded-[26px] border border-zinc-700 bg-zinc-900 px-4 py-3 shadow-inner shadow-black/20">
+                <div className={composerClass()}>
                   <textarea
-                    className="min-h-24 w-full resize-none bg-transparent text-sm leading-6 text-zinc-100 outline-none placeholder:text-zinc-500"
+                    className="min-h-28 w-full resize-none bg-transparent text-[15px] leading-7 text-zinc-100 outline-none placeholder:text-zinc-500"
                     value={openclawPrompt}
                     onChange={(e) => setOpenclawPrompt(e.target.value)}
                     onKeyDown={(event) => {
@@ -956,26 +972,28 @@ export default function ChatPage() {
                     }}
                     placeholder="Message OpenClaw directly. Press Enter to send, Shift+Enter for a new line."
                   />
-                </div>
-                <div className="flex justify-end">
-                  <button
-                    disabled={openclawBusy || !openclawPrompt.trim()}
-                    className="rounded-full bg-emerald-600 px-5 py-2.5 text-sm font-medium text-white hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-50"
-                  >
-                    {openclawBusy ? "Sending..." : "Send Message"}
-                  </button>
+                  <div className="mt-3 flex items-center justify-between gap-3">
+                    <p className="text-xs text-zinc-500">Enter sends. Shift+Enter adds a new line.</p>
+                    <button
+                      disabled={openclawBusy || !openclawPrompt.trim()}
+                      className="rounded-full bg-emerald-600 px-5 py-2.5 text-sm font-medium text-white hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      {openclawBusy ? "Sending..." : "Send Message"}
+                    </button>
+                  </div>
                 </div>
               </form>
+              </div>
             </div>
           </div>
 
-          <div className="space-y-4">
-            <section className="rounded-[28px] border border-zinc-800 bg-zinc-900/70 p-5">
+          <div className="min-h-0 space-y-4 overflow-y-auto pr-1">
+            <section className={`${panelClass()} p-5`}>
               <p className="text-xs uppercase tracking-[0.28em] text-zinc-500">OpenClaw Session</p>
               <label className="mt-3 block text-sm text-zinc-300">
                 Session ID
                 <input
-                  className="mt-2 w-full rounded-2xl border border-zinc-700 bg-zinc-950 px-4 py-3 text-sm text-zinc-100 outline-none transition focus:border-emerald-500"
+                  className="mt-2 w-full rounded-3xl border border-zinc-700 bg-zinc-950 px-4 py-3 text-sm text-zinc-100 outline-none transition focus:border-emerald-500"
                   value={openclawSessionId}
                   onChange={(e) => setOpenclawSessionId(e.target.value)}
                   placeholder="armorer-ui-chat"
@@ -984,7 +1002,7 @@ export default function ChatPage() {
               <p className="mt-3 text-xs text-zinc-500">This maps to OpenClaw’s persisted transcript file, so you can keep or switch sessions explicitly.</p>
             </section>
 
-            <section className="rounded-[28px] border border-zinc-800 bg-zinc-900/70 p-5">
+            <section className={`${panelClass()} p-5`}>
               <div className="flex items-center gap-2 text-xs uppercase tracking-[0.28em] text-zinc-500">
                 <Clock3 className="h-3.5 w-3.5" />
                 Recent OpenClaw Sessions
@@ -1003,7 +1021,7 @@ export default function ChatPage() {
                     </button>
                   ))
                 ) : (
-                  <div className="rounded-2xl border border-dashed border-zinc-800 px-3 py-4 text-sm text-zinc-500">
+                  <div className="rounded-3xl border border-dashed border-zinc-800 px-4 py-5 text-sm text-zinc-500">
                     OpenClaw sessions you use here will be saved for quick switching.
                   </div>
                 )}
@@ -1018,7 +1036,7 @@ export default function ChatPage() {
               </button>
             </section>
 
-            <section className="rounded-[28px] border border-zinc-800 bg-zinc-900/70 p-5">
+            <section className={`${panelClass()} p-5`}>
               <p className="text-xs uppercase tracking-[0.28em] text-zinc-500">Native UI</p>
               <p className="mt-2 text-sm text-zinc-300">OpenClaw’s own dashboard stays available as a separate surface. Use it when you want the full native control UI.</p>
               {selectedAgent.dashboard_url ? (
@@ -1036,11 +1054,11 @@ export default function ChatPage() {
           </div>
         </section>
       ) : selectedAgent && selectedThread ? (
-        <section className="grid min-h-[74vh] gap-6 xl:grid-cols-[minmax(0,1.1fr)_420px]">
-          <div className="overflow-hidden rounded-[32px] border border-zinc-800 bg-zinc-900/60 shadow-2xl shadow-black/30">
-            <div className="border-b border-zinc-800 bg-[linear-gradient(180deg,rgba(39,39,42,0.92),rgba(24,24,27,0.82))] px-5 py-4">
+        <section className={`grid ${viewportPanelClass} gap-6 xl:grid-cols-[minmax(0,1.1fr)_420px]`}>
+          <div className={`min-h-0 overflow-hidden ${panelClass()}`}>
+            <div className="border-b border-zinc-800/80 bg-[linear-gradient(180deg,rgba(39,39,42,0.92),rgba(24,24,27,0.82))] px-6 py-5">
               <p className="text-xs uppercase tracking-[0.28em] text-zinc-500">Agent Surface</p>
-              <h2 className="mt-1 text-xl font-semibold text-white">{selectedAgent.alias}</h2>
+              <h2 className="mt-1 text-2xl font-semibold text-white">{selectedAgent.alias}</h2>
               <p className="mt-1 text-sm text-zinc-300">
                 {selectedAgent.dashboard_url
                   ? "Native dashboard on the left, Armorer-managed command thread on the right."
@@ -1048,7 +1066,7 @@ export default function ChatPage() {
               </p>
             </div>
 
-            <div className="flex h-[calc(74vh-90px)] items-center justify-center px-8 text-center text-sm text-zinc-400">
+            <div className="flex h-full items-center justify-center px-8 text-center text-sm text-zinc-400">
               <div>
                 <p>{selectedAgent.dashboard_url ? "Use the agent’s native UI in a separate tab if needed. This workspace keeps generic Armorer-managed commands here." : "No native dashboard was detected for this agent. The command thread remains available for status, doctor, configure, onboarding, and other declared commands."}</p>
                 {selectedAgent.dashboard_url ? (
@@ -1064,8 +1082,8 @@ export default function ChatPage() {
             </div>
           </div>
 
-          <div className="flex flex-col overflow-hidden rounded-[32px] border border-zinc-800 bg-zinc-900/60 shadow-2xl shadow-black/30">
-            <div className="border-b border-zinc-800 bg-zinc-950/80 px-5 py-4">
+          <div className={`flex min-h-0 flex-col overflow-hidden ${panelClass()}`}>
+            <div className="border-b border-zinc-800/80 bg-zinc-950/80 px-5 py-4">
               <div className="flex items-center justify-between gap-3">
                 <div>
                   <p className="text-xs uppercase tracking-[0.28em] text-zinc-500">Agent Thread</p>
@@ -1078,31 +1096,32 @@ export default function ChatPage() {
               </div>
             </div>
 
-            <div ref={feedRef} className="flex-1 space-y-4 overflow-y-auto px-4 py-4">
-              {selectedThread.messages.map((message, index) => (
-                <div key={`${selectedAgent.alias}-${message.role}-${index}`} className={message.role === "user" ? "flex justify-end" : "flex justify-start"}>
-                  <div className={bubbleClass(message.role)}>
-                    <div className="mb-1 text-[10px] font-semibold uppercase tracking-[0.24em] text-zinc-400/80">
-                      {message.role === "user" ? "You" : message.role === "assistant" ? selectedAgent.alias : "System"}
-                    </div>
-                    <div className="whitespace-pre-wrap leading-6">{message.text}</div>
+            <div ref={feedRef} className="flex-1 overflow-y-auto px-4 py-5 sm:px-5">
+              <div className="flex flex-col gap-4">
+                {selectedThread.messages.map((message, index) => (
+                  <div key={`${selectedAgent.alias}-${message.role}-${index}`} className={message.role === "user" ? "flex justify-end" : "flex justify-start"}>
+                    <MessageBubble
+                      role={message.role}
+                      speaker={message.role === "user" ? "You" : message.role === "assistant" ? selectedAgent.alias : "System"}
+                      text={message.text}
+                    />
                   </div>
-                </div>
-              ))}
+                ))}
 
-              {selectedThread.lastJob ? (
-                <div className="rounded-2xl border border-zinc-800 bg-black/30 p-4 text-xs text-zinc-300">
-                  <div className="font-semibold text-zinc-100">
-                    Job {selectedThread.lastJob.job_id.slice(0, 8)}: {selectedThread.lastJob.status} • {selectedThread.lastJob.phase}
+                {selectedThread.lastJob ? (
+                  <div className="rounded-3xl border border-zinc-800 bg-black/30 p-4 text-xs text-zinc-300">
+                    <div className="font-semibold text-zinc-100">
+                      Job {selectedThread.lastJob.job_id.slice(0, 8)}: {selectedThread.lastJob.status} • {selectedThread.lastJob.phase}
+                    </div>
+                    <div className="mt-2">{selectedThread.lastJob.message}</div>
+                    {selectedThread.lastJob.recent_output?.length ? (
+                      <pre className="mt-3 max-h-48 overflow-auto whitespace-pre-wrap rounded-2xl bg-black/60 p-3 text-[11px] text-zinc-300">
+                        {selectedThread.lastJob.recent_output.slice(-12).join("\n")}
+                      </pre>
+                    ) : null}
                   </div>
-                  <div className="mt-2">{selectedThread.lastJob.message}</div>
-                  {selectedThread.lastJob.recent_output?.length ? (
-                    <pre className="mt-3 max-h-48 overflow-auto whitespace-pre-wrap rounded-xl bg-black/60 p-3 text-[11px] text-zinc-300">
-                      {selectedThread.lastJob.recent_output.slice(-12).join("\n")}
-                    </pre>
-                  ) : null}
-                </div>
-              ) : null}
+                ) : null}
+              </div>
             </div>
 
             <div className="border-t border-zinc-800 bg-zinc-950/90 p-4">
@@ -1138,9 +1157,9 @@ export default function ChatPage() {
                 }}
                 className="flex flex-col gap-3"
               >
-                <div className="rounded-[26px] border border-zinc-700 bg-zinc-900 px-4 py-3 shadow-inner shadow-black/20">
+                <div className={composerClass()}>
                   <textarea
-                    className="min-h-20 w-full resize-none bg-transparent text-sm leading-6 text-zinc-100 outline-none placeholder:text-zinc-500"
+                    className="min-h-24 w-full resize-none bg-transparent text-[15px] leading-7 text-zinc-100 outline-none placeholder:text-zinc-500"
                     value={selectedThread.pendingCommand}
                     onChange={(e) =>
                       updateAgentThread(selectedAgent.alias, (thread) => ({
@@ -1156,21 +1175,22 @@ export default function ChatPage() {
                     }}
                     placeholder={`Send a command to ${selectedAgent.alias}. Examples: status, doctor, configure, onboard, tui.`}
                   />
-                </div>
-                <div className="flex justify-end">
-                  <button
-                    disabled={selectedThread.busy || !selectedThread.pendingCommand.trim()}
-                    className="rounded-full bg-emerald-600 px-5 py-2.5 text-sm font-medium text-white hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-50"
-                  >
-                    {selectedThread.busy ? "Running..." : "Send Command"}
-                  </button>
+                  <div className="mt-3 flex items-center justify-between gap-3">
+                    <p className="text-xs text-zinc-500">Enter sends. Shift+Enter adds a new line.</p>
+                    <button
+                      disabled={selectedThread.busy || !selectedThread.pendingCommand.trim()}
+                      className="rounded-full bg-emerald-600 px-5 py-2.5 text-sm font-medium text-white hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      {selectedThread.busy ? "Running..." : "Send Command"}
+                    </button>
+                  </div>
                 </div>
               </form>
             </div>
           </div>
         </section>
       ) : (
-        <section className="flex min-h-[74vh] items-center justify-center rounded-[32px] border border-zinc-800 bg-zinc-900/60 text-zinc-400">
+        <section className={`flex ${viewportPanelClass} items-center justify-center text-zinc-400 ${panelClass()}`}>
           Select a surface from the left rail.
         </section>
       )}

@@ -703,20 +703,13 @@ class TelegramCoreBridge:
         t = str(prompt or "").strip().lower()
         if not t:
             return False
+        # Normal Armorer chat is already authenticated/rate-limited and should
+        # reach Core so natural-language policy can decide what to do. Keep this
+        # bridge-level confirmation only for explicit guard controls that bypass
+        # the normal chat planning path.
         if t.startswith("/guard agent-shutdown") or t.startswith("/guard agent-restart"):
             return True
-        patterns = [
-            r"\bshutdown\b",
-            r"\brestart\b",
-            r"\binstall\b",
-            r"\buninstall\b",
-            r"\brm\s+-rf\b",
-            r"\bdocker\s+compose\s+down\b",
-            r"\bshell\b",
-            r"\brun\s+command\b",
-            r"\bexecute\s+command\b",
-        ]
-        return any(re.search(p, t) for p in patterns)
+        return False
 
     def _issue_confirmation(self, channel_id: str, user_id: str, prompt: str, reply_to: Optional[str]) -> dict[str, Any]:
         self._expire_confirmations()
@@ -1373,7 +1366,23 @@ class SignalCoreBridge:
 
     @staticmethod
     def _requires_confirmation(prompt: str) -> bool:
-        return TelegramCoreBridge._requires_confirmation(prompt)
+        t = str(prompt or "").strip().lower()
+        if not t:
+            return False
+        if t.startswith("/guard agent-shutdown") or t.startswith("/guard agent-restart"):
+            return True
+        patterns = [
+            r"\bshutdown\b",
+            r"\brestart\b",
+            r"\binstall\b",
+            r"\buninstall\b",
+            r"\brm\s+-rf\b",
+            r"\bdocker\s+compose\s+down\b",
+            r"\bshell\b",
+            r"\brun\s+command\b",
+            r"\bexecute\s+command\b",
+        ]
+        return any(re.search(p, t) for p in patterns)
 
     def _latest_confirmation(
         self,

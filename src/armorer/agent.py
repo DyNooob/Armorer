@@ -478,6 +478,7 @@ class ManagedAgent:
     model: OpenAIChatCompletionsModel
     session_id: str = ""
     hooks: Any = None
+    max_turns: int = 20
 
 
 class BaseAgent:
@@ -573,6 +574,7 @@ class BaseAgent:
         model: Any = None,
         structured_output_model: type[BaseModel] | None = None,
         hooks: Any = None,
+        max_turns: int | None = None,
     ) -> ManagedAgent:
         del status_obj, trace_tags, session_manager
 
@@ -605,6 +607,7 @@ class BaseAgent:
             model=chosen_model,
             session_id=session_id or "",
             hooks=hooks,
+            max_turns=max(1, int(max_turns or 20)),
         )
 
     def init_agent(
@@ -615,6 +618,7 @@ class BaseAgent:
         session_id: Optional[str] = None,
         agent_name: Optional[str] = None,
         hooks: Any = None,
+        max_turns: int | None = None,
     ) -> None:
         self._persistent_agent = self.get_agent(
             system_prompt,
@@ -623,6 +627,7 @@ class BaseAgent:
             session_id=session_id,
             agent_name=agent_name,
             hooks=hooks,
+            max_turns=max_turns,
         )
 
     def _session_for_id(self, session_id: str):
@@ -638,7 +643,7 @@ class BaseAgent:
         result = Runner.run_sync(
             agent,
             user_input,
-            max_turns=20,
+            max_turns=managed.max_turns,
             session=self._session_for_id(managed.session_id),
             hooks=managed.hooks,
         )
@@ -752,6 +757,9 @@ class BaseAgent:
                     system_prompt=managed_agent.system_prompt,
                     tools=managed_agent.tools,
                     model=self._create_model_for("ollama", self._strong_local_model),
+                    session_id=managed_agent.session_id,
+                    hooks=managed_agent.hooks,
+                    max_turns=managed_agent.max_turns,
                 )
             )
 
@@ -830,6 +838,9 @@ class BaseAgent:
                 system_prompt=managed_agent.system_prompt,
                 tools=managed_agent.tools,
                 model=self._create_model_for("openai", self._hosted_fallback_model),
+                session_id=managed_agent.session_id,
+                hooks=managed_agent.hooks,
+                max_turns=managed_agent.max_turns,
             )
             with policy_scope(self.policy_guard):
                 res = self._run_with_agent(hosted_candidate, filtered_input, structured_output_model=structured_output_model)

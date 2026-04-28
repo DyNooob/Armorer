@@ -1,7 +1,13 @@
+FROM rust:1.76 AS guard-builder
+
+WORKDIR /build
+COPY Cargo.toml /build/
+COPY rust/ /build/rust/
+RUN cargo build --release -p armorer-guard
+
 FROM python:3.12
 
 WORKDIR /app
-ARG ARMORER_ENABLE_LLM_GUARD=0
 
 # Install system dependencies
 RUN set -eux; \
@@ -58,15 +64,13 @@ RUN pip install --no-cache-dir \
 COPY src/ /app/src
 COPY pyproject.toml /app/
 COPY README.md /app/
+COPY Cargo.toml /app/
+COPY rust/ /app/rust/
+COPY --from=guard-builder /build/target/release/armorer-guard /usr/local/bin/armorer-guard
 ENV PYTHONPATH=/app/src
 
 # Install the project itself to get the 'armorer' command.
-# LLM Guard is optional and only installed on capable hosts (GPU / Apple Silicon).
-RUN if [ "$ARMORER_ENABLE_LLM_GUARD" = "1" ]; then \
-        pip install -e ".[llm-guard]"; \
-    else \
-        pip install -e .; \
-    fi
+RUN pip install -e .
 
 # Set up persistent config directory
 RUN mkdir -p /root/.armorer

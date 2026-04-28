@@ -101,10 +101,10 @@ def _setup_exec_error() -> type:
 
 
 def _looks_like_openclaw_setup_request(prompt: str) -> bool:
-    p = str(prompt or "").strip().lower()
-    if not re.search(r"\bopen[\s_-]?claw\b", p):
-        return False
-    return any(term in p for term in ("install", "setup", "set up", "configure", "onboard"))
+    # Free-form chat should be interpreted by Armorer's natural-language router,
+    # not by a keyword parser. Returning False here prevents the legacy OpenClaw
+    # wizard from hijacking prompts like "install chromium on my openclaw".
+    return False
 
 
 def _provider_choices() -> list[str]:

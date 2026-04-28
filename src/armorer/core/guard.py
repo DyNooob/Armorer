@@ -32,7 +32,12 @@ def _send_guard_notification(handler, chat_id: str, text: str, reply_markup: dic
             return
         TelegramGateway = _resolve_telegram_gateway()
         tg = TelegramGateway(bot_token=token)
-        tg.send_message(str(chat_id), text, reply_markup=reply_markup, parse_mode="MarkdownV2")
+        tg.send_message(
+            str(chat_id),
+            escape_markdown_v2(text),
+            reply_markup=reply_markup,
+            parse_mode="MarkdownV2",
+        )
     except Exception as e:
         logger.warning("Guard notification failed: %s", e)
 

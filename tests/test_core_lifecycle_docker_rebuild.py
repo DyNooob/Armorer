@@ -62,36 +62,34 @@ def test_ensure_self_docker_image_reuses_existing_image_when_fingerprint_matches
 @patch("armorer.cli.core_lifecycle.subprocess.run")
 def test_ensure_self_docker_image_rebuilds_when_fingerprint_drifts(mock_run, mock_confirm, tmp_path):
     with patch("armorer.cli.core_lifecycle._docker_build_fingerprint", return_value="fp-new"):
-        with patch("armorer.cli.core_lifecycle.device_supports_llm_guard", return_value=False):
-            with patch("armorer.cli.core_lifecycle.sys.stdin.isatty", return_value=True):
-                with patch("armorer.cli.core_lifecycle.sys.stdout.isatty", return_value=True):
-                    mock_run.side_effect = [
-                        SimpleNamespace(returncode=0, stdout="[]", stderr=""),
-                        SimpleNamespace(returncode=0, stdout="fp-old\n", stderr=""),
-                        SimpleNamespace(returncode=0, stdout="", stderr=""),
-                    ]
+        with patch("armorer.cli.core_lifecycle.sys.stdin.isatty", return_value=True):
+            with patch("armorer.cli.core_lifecycle.sys.stdout.isatty", return_value=True):
+                mock_run.side_effect = [
+                    SimpleNamespace(returncode=0, stdout="[]", stderr=""),
+                    SimpleNamespace(returncode=0, stdout="fp-old\n", stderr=""),
+                    SimpleNamespace(returncode=0, stdout="", stderr=""),
+                ]
 
-                    assert ensure_self_docker_image(tmp_path) is True
+                assert ensure_self_docker_image(tmp_path) is True
 
     build_cmd = mock_run.call_args_list[-1].args[0]
     assert build_cmd[:3] == ["docker", "build", "-t"]
-    assert "ARMORER_ENABLE_LLM_GUARD=0" in build_cmd
+    assert "--build-arg" not in build_cmd
     assert "--label" in build_cmd
     assert any("armorer.build_fingerprint=fp-new" in str(part) for part in build_cmd)
     mock_confirm.assert_called_once()
 
 
 @patch("armorer.cli.core_lifecycle.subprocess.run")
-def test_ensure_self_docker_image_enables_llm_guard_build_arg_on_supported_device(mock_run, tmp_path):
-    with patch("armorer.cli.core_lifecycle.device_supports_llm_guard", return_value=True):
-        mock_run.side_effect = [
-            SimpleNamespace(returncode=1, stdout="", stderr=""),
-            SimpleNamespace(returncode=0, stdout="", stderr=""),
-        ]
-        assert ensure_self_docker_image(tmp_path, force_rebuild=True) is True
+def test_ensure_self_docker_image_does_not_pass_external_guard_build_arg(mock_run, tmp_path):
+    mock_run.side_effect = [
+        SimpleNamespace(returncode=1, stdout="", stderr=""),
+        SimpleNamespace(returncode=0, stdout="", stderr=""),
+    ]
+    assert ensure_self_docker_image(tmp_path, force_rebuild=True) is True
 
     build_cmd = mock_run.call_args_list[-1].args[0]
-    assert "ARMORER_ENABLE_LLM_GUARD=1" in build_cmd
+    assert "--build-arg" not in build_cmd
 
 
 @patch("armorer.cli.core_lifecycle.ui_confirm", return_value=False)
@@ -255,6 +253,8 @@ def test_ensure_host_ui_api_process_restarts_when_backend_fingerprint_changes(tm
 def test_should_skip_self_dockerize_for_host_managed_commands():
     assert should_skip_self_dockerize(["rebuild", "all", "--clean"]) is True
     assert should_skip_self_dockerize(["ui-api"]) is True
+    assert should_skip_self_dockerize(["core", "status"]) is True
+    assert should_skip_self_dockerize(["core", "restart"]) is True
     assert should_skip_self_dockerize(["run", "agent"]) is False
 
 
@@ -269,3 +269,23 @@ def test_process_matches_armorer_config_dir_uses_home_env(mock_run, tmp_path):
     )
 
     assert _process_matches_armorer_config_dir(123, config_dir) is True
+
+
+@patch("armorer.cli.core_lifecycle.subprocess.run")
+def test_list_running_host_core_pids_detects_module_style_process(mock_run, tmp_path):
+    config_dir = tmp_path / ".armorer"
+    config_dir.mkdir(exist_ok=True)
+
+    mock_run.return_value = SimpleNamespace(
+        returncode=0,
+        stdout="123 /usr/bin/python3 -m armorer.core\n",
+        stderr="",
+    )
+
+    with patch(
+        "armorer.cli.core_lifecycle._process_matches_armorer_config_dir",
+        return_value=True,
+    ):
+        from armorer.cli.core_lifecycle import list_running_host_core_pids
+
+        assert list_running_host_core_pids(config_dir=config_dir) == [123]

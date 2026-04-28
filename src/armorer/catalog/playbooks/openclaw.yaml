@@ -114,7 +114,7 @@ setup:
     - label: Set secure OpenClaw defaults in .env
       command: >-
         bash -lc 'set -euo pipefail;
-        IMG="openclaw:local";
+        IMG="${OPENCLAW_IMAGE:-openclaw:local}";
         generate_token() {
           if command -v python3 >/dev/null 2>&1; then
             python3 -c "import secrets; print(secrets.token_hex(32))"
@@ -136,7 +136,10 @@ setup:
             exit 0;
           fi;
         fi;
-        if ! grep -qE "^[[:space:]]*OPENCLAW_IMAGE=" .env; then
+        if [ -n "${OPENCLAW_IMAGE:-}" ] && grep -qE "^[[:space:]]*OPENCLAW_IMAGE=" .env; then
+          OPENCLAW_IMAGE_REPLACEMENT="${IMG}" python3 -c "from pathlib import Path; import os; env = Path(\".env\"); target = \"OPENCLAW_IMAGE=\"; replacement = target + os.environ[\"OPENCLAW_IMAGE_REPLACEMENT\"]; lines = env.read_text().splitlines(); env.write_text(\"\\n\".join(replacement if line.lstrip().startswith(target) else line for line in lines) + \"\\n\")";
+          echo "[Armorer] Using OPENCLAW_IMAGE=${IMG}.";
+        elif ! grep -qE "^[[:space:]]*OPENCLAW_IMAGE=" .env; then
           echo "OPENCLAW_IMAGE=${IMG}" >> .env;
           echo "[Armorer] Defaulted OPENCLAW_IMAGE=${IMG}.";
         fi;
@@ -184,7 +187,8 @@ setup:
             if not isinstance(gateway_env, dict):
                 gateway_env = {}
                 gateway["environment"] = gateway_env
-            gateway_env["OPENCLAW_BUNDLED_PLUGINS_DIR"] = "/app/extensions"
+            gateway_env["OPENCLAW_BUNDLED_PLUGINS_DIR"] = "/app/dist/extensions"
+            gateway_env["OPENCLAW_DEFER_STARTUP_SIDECARS"] = "1"
             gateway["read_only"] = True
             gateway["privileged"] = False
             gateway["security_opt"] = ["no-new-privileges:true"]
@@ -197,7 +201,8 @@ setup:
             if not isinstance(cli_env, dict):
                 cli_env = {}
                 cli["environment"] = cli_env
-            cli_env["OPENCLAW_BUNDLED_PLUGINS_DIR"] = "/app/extensions"
+            cli_env["OPENCLAW_BUNDLED_PLUGINS_DIR"] = "/app/dist/extensions"
+            cli_env["OPENCLAW_DEFER_STARTUP_SIDECARS"] = "1"
             cli["read_only"] = True
             cli["privileged"] = False
             cli["security_opt"] = ["no-new-privileges:true"]
@@ -206,6 +211,37 @@ setup:
 
         compose.write_text(yaml.safe_dump(data, sort_keys=False))
         print(f"[Armorer] Hardened runtime settings in {compose}.")
+        PY
+      cwd: .
+    - label: "Startup patch: let OpenClaw sidecars warm in background"
+      command: |
+        set -eu
+        "${ARMORER_PYTHON:-python3}" - <<'PY'
+        from pathlib import Path
+
+        target = Path("src/cli/gateway-cli/run.ts")
+        if not target.exists():
+            print("[Armorer] OpenClaw gateway CLI source not found; skipping sidecar deferral patch.")
+            raise SystemExit(0)
+
+        text = target.read_text()
+        marker = 'deferStartupSidecars: process.env.OPENCLAW_DEFER_STARTUP_SIDECARS === "1",'
+        if marker in text:
+            print("[Armorer] OpenClaw sidecar deferral patch already present.")
+            raise SystemExit(0)
+
+        needle = "          startupStartedAt,\n        }),"
+        replacement = (
+            "          startupStartedAt,\n"
+            f"          {marker}\n"
+            "        }),"
+        )
+        if needle not in text:
+            print("[Armorer] Gateway startup shape changed; skipping sidecar deferral patch.")
+            raise SystemExit(0)
+
+        target.write_text(text.replace(needle, replacement))
+        print("[Armorer] Patched OpenClaw gateway startup to defer sidecars when managed by Armorer.")
         PY
       cwd: .
     - label: "Preflight: Check gateway ports"
@@ -229,7 +265,45 @@ setup:
          && apt-get install -y --no-install-recommends curl git lsof openssl procps \
          && rm -rf /var/lib/apt/lists/*
 
-        ENV OPENCLAW_BUNDLED_PLUGINS_DIR=/app/extensions
+        ENV OPENCLAW_EAGER_BUNDLED_PLUGIN_DEPS=1
+        ENV OPENCLAW_PLUGIN_STAGE_DIR=/app/dist/extensions
+        RUN rm -rf /app/dist/extensions/codex /app/extensions/codex \
+         && node -e 'const fs=require("fs"),path=require("path");const root="/app/dist/extensions";if(fs.existsSync(root)){for(const name of fs.readdirSync(root)){const manifestPath=path.join(root,name,"package.json");if(!fs.existsSync(manifestPath))continue;const manifest=JSON.parse(fs.readFileSync(manifestPath,"utf8"));const hasRuntimeDeps=Object.keys(manifest.dependencies||{}).length>0||Object.keys(manifest.optionalDependencies||{}).length>0;if(!hasRuntimeDeps)continue;manifest.openclaw=manifest.openclaw||{};manifest.openclaw.bundle=manifest.openclaw.bundle||{};manifest.openclaw.bundle.stageRuntimeDependencies=true;fs.writeFileSync(manifestPath,JSON.stringify(manifest,null,2)+"\n");}}'
+        RUN cd /app && if [ -f scripts/stage-bundled-plugin-runtime-deps.mjs ]; then \
+              node scripts/stage-bundled-plugin-runtime-deps.mjs; \
+            elif [ -f scripts/postinstall-bundled-plugins.mjs ]; then \
+              node scripts/postinstall-bundled-plugins.mjs; \
+            fi
+        RUN node <<'NODE'
+        const fs=require('fs'),path=require('path'),crypto=require('crypto'),child_process=require('child_process');
+        const root='/app/dist/extensions';
+        const pkg=JSON.parse(fs.readFileSync('/app/package.json','utf8'));
+        const version=String(pkg.version||'unknown').replace(/[^A-Za-z0-9._-]+/g,'-').replace(/^-+|-+$/g,'')||'unknown';
+        const hash=crypto.createHash('sha256').update(path.resolve('/app')).digest('hex').slice(0,12);
+        const stage=path.join(root,'openclaw-'+version+'-'+hash);
+        fs.mkdirSync(stage,{recursive:true});
+        const specs=[];
+        for (const name of fs.existsSync(root)?fs.readdirSync(root):[]) {
+          const manifestPath=path.join(root,name,'package.json');
+          if (!fs.existsSync(manifestPath)) continue;
+          const manifest=JSON.parse(fs.readFileSync(manifestPath,'utf8'));
+          for (const deps of [manifest.dependencies||{}, manifest.optionalDependencies||{}]) {
+            for (const [dep, spec] of Object.entries(deps)) specs.push(dep+'@'+spec);
+          }
+        }
+        const unique=[...new Set(specs)].sort();
+        fs.writeFileSync(path.join(stage,'package.json'), JSON.stringify({name:'openclaw-runtime-deps-install', private:true}, null, 2)+'\n');
+        if (unique.length) child_process.execFileSync('npm',['install','--omit=dev','--no-fund','--no-audit','--silent',...unique],{cwd:stage,stdio:'inherit'});
+        console.log('staged '+unique.length+' runtime dependency specs in '+stage);
+        NODE
+
+        RUN if [ -f /app/src/gateway/model-pricing-cache.ts ]; then \
+              sed -i 's/const FETCH_TIMEOUT_MS = 60_000;/const FETCH_TIMEOUT_MS = 5_000;/' /app/src/gateway/model-pricing-cache.ts; \
+            fi
+        RUN find /app/dist -maxdepth 1 -type f -name 'usage-format-*.js' -exec sed -i 's/const FETCH_TIMEOUT_MS = 6e4;/const FETCH_TIMEOUT_MS = 5e3;/' {} \; 2>/dev/null || true
+
+        ENV OPENCLAW_BUNDLED_PLUGINS_DIR=/app/dist/extensions
+        ENV OPENCLAW_PLUGIN_STAGE_DIR=/app/dist/extensions
         USER node
         DOCKERFILE
 

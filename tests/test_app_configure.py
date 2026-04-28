@@ -11,6 +11,7 @@ from armorer.tools.app_setup import (
     apply_openclaw_config,
     get_openclaw_setup_context,
     set_openclaw_secret,
+    update_openclaw_setup,
     validate_openclaw_selection,
 )
 from armorer.main import _configure_openclaw_instance, _prompt_openclaw_pairing_followup, app
@@ -190,6 +191,105 @@ def test_get_openclaw_setup_context_includes_skill_secret_requirements(
     assert context["credentials"]["GH_TOKEN"]["skill"] == "gh-issues"
     assert context["credentials"]["GH_TOKEN"]["present"] is False
     assert context["options"]["skills"][0]["required_env"] == ["GH_TOKEN"]
+
+
+@patch("armorer.tools.app_setup._provider_runtime_auth_statuses")
+@patch("armorer.tools.app_setup._openclaw_provider_catalog")
+@patch("armorer.tools.app_setup._openclaw_tailscale_state")
+@patch("armorer.tools.app_setup.runtime_openclaw_bin_map")
+@patch("armorer.tools.app_setup.runtime_openclaw_bin_exists")
+@patch("armorer.tools.app_setup.describe_openclaw_runtime")
+@patch("armorer.tools.app_setup.discover_openclaw_skills")
+@patch("armorer.tools.app_setup.ConfigManager")
+@patch("armorer.tools.app_setup.AppRegistry")
+def test_get_openclaw_setup_context_caches_runtime_bin_checks(
+    mock_registry_cls,
+    mock_cfg_cls,
+    mock_discover_skills,
+    mock_describe_runtime,
+    mock_runtime_bin_exists,
+    mock_runtime_bin_map,
+    mock_tailscale,
+    mock_provider_catalog,
+    mock_provider_auth,
+    tmp_path,
+):
+    install_dir = tmp_path / "openclaw"
+    install_dir.mkdir()
+    app_meta = SimpleNamespace(
+        agent_id="openclaw",
+        name="openclaw",
+        install_path=str(install_dir),
+        app_config_state={},
+        managed_files=[],
+        channels_enabled=[],
+        skills_enabled=[],
+        injected_skills=[],
+    )
+    registry = MagicMock()
+    registry.get_app.return_value = app_meta
+    mock_registry_cls.return_value = registry
+
+    cfg = MagicMock()
+    cfg.find_vault_key.return_value = None
+    cfg.get_key.return_value = None
+    cfg.get_scoped_secret.return_value = None
+    mock_cfg_cls.return_value = cfg
+
+    shared_bin = "shared-cli"
+    mock_discover_skills.return_value = [
+        OpenClawSkill(
+            key="demo-a",
+            name="Demo A",
+            description="First demo skill",
+            skill_dir=install_dir / "skills" / "demo-a",
+            required_bins=[shared_bin],
+        ),
+        OpenClawSkill(
+            key="demo-b",
+            name="Demo B",
+            description="Second demo skill",
+            skill_dir=install_dir / "skills" / "demo-b",
+            required_bins=[shared_bin],
+        ),
+    ]
+    mock_describe_runtime.return_value = SimpleNamespace(
+        execution_mode="container",
+        os_family="linux",
+        architecture="arm64",
+        package_managers=["apt", "npm"],
+        supports_host_integration=False,
+        service_name="openclaw-gateway",
+    )
+    mock_runtime_bin_map.return_value = {shared_bin: False}
+    mock_runtime_bin_exists.return_value = False
+    mock_provider_catalog.return_value = {
+        "providers": ["openai"],
+        "provider_default_models": {"openai": "gpt-4o"},
+        "provider_models": {"openai": ["gpt-4o"]},
+        "discovery_error": "",
+    }
+    mock_provider_auth.return_value = {}
+    mock_tailscale.return_value = {
+        "configured": False,
+        "local_available": False,
+        "local_logged_in": False,
+        "remote_available": False,
+        "remote_logged_in": False,
+        "remote_magicdns_name": "",
+        "tailnet_name": "",
+        "reachable": False,
+        "serve_enabled": False,
+        "serve_configured": False,
+        "serve_enable_url": "",
+        "last_check_error": "",
+    }
+
+    context = get_openclaw_setup_context("openclaw")
+
+    assert context["ok"] is True
+    mock_runtime_bin_map.assert_called_once_with(install_dir, [shared_bin, shared_bin])
+    mock_runtime_bin_exists.assert_not_called()
 
 
 @patch("armorer.tools.app_setup.tailscale_serve_status_summary")
@@ -406,6 +506,94 @@ def test_set_openclaw_secret_uses_apply_openclaw_config(mock_apply):
         config_patch={},
         secrets={"GH_TOKEN": "ghp_test"},
         bind_channels=False,
+    )
+
+
+@patch("armorer.tools.app_setup.apply_openclaw_config")
+@patch("armorer.tools.app_setup.get_openclaw_setup_context")
+def test_update_openclaw_setup_merges_skills_and_saves_credentials_redacted(mock_context, mock_apply):
+    mock_context.return_value = {
+        "ok": True,
+        "current_config": {
+            "primary_provider": "openai-codex",
+            "default_model": "gpt-5.4",
+            "enabled_channels": ["telegram"],
+            "enabled_skills": ["healthcheck"],
+            "web_search_provider": "disabled",
+        },
+    }
+    mock_apply.return_value = {
+        "ok": True,
+        "message": "Applied",
+        "warnings": [],
+        "result": {
+            "app_config_state": {
+                "enabled_skills": ["healthcheck", "gh-issues"],
+                "skill_settings": {"gh-issues": {"enabled": True, "apiKey": "ghp_secret"}},
+            }
+        },
+    }
+
+    result = update_openclaw_setup(
+        "openclaw",
+        add_skills=["gh-issues"],
+        secrets={"GH_TOKEN": "ghp_secret"},
+        bind_channels=False,
+    )
+
+    assert result["ok"] is True
+    assert result["changed_fields"] == ["enabled_skills"]
+    assert result["saved_secret_keys"] == ["GH_TOKEN"]
+    assert result["result"]["result"]["app_config_state"]["skill_settings"]["gh-issues"]["apiKey"] == "[redacted]"
+    mock_apply.assert_called_once_with(
+        "openclaw",
+        config_patch={"enabled_skills": ["healthcheck", "gh-issues"]},
+        secrets={"GH_TOKEN": "ghp_secret"},
+        bind_channels=False,
+        unready_skill_action="",
+    )
+
+
+@patch("armorer.tools.app_setup.apply_openclaw_config")
+@patch("armorer.tools.app_setup.get_openclaw_setup_context")
+def test_update_openclaw_setup_supports_provider_model_and_channel_changes(mock_context, mock_apply):
+    mock_context.return_value = {
+        "ok": True,
+        "current_config": {
+            "primary_provider": "openai",
+            "default_model": "gpt-4o",
+            "enabled_channels": [],
+            "enabled_skills": [],
+            "web_search_provider": "disabled",
+        },
+    }
+    mock_apply.return_value = {
+        "ok": True,
+        "message": "Applied",
+        "warnings": [],
+        "result": {},
+    }
+
+    result = update_openclaw_setup(
+        "openclaw",
+        provider="gemini",
+        model="gemini-3.1-flash-lite-preview",
+        enable_channels=["telegram"],
+        secrets={"GEMINI_API_KEY": "secret"},
+    )
+
+    assert result["ok"] is True
+    assert result["changed_fields"] == ["default_model", "enabled_channels", "primary_provider"]
+    mock_apply.assert_called_once_with(
+        "openclaw",
+        config_patch={
+            "primary_provider": "gemini",
+            "default_model": "gemini-3.1-flash-lite-preview",
+            "enabled_channels": ["telegram"],
+        },
+        secrets={"GEMINI_API_KEY": "secret"},
+        bind_channels=True,
+        unready_skill_action="",
     )
 
 
@@ -650,7 +838,8 @@ def test_prompt_openclaw_pairing_followup_uses_detected_code_when_bot_reply_is_m
 
 @patch("armorer.apps.openclaw.config_adapter.ConfigManager")
 @patch("armorer.apps.openclaw.config_adapter.ensure_openclaw_instance_ports")
-def test_apply_openclaw_instance_config_writes_env_and_json(mock_ports, mock_cfg_cls, tmp_path):
+@patch("armorer.apps.openclaw.config_adapter._endpoint_reachable", return_value=True)
+def test_apply_openclaw_instance_config_writes_env_and_json(mock_endpoint_reachable, mock_ports, mock_cfg_cls, tmp_path):
     (tmp_path / ".env").write_text("OPENCLAW_CONFIG_DIR=./.openclaw\nOPENCLAW_WORKSPACE_DIR=./workspace\n")
     (tmp_path / "docker-compose.yml").write_text(
         "services:\n  openclaw-gateway:\n    image: test\n  openclaw-cli:\n    image: test\n    network_mode: service:openclaw-gateway\n"
@@ -659,6 +848,7 @@ def test_apply_openclaw_instance_config_writes_env_and_json(mock_ports, mock_cfg
     mock_cfg.get_key.side_effect = lambda key: {
         "ARMORER_OTEL_ENDPOINT": "http://127.0.0.1:4318",
         "ARMORER_OTEL_COLLECTOR_PORT": "4318",
+        "ARMORER_OPENCLAW_OTEL_ENABLED": "true",
     }.get(key)
     mock_cfg_cls.return_value = mock_cfg
     cfg = OpenClawInstanceConfig(
@@ -706,6 +896,8 @@ def test_apply_openclaw_instance_config_writes_env_and_json(mock_ports, mock_cfg
     assert data["diagnostics"]["otel"]["metrics"] is True
     assert data["diagnostics"]["otel"]["logs"] is True
     assert data["plugins"]["enabled"] is True
+    assert data["plugins"]["slots"]["memory"] == "none"
+    assert data["plugins"]["entries"]["memory-core"]["enabled"] is False
     assert data["plugins"]["entries"]["diagnostics-otel"]["enabled"] is True
     assert data["channels"]["telegram"]["enabled"] is True
     assert data["tools"]["web"]["search"]["enabled"] is True
@@ -713,7 +905,9 @@ def test_apply_openclaw_instance_config_writes_env_and_json(mock_ports, mock_cfg
     assert data["tools"]["web"]["search"]["apiKey"] == "brave-key"
     assert data["skills"]["entries"]["filesystem"]["enabled"] is True
     assert data["skills"]["entries"]["filesystem"]["env"]["ROOT_DIR"] == "/tmp"
-    assert data["armorer"]["telegramProxy"]["mode"] == "direct"
+    auth_store = json.loads((tmp_path / ".openclaw" / "agents" / "main" / "agent" / "auth-profiles.json").read_text())
+    assert auth_store["profiles"]["openai:default"]["keyRef"]["id"] == "OPENAI_API_KEY"
+    assert "armorer" not in data
     assert result["channels_enabled"] == ["telegram"]
     assert result["compose_changed"] is True
     compose_text = (tmp_path / "docker-compose.yml").read_text()
@@ -786,9 +980,20 @@ def test_apply_openclaw_instance_config_maps_gemini_to_google_provider(mock_port
 
     runtime_env_text = (tmp_path / ".openclaw" / ".env").read_text()
     data = json.loads((tmp_path / ".openclaw" / "openclaw.json").read_text())
+    auth_store = json.loads((tmp_path / ".openclaw" / "agents" / "main" / "agent" / "auth-profiles.json").read_text())
+    paired_store = json.loads((tmp_path / ".openclaw" / "devices" / "paired.json").read_text())
+    paired_device = next(iter(paired_store.values()))
 
     assert data["agents"]["defaults"]["model"]["primary"] == "google/gemini-flash-lite-latest"
     assert "GEMINI_API_KEY=gm-test" in runtime_env_text
+    assert auth_store["profiles"]["google:default"] == {
+        "type": "api_key",
+        "provider": "google",
+        "keyRef": {"source": "env", "provider": "default", "id": "GEMINI_API_KEY"},
+    }
+    assert paired_device["roles"] == ["operator"]
+    assert paired_device["tokens"]["operator"]["role"] == "operator"
+    assert "operator.write" in paired_device["tokens"]["operator"]["scopes"]
 
 
 @patch("armorer.apps.openclaw.config_adapter.ensure_openclaw_instance_ports")
@@ -882,6 +1087,33 @@ def test_load_openclaw_instance_config_reads_enabled_channels_from_openclaw_json
     assert "telegram" in current.enabled_channels
 
 
+def test_load_openclaw_instance_config_infers_proxy_webhook_mode_from_openclaw_json(tmp_path):
+    (tmp_path / ".openclaw").mkdir(parents=True)
+    (tmp_path / ".openclaw" / "openclaw.json").write_text(
+        json.dumps(
+            {
+                "channels": {
+                    "telegram": {
+                        "enabled": True,
+                        "webhookUrl": "https://raspberrypi.tail4b0864.ts.net/api/openclaw/telegram/openclaw/webhook",
+                        "webhookSecret": "secret-123",
+                        "webhookHost": "openclaw-gateway",
+                        "webhookPort": 3000,
+                        "webhookPath": "/api/telegram/webhook",
+                    }
+                }
+            }
+        )
+    )
+
+    current = load_openclaw_instance_config(tmp_path, {})
+
+    assert current.telegram_channel_mode == "proxy-webhook"
+    assert current.telegram_public_webhook_url == "https://raspberrypi.tail4b0864.ts.net/api/openclaw/telegram/openclaw/webhook"
+    assert current.telegram_internal_webhook_url == "http://openclaw-gateway:3000/api/telegram/webhook"
+    assert current.telegram_webhook_secret == "secret-123"
+
+
 @patch("armorer.apps.openclaw.config_adapter.ensure_openclaw_instance_ports")
 def test_apply_openclaw_instance_config_disables_existing_unselected_channel(mock_ports, tmp_path):
     (tmp_path / ".env").write_text("OPENCLAW_CONFIG_DIR=./.openclaw\nOPENCLAW_WORKSPACE_DIR=./workspace\n")
@@ -919,6 +1151,45 @@ def test_apply_openclaw_instance_config_disables_existing_unselected_channel(moc
     data = json.loads((tmp_path / ".openclaw" / "openclaw.json").read_text())
     assert data["channels"]["telegram"]["enabled"] is True
     assert data["channels"]["discord"]["enabled"] is False
+
+
+@patch("armorer.apps.openclaw.config_adapter.ensure_openclaw_instance_ports")
+def test_apply_openclaw_instance_config_persists_proxy_webhook_telegram_fields(mock_ports, tmp_path):
+    (tmp_path / ".env").write_text("OPENCLAW_CONFIG_DIR=./.openclaw\nOPENCLAW_WORKSPACE_DIR=./workspace\n")
+    cfg = OpenClawInstanceConfig(
+        access_mode="remote_tailscale",
+        remote_magicdns_name="raspberrypi.tail4b0864.ts.net",
+        primary_provider="gemini",
+        default_model="gemini-3.1-flash-lite-preview",
+        enabled_channels=["telegram"],
+        telegram_channel_mode="proxy-webhook",
+        telegram_public_webhook_url="https://raspberrypi.tail4b0864.ts.net/api/openclaw/telegram/openclaw/webhook",
+        telegram_internal_webhook_url="http://openclaw-gateway:3000/api/telegram/webhook",
+        telegram_webhook_secret="secret-123",
+        enabled_skills=[],
+        trusted_proxies=[],
+        skill_settings={},
+        web_search_provider="disabled",
+    )
+
+    apply_openclaw_instance_config(
+        tmp_path,
+        cfg,
+        secrets_map={
+            "GEMINI_API_KEY": "gm-test",
+            "TELEGRAM_BOT_TOKEN": "tg-token",
+        },
+    )
+
+    data = json.loads((tmp_path / ".openclaw" / "openclaw.json").read_text())
+    telegram_cfg = data["channels"]["telegram"]
+    assert telegram_cfg["enabled"] is True
+    assert telegram_cfg["botToken"] == "tg-token"
+    assert telegram_cfg["webhookUrl"] == "https://raspberrypi.tail4b0864.ts.net/api/openclaw/telegram/openclaw/webhook"
+    assert telegram_cfg["webhookSecret"] == "secret-123"
+    assert telegram_cfg["webhookHost"] == "openclaw-gateway"
+    assert telegram_cfg["webhookPort"] == 3000
+    assert telegram_cfg["webhookPath"] == "/api/telegram/webhook"
 
 
 @patch("armorer.apps.openclaw.config_adapter.ensure_openclaw_instance_ports")
@@ -1292,7 +1563,7 @@ def test_openclaw_chat_tools_context_validate_apply(
     env_text = (install_dir / ".env").read_text()
     data = json.loads((install_dir / ".openclaw" / "openclaw.json").read_text())
     assert "OPENCLAW_GATEWAY_BIND=lan" in env_text
-    assert data["armorer"]["telegramProxy"]["mode"] == "direct"
+    assert "armorer" not in data
     registry.add_app.assert_called_once()
 
 
@@ -1410,11 +1681,125 @@ def test_apply_openclaw_config_reuses_existing_credentials_in_runtime_apply(
     assert mock_bind_channels.call_args.args[2]["GEMINI_API_KEY"] == "gm-existing"
     assert mock_bind_channels.call_args.args[2]["TELEGRAM_BOT_TOKEN"] == "tg-existing"
     mock_recreate_compose_service.assert_called_once_with(install_dir, "openclaw-gateway")
-    mock_wait_ready.assert_called_once_with(install_dir, "openclaw-gateway", timeout_seconds=120)
+    mock_wait_ready.assert_called_once_with(install_dir, "openclaw-gateway", timeout_seconds=480)
     mock_approve_pairings.assert_called_once_with(install_dir, {"telegram": "PAIRME12"})
     assert result["pairing_approval"]["statuses"]["telegram"]["approved"] is True
     assert result["runtime_restart"]["restarted"] is True
     mock_ensure_tailscale_serve.assert_not_called()
+
+
+@patch("armorer.tools.app_setup.approve_openclaw_pairings")
+@patch("armorer.tools.app_setup.verify_openclaw_channels")
+@patch("armorer.tools.app_setup.bind_openclaw_channels")
+@patch("armorer.tools.app_setup.wait_for_compose_service_ready")
+@patch("armorer.tools.app_setup.recreate_compose_service")
+@patch("armorer.tools.app_setup.load_compose_services")
+@patch("armorer.tools.app_setup.apply_openclaw_instance_config")
+@patch("armorer.tools.app_setup.validate_openclaw_selection")
+@patch("armorer.tools.app_setup.load_openclaw_instance_config")
+@patch("armorer.tools.app_setup.ConfigManager")
+@patch("armorer.tools.app_setup.AppRegistry")
+def test_apply_openclaw_config_skips_direct_bind_for_proxy_webhook_telegram(
+    mock_registry_cls,
+    mock_cfg_cls,
+    mock_load_config,
+    mock_validate,
+    mock_apply_instance,
+    mock_load_compose_services,
+    mock_recreate_compose_service,
+    mock_wait_ready,
+    mock_bind_channels,
+    mock_verify_channels,
+    mock_approve_pairings,
+    tmp_path,
+):
+    install_dir = tmp_path / "openclaw"
+    install_dir.mkdir()
+    (install_dir / ".env").write_text("")
+    app_meta = SimpleNamespace(
+        name="openclaw",
+        install_path=str(install_dir),
+        agent_id="openclaw",
+        app_config_state={},
+        managed_files=[],
+        channels_enabled=[],
+        skills_enabled=[],
+        injected_skills=[],
+    )
+    registry = MagicMock()
+    registry.get_app.return_value = app_meta
+    mock_registry_cls.return_value = registry
+    mock_cfg_cls.return_value = MagicMock()
+    mock_load_config.return_value = OpenClawInstanceConfig(
+        access_mode="local",
+        primary_provider="gemini",
+        default_model="gemini-3.1-flash-lite-preview",
+        enabled_channels=["telegram"],
+        telegram_channel_mode="proxy-webhook",
+        telegram_public_webhook_url="https://raspberrypi.tail4b0864.ts.net/api/openclaw/telegram/openclaw/webhook",
+        telegram_internal_webhook_url="http://openclaw-gateway:3000/api/telegram/webhook",
+        telegram_webhook_secret="secret-123",
+        enabled_skills=[],
+        trusted_proxies=[],
+        skill_settings={},
+        web_search_provider="disabled",
+    )
+    mock_validate.return_value = {
+        "ok": True,
+        "warnings": [],
+        "errors": [],
+        "missing_credentials": [],
+        "prepared_skills": [],
+        "skill_settings": {},
+        "proposed_config": {
+            "access_mode": "local",
+            "remote_host": "",
+            "remote_magicdns_name": "",
+            "primary_provider": "gemini",
+            "default_model": "gemini-3.1-flash-lite-preview",
+            "enabled_channels": ["telegram"],
+            "telegram_channel_mode": "proxy-webhook",
+            "telegram_public_webhook_url": "https://raspberrypi.tail4b0864.ts.net/api/openclaw/telegram/openclaw/webhook",
+            "telegram_internal_webhook_url": "http://openclaw-gateway:3000/api/telegram/webhook",
+            "telegram_webhook_secret": "secret-123",
+            "enabled_skills": [],
+            "trusted_proxies": [],
+            "skill_settings": {},
+            "web_search_provider": "disabled",
+        },
+    }
+    mock_apply_instance.return_value = {
+        "app_config_state": mock_validate.return_value["proposed_config"],
+        "managed_files": [".env", ".openclaw/openclaw.json"],
+        "channels_enabled": ["telegram"],
+        "skills_enabled": [],
+        "runtime_env_changed": False,
+        "bootstrap_config_changed": False,
+        "compose_changed": False,
+        "runtime_access_issues": [],
+    }
+    mock_load_compose_services.return_value = []
+    mock_bind_channels.return_value = {"bound_channels": [], "config_managed_channels": [], "warnings": []}
+    mock_verify_channels.return_value = {"statuses": {"telegram": {"configured": True}}, "warnings": []}
+    mock_approve_pairings.return_value = {"statuses": {}, "warnings": []}
+
+    result = apply_openclaw_config(
+        "openclaw",
+        config_patch={
+            "enabled_channels": ["telegram"],
+            "telegram_channel_mode": "proxy-webhook",
+            "telegram_public_webhook_url": "https://raspberrypi.tail4b0864.ts.net/api/openclaw/telegram/openclaw/webhook",
+            "telegram_internal_webhook_url": "http://openclaw-gateway:3000/api/telegram/webhook",
+            "telegram_webhook_secret": "secret-123",
+        },
+        secrets={"TELEGRAM_BOT_TOKEN": "tg-token"},
+    )
+
+    assert result["ok"] is True
+    mock_bind_channels.assert_called_once()
+    assert mock_bind_channels.call_args.args[1] == []
+    assert "telegram" in result["channel_binding"]["config_managed_channels"]
+    assert mock_verify_channels.call_args.args[1] == ["telegram"]
 
 
 @patch("armorer.tools.app_setup.approve_openclaw_pairings")

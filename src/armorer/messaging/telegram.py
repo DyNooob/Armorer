@@ -136,9 +136,9 @@ class TelegramGateway(MessagingGateway):
         channel_id: str,
         text: str,
         reply_to: Optional[str] = None,
+        message_thread_id: Optional[str] = None,
         reply_markup: Optional[Mapping[str, Any]] = None,
         parse_mode: Optional[str] = None,
-        message_thread_id: Optional[str] = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {"chat_id": channel_id, "text": text}
         if reply_to:
@@ -262,16 +262,15 @@ class TelegramGateway(MessagingGateway):
     def set_webhook(
         self,
         url: str,
-        *,
-        secret_token: str = "",
-        allowed_updates: Optional[list[str]] = None,
+        secret_token: Optional[str] = None,
         drop_pending_updates: bool = False,
     ) -> dict[str, Any]:
-        payload: dict[str, Any] = {"url": str(url or "").strip(), "drop_pending_updates": bool(drop_pending_updates)}
+        payload: dict[str, Any] = {
+            "url": str(url or "").strip(),
+            "drop_pending_updates": bool(drop_pending_updates),
+        }
         if secret_token:
-            payload["secret_token"] = str(secret_token).strip()
-        if allowed_updates:
-            payload["allowed_updates"] = list(allowed_updates)
+            payload["secret_token"] = str(secret_token)
         data = self._api_post("setWebhook", payload)
         return {"ok": bool(data.get("ok")), "provider": self.provider, "raw": data}
 
@@ -279,8 +278,7 @@ class TelegramGateway(MessagingGateway):
         data = self._api_post("getWebhookInfo", {})
         result = data.get("result", {}) if isinstance(data, dict) else {}
         if hasattr(result, "to_dict"):
-            converted = result.to_dict()
-            return converted if isinstance(converted, dict) else {}
+            result = result.to_dict()
         return result if isinstance(result, dict) else {}
 
     def normalize_event(self, payload: Mapping[str, Any]) -> Optional[MessagingEvent]:

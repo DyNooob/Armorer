@@ -60,6 +60,7 @@ def test_provider_auth_statuses_use_armorer_run_alias_commands(mock_run, tmp_pat
     assert status["login_command"] == "armorer run myclaw -- models auth login --provider openai-codex"
     assert status["check_command"] == "armorer run myclaw -- models status --json"
     assert "armorer run myclaw -- models auth login --provider openai-codex" in status["message"]
+    mock_run.assert_called_once_with(install_dir, ["models", "status", "--json"])
 
 
 @patch("armorer.apps.openclaw.provider_auth.load_compose_services")

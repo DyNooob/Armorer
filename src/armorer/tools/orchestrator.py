@@ -67,7 +67,8 @@ def _format_guard_settings(guard: ConversationGuard) -> Dict[str, Any]:
     return {
         "ok": True,
         "settings_file": str(guard.settings_file),
-        "guard_enabled": bool(settings.get("guard_enabled", settings.get("llm_guard_enabled", True))),
+        "guard_enabled": bool(settings.get("alerting_enabled", True)),
+        "guard_backend": "armorer_guard",
         "alerting_enabled": bool(settings.get("alerting_enabled", True)),
         "proactive_security_enabled": bool(proactive.get("proactive_security_enabled", False)),
         "proactive_security_prompted": bool(proactive.get("proactive_security_prompted", False)),

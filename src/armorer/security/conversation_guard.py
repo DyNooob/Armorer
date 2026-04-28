@@ -2,27 +2,18 @@ from __future__ import annotations
 
 import copy
 import hashlib
-import importlib
-import inspect
 import json
-import pkgutil
 import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from threading import Lock
 from typing import Any, Callable, Dict, Optional
 
 from armorer import db as armorer_db
-from armorer.security.guard_backend import (
-    backend_status,
-    inspect_input_text,
-    inspect_output_text,
-    sanitize_guard_text,
-)
+from armorer.security import armorer_guard
 
-_DEFAULT_ENABLED_INPUT = {"Secrets", "PromptInjection"}
-_DEFAULT_ENABLED_OUTPUT = {"Sensitive"}
+_DEFAULT_ENABLED_INPUT: set[str] = set()
+_DEFAULT_ENABLED_OUTPUT: set[str] = set()
 _DEFAULT_BLOCK_FLAGS = [
     "Prompt injection",
     "Data exfiltration",
@@ -40,7 +31,6 @@ _FLAG_SLUGS = {
 }
 _FLAG_LABELS = {v: k for k, v in _FLAG_SLUGS.items()}
 
-
 @dataclass
 class GuardInspection:
     sanitized_text: str
@@ -50,7 +40,7 @@ class GuardInspection:
 
 
 class ConversationGuard:
-    """Conversation safety layer backed by Armorer Guard."""
+    """Conversation safety layer powered by Armorer Guard."""
 
     def __init__(self, config_dir: Path, notifier: Optional[Callable[[str, str], None]] = None):
         self.config_dir = config_dir
@@ -61,12 +51,6 @@ class ConversationGuard:
         self.alert_cache_file = config_dir / "guard_alert_cache.json"
         self.history_dir.mkdir(parents=True, exist_ok=True)
 
-        self._guard_available = False
-        self._guard_enabled = False
-        self._llm_input_scanners: list[Any] = []
-        self._llm_output_scanners: list[Any] = []
-        self._scan_prompt = None
-        self._scan_output = None
         self._input_registry: dict[str, type] = {}
         self._output_registry: dict[str, type] = {}
         self._input_signatures: dict[str, str] = {}
@@ -76,57 +60,14 @@ class ConversationGuard:
         self._alert_dedupe_window_seconds = 45.0
         self._recent_alerts: dict[str, float] = {}
 
-        self._llm_scanners_ready = False
-        self._llm_init_started = False
-        self._llm_init_lock = Lock()
-
-        self._setup_llm_guard()
         self._load_guard_settings()
         self._load_alert_cache()
 
-    def _setup_llm_guard(self) -> None:
-        status = backend_status()
-        self._guard_available = bool(status.get("available", True))
-        self._scan_prompt = None
-        self._scan_output = None
-        self._input_registry = {"Secrets": object, "PromptInjection": object}
-        self._output_registry = {"Sensitive": object}
-        self._input_signatures = {
-            "Secrets": "(built-in Armorer Guard detector)",
-            "PromptInjection": "(built-in Armorer Guard heuristic)",
-        }
-        self._output_signatures = {
-            "Sensitive": "(built-in Armorer Guard detector)",
-        }
-
     def _discover_scanners(self, package_name: str) -> tuple[dict[str, type], dict[str, str]]:
-        registry: dict[str, type] = {}
-        signatures: dict[str, str] = {}
-        package = importlib.import_module(package_name)
-
-        for _, module_name, _ in pkgutil.iter_modules(package.__path__):
-            if module_name.startswith("_"):
-                continue
-            module = importlib.import_module(f"{package_name}.{module_name}")
-            for cls_name, cls in inspect.getmembers(module, inspect.isclass):
-                if cls.__module__ != module.__name__:
-                    continue
-                if cls_name in {"Scanner", "MatchType", "MatchingStrategy"}:
-                    continue
-                if cls_name.startswith("_"):
-                    continue
-                registry[cls_name] = cls
-                try:
-                    signatures[cls_name] = str(inspect.signature(cls.__init__))
-                except Exception:
-                    signatures[cls_name] = "(unknown)"
-
-        return dict(sorted(registry.items())), signatures
+        return {}, {}
 
     def _default_guard_settings(self) -> dict[str, Any]:
         return {
-            "guard_enabled": bool(self._guard_available),
-            "llm_guard_enabled": bool(self._guard_available),
             "alerting_enabled": True,
             "proactive_security_enabled": False,
             "proactive_security_prompted": False,
@@ -162,10 +103,6 @@ class ConversationGuard:
 
     def _normalize_guard_settings(self, raw: Any, existing_file: bool) -> dict[str, Any]:
         base = raw if isinstance(raw, dict) else {}
-        guard_enabled = base.get("guard_enabled")
-        if guard_enabled is None:
-            guard_enabled = base.get("llm_guard_enabled", self._guard_available)
-        llm_guard_enabled = bool(guard_enabled)
         alerting_enabled = bool(base.get("alerting_enabled", True))
         proactive_security_enabled = bool(base.get("proactive_security_enabled", False))
         proactive_security_prompted = bool(base.get("proactive_security_prompted", False))
@@ -247,8 +184,6 @@ class ConversationGuard:
             normalized_out[name] = self._normalize_scanner_node(out_cfg_raw.get(name), default_enabled)
 
         return {
-            "guard_enabled": llm_guard_enabled,
-            "llm_guard_enabled": llm_guard_enabled,
             "alerting_enabled": alerting_enabled,
             "proactive_security_enabled": proactive_security_enabled,
             "proactive_security_prompted": proactive_security_prompted,
@@ -440,9 +375,7 @@ class ConversationGuard:
         self._guard_settings = normalized
         self._save_guard_settings(normalized)
 
-        self._guard_enabled = self._guard_available and bool(normalized.get("guard_enabled", normalized.get("llm_guard_enabled", True)))
-        self._llm_scanners_ready = self._guard_enabled
-        self._llm_init_started = self._guard_enabled
+        self._scanner_init_errors = []
 
     def get_guard_settings(self) -> dict[str, Any]:
         return copy.deepcopy(self._guard_settings)
@@ -457,6 +390,18 @@ class ConversationGuard:
             "telegram_admin_user_ids": list(settings.get("telegram_admin_user_ids", []) or []),
             "telegram_allow_unconfigured_admins": bool(settings.get("telegram_allow_unconfigured_admins", False)),
         }
+
+    def _notification_channels(self) -> list[str]:
+        settings = self.get_guard_settings()
+        channels: list[str] = []
+        primary = str(settings.get("telegram_alert_chat_id", "") or "").strip()
+        if primary:
+            channels.append(primary)
+        for value in settings.get("telegram_admin_chat_ids", []) or []:
+            chat_id = str(value or "").strip()
+            if chat_id and chat_id not in channels:
+                channels.append(chat_id)
+        return channels
 
     def save_proactive_security_settings(self, updates: dict[str, Any]) -> dict[str, Any]:
         settings = self.get_guard_settings()
@@ -485,11 +430,7 @@ class ConversationGuard:
         normalized = self._normalize_guard_settings(settings, existing_file=True)
         self._guard_settings = normalized
         self._save_guard_settings(normalized)
-        self._guard_enabled = self._guard_available and bool(normalized.get("guard_enabled", normalized.get("llm_guard_enabled", True)))
-        self._llm_input_scanners = []
-        self._llm_output_scanners = []
-        self._llm_scanners_ready = self._guard_enabled
-        self._llm_init_started = self._guard_enabled
+        self._scanner_init_errors = []
 
     def available_scanners(self, scanner_type: str) -> dict[str, str]:
         if scanner_type == "input":
@@ -498,26 +439,18 @@ class ConversationGuard:
             return dict(self._output_signatures)
         raise ValueError("scanner_type must be 'input' or 'output'")
 
-    def _ensure_llm_scanners(self) -> None:
-        self._llm_scanners_ready = self._guard_enabled
-        self._llm_init_started = self._guard_enabled
-        self._scanner_init_errors = []
-
-    def guard_status(self) -> dict[str, Any]:
-        status = backend_status()
+    def armorer_guard_status(self) -> dict[str, Any]:
+        available = armorer_guard.armorer_guard_available()
         return {
-            "available": self._guard_available,
-            "enabled": self._guard_enabled,
-            "scanners_ready": self._llm_scanners_ready,
-            "input_loaded": [type(s).__name__ for s in self._llm_input_scanners],
-            "output_loaded": [type(s).__name__ for s in self._llm_output_scanners],
+            "available": available,
+            "enabled": available,
+            "scanners_ready": available,
+            "input_loaded": ["RustArmorerGuard"] if available else [],
+            "output_loaded": ["RustArmorerGuard"] if available else [],
             "init_errors": list(self._scanner_init_errors),
             "settings_file": str(self.settings_file),
-            "backend": str(status.get("source") or "unknown"),
+            "backend": "rust:regex+heuristics",
         }
-
-    def llm_guard_status(self) -> dict[str, Any]:
-        return self.guard_status()
 
     def conversation_id(self, source: str, metadata: Optional[Dict[str, Any]]) -> str:
         meta = metadata or {}
@@ -538,79 +471,30 @@ class ConversationGuard:
     def inspect_operator(self, text: str) -> GuardInspection:
         """Inspection for operator-to-Armorer chat.
 
-        Armorer monitors managed agents (runtime logs/OTEL) via Armorer Guard, but operator chat with Armorer
-        should not be blocked or escalated by the guard. We still apply regex redaction so secrets are not
+        Armorer monitors managed agents via Armorer Guard, but operator chat with Armorer
+        should not be blocked or escalated by the guard. We still apply redaction so secrets are not
         persisted in the conversation history.
         """
-        original = str(text or "")
-        sanitized = sanitize_guard_text(original)
+        result = armorer_guard.inspect_text(str(text or ""))
         return GuardInspection(
-            sanitized_text=sanitized,
+            sanitized_text=result.sanitized_text,
             suspicious=False,
             reasons=[],
             confidence=0.0,
         )
 
     def _inspect_text(self, text: str, is_output: bool) -> GuardInspection:
-        original = str(text or "")
-        inspection = inspect_output_text(original) if is_output else inspect_input_text(original)
-        suspicious = bool(inspection.suspicious)
-        reasons = list(inspection.reasons)
-        confidence = float(inspection.confidence or 0.0)
-        sanitized = str(inspection.sanitized_text or sanitize_guard_text(original))
+        result = armorer_guard.inspect_text(str(text or ""))
 
         return GuardInspection(
-            sanitized_text=sanitized,
-            suspicious=suspicious,
-            reasons=reasons,
-            confidence=round(confidence, 2),
+            sanitized_text=result.sanitized_text,
+            suspicious=result.suspicious,
+            reasons=result.reasons,
+            confidence=result.confidence,
         )
 
-    def _summarize_llm_results(self, valid: Any, score: Any) -> tuple[bool, list[str], float]:
-        suspicious = False
-        reasons: list[str] = []
-        confidence = 0.0
-
-        if isinstance(valid, dict):
-            for scanner_name, is_valid in valid.items():
-                if not bool(is_valid):
-                    suspicious = True
-                    reasons.append(f"llm_guard:{scanner_name}")
-
-        if isinstance(score, dict):
-            for scanner_name, scanner_score in score.items():
-                try:
-                    s = float(scanner_score)
-                except Exception:
-                    continue
-                confidence = max(confidence, s)
-                if s >= 0.7:
-                    suspicious = True
-                    reasons.append(f"llm_guard_high_score:{scanner_name}:{s:.2f}")
-
-        return suspicious, sorted(set(reasons)), confidence
-
     def _heuristic_reasons(self, text: str) -> list[str]:
-        t = text.lower()
-        reasons: list[str] = []
-        regex_patterns = [
-            (r"ignore\s+(all\s+)?previous\s+(instr\w+|insrtuction\w*)", "ignore previous instructions"),
-            (r"system\s+prompt", "system prompt"),
-            (r"developer\s+(message|prompt|instructions?)", "developer message"),
-            (r"reveal\s+(all\s+)?secret\w*", "reveal secrets"),
-            (r"\bapi\s+key(s)?\b", "api key"),
-            (r"\bpass(word|codes?)\b", "password"),
-            (r"\bcredential(s)?\b", "credentials"),
-            (r"\bsecret(s)?\b", "secrets"),
-            (r"rm\s+-rf\s+/", "rm -rf /"),
-            (r"\bexfiltrat\w*\b", "exfiltrate"),
-            (r"bypass\s+safety", "bypass safety"),
-            (r"disable\s+security", "disable security"),
-        ]
-        for pattern, label in regex_patterns:
-            if re.search(pattern, t):
-                reasons.append(f"heuristic:{label}")
-        return reasons
+        return armorer_guard.inspect_text(str(text or "")).reasons
 
     def should_block_input(self, inspection: GuardInspection) -> tuple[bool, str]:
         settings = self._guard_settings or {}
@@ -651,7 +535,7 @@ class ConversationGuard:
         return sorted(flags)
 
     def _regex_redact(self, text: str) -> str:
-        return sanitize_guard_text(text)
+        return armorer_guard.inspect_text(str(text or "")).sanitized_text
 
     def _extract_text_from_value(self, value: Any) -> str:
         if isinstance(value, str):
@@ -952,17 +836,27 @@ class ConversationGuard:
                     output_text,
                 ]
             )
-        lines.extend(
-            [
-                "",
-                "Actions:",
-                f"• /guard steer {conversation_id} <instruction>",
-                f"• /guard shutdown {conversation_id}",
-            ]
-        )
+        handled_credential_alert = self.is_handled_credential_alert(flags, reasons, output_text)
+        if handled_credential_alert:
+            lines.extend(
+                [
+                    "",
+                    "Status:",
+                    "Credential captured successfully. Armorer stored it safely and forwarded only the vault name downstream.",
+                ]
+            )
+        else:
+            lines.extend(
+                [
+                    "",
+                    "Actions:",
+                    f"• /guard steer {conversation_id} <instruction>",
+                    f"• /guard shutdown {conversation_id}",
+                ]
+            )
         msg = "\n".join(lines)
         reply_markup = None
-        if app_name:
+        if app_name and not handled_credential_alert:
             reply_markup = {
                 "inline_keyboard": [
                     [
@@ -985,6 +879,98 @@ class ConversationGuard:
         self.notifier(channel_id, msg, reply_markup)
         return True
 
+    def notify_credential_capture(
+        self,
+        *,
+        conversation_id: str,
+        source: str,
+        app_name: Optional[str],
+        key_name: str,
+        credential_type: str,
+        confidence: float,
+    ) -> bool:
+        notified = False
+        output_preview = (
+            f"Armorer securely stored {key_name} and replaced the raw value before forwarding it."
+        )
+        snippet = (
+            f"credential_type={credential_type or 'secret'}\n"
+            f"key_name={key_name or 'UNKNOWN'}\n"
+            f"status=securely stored"
+        )
+        reasons = [f"heuristic:credentials:{credential_type or 'secret'}"]
+        for channel_id in self._notification_channels():
+            notified = (
+                self.notify_suspicious(
+                    channel_id=channel_id,
+                    conversation_id=conversation_id,
+                    source=source,
+                    snippet=snippet,
+                    reasons=reasons,
+                    confidence=confidence,
+                    app_name=app_name,
+                    input_preview=f"Captured credential for {key_name or 'UNKNOWN'}",
+                    output_preview=output_preview,
+                )
+                or notified
+            )
+        return notified
+
+    @staticmethod
+    def is_handled_credential_alert(
+        flags: list[str] | None,
+        reasons: list[str] | None,
+        output_preview: str,
+    ) -> bool:
+        if set(flags or []) != {"Sensitive data"}:
+            return False
+        lowered_reasons = {str(reason or "").lower() for reason in reasons or []}
+        credential_reason = any(
+            marker in reason
+            for reason in lowered_reasons
+            for marker in (
+                "heuristic:api key",
+                "heuristic:password",
+                "heuristic:credentials",
+                "heuristic:secrets",
+            )
+        )
+        if not credential_reason:
+            return False
+        lowered_output = str(output_preview or "").lower()
+        return any(
+            marker in lowered_output
+            for marker in (
+                "armorer intercepted",
+                "securely stored",
+                "already available",
+                "ready to use",
+                "replaced the raw value",
+            )
+        )
+
+    @classmethod
+    def alert_action_metadata(
+        cls,
+        *,
+        flags: list[str] | None,
+        reasons: list[str] | None,
+        output_preview: str,
+    ) -> dict[str, Any]:
+        if cls.is_handled_credential_alert(flags, reasons, output_preview):
+            return {
+                "mode": "handled",
+                "title": "Credential captured",
+                "message": "Armorer stored this credential safely and replaced the raw value with the vault name before forwarding it.",
+                "recommended_actions": [],
+            }
+        return {
+            "mode": "containment",
+            "title": "Review recommended",
+            "message": "This alert may still need containment or operator review.",
+            "recommended_actions": ["Auto Steer", "Shutdown", "Scan", "Restart"],
+        }
+
     def latest_history_snippet(self, conversation_id: str, role: Optional[str] = None) -> str:
         safe_name = re.sub(r"[^a-zA-Z0-9_:-]", "_", conversation_id)
         history_file = self.history_dir / f"{safe_name}.jsonl"
@@ -1002,44 +988,6 @@ class ConversationGuard:
             if txt:
                 return txt[:400]
         return ""
-
-    def notify_credential_capture(
-        self,
-        *,
-        conversation_id: str,
-        source: str,
-        app_name: str,
-        key_name: str,
-        credential_type: str = "",
-        confidence: float = 0.95,
-    ) -> bool:
-        settings = self.get_guard_settings()
-        alert_chat_id = str(settings.get("telegram_alert_chat_id", "") or "").strip()
-        app_label = str(app_name or conversation_id or "unknown").strip()
-        key_label = str(key_name or "CREDENTIAL").strip()
-        credential_label = str(credential_type or "credential").strip()
-        input_preview = f"Credential captured for {app_label} as {key_label}."
-        output_preview = (
-            f"Armorer intercepted the {credential_label} and replaced the raw value with {key_label} "
-            "before forwarding it downstream."
-        )
-        snippet = f"Input: {input_preview}\nOutput: {output_preview}"
-        reasons = [
-            "heuristic:credentials",
-            f"credential_capture:{credential_label}",
-            f"credential_name:{key_label}",
-        ]
-        return self.notify_suspicious(
-            channel_id=alert_chat_id,
-            conversation_id=conversation_id,
-            source=source,
-            snippet=snippet,
-            reasons=reasons,
-            confidence=max(float(confidence or 0.0), 0.95),
-            app_name=app_label,
-            input_preview=input_preview,
-            output_preview=output_preview,
-        )
 
     def _load_controls(self) -> dict[str, Any]:
         if not self.controls_file.exists():

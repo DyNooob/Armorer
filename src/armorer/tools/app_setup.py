@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import asdict
 import os
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -18,10 +19,11 @@ from armorer.apps.openclaw import (
     discover_openclaw_skills,
     ensure_openclaw_skill_runtime_dependencies,
     load_openclaw_instance_config,
+    runtime_openclaw_bin_map,
     runtime_openclaw_bin_exists,
     verify_openclaw_channels,
 )
-from armorer.apps.openclaw.provider_auth import provider_auth_statuses
+from armorer.apps.openclaw.provider_auth import PROVIDER_AUTH_FLOWS, provider_auth_statuses
 from armorer.apps.openclaw.config_adapter import OPENCLAW_PROVIDER_ENV_KEYS
 from armorer.apps.openclaw.discovery import openclaw_discovered_catalog, openclaw_discovered_providers, normalize_openclaw_provider_id
 from armorer.compose_runtime import (
@@ -48,6 +50,10 @@ from dotenv import dotenv_values
 _PROVIDER_CHOICES = ["openai", "anthropic", "gemini", "openrouter", "ollama"]
 _WEB_CHOICES = ["disabled", "brave", "perplexity", "gemini", "grok", "kimi"]
 _CHANNEL_CHOICES = ["telegram", "discord", "slack"]
+_OPENCLAW_SETUP_CACHE_TTL_SECONDS = 15.0
+_OPENCLAW_PROVIDER_CATALOG_CACHE: Dict[tuple[str, str], tuple[float, Dict[str, Any]]] = {}
+_OPENCLAW_PROVIDER_AUTH_CACHE: Dict[tuple[str, str], tuple[float, Dict[str, Dict[str, Any]]]] = {}
+_TELEGRAM_CHANNEL_MODE_PROXY_WEBHOOK = "proxy-webhook"
 
 _PROVIDER_ENV_KEYS = dict(OPENCLAW_PROVIDER_ENV_KEYS)
 
@@ -254,11 +260,59 @@ def _build_openclaw_runtime_env(install_dir: Path) -> Dict[str, str]:
             run_env[key] = str((install_dir / sval).resolve())
     return run_env
 
-def _provider_runtime_auth_statuses(agent: str, install_dir: Path) -> Dict[str, Dict[str, Any]]:
-    return provider_auth_statuses(install_dir, agent)
+def _provider_runtime_auth_statuses(
+    agent: str,
+    install_dir: Path,
+    *,
+    provider: str = "",
+) -> Dict[str, Dict[str, Any]]:
+    provider = str(provider or "").strip().lower()
+    if provider and provider not in PROVIDER_AUTH_FLOWS:
+        return {}
+    cache_key = (str(install_dir.resolve()), str(agent or "").strip() or "openclaw")
+    now = time.monotonic()
+    cached = _OPENCLAW_PROVIDER_AUTH_CACHE.get(cache_key)
+    if cached and cached[0] > now:
+        statuses = dict(cached[1])
+        return {provider: statuses[provider]} if provider and provider in statuses else statuses
+    statuses = provider_auth_statuses(install_dir, agent)
+    _OPENCLAW_PROVIDER_AUTH_CACHE[cache_key] = (now + _OPENCLAW_SETUP_CACHE_TTL_SECONDS, dict(statuses))
+    return {provider: statuses[provider]} if provider and provider in statuses else statuses
+
+
+def _openclaw_gateway_warming_warning(ready_result: Dict[str, Any]) -> str:
+    status = str(ready_result.get("status") or "").strip()
+    health = str(ready_result.get("health") or "").strip()
+    restart_count = ready_result.get("restart_count")
+    detail_parts: List[str] = []
+    if status:
+        detail_parts.append(f"status={status}")
+    if health and health != "none":
+        detail_parts.append(f"health={health}")
+    if restart_count is not None:
+        detail_parts.append(f"restarts={restart_count}")
+    suffix = f" ({', '.join(detail_parts)})" if detail_parts else ""
+    return (
+        "OpenClaw settings were saved and the gateway is running, but Docker has not "
+        f"reported it healthy yet{suffix}. Armorer will continue to show runtime health "
+        "as it finishes warming."
+    )
+
+
+def _openclaw_gateway_can_continue_warming(ready_result: Dict[str, Any]) -> bool:
+    if str(ready_result.get("status") or "").strip() != "running":
+        return False
+    if ready_result.get("restart_count") not in (None, 0, "0"):
+        return False
+    return True
 
 
 def _openclaw_provider_catalog(agent: str, install_dir: Path) -> Dict[str, Any]:
+    cache_key = (str(install_dir.resolve()), str(agent or "").strip() or "openclaw")
+    now = time.monotonic()
+    cached = _OPENCLAW_PROVIDER_CATALOG_CACHE.get(cache_key)
+    if cached and cached[0] > now:
+        return dict(cached[1])
     fallback_providers = list(_PROVIDER_CHOICES)
     fallback_models = {provider: [_default_model(provider)] for provider in fallback_providers}
     models, discovery_error = openclaw_discovered_catalog(
@@ -267,12 +321,14 @@ def _openclaw_provider_catalog(agent: str, install_dir: Path) -> Dict[str, Any]:
         build_runtime_env=_build_openclaw_runtime_env,
     )
     if not models:
-        return {
+        payload = {
             "providers": fallback_providers,
             "provider_default_models": {provider: _default_model(provider) for provider in fallback_providers},
             "provider_models": fallback_models,
             "discovery_error": discovery_error or "",
         }
+        _OPENCLAW_PROVIDER_CATALOG_CACHE[cache_key] = (now + _OPENCLAW_SETUP_CACHE_TTL_SECONDS, dict(payload))
+        return payload
 
     discovered_providers: List[str] = []
     seen_providers: set[str] = set()
@@ -302,12 +358,14 @@ def _openclaw_provider_catalog(agent: str, install_dir: Path) -> Dict[str, Any]:
     }
     for provider in providers:
         provider_models.setdefault(provider, [_default_model(provider)])
-    return {
+    payload = {
         "providers": providers,
         "provider_default_models": default_models,
         "provider_models": provider_models,
         "discovery_error": discovery_error or "",
     }
+    _OPENCLAW_PROVIDER_CATALOG_CACHE[cache_key] = (now + _OPENCLAW_SETUP_CACHE_TTL_SECONDS, dict(payload))
+    return payload
 
 
 def _normalize_csv_list(raw: Any) -> List[str]:
@@ -323,6 +381,36 @@ def _normalize_csv_list(raw: Any) -> List[str]:
     return []
 
 
+def _redact_setup_payload(value: Any) -> Any:
+    """Return tool output that is safe for chat transcripts."""
+    if isinstance(value, dict):
+        redacted: Dict[str, Any] = {}
+        for key, item in value.items():
+            key_text = str(key or "")
+            lowered = key_text.lower()
+            if any(marker in lowered for marker in ("secret", "token", "apikey", "api_key", "password", "credential")):
+                redacted[key] = "[redacted]" if item else item
+            elif key_text in {
+                "OPENAI_API_KEY",
+                "ANTHROPIC_API_KEY",
+                "GEMINI_API_KEY",
+                "GOOGLE_API_KEY",
+                "GH_TOKEN",
+                "GITHUB_TOKEN",
+                "TELEGRAM_BOT_TOKEN",
+                "DISCORD_BOT_TOKEN",
+                "SLACK_BOT_TOKEN",
+                "SLACK_APP_TOKEN",
+            }:
+                redacted[key] = "[redacted]" if item else item
+            else:
+                redacted[key] = _redact_setup_payload(item)
+        return redacted
+    if isinstance(value, list):
+        return [_redact_setup_payload(item) for item in value]
+    return value
+
+
 def _credential_hint(key_name: str) -> Dict[str, str]:
     return dict(CREDENTIAL_HELP.get(key_name) or {})
 
@@ -335,17 +423,28 @@ def _list_skill_metadata(
 ) -> List[Dict[str, Any]]:
     staged = staged_secrets or {}
     runtime = describe_openclaw_runtime(install_dir)
+    discovered_skills = discover_openclaw_skills(install_dir)
+    required_bins: List[str] = []
+    for skill in discovered_skills:
+        required_bins.extend(skill.required_bins or [])
+        required_bins.extend(skill.any_bins or [])
+    bin_cache = runtime_openclaw_bin_map(install_dir, required_bins)
 
     def env_lookup(name: str) -> Optional[str]:
         return staged.get(name) or _secret_value(cfg, agent, name)
 
+    def bin_lookup(name: str) -> bool:
+        if name not in bin_cache:
+            bin_cache[name] = runtime_openclaw_bin_exists(install_dir, name)
+        return bin_cache[name]
+
     skills: List[Dict[str, Any]] = []
-    for skill in discover_openclaw_skills(install_dir):
+    for skill in discovered_skills:
         feasibility = assess_openclaw_skill_feasibility(
             skill,
             runtime,
             env_lookup=env_lookup,
-            bin_lookup=lambda name: runtime_openclaw_bin_exists(install_dir, name),
+            bin_lookup=bin_lookup,
         )
         skills.append(
             {
@@ -579,7 +678,11 @@ def get_openclaw_setup_context(agent: str) -> Dict[str, Any]:
     )
     tailscale = _openclaw_tailscale_state(current)
     provider_catalog = _openclaw_provider_catalog(agent, install_dir)
-    provider_auth_statuses = _provider_runtime_auth_statuses(agent, install_dir)
+    provider_auth_statuses = _provider_runtime_auth_statuses(
+        agent,
+        install_dir,
+        provider=current.primary_provider,
+    )
     runtime = describe_openclaw_runtime(install_dir)
 
     required_credentials: Dict[str, Dict[str, Any]] = {}
@@ -764,9 +867,13 @@ def validate_openclaw_selection(
         install_dir,
         app_meta.app_config_state if isinstance(app_meta.app_config_state, dict) else {},
     )
-    provider_catalog = _openclaw_provider_catalog(agent, install_dir)
-    provider_auth_statuses = _provider_runtime_auth_statuses(agent, install_dir)
     proposed = _merge_config(current, config_patch or {})
+    provider_catalog = _openclaw_provider_catalog(agent, install_dir)
+    provider_auth_statuses = _provider_runtime_auth_statuses(
+        agent,
+        install_dir,
+        provider=proposed.primary_provider,
+    )
     staged_secrets = dict(secrets or {})
     tailscale = _openclaw_tailscale_state(proposed)
 
@@ -817,7 +924,7 @@ def validate_openclaw_selection(
         outcome = skill_outcomes.get(skill_name) or {}
         if not outcome.get("selectable", True):
             reason = str(outcome.get("reason") or "").strip() or "This skill is unavailable on the current runtime."
-            errors.append(f"Skill '{skill_name}' is unavailable on this runtime. {reason}")
+            warnings.append(f"Skill '{skill_name}' was skipped because it is unavailable on this runtime. {reason}")
             continue
         for env_key in outcome.get("missing_env") or []:
             missing_credentials.append(
@@ -1005,36 +1112,44 @@ def apply_openclaw_config(
             restart_result = recreate_compose_service(install_dir, "openclaw-gateway")
             if restart_result.returncode == 0:
                 runtime_restart["restarted"] = True
-                ready_result = wait_for_compose_service_ready(install_dir, "openclaw-gateway", timeout_seconds=120)
+                # Fresh OpenClaw installs can stage bundled plugin runtime deps after the
+                # gateway process starts. During that cold path /healthz can stay blocked
+                # for several minutes, so avoid reporting a false setup failure.
+                ready_result = wait_for_compose_service_ready(install_dir, "openclaw-gateway", timeout_seconds=180)
                 if not ready_result.get("ok"):
-                    detail_parts: List[str] = []
-                    status = str(ready_result.get("status") or "").strip()
-                    health = str(ready_result.get("health") or "").strip()
-                    if status:
-                        detail_parts.append(f"status={status}")
-                    if health and health != "none":
-                        detail_parts.append(f"health={health}")
-                    if ready_result.get("restart_count") is not None:
-                        detail_parts.append(f"restarts={ready_result.get('restart_count')}")
-                    errors = [
-                        "OpenClaw gateway did not become ready after configuration was applied."
-                    ]
-                    if detail_parts:
-                        errors.append("Gateway state: " + ", ".join(detail_parts))
-                    compose_ps = str(ready_result.get("compose_ps") or "").strip()
-                    recent_logs = str(ready_result.get("recent_logs") or "").strip()
-                    if compose_ps:
-                        errors.append("compose ps:\n" + compose_ps)
-                    if recent_logs:
-                        errors.append("recent logs:\n" + recent_logs[:2000])
-                    return {
-                        "ok": False,
-                        "message": "OpenClaw gateway failed to become ready after setup.",
-                        "errors": errors,
-                        "warnings": list(validation.get("warnings") or []),
-                        "missing_credentials": [],
-                        "prepared_skills": prepared_skills,
-                    }
+                    if _openclaw_gateway_can_continue_warming(ready_result):
+                        runtime_restart.setdefault("warnings", []).append(
+                            _openclaw_gateway_warming_warning(ready_result)
+                        )
+                    else:
+                        detail_parts: List[str] = []
+                        status = str(ready_result.get("status") or "").strip()
+                        health = str(ready_result.get("health") or "").strip()
+                        if status:
+                            detail_parts.append(f"status={status}")
+                        if health and health != "none":
+                            detail_parts.append(f"health={health}")
+                        if ready_result.get("restart_count") is not None:
+                            detail_parts.append(f"restarts={ready_result.get('restart_count')}")
+                        errors = [
+                            "OpenClaw gateway did not become ready after configuration was applied."
+                        ]
+                        if detail_parts:
+                            errors.append("Gateway state: " + ", ".join(detail_parts))
+                        compose_ps = str(ready_result.get("compose_ps") or "").strip()
+                        recent_logs = str(ready_result.get("recent_logs") or "").strip()
+                        if compose_ps:
+                            errors.append("compose ps:\n" + compose_ps)
+                        if recent_logs:
+                            errors.append("recent logs:\n" + recent_logs[:2000])
+                        return {
+                            "ok": False,
+                            "message": "OpenClaw gateway failed to become ready after setup.",
+                            "errors": errors,
+                            "warnings": list(validation.get("warnings") or []),
+                            "missing_credentials": [],
+                            "prepared_skills": prepared_skills,
+                        }
             else:
                 err = (restart_result.stderr or restart_result.stdout or "").strip()
                 return {
@@ -1062,7 +1177,21 @@ def apply_openclaw_config(
                 "prepared_skills": prepared_skills,
             }
     if bind_channels:
-        channel_bind = bind_openclaw_channels(install_dir, list(proposed.enabled_channels), effective_secrets)
+        channels_to_bind = [
+            channel
+            for channel in list(proposed.enabled_channels)
+            if not (
+                channel == "telegram"
+                and str(getattr(proposed, "telegram_channel_mode", "") or "").strip() == _TELEGRAM_CHANNEL_MODE_PROXY_WEBHOOK
+            )
+        ]
+        channel_bind = bind_openclaw_channels(install_dir, channels_to_bind, effective_secrets)
+        if (
+            "telegram" in list(proposed.enabled_channels)
+            and str(getattr(proposed, "telegram_channel_mode", "") or "").strip() == _TELEGRAM_CHANNEL_MODE_PROXY_WEBHOOK
+            and "telegram" not in list(channel_bind.get("config_managed_channels") or [])
+        ):
+            channel_bind["config_managed_channels"] = list(channel_bind.get("config_managed_channels") or []) + ["telegram"]
         channels_to_verify = sorted(
             set(channel_bind.get("bound_channels", []) or [])
             | set(channel_bind.get("config_managed_channels", []) or [])
@@ -1129,4 +1258,127 @@ def set_openclaw_secret(agent: str, key: str, value: str) -> Dict[str, Any]:
         "key": normalized_key,
         "message": f"Saved {normalized_key} for OpenClaw agent '{agent}'.",
         "result": result,
+    }
+
+
+@tool(category="setup_state", verification_level="setup_mutation")
+def update_openclaw_setup(
+    agent: str,
+    provider: str = "",
+    model: str = "",
+    add_skills: Optional[List[str]] = None,
+    set_skills: Optional[List[str]] = None,
+    remove_skills: Optional[List[str]] = None,
+    secrets: Optional[Dict[str, str]] = None,
+    enable_channels: Optional[List[str]] = None,
+    disable_channels: Optional[List[str]] = None,
+    web_search_provider: str = "",
+    access_mode: str = "",
+    remote_host: str = "",
+    bind_channels: bool = True,
+    unready_skill_action: str = "",
+) -> Dict[str, Any]:
+    """
+    Incrementally update an installed OpenClaw agent setup.
+
+    Use this from Armorer chat for requests like "add GitHub skills and use this
+    GH_TOKEN", "switch OpenClaw to Gemini", or "enable Telegram". The function
+    preserves existing setup unless a specific field is provided.
+    """
+    normalized_agent = str(agent or "").strip() or "openclaw"
+    context = get_openclaw_setup_context(normalized_agent)
+    if not context.get("ok"):
+        return context
+    current = dict(context.get("current_config") or {})
+
+    config_patch: Dict[str, Any] = {}
+    normalized_provider = str(provider or "").strip()
+    normalized_model = str(model or "").strip()
+    normalized_web = str(web_search_provider or "").strip()
+    normalized_access = str(access_mode or "").strip()
+    normalized_remote_host = str(remote_host or "").strip()
+
+    if normalized_provider:
+        config_patch["primary_provider"] = normalize_openclaw_provider_id(normalized_provider)
+    if normalized_model:
+        config_patch["default_model"] = normalized_model
+    if normalized_web:
+        config_patch["web_search_provider"] = normalized_web
+    if normalized_access:
+        config_patch["access_mode"] = normalized_access
+    if normalized_remote_host:
+        config_patch["remote_host"] = normalized_remote_host
+
+    current_skills = [str(item).strip() for item in current.get("enabled_skills") or [] if str(item).strip()]
+    if set_skills is not None:
+        next_skills = _normalize_csv_list(set_skills)
+    else:
+        next_skills = list(current_skills)
+        for skill_name in _normalize_csv_list(add_skills):
+            if skill_name not in next_skills:
+                next_skills.append(skill_name)
+        remove_set = set(_normalize_csv_list(remove_skills))
+        if remove_set:
+            next_skills = [skill_name for skill_name in next_skills if skill_name not in remove_set]
+    if next_skills != current_skills or set_skills is not None:
+        config_patch["enabled_skills"] = next_skills
+
+    current_channels = [str(item).strip() for item in current.get("enabled_channels") or [] if str(item).strip()]
+    next_channels = list(current_channels)
+    for channel in _normalize_csv_list(enable_channels):
+        if channel not in next_channels:
+            next_channels.append(channel)
+    disable_set = set(_normalize_csv_list(disable_channels))
+    if disable_set:
+        next_channels = [channel for channel in next_channels if channel not in disable_set]
+    if next_channels != current_channels:
+        config_patch["enabled_channels"] = next_channels
+
+    normalized_secrets = {
+        str(key or "").strip(): str(value or "").strip()
+        for key, value in dict(secrets or {}).items()
+        if str(key or "").strip() and str(value or "").strip()
+    }
+    if not config_patch and not normalized_secrets:
+        return {
+            "ok": True,
+            "agent": normalized_agent,
+            "message": "No OpenClaw setup changes were requested.",
+            "changed_fields": [],
+            "saved_secret_keys": [],
+            "current_config": _redact_setup_payload(current),
+        }
+
+    result = apply_openclaw_config(
+        normalized_agent,
+        config_patch=config_patch,
+        secrets=normalized_secrets,
+        bind_channels=bind_channels,
+        unready_skill_action=unready_skill_action,
+    )
+    safe_result = _redact_setup_payload(result)
+    saved_secret_keys = sorted(normalized_secrets.keys())
+    changed_fields = sorted(config_patch.keys())
+    message = str(safe_result.get("message") or "").strip()
+    if result.get("ok"):
+        details: List[str] = []
+        if changed_fields:
+            details.append("changed " + ", ".join(changed_fields))
+        if saved_secret_keys:
+            details.append("saved credentials " + ", ".join(saved_secret_keys))
+        if details:
+            message = f"Updated OpenClaw setup for '{normalized_agent}': " + "; ".join(details) + "."
+    return {
+        "ok": bool(result.get("ok")),
+        "agent": normalized_agent,
+        "message": message or "OpenClaw setup update finished.",
+        "changed_fields": changed_fields,
+        "saved_secret_keys": saved_secret_keys,
+        "requires_confirmation": bool(result.get("requires_confirmation")),
+        "warnings": list(safe_result.get("warnings") or []),
+        "errors": list(safe_result.get("errors") or []),
+        "missing_credentials": list(safe_result.get("missing_credentials") or []),
+        "prepared_skills": list(safe_result.get("prepared_skills") or []),
+        "pending_skill_decision": safe_result.get("pending_skill_decision") or {},
+        "result": safe_result,
     }

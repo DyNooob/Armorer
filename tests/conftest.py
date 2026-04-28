@@ -11,6 +11,7 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 os.environ.setdefault("ARMORER_SANDBOX", "0")
+os.environ.setdefault("ARMORER_DISABLE_GATEWAY_AUTOSTART", "1")
 
 from armorer.config import ConfigManager
 from armorer.registry import AppRegistry

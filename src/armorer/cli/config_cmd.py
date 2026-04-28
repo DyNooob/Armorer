@@ -1,9 +1,8 @@
 """Config command implementation: interactive configuration menu."""
-import json
 import os
 import re
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Callable
 
 import questionary
 from rich.table import Table
@@ -21,7 +20,7 @@ def config_impl(print_logo: Callable[[], None], armorer_config_dir: Callable[[],
     choices = [
         "Change Model",
         "Update API Keys",
-        "Configure Guard",
+        "Configure Guard (Armorer Guard)",
         "Configure Daily Reports",
         "Configure Langfuse",
         "View Current Config",
@@ -203,25 +202,18 @@ def config_impl(print_logo: Callable[[], None], armorer_config_dir: Callable[[],
                         f"[green]✓ Langfuse base URL updated[/green]"
                     )
 
-        elif choice == "Configure Guard":
+        elif choice == "Configure Guard (Armorer Guard)":
             from armorer.security.conversation_guard import ConversationGuard
 
             guard = ConversationGuard(config_dir=armorer_config_dir())
 
             while True:
                 settings = guard.get_guard_settings()
-                status = guard.guard_status()
-                enabled = bool(settings.get("guard_enabled", settings.get("llm_guard_enabled", True)))
-                state_label = "on" if enabled else "off"
-                available_label = (
-                    "available" if status.get("available") else "not installed"
-                )
+                state_label = "on" if bool(settings.get("alerting_enabled", True)) else "off"
                 sub_choice = questionary.select(
-                    f"Guard settings (Armorer Guard is {state_label}, backend {available_label}):",
+                    f"Guard settings (Armorer Guard alerts are {state_label}):",
                     choices=[
-                        "Toggle Guard",
-                        "Configure Input Scanners",
-                        "Configure Output Scanners",
+                        "Toggle Guard Alerts",
                         "View Guard Status",
                         "Back",
                     ],
@@ -230,305 +222,35 @@ def config_impl(print_logo: Callable[[], None], armorer_config_dir: Callable[[],
                 if not sub_choice or sub_choice == "Back":
                     break
 
-                if sub_choice == "Toggle Guard":
-                    settings["guard_enabled"] = not enabled
+                if sub_choice == "Toggle Guard Alerts":
+                    settings["alerting_enabled"] = not bool(settings.get("alerting_enabled", True))
                     guard.save_guard_settings(settings)
                     cli_common.console.print(
-                        f"[green]✓ Guard {'enabled' if settings['guard_enabled'] else 'disabled'} in guard settings.[/green]"
-                    )
-                    continue
-
-                if sub_choice in {"Configure Input Scanners", "Configure Output Scanners"}:
-                    scanner_type = "input" if "Input" in sub_choice else "output"
-                    scanner_key = f"{scanner_type}_scanners"
-                    signatures = guard.available_scanners(scanner_type)
-                    scanner_cfg = settings.get(scanner_key, {})
-                    scanner_cfg = (
-                        scanner_cfg if isinstance(scanner_cfg, dict) else {}
-                    )
-                    unsupported = {"Anonymize", "Deanonymize"}
-                    hidden = sorted([n for n in signatures.keys() if n in unsupported])
-                    names = sorted([n for n in signatures.keys() if n not in unsupported])
-                    if not names:
-                        cli_common.console.print(
-                            f"[yellow]No {scanner_type} scanners discovered.[/yellow]"
-                        )
-                        continue
-                    if hidden:
-                        cli_common.console.print(
-                            f"[dim]Hidden unsupported scanners for this UI: {', '.join(hidden)}[/dim]"
-                        )
-
-                    current_enabled = {
-                        n
-                        for n, cfg in scanner_cfg.items()
-                        if isinstance(cfg, dict) and bool(cfg.get("enabled"))
-                    }
-
-                    def _plain_sig(sig: str, max_len: int = 88) -> str:
-                        text = " ".join(str(sig or "").split())
-                        if len(text) <= max_len:
-                            return text
-                        return text[: max_len - 1].rstrip() + "…"
-
-                    q_choices = [
-                        questionary.Choice(
-                            title=f"{name}  ({_plain_sig(signatures.get(name, '(unknown)'))})",
-                            value=name,
-                            checked=name in current_enabled,
-                        )
-                        for name in names
-                    ]
-                    selected = questionary.checkbox(
-                        f"Select enabled {scanner_type} scanners:",
-                        choices=q_choices,
-                    ).ask()
-                    if selected is None:
-                        continue
-
-                    selected_set = set(selected)
-                    new_cfg: dict[str, Any] = {}
-                    cancelled = False
-
-                    scanner_presets: Dict[
-                        str, List[Tuple[str, str, Dict[str, Any]]]
-                    ] = {
-                        "PromptInjection": [
-                            (
-                                "Recommended",
-                                "Balanced detection with scanner defaults.",
-                                {},
-                            ),
-                            (
-                                "Strict",
-                                "Catch more attacks (higher sensitivity).",
-                                {"threshold": 0.85},
-                            ),
-                            (
-                                "Conservative",
-                                "Fewer false positives.",
-                                {"threshold": 0.95},
-                            ),
-                        ],
-                        "Secrets": [
-                            (
-                                "Recommended",
-                                "Redact all detected secrets.",
-                                {},
-                            ),
-                            (
-                                "Mask only",
-                                "Mask secret substrings while preserving shape.",
-                                {"redact_mode": "mask"},
-                            ),
-                        ],
-                        "TokenLimit": [
-                            (
-                                "Recommended",
-                                "Limit to 8192 tokens per message.",
-                                {"limit": 8192},
-                            ),
-                            ("Tight", "Limit to 4096 tokens.", {"limit": 4096}),
-                            ("Large", "Limit to 16384 tokens.", {"limit": 16384}),
-                        ],
-                        "Toxicity": [
-                            ("Recommended", "Balanced toxicity filtering.", {}),
-                            ("Strict", "Stronger filtering.", {"threshold": 0.4}),
-                            (
-                                "Conservative",
-                                "Filter only high toxicity.",
-                                {"threshold": 0.8},
-                            ),
-                        ],
-                        "Sensitive": [
-                            (
-                                "Recommended",
-                                "Detect sensitive entities using defaults.",
-                                {},
-                            ),
-                            (
-                                "Strict",
-                                "Flag more potential sensitive entities.",
-                                {"threshold": 0.35},
-                            ),
-                            (
-                                "Conservative",
-                                "Flag only stronger sensitive matches.",
-                                {"threshold": 0.7},
-                            ),
-                        ],
-                        "Regex": [
-                            ("Recommended", "No custom patterns yet.", {}),
-                            (
-                                "Example blocklist",
-                                "Example patterns for token-like strings.",
-                                {
-                                    "patterns": [
-                                        "(?i)api[_-]?key\\s*[:=]\\s*[A-Za-z0-9_-]{16,}"
-                                    ],
-                                    "is_blocked": True,
-                                },
-                            ),
-                        ],
-                    }
-
-                    def _kwargs_choice(
-                        scanner_name: str, existing_kwargs: Dict[str, Any]
-                    ) -> Optional[Dict[str, Any]]:
-                        presets = scanner_presets.get(scanner_name, [])
-                        choices: List[questionary.Choice] = []
-                        if existing_kwargs:
-                            choices.append(
-                                questionary.Choice(
-                                    title=f"Keep current ({json.dumps(existing_kwargs, separators=(',', ':'))})",
-                                    value=("keep", existing_kwargs),
-                                )
-                            )
-                        for label, desc, payload in presets:
-                            preview = json.dumps(payload, separators=(",", ":"))
-                            choices.append(
-                                questionary.Choice(
-                                    title=f"{label}: {desc}  {preview}",
-                                    value=("preset", payload),
-                                )
-                            )
-                        choices.append(
-                            questionary.Choice(
-                                title="Custom JSON (advanced)",
-                                value=("custom", None),
-                            )
-                        )
-                        choice = questionary.select(
-                            f"{scanner_name}: choose kwargs preset",
-                            choices=choices,
-                        ).ask()
-                        if choice is None:
-                            return None
-                        mode, payload = choice
-                        if mode in {"keep", "preset"}:
-                            return dict(payload)
-                        raw = questionary.text(
-                            f"{scanner_name} kwargs JSON object.\n"
-                            "Accepted value types: string, number, boolean, array, object.\n"
-                            'Example: {"threshold":0.9} or {"limit":8192}',
-                            default=json.dumps(
-                                existing_kwargs, separators=(",", ":")
-                            ),
-                        ).ask()
-                        if raw is None:
-                            return None
-                        text = raw.strip()
-                        if not text:
-                            return dict(existing_kwargs)
-                        try:
-                            parsed = json.loads(text)
-                            if not isinstance(parsed, dict):
-                                raise ValueError("must be a JSON object")
-                            return parsed
-                        except Exception as e:
-                            cli_common.console.print(
-                                f"[yellow]⚠ Invalid JSON for {scanner_name} kwargs ({e}); keeping previous kwargs.[/yellow]"
-                            )
-                            return dict(existing_kwargs)
-
-                    for name in names:
-                        prev = scanner_cfg.get(name, {})
-                        prev = prev if isinstance(prev, dict) else {}
-                        kwargs_obj = prev.get("kwargs", {})
-                        kwargs_obj = (
-                            kwargs_obj if isinstance(kwargs_obj, dict) else {}
-                        )
-
-                        if name in selected_set:
-                            selected_kwargs = _kwargs_choice(name, kwargs_obj)
-                            if selected_kwargs is None:
-                                cancelled = True
-                                break
-                            new_cfg[name] = {
-                                "enabled": True,
-                                "kwargs": selected_kwargs,
-                            }
-                        else:
-                            new_cfg[name] = {
-                                "enabled": False,
-                                "kwargs": kwargs_obj,
-                            }
-
-                    if cancelled:
-                        cli_common.console.print(
-                            "[yellow]Scanner update canceled; no changes were saved.[/yellow]"
-                        )
-                        continue
-
-                    settings[scanner_key] = new_cfg
-                    guard.save_guard_settings(settings)
-                    cli_common.console.print(
-                        f"[green]✓ Updated {scanner_type} scanner configuration.[/green]"
+                        f"[green]✓ Armorer Guard alerts {'enabled' if settings['alerting_enabled'] else 'disabled'}.[/green]"
                     )
                     continue
 
                 if sub_choice == "View Guard Status":
                     settings = guard.get_guard_settings()
-                    status = guard.guard_status()
                     table = Table(
                         title="Armorer Guard Status", border_style="cyan"
                     )
                     table.add_column("Key", style="bold")
                     table.add_column("Value")
                     table.add_row(
-                        "settings_file", str(status.get("settings_file", ""))
+                        "settings_file", str(guard.settings_file)
                     )
-                    table.add_row(
-                        "guard_available", str(status.get("available"))
-                    )
-                    table.add_row(
-                        "guard_enabled", str(status.get("enabled"))
-                    )
-                    table.add_row(
-                        "backend",
-                        str(status.get("backend") or "-"),
-                    )
-                    table.add_row(
-                        "scanners_ready", str(status.get("scanners_ready"))
-                    )
-                    table.add_row(
-                        "input_loaded",
-                        ", ".join(status.get("input_loaded", [])) or "-",
-                    )
-                    table.add_row(
-                        "output_loaded",
-                        ", ".join(status.get("output_loaded", [])) or "-",
-                    )
-                    init_errors = status.get("init_errors", [])
-                    table.add_row(
-                        "init_errors",
-                        "; ".join(init_errors) if init_errors else "-",
-                    )
+                    table.add_row("guard_engine", "Armorer Guard")
+                    table.add_row("alerting_enabled", str(settings.get("alerting_enabled", True)))
+                    table.add_row("input_block_enabled", str(settings.get("input_block_enabled", True)))
+                    table.add_row("scanner_backend", str(guard.armorer_guard_status().get("backend", "rust:regex+heuristics")))
                     table.add_row(
                         "enabled_input_scanners",
-                        ", ".join(
-                            sorted(
-                                k
-                                for k, v in (
-                                    settings.get("input_scanners", {}) or {}
-                                ).items()
-                                if isinstance(v, dict) and v.get("enabled")
-                            )
-                        )
-                        or "-",
+                        "built-in Armorer Guard patterns",
                     )
                     table.add_row(
                         "enabled_output_scanners",
-                        ", ".join(
-                            sorted(
-                                k
-                                for k, v in (
-                                    settings.get("output_scanners", {}) or {}
-                                ).items()
-                                if isinstance(v, dict) and v.get("enabled")
-                            )
-                        )
-                        or "-",
+                        "built-in Armorer Guard patterns",
                     )
                     cli_common.console.print(table)
 

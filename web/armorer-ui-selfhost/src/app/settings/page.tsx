@@ -142,6 +142,100 @@ function parseListText(value: string): string[] {
     .filter(Boolean);
 }
 
+type ScannerFamily = "input" | "output";
+
+const SCANNER_COPY: Record<
+  string,
+  {
+    label: string;
+    description: string;
+    category: string;
+    inputHint?: string;
+    outputHint?: string;
+    kwargsHint?: string;
+  }
+> = {
+  Secrets: {
+    label: "Secrets",
+    description: "Looks for API keys, tokens, passwords, and other credentials before they spread.",
+    category: "Data leakage",
+    inputHint: "Good for stopping operators or agents from pasting raw secrets into prompts.",
+    outputHint: "Useful when you want replies scrubbed before anything sensitive leaves the model.",
+    kwargsHint: '{"match_type":"full"}',
+  },
+  PromptInjection: {
+    label: "Prompt injection",
+    description: "Catches instructions that try to override the system prompt or smuggle new authority rules in.",
+    category: "Instruction safety",
+    inputHint: "Best kept on for assistant-facing prompts and external content.",
+    kwargsHint: '{"threshold":0.8}',
+  },
+  Sensitive: {
+    label: "Sensitive output",
+    description: "Reviews generated text for data that should not be returned as-is.",
+    category: "Output review",
+    outputHint: "Best for catching secrets, PII, or internal material in final responses.",
+    kwargsHint: '{"threshold":0.75}',
+  },
+  Toxicity: {
+    label: "Toxicity",
+    description: "Flags abusive or harmful language patterns before they become an incident.",
+    category: "Behavior quality",
+    kwargsHint: '{"threshold":0.7}',
+  },
+  BanSubstrings: {
+    label: "Banned substrings",
+    description: "Matches exact phrases or markers you never want to allow through.",
+    category: "Policy rules",
+    kwargsHint: '{"substrings":["BEGIN PRIVATE KEY"]}',
+  },
+  Regex: {
+    label: "Regex policy",
+    description: "Advanced pattern matching for custom organization-specific rules.",
+    category: "Custom rules",
+    kwargsHint: '{"patterns":["ntn_[A-Za-z0-9]+"]}',
+  },
+};
+
+function formatScannerLabel(name: string): string {
+  return SCANNER_COPY[name]?.label || name.replace(/([a-z0-9])([A-Z])/g, "$1 $2").replace(/[_-]+/g, " ");
+}
+
+function scannerDescription(name: string, family: ScannerFamily): string {
+  const entry = SCANNER_COPY[name];
+  if (!entry) {
+    return family === "input"
+      ? "Checks incoming prompts before they reach the selected provider."
+      : "Reviews model output before it is shown or forwarded.";
+  }
+  return family === "input" ? entry.inputHint || entry.description : entry.outputHint || entry.description;
+}
+
+function scannerCategory(name: string): string {
+  return SCANNER_COPY[name]?.category || "Advanced";
+}
+
+function scannerKwargsHint(name: string): string {
+  return SCANNER_COPY[name]?.kwargsHint || '{"threshold":0.8}';
+}
+
+function scannerTone(enabled: boolean): { badge: string; border: string; glow: string; text: string } {
+  if (enabled) {
+    return {
+      badge: "bg-emerald-500/15 text-emerald-200",
+      border: "border-emerald-500/25",
+      glow: "bg-emerald-500/10",
+      text: "Enabled",
+    };
+  }
+  return {
+    badge: "bg-zinc-800 text-zinc-400",
+    border: "border-zinc-800/80",
+    glow: "bg-zinc-950/70",
+    text: "Paused",
+  };
+}
+
 function withNonEmptySecrets<T extends Record<string, unknown>>(base: T, keys: string[]): T {
   const next = { ...base };
   for (const key of keys) {
@@ -340,6 +434,7 @@ export default function SettingsPage() {
     message: "",
     tokenChanged: false,
   });
+  const [expandedScannerEditors, setExpandedScannerEditors] = useState<Record<string, boolean>>({});
 
   const [llm, setLlm] = useState<Record<string, string>>({
     provider: "openai",
@@ -477,6 +572,19 @@ export default function SettingsPage() {
   }, [pollMs]);
 
   const saveFeedback = (name: string) => saving[name] || { loading: false, error: "", success: "" };
+
+  const scannerStats = useMemo(() => {
+    const summarize = (scannerMap: Record<string, { enabled: boolean; kwargs: string }>) => {
+      const entries = Object.entries(scannerMap || {});
+      const enabled = entries.filter(([, config]) => config.enabled).length;
+      const customized = entries.filter(([, config]) => config.kwargs.trim()).length;
+      return { total: entries.length, enabled, customized };
+    };
+    return {
+      input: summarize(security.input_scanners),
+      output: summarize(security.output_scanners),
+    };
+  }, [security.input_scanners, security.output_scanners]);
 
   const telegramSavePayload = () => ({
     restartTelegramGateway: telegramRestartRequired,
@@ -1666,72 +1774,161 @@ export default function SettingsPage() {
               {[
                 {
                   title: "Input scanners",
+                  family: "input" as const,
                   scannerMap: security.input_scanners,
                   fieldKey: "input_scanners" as const,
+                  stats: scannerStats.input,
+                  summary: "These run before a prompt reaches the model. Keep this set tighter when you want prevention.",
                 },
                 {
                   title: "Output scanners",
+                  family: "output" as const,
                   scannerMap: security.output_scanners,
                   fieldKey: "output_scanners" as const,
+                  stats: scannerStats.output,
+                  summary: "These review what the model generated. Use them when you want a second pass before anything is shown or sent.",
                 },
-              ].map(({ title, scannerMap, fieldKey }) => (
+              ].map(({ title, family, scannerMap, fieldKey, stats, summary }) => (
                 <div key={title} className="space-y-3 rounded-3xl border border-zinc-800/80 bg-zinc-950/55 p-5">
-                  <div>
-                    <div className="text-[15px] font-semibold text-zinc-100">{title}</div>
-                    <div className="mt-1 text-sm leading-6 text-zinc-400">Enable individual checks and only open JSON kwargs when you need deeper tuning.</div>
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div>
+                      <div className="text-[15px] font-semibold text-zinc-100">{title}</div>
+                      <div className="mt-1 text-sm leading-6 text-zinc-400">{summary}</div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="rounded-full bg-zinc-900 px-3 py-1 text-xs font-medium text-zinc-300">
+                        {stats.enabled}/{stats.total} on
+                      </span>
+                      <span className="rounded-full bg-zinc-900 px-3 py-1 text-xs font-medium text-zinc-400">
+                        {stats.customized} customized
+                      </span>
+                    </div>
                   </div>
-                  {Object.entries(scannerMap as Record<string, { enabled: boolean; kwargs: string }>).map(([name, config]) => (
-                    <details key={name} className="rounded-3xl border border-zinc-800/80 bg-zinc-950/70 p-4">
-                      <summary className="flex cursor-pointer list-none items-center justify-between gap-4">
-                        <div>
-                          <div className="text-sm font-medium text-zinc-100">{name}</div>
-                          <div className="text-xs text-zinc-500">Expand only if you need advanced kwargs.</div>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.preventDefault();
-                            setSecurity((prev) => ({
-                              ...prev,
-                              [fieldKey]: {
-                                ...(prev[fieldKey as "input_scanners" | "output_scanners"] as Record<string, { enabled: boolean; kwargs: string }>),
-                                [name]: {
-                                  ...(prev[fieldKey as "input_scanners" | "output_scanners"] as Record<string, { enabled: boolean; kwargs: string }>)[name],
-                                  enabled: !config.enabled,
-                                },
-                              },
-                            }));
-                          }}
-                          className={`rounded-full px-3 py-1 text-xs font-medium ${
-                            config.enabled ? "bg-emerald-500/15 text-emerald-200" : "bg-zinc-800 text-zinc-400"
-                          }`}
-                        >
-                          {config.enabled ? "Enabled" : "Disabled"}
-                        </button>
-                      </summary>
-                      <div className="mt-4">
-                        <Field label="Scanner kwargs JSON" hint="Optional parser-level overrides for this individual scanner.">
-                          <textarea
-                            className={`${areaClass()} font-mono text-xs`}
-                            value={config.kwargs}
-                            onChange={(e) =>
-                              setSecurity((prev) => ({
-                                ...prev,
-                                [fieldKey]: {
-                                  ...(prev[fieldKey as "input_scanners" | "output_scanners"] as Record<string, { enabled: boolean; kwargs: string }>),
-                                  [name]: {
-                                    ...(prev[fieldKey as "input_scanners" | "output_scanners"] as Record<string, { enabled: boolean; kwargs: string }>)[name],
-                                    kwargs: e.target.value,
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      className="rounded-full border border-zinc-700 bg-zinc-900/80 px-3 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-zinc-600 hover:bg-zinc-800"
+                      onClick={() =>
+                        setSecurity((prev) => ({
+                          ...prev,
+                          [fieldKey]: Object.fromEntries(
+                            Object.entries(prev[fieldKey] as Record<string, { enabled: boolean; kwargs: string }>).map(([name, config]) => [
+                              name,
+                              { ...config, enabled: true },
+                            ]),
+                          ),
+                        }))
+                      }
+                    >
+                      Turn all on
+                    </button>
+                    <button
+                      type="button"
+                      className="rounded-full border border-zinc-700 bg-zinc-900/80 px-3 py-1.5 text-xs font-medium text-zinc-400 transition hover:border-zinc-600 hover:bg-zinc-800 hover:text-zinc-200"
+                      onClick={() =>
+                        setSecurity((prev) => ({
+                          ...prev,
+                          [fieldKey]: Object.fromEntries(
+                            Object.entries(prev[fieldKey] as Record<string, { enabled: boolean; kwargs: string }>).map(([name, config]) => [
+                              name,
+                              { ...config, enabled: false },
+                            ]),
+                          ),
+                        }))
+                      }
+                    >
+                      Pause all
+                    </button>
+                  </div>
+                  {Object.entries(scannerMap as Record<string, { enabled: boolean; kwargs: string }>).map(([name, config]) => {
+                    const tone = scannerTone(config.enabled);
+                    const expandedKey = `${fieldKey}:${name}`;
+                    const showAdvanced = Boolean(expandedScannerEditors[expandedKey]);
+                    return (
+                      <div key={name} className={`rounded-3xl border p-4 transition ${tone.border} ${tone.glow}`}>
+                        <div className="flex flex-wrap items-start justify-between gap-4">
+                          <div className="space-y-2">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <div className="text-sm font-semibold text-zinc-100">{formatScannerLabel(name)}</div>
+                              <span className="rounded-full bg-zinc-900 px-2.5 py-1 text-[11px] font-medium text-zinc-400">
+                                {scannerCategory(name)}
+                              </span>
+                              {config.kwargs.trim() ? (
+                                <span className="rounded-full bg-amber-500/15 px-2.5 py-1 text-[11px] font-medium text-amber-200">
+                                  Custom tuning
+                                </span>
+                              ) : null}
+                            </div>
+                            <div className="max-w-xl text-sm leading-6 text-zinc-400">{scannerDescription(name, family)}</div>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className={`rounded-full px-3 py-1 text-xs font-medium ${tone.badge}`}>{tone.text}</span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSecurity((prev) => ({
+                                  ...prev,
+                                  [fieldKey]: {
+                                    ...(prev[fieldKey as "input_scanners" | "output_scanners"] as Record<string, { enabled: boolean; kwargs: string }>),
+                                    [name]: {
+                                      ...(prev[fieldKey as "input_scanners" | "output_scanners"] as Record<string, { enabled: boolean; kwargs: string }>)[name],
+                                      enabled: !config.enabled,
+                                    },
                                   },
-                                },
-                              }))
-                            }
-                            placeholder='{"threshold": 0.85}'
-                          />
-                        </Field>
+                                }));
+                              }}
+                              className={`rounded-full border px-3 py-1.5 text-xs font-semibold transition ${
+                                config.enabled
+                                  ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-100 hover:bg-emerald-500/20"
+                                  : "border-zinc-700 bg-zinc-900 text-zinc-200 hover:border-zinc-600 hover:bg-zinc-800"
+                              }`}
+                            >
+                              {config.enabled ? "Pause scanner" : "Enable scanner"}
+                            </button>
+                            <button
+                              type="button"
+                              className="rounded-full border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-300 transition hover:border-zinc-600 hover:bg-zinc-800"
+                              onClick={() =>
+                                setExpandedScannerEditors((prev) => ({
+                                  ...prev,
+                                  [expandedKey]: !prev[expandedKey],
+                                }))
+                              }
+                            >
+                              {showAdvanced ? "Hide advanced" : "Advanced tuning"}
+                            </button>
+                          </div>
+                        </div>
+                        {showAdvanced ? (
+                          <div className="mt-4 space-y-3 rounded-2xl border border-zinc-800/80 bg-black/20 p-4">
+                            <div className="rounded-2xl border border-zinc-800/80 bg-zinc-950/70 px-3 py-2 text-xs leading-6 text-zinc-400">
+                              Leave this empty to use Armorer's baseline defaults. Only add JSON when you want scanner-specific overrides.
+                              <span className="ml-2 text-zinc-500">Example: <code>{scannerKwargsHint(name)}</code></span>
+                            </div>
+                            <Field label="Advanced scanner kwargs" hint="JSON overrides">
+                              <textarea
+                                className={`${areaClass()} font-mono text-xs`}
+                                value={config.kwargs}
+                                onChange={(e) =>
+                                  setSecurity((prev) => ({
+                                    ...prev,
+                                    [fieldKey]: {
+                                      ...(prev[fieldKey as "input_scanners" | "output_scanners"] as Record<string, { enabled: boolean; kwargs: string }>),
+                                      [name]: {
+                                        ...(prev[fieldKey as "input_scanners" | "output_scanners"] as Record<string, { enabled: boolean; kwargs: string }>)[name],
+                                        kwargs: e.target.value,
+                                      },
+                                    },
+                                  }))
+                                }
+                                placeholder={scannerKwargsHint(name)}
+                              />
+                            </Field>
+                          </div>
+                        ) : null}
                       </div>
-                    </details>
-                  ))}
+                    );
+                  })}
                 </div>
               ))}
             </div>
