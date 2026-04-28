@@ -1,0 +1,96 @@
+name: GitHub Agent Runner
+
+on:
+  workflow_dispatch:
+    inputs:
+      issue_number:
+        description: Specific issue number to run. Leave blank to auto-pick the next eligible issue.
+        required: false
+        type: string
+  issues:
+    types:
+      - opened
+      - reopened
+      - labeled
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+
+concurrency:
+  group: github-agent-runner
+  cancel-in-progress: false
+
+jobs:
+  run-issue:
+    if: |
+      github.event_name == 'workflow_dispatch' ||
+      (
+        github.event_name == 'issues' &&
+        (
+          startsWith(github.event.issue.title, '[Agent]') ||
+          github.event.label.name == 'agent-ready'
+        )
+      )
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+      ARMORER_SANDBOX: "0"
+      ISSUE_NUMBER: ${{ github.event.inputs.issue_number || github.event.issue.number || '' }}
+    steps:
+      - name: Checkout mainline
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: main
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Install Python dependencies
+        run: uv sync --dev
+
+      - name: Install Claude Code
+        run: npm install -g @anthropic-ai/claude-code
+
+      - name: Configure git identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Run GitHub issue workflow
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p .artifacts
+          if [[ -n "${ISSUE_NUMBER}" ]]; then
+            uv run python -m armorer.main github run-issue \
+              --repo "${GITHUB_REPOSITORY}" \
+              --issue-number "${ISSUE_NUMBER}" \
+              | tee .artifacts/github-agent-runner-result.json
+          else
+            uv run python -m armorer.main github run-issue \
+              --repo "${GITHUB_REPOSITORY}" \
+              | tee .artifacts/github-agent-runner-result.json
+          fi
+
+      - name: Upload workflow artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: github-agent-runner-${{ github.run_id }}
+          path: .artifacts/
+          if-no-files-found: ignore

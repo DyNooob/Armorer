@@ -35,6 +35,25 @@ from rich.panel import Panel
 runner = CliRunner()
 
 
+def test_root_cli_prints_workflow_hint_before_help(monkeypatch, tmp_path: Path):
+    monkeypatch.setattr("armorer.main._armorer_config_dir", lambda: tmp_path)
+    monkeypatch.setattr("armorer.cli.first_run.is_first_run_setup_complete", lambda _cfg_dir: True)
+    monkeypatch.setattr("armorer.cli.dashboard.should_use_dashboard", lambda: False)
+
+    result = runner.invoke(app, [])
+
+    assert result.exit_code == 0
+    assert "Workflow tip: this build includes GitHub issue planning for agentic development." in result.stdout
+    assert "Armorer: Secure AI Agent Orchestrator" in result.stdout
+
+
+def test_root_cli_registers_github_group():
+    result = runner.invoke(app, ["github", "plan", "--help"])
+
+    assert result.exit_code == 0
+    assert "GitHub repository in owner/name format." in result.stdout
+
+
 def test_ensure_host_core_process_reuses_live_core_without_spawning(tmp_path: Path, monkeypatch):
     config_dir = tmp_path / "armorer-config"
     config_dir.mkdir(parents=True)
