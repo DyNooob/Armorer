@@ -46,6 +46,11 @@ dependencies = [
 ]
 requires-python = ">=3.10"
 
+[project.optional-dependencies]
+guard = [
+    "armorer-guard>=0.1.1",
+]
+
 [project.urls]
 Homepage = "https://github.com/SecureNeural/Armorer"
 Repository = "https://github.com/SecureNeural/Armorer"

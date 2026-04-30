@@ -21,18 +21,32 @@ Recommended local prerequisites:
 - optional: Telegram bot tokens for chat and alerting flows
 - optional: Tailscale for private remote dashboard access
 
-### Option 1. Install the CLI
+### Option 1. Ask Codex or Claude Code to set it up
+
+Point your coding agent at this repository and ask it to run the setup for your machine:
+
+> Set up Armorer from https://github.com/SecureNeural/Armorer on this machine.
+> Follow the repository instructions and AGENTS.md. Install Armorer with Armorer
+> Guard when supported, verify Docker, configure the local runtime, start the
+> self-hosted UI, then help me install and configure OpenClaw through Armorer.
+> Do not report success until the Armorer CLI works, the UI is reachable, and the
+> runtime health checks pass.
+
+The agent should use Armorer's own CLI and setup flows instead of ad hoc shell
+commands whenever Armorer exposes a first-class command.
+
+### Option 2. Install the CLI yourself
 
 Install Armorer:
 
 ```bash
-pipx install armorer
+pipx install "armorer[guard]"
 ```
 
 Or use `pip` directly:
 
 ```bash
-pip install armorer
+pip install "armorer[guard]"
 ```
 
 Configure the default model provider:
@@ -53,12 +67,20 @@ Open the local UI:
 http://127.0.0.1:3000
 ```
 
-### Option 2. Run from source
+If Armorer Guard is not available for your platform, install plain Armorer:
+
+```bash
+pipx install armorer
+```
+
+Armorer will still run with a basic built-in scanner.
+
+### Option 3. Run from source
 
 ```bash
 git clone https://github.com/SecureNeural/Armorer.git
 cd Armorer
-pip install -e .
+pip install -e ".[guard]"
 armorer --help
 ```
 
@@ -119,6 +141,12 @@ Armorer includes security controls for agent operations:
 - guard controls for steering, shutdown, restart, and scan actions
 
 Armorer Guard is developed separately from this public repository. Public Armorer can use the private Guard binary/package when installed and falls back to a basic built-in scanner when it is not available.
+
+Install the stronger binary scanner with:
+
+```bash
+pip install armorer-guard
+```
 
 ## Useful Commands
 
