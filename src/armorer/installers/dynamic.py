@@ -10,6 +10,7 @@ import logging
 import typer
 import json
 import shutil
+import shlex
 from collections import deque
 from typing import List, Dict, Any, Optional
 from pydantic import BaseModel, Field, field_validator
@@ -475,6 +476,11 @@ class DynamicInstaller(BaseInstaller):
         if self._compose_cmd_cache is not None:
             return list(self._compose_cmd_cache)
 
+        override = str(os.getenv("ARMORER_COMPOSE_CMD") or "").strip()
+        if override:
+            self._compose_cmd_cache = shlex.split(override)
+            return list(self._compose_cmd_cache)
+
         try:
             from armorer.docker_runner import compose_version as _compose_version_check
             res = _compose_version_check()
@@ -602,6 +608,21 @@ class DynamicInstaller(BaseInstaller):
             cmd.extend(["--label", f"armorer.openclaw.source_rev={source_rev}"])
         cmd.append(".")
         res = self._run_with_live_logs(cmd, cwd=cwd, label=label, check=False, env=env)
+        if res.returncode != 0:
+            output = (res.stdout or "") + "\n" + (res.stderr or "")
+            normalized = " ".join(output.lower().split())
+            if "unknown flag: --load" in normalized or "docker buildx" in normalized:
+                fallback_cmd = ["docker", "build", "--progress=plain", "-t", image]
+                if source_rev:
+                    fallback_cmd.extend(["--label", f"armorer.openclaw.source_rev={source_rev}"])
+                fallback_cmd.append(".")
+                res = self._run_with_live_logs(
+                    fallback_cmd,
+                    cwd=cwd,
+                    label=f"{label} with docker build",
+                    check=False,
+                    env=env,
+                )
         if res.returncode != 0 and _looks_like_host_disk_full(res.stdout or ""):
             _render_host_disk_full_panel(label, res.stdout or "")
         elif res.returncode != 0 and _looks_like_docker_storage_io_error(res.stdout or ""):
@@ -1049,21 +1070,23 @@ class DynamicInstaller(BaseInstaller):
                 capture_output=True,
                 text=True,
             )
-            return res.returncode == 0
+            if res.returncode == 0:
+                return True
         except Exception:
-            # Fallback for older docker installs.
-            docker_compose = shutil.which("docker-compose")
-            if not docker_compose:
-                return False
-            try:
-                compose_v1 = subprocess.run(
-                    [docker_compose, "version"],
-                    capture_output=True,
-                    text=True,
-                )
-                return compose_v1.returncode == 0
-            except Exception:
-                return False
+            pass
+        # Fallback for installs that expose Compose as a standalone shim.
+        docker_compose = shutil.which("docker-compose")
+        if not docker_compose:
+            return False
+        try:
+            compose_v1 = subprocess.run(
+                [docker_compose, "version"],
+                capture_output=True,
+                text=True,
+            )
+            return compose_v1.returncode == 0
+        except Exception:
+            return False
 
     def _is_openclaw_target(self) -> bool:
         playbook = self._active_playbook or resolve_playbook(self.app_name)

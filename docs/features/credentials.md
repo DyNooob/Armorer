@@ -36,4 +36,4 @@ Armorer remembers your secrets so you don't have to look them up for every new a
 2.  **Auto-Fill**: If you've saved this key before, Armorer asks: *"Found existing credential. Use it?"*
 3.  **Auto-Save**: If you enter a *new* key manually, Armorer offers to save it to the secure Vault for future use.
 
-The Vault mapping is stored in `~/.armorer/vault.json`, but the actual secret values remain encrypted in your OS Keyring.
+The Vault is stored in `~/.armorer/vault.json` with owner-only file permissions. Treat this file as sensitive local secret material and protect the host account accordingly.

@@ -126,6 +126,8 @@ class Harness:
         env["ARMORER_SANDBOX"] = "0"
         env["PYTHONUNBUFFERED"] = "1"
         env["OPENCLAW_IMAGE"] = self.openclaw_image
+        if os.getenv("ARMORER_COMPOSE_CMD"):
+            env["ARMORER_COMPOSE_CMD"] = os.getenv("ARMORER_COMPOSE_CMD", "")
         env.setdefault("UV_LINK_MODE", "copy")
         return env
 
@@ -405,10 +407,10 @@ class Harness:
                 time.sleep(1.0)
         raise HarnessError(f"Timed out waiting for {path}: {last_error}")
 
-    def wait_for_job(self, job_id: str, *, timeout: int = 1800) -> dict[str, Any]:
+    def wait_for_job(self, job_id: str, *, token: str, timeout: int = 1800) -> dict[str, Any]:
         deadline = time.time() + timeout
         while time.time() < deadline:
-            payload = self.api_request("GET", f"/api/jobs/{job_id}")
+            payload = self.api_request("GET", f"/api/jobs/{job_id}", token=token)
             status = str(payload.get("status") or "").strip().lower()
             if status in {"completed", "failed"}:
                 if status != "completed":
@@ -610,7 +612,7 @@ class Harness:
         job_id = str(payload.get("job_id") or "").strip()
         if not job_id:
             raise HarnessError("Install action did not return a job id")
-        self.wait_for_job(job_id, timeout=self.args.install_timeout)
+        self.wait_for_job(job_id, token=token, timeout=self.args.install_timeout)
         installed = self.api_request("GET", "/api/agents/installed")
         installed_items = installed.get("agents", installed.get("items", []))
         aliases = {str(item.get("alias") or "").strip() for item in installed_items or []}

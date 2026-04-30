@@ -2,6 +2,10 @@ import { NextRequest, NextResponse } from "next/server";
 
 const UI_TOKEN_HEADER = "X-ARMORER-UI-TOKEN";
 
+function serverUiToken(): string {
+  return String(process.env.ARMORER_UI_API_TOKEN || process.env.ARMORER_UI_DEFAULT_TOKEN || "").trim();
+}
+
 function candidateApiBases(): string[] {
   const raw = [
     process.env.ARMORER_API_BASE || "",
@@ -61,7 +65,7 @@ export async function proxyGet(
   path: string,
 ): Promise<NextResponse> {
   const headers: Record<string, string> = {};
-  const uiToken = req?.headers.get(UI_TOKEN_HEADER);
+  const uiToken = serverUiToken() || req?.headers.get(UI_TOKEN_HEADER);
   if (uiToken) {
     headers[UI_TOKEN_HEADER] = uiToken;
   }
@@ -78,7 +82,7 @@ export async function proxyPost(
 ): Promise<NextResponse> {
   const headers: Record<string, string> = {};
   const contentType = req.headers.get("content-type");
-  const uiToken = req.headers.get(UI_TOKEN_HEADER);
+  const uiToken = serverUiToken() || req.headers.get(UI_TOKEN_HEADER);
   if (contentType) {
     headers["content-type"] = contentType;
   }

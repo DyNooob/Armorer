@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 from typing import Any, Optional
 
@@ -22,10 +23,20 @@ _DISK_FULL_PATTERNS = (
     "errno 28",
 )
 
+_COMPOSE_BUILDKIT_UNAVAILABLE_PATTERNS = (
+    "requires buildx plugin",
+    "the --mount option requires buildkit",
+)
+
 
 def _looks_like_disk_full(output: str) -> bool:
     normalized = " ".join(str(output or "").lower().split())
     return any(pattern in normalized for pattern in _DISK_FULL_PATTERNS)
+
+
+def _looks_like_compose_buildkit_unavailable(output: str) -> bool:
+    normalized = " ".join(str(output or "").lower().split())
+    return any(pattern in normalized for pattern in _COMPOSE_BUILDKIT_UNAVAILABLE_PATTERNS)
 
 
 def _output_tail(output: str, *, limit: int = 1200) -> str:
@@ -138,6 +149,16 @@ def _build_local_image_with_enospc_retry(
         output = (getattr(result, "stdout", "") or "") + "\n" + (getattr(result, "stderr", "") or "")
 
     raise typer.Exit(f"Docker image build failed for {image}:\n{_output_tail(output)}")
+
+
+def _wait_for_local_image(installer: Any, image: str, *, timeout: float = 30.0) -> bool:
+    """Docker Desktop can take a moment to expose a just-loaded image tag."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if installer._docker_image_exists(image):
+            return True
+        time.sleep(1.0)
+    return bool(installer._docker_image_exists(image))
 
 
 def _stage_openclaw_bundled_plugin_deps(installer: Any, image: str, *, console: Any) -> None:
@@ -291,13 +312,28 @@ def ensure_local_compose_images_impl(
             console.print(
                 f"  [dim]Building missing local image via compose: {svc_name} -> {image}[/dim]"
             )
-            installer._run_with_live_logs(
+            result = installer._run_with_live_logs(
                 installer._compose_cmd() + ["build", svc_name],
                 cwd=installer._docker_compose_cwd,
                 label=f"Building image for {svc_name}",
                 check=False,
+                env=installer._docker_compose_env(),
             )
-            if not installer._docker_image_exists(image):
+            if getattr(result, "returncode", 1) != 0:
+                output = (getattr(result, "stdout", "") or "") + "\n" + (getattr(result, "stderr", "") or "")
+                if _looks_like_compose_buildkit_unavailable(output):
+                    console.print(
+                        "  [yellow]Compose cannot use BuildKit here; falling back to docker buildx.[/yellow]"
+                    )
+                    _build_local_image_with_enospc_retry(
+                        installer,
+                        image,
+                        source_rev,
+                        console=console,
+                    )
+                else:
+                    raise typer.Exit(f"Docker compose build failed for {svc_name}:\n{_output_tail(output)}")
+            if not _wait_for_local_image(installer, image):
                 if _retag_matching_openclaw_local_image(
                     installer,
                     image,

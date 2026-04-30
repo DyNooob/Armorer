@@ -52,14 +52,27 @@ class ConfigManager:
         )
         # Create .env if it doesn't exist
         self.env_path.parent.mkdir(parents=True, exist_ok=True)
+        self.CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(self.CONFIG_DIR, 0o700)
+        except Exception:
+            pass
         if not self.env_path.exists():
             with open(self.env_path, "w") as f:
                 f.write("# Armorer Configuration\n")
         
         self.VAULT_FILE.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(self.VAULT_FILE.parent, 0o700)
+        except Exception:
+            pass
         if not self.VAULT_FILE.exists():
             with open(self.VAULT_FILE, "w") as f:
                 json.dump({"keys": {}, "secrets": {}}, f)
+            try:
+                os.chmod(self.VAULT_FILE, 0o600)
+            except Exception:
+                pass
 
         # Detect Docker environment
         self.is_docker = os.path.exists('/.dockerenv')

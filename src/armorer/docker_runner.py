@@ -12,6 +12,7 @@ from __future__ import annotations
 import json as _json
 import logging
 import os
+import shlex
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -43,6 +44,13 @@ def _env_map(env: Optional[Mapping[str, str]] = None) -> Optional[Dict[str, str]
     if env is None:
         return None
     return {str(k): str(v) for k, v in env.items()}
+
+
+def _compose_cmd(*parts: str) -> List[str]:
+    override = str(os.getenv("ARMORER_COMPOSE_CMD") or "").strip()
+    if override:
+        return [*shlex.split(override), *parts]
+    return ["docker", "compose", *parts]
 
 
 def docker_ps(
@@ -425,7 +433,7 @@ def compose_ps(
     timeout: Optional[int] = None,
 ) -> DockerResult:
     """Run `docker compose ps` from a given directory."""
-    cmd: List[str] = ["docker", "compose", "ps"]
+    cmd: List[str] = _compose_cmd("ps")
     if args:
         cmd.extend(list(args))
     proc = subprocess.run(
@@ -451,7 +459,7 @@ def compose_generic(
     check: bool = False,
 ) -> DockerResult:
     """Run a generic `docker compose ...` command."""
-    cmd: List[str] = ["docker", "compose", *[str(p) for p in subcommand]]
+    cmd: List[str] = _compose_cmd(*[str(p) for p in subcommand])
     proc = subprocess.run(
         cmd,
         cwd=str(cwd),
@@ -624,7 +632,7 @@ def compose_up(
     timeout: Optional[int] = None,
 ) -> DockerResult:
     """Run `docker compose up [-d] [--remove-orphans] [services]`."""
-    cmd: List[str] = ["docker", "compose"]
+    cmd: List[str] = _compose_cmd()
     for p in (profiles or []):
         cmd.extend(["--profile", str(p)])
     cmd.append("up")
@@ -669,7 +677,7 @@ def compose_down(
     timeout: Optional[int] = None,
 ) -> DockerResult:
     """Run `docker compose down` (optionally with -v / --remove-orphans)."""
-    cmd: List[str] = ["docker", "compose", "down"]
+    cmd: List[str] = _compose_cmd("down")
     if volumes:
         cmd.append("-v")
     if remove_orphans:
@@ -706,7 +714,7 @@ def compose_run(
     stderr: Optional[int] = None,
 ) -> DockerResult:
     """Run `docker compose run [--rm] [-T] [--entrypoint X] <service> [args]`."""
-    cmd: List[str] = ["docker", "compose", "run"]
+    cmd: List[str] = _compose_cmd("run")
     if rm:
         cmd.append("--rm")
     if no_tty:
@@ -744,7 +752,7 @@ def compose_logs(
     timeout: Optional[int] = None,
 ) -> DockerResult:
     """Run `docker compose logs [--tail N] [services]`."""
-    cmd: List[str] = ["docker", "compose", "logs"]
+    cmd: List[str] = _compose_cmd("logs")
     if tail is not None:
         cmd.extend(["--tail", str(tail)])
     for svc in (services or []):
@@ -770,7 +778,7 @@ def compose_build(
     services: Optional[Sequence[str]] = None,
 ) -> DockerResult:
     """Run `docker compose build [services]`."""
-    cmd: List[str] = ["docker", "compose", "build"]
+    cmd: List[str] = _compose_cmd("build")
     for svc in (services or []):
         cmd.append(str(svc))
     proc = subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True)
@@ -786,7 +794,7 @@ def compose_config(
     timeout: Optional[int] = None,
 ) -> DockerResult:
     """Run `docker compose config` to validate compose files."""
-    cmd = ["docker", "compose", "config"]
+    cmd = _compose_cmd("config")
     if quiet:
         cmd.append("-q")
     proc = subprocess.run(
@@ -811,7 +819,7 @@ def compose_stop(
     timeout: Optional[int] = None,
 ) -> DockerResult:
     """Run `docker compose stop`."""
-    cmd = ["docker", "compose", "stop"]
+    cmd = _compose_cmd("stop")
     proc = subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True, timeout=timeout)
     return DockerResult(args=cmd, returncode=proc.returncode,
                         stdout=getattr(proc, "stdout", None) or "", stderr=getattr(proc, "stderr", None) or "")
@@ -823,7 +831,7 @@ def compose_restart(
     timeout: Optional[int] = None,
 ) -> DockerResult:
     """Run `docker compose restart`."""
-    cmd = ["docker", "compose", "restart"]
+    cmd = _compose_cmd("restart")
     proc = subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True, timeout=timeout)
     return DockerResult(args=cmd, returncode=proc.returncode,
                         stdout=getattr(proc, "stdout", None) or "", stderr=getattr(proc, "stderr", None) or "")
@@ -831,7 +839,7 @@ def compose_restart(
 
 def compose_version(*, short: bool = False) -> DockerResult:
     """Check if `docker compose` (v2) is available."""
-    cmd = ["docker", "compose", "version"]
+    cmd = _compose_cmd("version")
     if short:
         cmd.append("--short")
     try:
@@ -853,7 +861,7 @@ def compose_exec(
     timeout: Optional[int] = None,
 ) -> DockerResult:
     """Run `docker compose exec [-T] <service> [args]`."""
-    cmd: List[str] = ["docker", "compose", "exec"]
+    cmd: List[str] = _compose_cmd("exec")
     if no_tty:
         cmd.append("-T")
     cmd.append(str(service))
@@ -917,7 +925,7 @@ def compose_up_streaming(
     detach: bool = True,
 ) -> subprocess.Popen:
     """Start `docker compose up` with streaming output."""
-    cmd: List[str] = ["docker", "compose"]
+    cmd: List[str] = _compose_cmd()
     for p in (profiles or []):
         cmd.extend(["--profile", str(p)])
     cmd.append("up")

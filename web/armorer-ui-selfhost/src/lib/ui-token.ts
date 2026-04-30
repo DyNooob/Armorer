@@ -1,13 +1,13 @@
 export const UI_TOKEN_KEY = "armorer.uiToken";
 export const UI_TOKEN_OVERRIDE_KEY = "armorer.uiToken.manualOverride";
 export const UI_TOKEN_EVENT = "armorer:ui-token-change";
+export const SERVER_SESSION_TOKEN = "__armorer_server_session__";
 
 type PersistUiTokenOptions = {
   manual?: boolean;
 };
 
 type BootstrapPayload = {
-  defaultUiToken?: string;
   configured?: boolean;
 };
 
@@ -41,7 +41,7 @@ async function fetchBootstrapUiToken(): Promise<string> {
     const res = await fetch("/api/bootstrap", { cache: "no-store" });
     if (!res.ok) return "";
     const data = (await res.json()) as BootstrapPayload;
-    return String(data?.defaultUiToken || "").trim();
+    return data?.configured ? SERVER_SESSION_TOKEN : "";
   } catch {
     return "";
   }
@@ -55,7 +55,6 @@ export async function loadInitialUiToken(): Promise<string> {
 
   const bootstrapped = await fetchBootstrapUiToken();
   if (bootstrapped) {
-    persistUiToken(bootstrapped, { manual: false });
     return bootstrapped;
   }
 
@@ -66,7 +65,6 @@ export async function loadInitialUiToken(): Promise<string> {
 export async function refreshUiTokenFromBootstrap(): Promise<string> {
   const token = await fetchBootstrapUiToken();
   if (token) {
-    persistUiToken(token, { manual: false });
     return token;
   }
   clearPersistedUiToken();
