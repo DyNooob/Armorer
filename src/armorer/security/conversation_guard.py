@@ -441,15 +441,17 @@ class ConversationGuard:
 
     def armorer_guard_status(self) -> dict[str, Any]:
         available = armorer_guard.armorer_guard_available()
+        backend = armorer_guard.armorer_guard_backend()
+        scanner_name = "ArmorerGuard" if backend != "builtin_fallback" else "BuiltinFallbackGuard"
         return {
             "available": available,
             "enabled": available,
             "scanners_ready": available,
-            "input_loaded": ["RustArmorerGuard"] if available else [],
-            "output_loaded": ["RustArmorerGuard"] if available else [],
+            "input_loaded": [scanner_name] if available else [],
+            "output_loaded": [scanner_name] if available else [],
             "init_errors": list(self._scanner_init_errors),
             "settings_file": str(self.settings_file),
-            "backend": "rust:regex+heuristics",
+            "backend": backend,
         }
 
     def conversation_id(self, source: str, metadata: Optional[Dict[str, Any]]) -> str:

@@ -243,7 +243,7 @@ def config_impl(print_logo: Callable[[], None], armorer_config_dir: Callable[[],
                     table.add_row("guard_engine", "Armorer Guard")
                     table.add_row("alerting_enabled", str(settings.get("alerting_enabled", True)))
                     table.add_row("input_block_enabled", str(settings.get("input_block_enabled", True)))
-                    table.add_row("scanner_backend", str(guard.armorer_guard_status().get("backend", "rust:regex+heuristics")))
+                    table.add_row("scanner_backend", str(guard.armorer_guard_status().get("backend", "unavailable")))
                     table.add_row(
                         "enabled_input_scanners",
                         "built-in Armorer Guard patterns",

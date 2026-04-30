@@ -20,12 +20,7 @@ class RustGuardUnavailable(RuntimeError):
     pass
 
 
-_BUILT = False
 _SUBPROCESS_RUN = subprocess.run
-
-
-def _repo_root() -> Path:
-    return Path(__file__).resolve().parents[3]
 
 
 def _binary_name() -> str:
@@ -37,13 +32,9 @@ def _candidate_binaries() -> list[Path]:
     candidates: list[Path] = []
     if env_bin:
         candidates.append(Path(env_bin).expanduser())
-    root = _repo_root()
     candidates.extend(
         [
-            root / "target" / "release" / _binary_name(),
-            root / "target" / "debug" / _binary_name(),
-            root / "rust" / "armorer-guard" / "target" / "release" / _binary_name(),
-            root / "rust" / "armorer-guard" / "target" / "debug" / _binary_name(),
+            Path.home() / ".armorer" / "bin" / _binary_name(),
             Path("/usr/local/bin") / _binary_name(),
         ]
     )
@@ -60,38 +51,44 @@ def _find_binary() -> Path | None:
     return None
 
 
-def _build_binary() -> Path | None:
-    global _BUILT
-    if _BUILT:
-        return _find_binary()
-    _BUILT = True
-    if shutil.which("cargo") is None:
-        return None
-    root = _repo_root()
-    try:
-        _SUBPROCESS_RUN(
-            ["cargo", "build", "--release", "-p", "armorer-guard"],
-            cwd=root,
-            capture_output=True,
-            text=True,
-            timeout=120,
-            check=False,
-        )
-    except Exception:
-        return None
-    return _find_binary()
+def _inspect_with_python_backend(text: str) -> RustGuardResult:
+    from armorer.security.guard_backend import inspect_input_text
+
+    result = inspect_input_text(str(text or ""))
+    return RustGuardResult(
+        sanitized_text=result.sanitized_text,
+        suspicious=result.suspicious,
+        reasons=sorted({str(reason) for reason in result.reasons if str(reason)}),
+        confidence=round(float(result.confidence or 0.0), 2),
+    )
 
 
 def armorer_guard_available() -> bool:
-    return _find_binary() is not None or _build_binary() is not None
+    if _find_binary() is not None:
+        return True
+    try:
+        from armorer.security.guard_backend import backend_status
+
+        return bool(backend_status().get("available"))
+    except Exception:
+        return False
+
+
+def armorer_guard_backend() -> str:
+    if _find_binary() is not None:
+        return "external_binary"
+    try:
+        from armorer.security.guard_backend import backend_status
+
+        return str(backend_status().get("source") or "unavailable")
+    except Exception:
+        return "unavailable"
 
 
 def inspect_text(text: str) -> RustGuardResult:
-    binary = _find_binary() or _build_binary()
+    binary = _find_binary()
     if binary is None:
-        raise RustGuardUnavailable(
-            "Armorer Guard Rust binary is unavailable. Run `cargo build --release -p armorer-guard`."
-        )
+        return _inspect_with_python_backend(text)
 
     try:
         completed = _SUBPROCESS_RUN(

@@ -40,9 +40,16 @@ except Exception:  # pragma: no cover
     def _sanitize_text(text: str) -> str:
         redacted = str(text or "")
         redacted = re.sub(r"\b\d{5,}:[A-Za-z0-9_-]{20,}\b", "[REDACTED_TELEGRAM_TOKEN]", redacted)
+        redacted = re.sub(r"(?i)\b(ntn_[A-Za-z0-9]{24,})\b", "[REDACTED_NOTION_KEY]", redacted)
+        redacted = re.sub(r"\b(gh[pousr]_[A-Za-z0-9_]{20,})\b", "[REDACTED_GITHUB_TOKEN]", redacted)
         redacted = re.sub(r"(?i)\b(sk-or-v1-[A-Za-z0-9]{32,})\b", "[REDACTED_OPENROUTER_KEY]", redacted)
         redacted = re.sub(r"(?i)\b(sk-(?:proj-)?[A-Za-z0-9_-]{20,})\b", "[REDACTED_OPENAI_KEY]", redacted)
         redacted = re.sub(r"(?i)\b(AIza[0-9A-Za-z\-_]{20,})\b", "[REDACTED_GEMINI_KEY]", redacted)
+        redacted = re.sub(
+            r"\b([A-Z][A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD)[A-Z0-9_]*)\b\s*([=:])\s*([^\s,;]+)",
+            r"\1\2[REDACTED_SECRET_VALUE]",
+            redacted,
+        )
         redacted = re.sub(
             r"(?ix)\b(?:api[\s_-]*key|access[\s_-]*token|token|secret|password|passwd)\b\s*(?:is|=|:)\s*([A-Za-z0-9._~:/+=-]{12,})",
             "[REDACTED_SECRET]",

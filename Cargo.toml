@@ -1,3 +1,0 @@
-[workspace]
-members = ["rust/armorer-guard"]
-resolver = "2"

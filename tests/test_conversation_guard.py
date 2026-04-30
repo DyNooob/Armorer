@@ -85,15 +85,15 @@ def test_guard_creates_default_settings_file(tmp_path: Path):
     assert isinstance(settings.get("output_scanners"), dict)
 
 
-def test_guard_always_uses_armorer_guard_only(tmp_path: Path):
+def test_guard_reports_active_scanner_backend(tmp_path: Path):
     guard = ConversationGuard(config_dir=tmp_path)
     status = guard.armorer_guard_status()
 
     assert status["available"] is True
     assert status["enabled"] is True
-    assert status["input_loaded"] == ["RustArmorerGuard"]
-    assert status["output_loaded"] == ["RustArmorerGuard"]
-    assert status["backend"] == "rust:regex+heuristics"
+    assert status["input_loaded"]
+    assert status["output_loaded"]
+    assert status["backend"] in {"external_binary", "armorer_guard", "builtin_fallback"}
 
 
 def test_guard_settings_persist_scanner_changes(tmp_path: Path):

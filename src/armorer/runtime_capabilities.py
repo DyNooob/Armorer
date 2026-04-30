@@ -1,7 +1,7 @@
 """Runtime capability helpers.
 
-Armorer Guard is built into this package, so it does not need model hardware,
-optional scanner packages, or runtime installation.
+Armorer ships with a basic scanner fallback and can use the private Armorer Guard
+binary/package when it is installed.
 """
 
 from __future__ import annotations
