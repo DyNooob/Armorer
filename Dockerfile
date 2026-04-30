@@ -1,10 +1,3 @@
-FROM rust:1.76 AS guard-builder
-
-WORKDIR /build
-COPY Cargo.toml /build/
-COPY rust/ /build/rust/
-RUN cargo build --release -p armorer-guard
-
 FROM python:3.12
 
 WORKDIR /app
@@ -64,13 +57,11 @@ RUN pip install --no-cache-dir \
 COPY src/ /app/src
 COPY pyproject.toml /app/
 COPY README.md /app/
-COPY Cargo.toml /app/
-COPY rust/ /app/rust/
-COPY --from=guard-builder /build/target/release/armorer-guard /usr/local/bin/armorer-guard
 ENV PYTHONPATH=/app/src
 
-# Install the project itself to get the 'armorer' command.
-RUN pip install -e .
+# Install the project itself to get the 'armorer' command. The Guard backend is
+# delivered as a binary package so the public image never needs private source.
+RUN pip install -e ".[guard]"
 
 # Set up persistent config directory
 RUN mkdir -p /root/.armorer
