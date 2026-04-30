@@ -58,10 +58,10 @@ jobs:
         run: uv run pytest tests/test_app_configure.py tests/test_openclaw_config.py tests/test_daily_report.py -q
 
       - name: Build Python distributions
-        run: uv build
+        run: uv build --out-dir dist-python
 
       - name: Validate Python distributions
-        run: uvx twine check dist/*
+        run: uvx twine check dist-python/*
 
       - name: Build self-hosted UI
         working-directory: web/armorer-ui-selfhost
@@ -71,11 +71,12 @@ jobs:
 
       - name: Package UI artifact
         run: |
+          mkdir -p dist-artifacts
           ui_files=(.next package.json package-lock.json next.config.ts)
           if [ -d web/armorer-ui-selfhost/public ]; then
             ui_files+=(public)
           fi
-          tar -czf "dist/armorer-ui-selfhost-${{ steps.meta.outputs.version }}.tar.gz" \
+          tar -czf "dist-artifacts/armorer-ui-selfhost-${{ steps.meta.outputs.version }}.tar.gz" \
             -C web/armorer-ui-selfhost "${ui_files[@]}"
 
       - name: Set up Docker Buildx
@@ -102,7 +103,7 @@ jobs:
       - name: Publish package to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
-          packages-dir: dist
+          packages-dir: dist-python
           skip-existing: true
 
       - name: Create GitHub release
@@ -111,9 +112,9 @@ jobs:
           tag_name: ${{ steps.meta.outputs.tag }}
           generate_release_notes: true
           files: |
-            dist/armorer-*.tar.gz
-            dist/armorer-*.whl
-            dist/armorer-ui-selfhost-*.tar.gz
+            dist-python/armorer-*.tar.gz
+            dist-python/armorer-*.whl
+            dist-artifacts/armorer-ui-selfhost-*.tar.gz
           body: |
             Recommended install channels:
             - Docker / GHCR: `${{ steps.meta.outputs.ghcr_image }}`
