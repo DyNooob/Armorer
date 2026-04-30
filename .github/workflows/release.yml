@@ -109,6 +109,5 @@ jobs:
           body: |
             Recommended install channels:
             - Docker / GHCR: `${{ steps.meta.outputs.ghcr_image }}`
-            - Python CLI: `pipx install armorer==${{ steps.meta.outputs.version }}`
+            - Python CLI: `pipx install "armorer[guard]==${{ steps.meta.outputs.version }}"`
             - Web UI bundle: attached as `armorer-ui-selfhost-${{ steps.meta.outputs.version }}.tar.gz`
-

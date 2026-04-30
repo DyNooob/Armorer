@@ -10,8 +10,8 @@ This directory contains the official expanding E2E harness for Armorer.
 2. removes leftover E2E Docker resources for the selected alias
 3. prunes unused Docker data by default
 4. verifies Docker has at least 20GB of configured disk/free space
-5. copies or clones Armorer into a fresh workspace
-6. follows the public source-install path from the docs (`uv sync`)
+5. prepares a fresh workspace
+6. installs Armorer either from source (`uv sync`) or as an external user from PyPI (`pip install "armorer[guard]"`)
 7. starts Armorer Core and the host UI API in that isolated environment
 8. configures the primary Armorer model provider
 9. optionally configures Armorer Telegram if dedicated test secrets are present
@@ -35,9 +35,18 @@ For this first pass, the harness sets:
 That keeps Armorer's control plane isolated while still using Docker for managed
 agents such as OpenClaw.
 
-By default the harness uses `--source-mode copy`, which is what we want for
-local Mac/Pi iteration because it includes uncommitted edits. Use
-`--source-mode clone` when you want strict git-ref reproduction.
+By default the harness uses `--install-mode source` and `--source-mode copy`,
+which is what we want for local Mac/Pi iteration because it includes
+uncommitted edits. Use `--source-mode clone` when you want strict git-ref
+reproduction.
+
+Use `--install-mode package` when you want the external-user path. That mode
+does not install from the checked-out source. It creates a fresh virtual
+environment and installs:
+
+```bash
+pip install "armorer[guard]"
+```
 
 ## Clean Start And Docker Space
 

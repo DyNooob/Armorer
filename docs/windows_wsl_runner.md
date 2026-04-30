@@ -135,6 +135,7 @@ export GEMINI_API_KEY=...
 
 python3 scripts/e2e/run_armorer_stack.py \
   --source-repo . \
+  --install-mode package \
   --source-mode copy \
   --run-root /tmp/armorer-e2e-local \
   --artifacts-dir /tmp/armorer-e2e-local-artifacts \
@@ -145,6 +146,10 @@ python3 scripts/e2e/run_armorer_stack.py \
 ```
 
 If that works locally in WSL, the GitHub runner is usually straightforward.
+
+Use `--install-mode package` for release-style verification. It installs the
+same public package an external user gets with `pip install "armorer[guard]"`.
+Use `--install-mode source` when validating unmerged local code.
 
 ## Operational notes
 

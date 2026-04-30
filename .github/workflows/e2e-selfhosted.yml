@@ -16,6 +16,10 @@ on:
         description: "Armorer/OpenClaw model id."
         required: false
         default: "gemini-3.1-flash-lite-preview"
+      install_mode:
+        description: "Install path to test. Use `package` to mimic an external user installing from PyPI."
+        required: false
+        default: "source"
 
 permissions:
   contents: read
@@ -32,6 +36,9 @@ jobs:
       E2E_PROVIDER: ${{ inputs.provider || 'gemini' }}
       E2E_MODEL: ${{ inputs.model || 'gemini-3.1-flash-lite-preview' }}
       GEMINI_API_KEY: ${{ secrets.E2E_GEMINI_API_KEY }}
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+      OPENAI_API_KEY: ${{ secrets.E2E_OPENAI_API_KEY }}
+      ANTHROPIC_API_KEY: ${{ secrets.E2E_ANTHROPIC_API_KEY }}
       E2E_ARMORER_TELEGRAM_BOT_TOKEN: ${{ secrets.E2E_ARMORER_TELEGRAM_BOT_TOKEN }}
       E2E_ARMORER_TELEGRAM_ADMIN_CHAT_ID: ${{ secrets.E2E_ARMORER_TELEGRAM_ADMIN_CHAT_ID }}
       E2E_ARMORER_TELEGRAM_ADMIN_USER_ID: ${{ secrets.E2E_ARMORER_TELEGRAM_ADMIN_USER_ID }}
@@ -63,6 +70,7 @@ jobs:
           chmod +x scripts/e2e/run_armorer_stack.py
           scripts/e2e/run_armorer_stack.py \
             --source-repo "$GITHUB_WORKSPACE" \
+            --install-mode "${{ inputs.install_mode || 'source' }}" \
             --source-mode copy \
             --run-root "$RUN_ROOT" \
             --artifacts-dir "$ARTIFACTS_DIR" \

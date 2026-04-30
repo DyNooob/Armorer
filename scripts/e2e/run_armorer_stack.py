@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Run an isolated Armorer-from-source E2E stack on a self-hosted machine.
+"""Run an isolated Armorer E2E stack on a self-hosted machine.
 
 This harness is intentionally opinionated:
 
 - it clones the source repository into a disposable workspace
-- installs Armorer from source with ``uv sync`` following the public docs
+- installs Armorer from source or through the public package path
 - runs Armorer itself in host mode to avoid clobbering an existing live stack
 - keeps Docker only for managed agents like OpenClaw
 - drives setup through the Armorer UI API so the flow matches production control-plane behavior
@@ -56,6 +56,7 @@ class Harness:
             requested_artifacts_dir,
         )
         self.workspace = self.run_root / "workspace"
+        self.venv_dir = self.run_root / "venv"
         self.home_dir = self.run_root / "home"
         self.config_dir = self.run_root / ".armorer"
         self.logs_dir = self.artifacts_dir / "logs"
@@ -74,6 +75,7 @@ class Harness:
             "requested_artifacts_dir": str(requested_artifacts_dir),
             "run_root": str(self.run_root),
             "workspace": str(self.workspace),
+            "install_mode": args.install_mode,
             "ui_api_base": self.ui_api_base,
             "openclaw_alias": args.openclaw_alias,
             "openclaw_image": self.openclaw_image,
@@ -126,6 +128,16 @@ class Harness:
         env["OPENCLAW_IMAGE"] = self.openclaw_image
         env.setdefault("UV_LINK_MODE", "copy")
         return env
+
+    def venv_bin(self, executable: str) -> str:
+        scripts_dir = "Scripts" if platform.system() == "Windows" else "bin"
+        suffix = ".exe" if platform.system() == "Windows" else ""
+        return str(self.venv_dir / scripts_dir / f"{executable}{suffix}")
+
+    def armorer_cmd(self) -> list[str]:
+        if self.args.install_mode == "package":
+            return [self.venv_bin("armorer")]
+        return ["uv", "run", "armorer"]
 
     def run(
         self,
@@ -467,11 +479,34 @@ class Harness:
 
     def install_from_source(self) -> None:
         self.run(["uv", "sync"], cwd=self.workspace, name="uv-sync", timeout=1800)
-        self.run(["uv", "run", "armorer", "list"], cwd=self.workspace, name="armorer-list")
+        self.run([*self.armorer_cmd(), "list"], cwd=self.workspace, name="armorer-list")
+
+    def install_from_package(self) -> None:
+        self.workspace.mkdir(parents=True, exist_ok=True)
+        self.run_host([sys.executable, "-m", "venv", str(self.venv_dir)], name="venv-create", timeout=180)
+        self.run(
+            [self.venv_bin("python"), "-m", "pip", "install", "--upgrade", "pip"],
+            cwd=self.workspace,
+            name="pip-upgrade",
+            timeout=600,
+        )
+        self.run(
+            [self.venv_bin("python"), "-m", "pip", "install", "armorer[guard]"],
+            cwd=self.workspace,
+            name="pip-install-armorer-guard",
+            timeout=1800,
+        )
+        self.run([*self.armorer_cmd(), "list"], cwd=self.workspace, name="armorer-list")
+
+    def install_armorer(self) -> None:
+        if self.args.install_mode == "package":
+            self.install_from_package()
+            return
+        self.install_from_source()
 
     def restart_core(self) -> None:
         try:
-            self.run(["uv", "run", "armorer", "core", "restart"], cwd=self.workspace, name="core-restart", timeout=120)
+            self.run([*self.armorer_cmd(), "core", "restart"], cwd=self.workspace, name="core-restart", timeout=120)
         except HarnessError as exc:
             self.stage("core", "warning", message=str(exc))
             raise
@@ -482,9 +517,7 @@ class Harness:
         with log_path.open("a", encoding="utf-8") as log_file:
             self.ui_api_proc = subprocess.Popen(
                 [
-                    "uv",
-                    "run",
-                    "armorer",
+                    *self.armorer_cmd(),
                     "ui-api",
                     "--host",
                     "127.0.0.1",
@@ -706,16 +739,20 @@ class Harness:
             self.prepare_docker(clean_resources=True)
             self.stage("docker-preflight", "passed")
 
-            self.stage("clone", "running")
-            self.clone_workspace()
-            self.stage("clone", "passed")
+            self.stage("workspace", "running")
+            if self.args.install_mode == "package":
+                self.workspace.mkdir(parents=True, exist_ok=True)
+                self.stage("workspace", "passed", source="empty-package-install")
+            else:
+                self.clone_workspace()
+                self.stage("workspace", "passed", source=self.args.source_mode)
 
             self.stage("docker-mount", "running")
             self.prime_docker_mounts()
             self.stage("docker-mount", "passed")
 
             self.stage("install", "running")
-            self.install_from_source()
+            self.install_armorer()
             self.stage("install", "passed")
 
             self.stage("core", "running")
@@ -772,6 +809,12 @@ def re_slug(value: str) -> str:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--install-mode",
+        choices=("source", "package"),
+        default="source",
+        help="Use `source` for repo validation or `package` for the public external-user install path.",
+    )
     parser.add_argument(
         "--source-repo",
         default=".",
