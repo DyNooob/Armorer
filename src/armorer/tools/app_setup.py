@@ -1115,7 +1115,7 @@ def apply_openclaw_config(
                 # Fresh OpenClaw installs can stage bundled plugin runtime deps after the
                 # gateway process starts. During that cold path /healthz can stay blocked
                 # for several minutes, so avoid reporting a false setup failure.
-                ready_result = wait_for_compose_service_ready(install_dir, "openclaw-gateway", timeout_seconds=180)
+                ready_result = wait_for_compose_service_ready(install_dir, "openclaw-gateway", timeout_seconds=480)
                 if not ready_result.get("ok"):
                     if _openclaw_gateway_can_continue_warming(ready_result):
                         runtime_restart.setdefault("warnings", []).append(
