@@ -70,8 +70,12 @@ jobs:
 
       - name: Package UI artifact
         run: |
+          ui_files=(.next package.json package-lock.json next.config.ts)
+          if [ -d web/armorer-ui-selfhost/public ]; then
+            ui_files+=(public)
+          fi
           tar -czf "dist/armorer-ui-selfhost-${{ steps.meta.outputs.version }}.tar.gz" \
-            -C web/armorer-ui-selfhost .next public package.json package-lock.json next.config.ts
+            -C web/armorer-ui-selfhost "${ui_files[@]}"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
