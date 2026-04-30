@@ -37,10 +37,13 @@ jobs:
         id: meta
         run: |
           python scripts/ci/release_metadata.py > /tmp/release.json
-          echo "version=$(python -c 'import json; print(json.load(open(\"/tmp/release.json\"))[\"version\"])')" >> "$GITHUB_OUTPUT"
-          echo "tag=$(python -c 'import json; print(json.load(open(\"/tmp/release.json\"))[\"tag\"])')" >> "$GITHUB_OUTPUT"
-          echo "ghcr_image=$(python -c 'import json; print(json.load(open(\"/tmp/release.json\"))[\"ghcr_image\"])')" >> "$GITHUB_OUTPUT"
-          echo "ghcr_latest=$(python -c 'import json; print(json.load(open(\"/tmp/release.json\"))[\"ghcr_latest\"])')" >> "$GITHUB_OUTPUT"
+          python - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          with open("/tmp/release.json", encoding="utf-8") as fh:
+              payload = json.load(fh)
+          for key in ("version", "tag", "ghcr_image", "ghcr_latest"):
+              print(f"{key}={payload[key]}")
+          PY
 
       - name: Verify tag matches project version
         if: startsWith(github.ref, 'refs/tags/')
