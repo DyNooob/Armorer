@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="assets/armorer-github-logo.png" alt="Armorer logo" width="140" />
+
 <a href="https://secureneural.ai/">
   <img src="assets/armorer-hero.png" alt="Armorer: run any agent securely" width="100%" />
 </a>
