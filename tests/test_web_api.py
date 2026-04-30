@@ -604,12 +604,37 @@ def test_update_settings_rejects_invalid_telegram_token(monkeypatch):
 
 
 def test_get_job_not_found(monkeypatch):
+    monkeypatch.setenv("ARMORER_UI_API_TOKEN", "secret-token")
     monkeypatch.setattr(
         "armorer.web.api.orchestrator.get_job_status",
         lambda _job_id: {"ok": False, "message": "missing"},
     )
-    resp = client.get("/api/jobs/abc")
+    resp = client.get("/api/jobs/abc", headers={"X-ARMORER-UI-TOKEN": "secret-token"})
     assert resp.status_code == 404
+
+
+def test_jobs_requires_token(monkeypatch):
+    monkeypatch.setenv("ARMORER_UI_API_TOKEN", "secret-token")
+    resp = client.get("/api/jobs")
+    assert resp.status_code == 401
+
+
+def test_job_detail_requires_token(monkeypatch):
+    monkeypatch.setenv("ARMORER_UI_API_TOKEN", "secret-token")
+    resp = client.get("/api/jobs/abc")
+    assert resp.status_code == 401
+
+
+def test_openclaw_native_ui_proxy_requires_token(monkeypatch):
+    monkeypatch.setenv("ARMORER_UI_API_TOKEN", "secret-token")
+    resp = client.get("/api/openclaw/native-ui/openclaw")
+    assert resp.status_code == 401
+
+
+def test_influencerpy_dashboard_proxy_requires_token(monkeypatch):
+    monkeypatch.setenv("ARMORER_UI_API_TOKEN", "secret-token")
+    resp = client.get("/api/influencerpy/dashboard/influencerpy")
+    assert resp.status_code == 401
 
 
 def test_action_requires_token(monkeypatch):
@@ -687,7 +712,7 @@ def test_openclaw_chat_history_accepts_valid_token(monkeypatch):
     monkeypatch.setenv("ARMORER_UI_API_TOKEN", "secret-token")
     monkeypatch.setattr(
         "armorer.web.api.openclaw_chat_history",
-        lambda session_id, limit=60: {
+        lambda session_id, limit=60, **_kwargs: {
             "ok": True,
             "session_id": session_id,
             "messages": [{"role": "assistant", "text": "hello"}],
@@ -706,7 +731,7 @@ def test_openclaw_chat_accepts_valid_token(monkeypatch):
     monkeypatch.setenv("ARMORER_UI_API_TOKEN", "secret-token")
     monkeypatch.setattr(
         "armorer.web.api.run_openclaw_chat_turn",
-        lambda prompt, session_id: {
+        lambda prompt, session_id, **_kwargs: {
             "ok": True,
             "session_id": session_id,
             "message": "OPENCLAW_OK",
@@ -786,7 +811,7 @@ def test_openclaw_telegram_proxy_sends_typing_and_dm_without_reply_target(tmp_pa
     monkeypatch.setattr(
         services,
         "run_openclaw_chat_turn",
-        lambda prompt, session_id: {"message": "OPENCLAW_OK", "timings_ms": {"openclaw_subprocess": 12.3}},
+        lambda prompt, session_id, **_kwargs: {"message": "OPENCLAW_OK", "timings_ms": {"openclaw_subprocess": 12.3}},
     )
 
     payload = {

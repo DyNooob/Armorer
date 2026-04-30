@@ -5,6 +5,5 @@ export async function GET() {
   return NextResponse.json({
     ok: true,
     configured: Boolean(String(token).trim()),
-    defaultUiToken: token,
   });
 }

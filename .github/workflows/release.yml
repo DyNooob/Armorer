@@ -55,7 +55,15 @@ jobs:
         run: uv sync --dev
 
       - name: Run release verification tests
-        run: uv run pytest tests/test_app_configure.py tests/test_openclaw_config.py tests/test_daily_report.py -q
+        run: |
+          uv run pytest \
+            tests/test_app_configure.py \
+            tests/test_openclaw_config.py \
+            tests/test_daily_report.py \
+            tests/test_web_api.py \
+            tests/test_web_services.py \
+            tests/test_tools_orchestrator.py \
+            -q
 
       - name: Build Python distributions
         run: uv build
@@ -67,6 +75,7 @@ jobs:
         working-directory: web/armorer-ui-selfhost
         run: |
           npm ci
+          npm audit --omit=dev --audit-level=moderate
           npm run build -- --webpack
 
       - name: Package UI artifact

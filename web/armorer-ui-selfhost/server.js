@@ -7,6 +7,8 @@ const hostname = process.env.HOSTNAME || "0.0.0.0";
 const port = Number(process.env.PORT || 3000);
 const apiBase = String(process.env.ARMORER_API_BASE || "http://host.docker.internal:8788").replace(/\/+$/, "");
 const apiWsBase = apiBase.replace(/^http/i, "ws");
+const uiApiToken = String(process.env.ARMORER_UI_API_TOKEN || process.env.ARMORER_UI_DEFAULT_TOKEN || "").trim();
+const uiTokenHeader = "x-armorer-ui-token";
 const nativeRoutes = [
   { prefix: "/native/openclaw/", upstreamPrefix: "/api/openclaw/native-ui/" },
   { prefix: "/native/influencerpy/", upstreamPrefix: "/api/influencerpy/dashboard/" },
@@ -62,6 +64,9 @@ async function proxyHttp(req, res) {
   try {
     const normalizedSuffix = parts.suffix === "/" ? "" : (parts.suffix || "");
     req.url = `${parts.upstreamPrefix}${encodeURIComponent(parts.alias)}${normalizedSuffix}${parts.search || ""}`;
+    if (uiApiToken) {
+      req.headers[uiTokenHeader] = uiApiToken;
+    }
     proxy.web(req, res, { target: apiBase });
   } catch (error) {
     const body = JSON.stringify({
@@ -82,6 +87,9 @@ async function proxyWs(req, socket, head) {
   try {
     const normalizedSuffix = parts.suffix === "/" ? "" : (parts.suffix || "");
     req.url = `${parts.upstreamPrefix}${encodeURIComponent(parts.alias)}${normalizedSuffix}${parts.search || ""}`;
+    if (uiApiToken) {
+      req.headers[uiTokenHeader] = uiApiToken;
+    }
     proxy.ws(req, socket, head, { target: apiWsBase });
   } catch {
     socket.destroy();

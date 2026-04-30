@@ -17,7 +17,7 @@ from armorer.messaging import InboxOutboxRelay
 from armorer.messaging.bridge import build_local_cli_task_metadata
 from armorer.tools import orchestrator
 from armorer.version import get_version
-from armorer.web.auth import require_ui_token
+from armorer.web.auth import require_ui_token, ui_token_is_valid
 from armorer.web.schemas import (
     ChatRequest,
     InstallActionRequest,
@@ -130,8 +130,16 @@ async def _proxy_influencerpy_dashboard_http(request: Request, agent: str, rest:
     return Response(content=upstream.content, status_code=upstream.status_code, headers=response_headers)
 
 
-@app.api_route("/api/influencerpy/dashboard/{agent}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"])
-@app.api_route("/api/influencerpy/dashboard/{agent}/{rest:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"])
+@app.api_route(
+    "/api/influencerpy/dashboard/{agent}",
+    methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"],
+    dependencies=[Depends(require_ui_token)],
+)
+@app.api_route(
+    "/api/influencerpy/dashboard/{agent}/{rest:path}",
+    methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"],
+    dependencies=[Depends(require_ui_token)],
+)
 async def proxy_influencerpy_dashboard_http(request: Request, agent: str, rest: str = "") -> Response:
     return await _proxy_influencerpy_dashboard_http(request, agent, rest)
 
@@ -139,6 +147,9 @@ async def proxy_influencerpy_dashboard_http(request: Request, agent: str, rest: 
 @app.websocket("/api/influencerpy/dashboard/{agent}")
 @app.websocket("/api/influencerpy/dashboard/{agent}/{rest:path}")
 async def proxy_influencerpy_dashboard_ws(websocket: WebSocket, agent: str, rest: str = "") -> None:
+    if not ui_token_is_valid(websocket.headers.get("x-armorer-ui-token")):
+        await websocket.close(code=4401)
+        return
     target = influencerpy_dashboard_upstream(agent)
     if not target.get("ok"):
         await websocket.close(code=4404)
@@ -399,8 +410,16 @@ async def _proxy_openclaw_http(request: Request, agent: str, rest: str) -> Respo
     return Response(content=upstream.content, status_code=upstream.status_code, headers=response_headers)
 
 
-@app.api_route("/api/openclaw/native-ui/{agent}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"])
-@app.api_route("/api/openclaw/native-ui/{agent}/{rest:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"])
+@app.api_route(
+    "/api/openclaw/native-ui/{agent}",
+    methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"],
+    dependencies=[Depends(require_ui_token)],
+)
+@app.api_route(
+    "/api/openclaw/native-ui/{agent}/{rest:path}",
+    methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"],
+    dependencies=[Depends(require_ui_token)],
+)
 async def proxy_openclaw_native_ui_http(request: Request, agent: str, rest: str = "") -> Response:
     return await _proxy_openclaw_http(request, agent, rest)
 
@@ -408,6 +427,9 @@ async def proxy_openclaw_native_ui_http(request: Request, agent: str, rest: str 
 @app.websocket("/api/openclaw/native-ui/{agent}")
 @app.websocket("/api/openclaw/native-ui/{agent}/{rest:path}")
 async def proxy_openclaw_native_ui_ws(websocket: WebSocket, agent: str, rest: str = "") -> None:
+    if not ui_token_is_valid(websocket.headers.get("x-armorer-ui-token")):
+        await websocket.close(code=4401)
+        return
     target = openclaw_native_ui_upstream(agent)
     if not target.get("ok"):
         await websocket.close(code=4404)
@@ -450,12 +472,12 @@ async def proxy_openclaw_native_ui_ws(websocket: WebSocket, agent: str, rest: st
         await websocket.close(code=1011)
 
 
-@app.get("/api/jobs")
+@app.get("/api/jobs", dependencies=[Depends(require_ui_token)])
 def get_jobs(limit: int = 30) -> dict:
     return {"ok": True, "jobs": read_recent_jobs(limit=limit)}
 
 
-@app.get("/api/jobs/{job_id}")
+@app.get("/api/jobs/{job_id}", dependencies=[Depends(require_ui_token)])
 def get_job(job_id: str) -> dict:
     payload = orchestrator.get_job_status(job_id)
     if not payload.get("ok"):

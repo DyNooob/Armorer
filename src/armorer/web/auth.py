@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import secrets
 
 from fastapi import Header, HTTPException, status
 
@@ -33,8 +34,15 @@ def require_ui_token(x_armorer_ui_token: str | None = Header(default=None)) -> N
             detail=f"{TOKEN_ENV_NAME} is not configured on the server.",
         )
     provided = str(x_armorer_ui_token or "").strip()
-    if provided != expected:
+    if not secrets.compare_digest(provided, expected):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid API token.",
         )
+
+
+def ui_token_is_valid(provided: str | None) -> bool:
+    expected = _resolve_expected_ui_token()
+    if not expected:
+        return False
+    return secrets.compare_digest(str(provided or "").strip(), expected)
