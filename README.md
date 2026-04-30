@@ -1,6 +1,6 @@
 <div align="center">
 
-<a href="https://secureneural.ai/">
+<a href="https://armorer-ui.pages.dev/">
   <img src="https://raw.githubusercontent.com/SecureNeural/Armorer/main/assets/armorer-hero.png" alt="Armorer: run any agent securely" width="100%" />
 </a>
 
@@ -8,7 +8,7 @@
 
 ### The secure local control plane for installing, configuring, and monitoring AI agents.
 
-[Website](https://secureneural.ai/) · [Human docs](HUMANS.md) · [Issues](https://github.com/SecureNeural/Armorer/issues)
+[Website](https://armorer-ui.pages.dev/) · [Human docs](HUMANS.md) · [Issues](https://github.com/SecureNeural/Armorer/issues)
 
 </div>
 
