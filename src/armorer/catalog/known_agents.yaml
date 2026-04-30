@@ -60,18 +60,6 @@ agents:
       - https://github.com/Mintplex-Labs/anything-llm
     playbook: anythingllm
 
-  - id: influencerpy
-    aliases:
-      - influencerpy
-      - InfluencerPy
-      - cristianleoo/influencerpy
-      - cristianleoo/InfluencerPy
-      - https://github.com/cristianleoo/influencerpy.git
-      - https://github.com/cristianleoo/influencerpy
-      - https://github.com/cristianleoo/InfluencerPy.git
-      - https://github.com/cristianleoo/InfluencerPy
-    playbook: influencerpy
-
   - id: flowise
     aliases:
       - flowise
