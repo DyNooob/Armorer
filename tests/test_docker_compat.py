@@ -29,6 +29,24 @@ services:
     assert "path:" not in normalized
     assert "required:" not in normalized
 
+
+def test_normalize_compose_yaml_rewrites_openclaw_nested_volume_defaults():
+    installer = DynamicInstaller("openclaw", get_test_profile(), [])
+
+    compose_yaml = """
+services:
+  openclaw-gateway:
+    image: openclaw:local
+    volumes:
+      - ${OPENCLAW_CONFIG_DIR:-${HOME:-/tmp}/.openclaw}:/home/node/.openclaw
+      - ${OPENCLAW_WORKSPACE_DIR:-${HOME:-/tmp}/.openclaw/workspace}:/home/node/.openclaw/workspace
+"""
+    normalized = installer._normalize_compose_yaml(compose_yaml)
+    assert "${OPENCLAW_CONFIG_DIR}:/home/node/.openclaw" in normalized
+    assert "${OPENCLAW_WORKSPACE_DIR}:/home/node/.openclaw/workspace" in normalized
+    assert "${HOME:-/tmp}" not in normalized
+
+
 def test_ensure_env_files_exist(tmp_path):
     installer = DynamicInstaller("test", get_test_profile(), [])
     installer.install_path = tmp_path

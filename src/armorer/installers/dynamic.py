@@ -721,6 +721,13 @@ class DynamicInstaller(BaseInstaller):
                             if not isinstance(v, str):
                                 rewritten.append(v)
                                 continue
+                            normalized = (
+                                v.replace("${OPENCLAW_CONFIG_DIR:-${HOME:-/tmp}/.openclaw}", "${OPENCLAW_CONFIG_DIR}")
+                                .replace("${OPENCLAW_WORKSPACE_DIR:-${HOME:-/tmp}/.openclaw/workspace}", "${OPENCLAW_WORKSPACE_DIR}")
+                            )
+                            if normalized != v:
+                                v = normalized
+                                changed = True
                             parts = v.split(":")
                             if len(parts) < 3:
                                 rewritten.append(v)
