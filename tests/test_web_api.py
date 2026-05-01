@@ -151,6 +151,36 @@ def test_settings_update_requires_token(monkeypatch):
     assert resp.status_code == 401
 
 
+def test_settings_update_accepts_persisted_token_when_env_token_is_stale(monkeypatch, tmp_path):
+    config_dir = tmp_path / ".armorer"
+    config_dir.mkdir(exist_ok=True)
+    (config_dir / "ui-api-token").write_text("fresh-file-token", encoding="utf-8")
+    monkeypatch.setenv("ARMORER_UI_API_TOKEN", "stale-env-token")
+    monkeypatch.setattr("armorer.web.auth.resolve_armorer_config_dir", lambda: config_dir)
+    monkeypatch.setattr(
+        "armorer.web.api.update_settings",
+        lambda payload: {
+            "ok": True,
+            "config_dir": str(config_dir),
+            "env_path": ".env",
+            "vault_path": str(config_dir / "vault.json"),
+            "non_secret_settings": [],
+            "secret_settings": [],
+            "guard_settings": {},
+            "sections": {"llm": {"provider": payload["llm"]["provider"]}},
+        },
+    )
+
+    resp = client.post(
+        "/api/settings",
+        headers={"X-ARMORER-UI-TOKEN": "fresh-file-token"},
+        json={"llm": {"provider": "gemini"}},
+    )
+
+    assert resp.status_code == 200
+    assert resp.json()["sections"]["llm"]["provider"] == "gemini"
+
+
 def test_settings_update_accepts_valid_token(monkeypatch):
     monkeypatch.setenv("ARMORER_UI_API_TOKEN", "secret-token")
     monkeypatch.setattr(
