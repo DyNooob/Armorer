@@ -181,7 +181,26 @@ USER root
 ENV OPENCLAW_EAGER_BUNDLED_PLUGIN_DEPS=1
 ENV OPENCLAW_PLUGIN_STAGE_DIR=/app/dist/extensions
 RUN rm -rf /app/dist/extensions/codex /app/extensions/codex \\
- && node -e 'const fs=require("fs"),path=require("path");const root="/app/dist/extensions";if(fs.existsSync(root)){{for(const name of fs.readdirSync(root)){{const manifestPath=path.join(root,name,"package.json");if(!fs.existsSync(manifestPath))continue;const manifest=JSON.parse(fs.readFileSync(manifestPath,"utf8"));const hasRuntimeDeps=Object.keys(manifest.dependencies||{{}}).length>0||Object.keys(manifest.optionalDependencies||{{}}).length>0;if(!hasRuntimeDeps)continue;manifest.openclaw=manifest.openclaw||{{}};manifest.openclaw.bundle=manifest.openclaw.bundle||{{}};manifest.openclaw.bundle.stageRuntimeDependencies=true;fs.writeFileSync(manifestPath,JSON.stringify(manifest,null,2)+"\\n");}}}}'
+ && node <<'NODE'
+const fs = require('fs');
+const path = require('path');
+const root = '/app/dist/extensions';
+if (fs.existsSync(root)) {{
+  for (const name of fs.readdirSync(root)) {{
+    const manifestPath = path.join(root, name, 'package.json');
+    if (!fs.existsSync(manifestPath)) continue;
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    const hasRuntimeDeps =
+      Object.keys(manifest.dependencies || {{}}).length > 0 ||
+      Object.keys(manifest.optionalDependencies || {{}}).length > 0;
+    if (!hasRuntimeDeps) continue;
+    manifest.openclaw = manifest.openclaw || {{}};
+    manifest.openclaw.bundle = manifest.openclaw.bundle || {{}};
+    manifest.openclaw.bundle.stageRuntimeDependencies = true;
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\\n');
+  }}
+}}
+NODE
 RUN cd /app && if [ -f scripts/stage-bundled-plugin-runtime-deps.mjs ]; then \\
       node scripts/stage-bundled-plugin-runtime-deps.mjs; \\
     elif [ -f scripts/postinstall-bundled-plugins.mjs ]; then \\
