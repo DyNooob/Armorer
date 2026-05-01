@@ -183,7 +183,7 @@ def test_openclaw_preflight_passes_with_sufficient_resources(monkeypatch, mock_p
 
     monkeypatch.setattr(installer, "_docker_info_json", lambda: {"OperatingSystem": "Docker Desktop"})
     monkeypatch.setattr(installer, "_docker_runtime_memory_bytes", lambda info: 16 * 1024**3)
-    monkeypatch.setattr(installer, "_docker_runtime_free_disk_bytes", lambda info: (20 * 1024**3, Path("/tmp")))
+    monkeypatch.setattr(installer, "_docker_runtime_free_disk_bytes", lambda info: (35 * 1024**3, Path("/tmp")))
 
     installer._ensure_openclaw_build_prerequisites()
 

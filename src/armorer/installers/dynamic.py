@@ -83,7 +83,8 @@ _DOCKER_STORAGE_IO_PATTERNS = (
 )
 
 _OPENCLAW_MIN_DOCKER_MEMORY_GIB = 12.0
-_OPENCLAW_MIN_FREE_DISK_GIB = 10.0
+_OPENCLAW_MIN_FREE_DISK_GIB = 30.0
+_OPENCLAW_ESTIMATED_FINAL_IMAGE_GIB = 5.0
 
 
 def _pick_writable_lock_dir() -> Path:
@@ -125,13 +126,15 @@ def _render_host_disk_full_panel(context: str, err_text: str) -> None:
     msg = (
         "[bold red]Host disk is full (ENOSPC).[/bold red]\n\n"
         f"[bold]Context:[/bold] {context}\n\n"
-        "This is not an Armorer error. Docker could not write/extract image layers or build artifacts.\n\n"
+        "Docker could not write/extract image layers or build artifacts. OpenClaw's final image is "
+        f"usually around {_OPENCLAW_ESTIMATED_FINAL_IMAGE_GIB:.0f} GiB, but the local build needs extra "
+        "temporary cache headroom while Node/pnpm dependencies and plugin runtime layers are staged.\n\n"
         "[bold]Fix:[/bold]\n"
-        "1) Free disk space (especially Docker storage)\n"
+        f"1) Make sure Docker has about {_OPENCLAW_MIN_FREE_DISK_GIB:.0f} GiB free before installing OpenClaw\n"
         "2) Retry the install\n\n"
         "[bold]Common commands:[/bold]\n"
-        "- `docker system prune -af`\n"
         "- `docker builder prune -af`\n"
+        "- `docker system prune -af`\n"
         "- Move Docker data-root to a larger disk (recommended on small root partitions)\n\n"
         "[bold]Raw error (tail):[/bold]\n"
         + (str(err_text or "").strip()[-700:] or "(no output)")
@@ -1219,7 +1222,10 @@ class DynamicInstaller(BaseInstaller):
                 + self._format_bytes(min_memory)
                 if min_memory is not None
                 else None,
-                "- Free disk with `docker builder prune -af` and `docker system prune -af`"
+                "- Free Docker build cache with `docker builder prune -af`"
+                if min_disk is not None
+                else None,
+                "- If Docker is still low on space, remove unused images with `docker system prune -af`"
                 if min_disk is not None
                 else None,
                 "- Retry the install after Docker reports healthy resources",
@@ -1228,6 +1234,11 @@ class DynamicInstaller(BaseInstaller):
             console.print(
                 Panel(
                     "[bold red]OpenClaw's local image build is resource intensive.[/bold red]\n\n"
+                    "The final OpenClaw runtime image is usually around "
+                    f"{_OPENCLAW_ESTIMATED_FINAL_IMAGE_GIB:.0f} GiB, but Docker needs extra temporary "
+                    "build/cache space while compiling and staging dependencies. Armorer checks for "
+                    f"{_OPENCLAW_MIN_FREE_DISK_GIB:.0f} GiB by default so the install fails early with a "
+                    "clear fix instead of failing halfway through a Docker build.\n\n"
                     f"[bold]Docker runtime:[/bold] {runtime_name}\n"
                     f"[bold]Detected memory:[/bold] {self._format_bytes(memory_bytes)}\n"
                     f"[bold]Detected free disk:[/bold] {self._format_bytes(free_disk_bytes)}"
