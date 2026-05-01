@@ -1487,6 +1487,8 @@ class DynamicInstaller(BaseInstaller):
         # Bootstrap known repositories when app name is a catalog alias
         # (e.g. "AutoGPT"), so fallback planning has concrete repo context.
         self._bootstrap_known_repo()
+        if self._install_known_playbook_without_planner():
+            return
 
         # Gather initial context
         proactive = self._get_proactive_knowledge()
@@ -1558,6 +1560,35 @@ class DynamicInstaller(BaseInstaller):
             else:
                  console.print(f"[red]❌ Error during graph execution: {e}[/red]")
             raise typer.Exit(1)
+
+    def _install_known_playbook_without_planner(self) -> bool:
+        """Install catalog apps with existing compose files without requiring an LLM key."""
+        playbook = self._active_playbook or resolve_playbook(self.app_name)
+        if not playbook or not self.install_dir.exists():
+            return False
+
+        compose_dir = self._compose_dir or (self.install_dir / str(getattr(playbook, "compose_subdir", ".") or ".")).resolve()
+        compose_path = None
+        for name in ("docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml"):
+            candidate = compose_dir / name
+            if candidate.exists():
+                compose_path = candidate
+                break
+        if compose_path is None:
+            return False
+
+        console.print("  [dim]Using catalog playbook compose; skipping model-backed planning.[/dim]")
+        self._compose_dir = compose_path.parent
+        self._run_post_plan(
+            {
+                "docker-compose": compose_path.read_text(),
+                "intent_checklist": [],
+                "run_commands": [],
+                "use_existing": True,
+            },
+            is_git=True,
+        )
+        return True
 
     def _bootstrap_known_repo(self):
         """Clone/update well-known agent repos for deterministic install paths."""

@@ -38,6 +38,26 @@ def test_dynamic_installer_init(mock_profile):
     assert "test-app" in str(installer.install_dir)
     mock_init_agent.assert_not_called()
 
+
+def test_known_playbook_install_skips_planner_when_compose_exists(mock_profile, tmp_path):
+    installer = DynamicInstaller("openclaw", mock_profile, [], options={"confirm": False})
+    installer.install_dir = tmp_path / "openclaw"
+    installer.install_dir.mkdir()
+    (installer.install_dir / "docker-compose.yml").write_text("services: {}\n")
+
+    seen = {}
+
+    def _run_post_plan(plan, *, is_git=False):
+        seen["plan"] = plan
+        seen["is_git"] = is_git
+
+    installer._run_post_plan = _run_post_plan
+
+    assert installer._install_known_playbook_without_planner() is True
+    assert seen["plan"]["use_existing"] is True
+    assert seen["plan"]["docker-compose"] == "services: {}\n"
+    assert seen["is_git"] is True
+
 @patch("armorer.installers.dynamic.subprocess.run")
 def test_ensure_docker_running(mock_run, mock_profile):
     installer = DynamicInstaller("test", mock_profile, [])
