@@ -7,6 +7,8 @@ from typer.testing import CliRunner
 from armorer.apps.openclaw import OpenClawInstanceConfig, apply_openclaw_instance_config, load_openclaw_instance_config
 from armorer.apps.openclaw.skills import OpenClawSkill
 from armorer.tools.app_setup import (
+    _OPENCLAW_PROVIDER_CATALOG_CACHE,
+    _openclaw_provider_catalog,
     _openclaw_tailscale_state,
     apply_openclaw_config,
     get_openclaw_setup_context,
@@ -18,6 +20,29 @@ from armorer.main import _configure_openclaw_instance, _prompt_openclaw_pairing_
 
 
 runner = CliRunner()
+
+
+def test_openclaw_provider_catalog_fallback_uses_curated_models(monkeypatch, tmp_path):
+    _OPENCLAW_PROVIDER_CATALOG_CACHE.clear()
+    install_dir = tmp_path / "openclaw"
+    install_dir.mkdir()
+    monkeypatch.setattr(
+        "armorer.tools.app_setup.openclaw_discovered_catalog",
+        lambda *args, **kwargs: ([], "gateway offline"),
+    )
+
+    catalog = _openclaw_provider_catalog("openclaw", install_dir)
+
+    assert catalog["discovery_error"] == "gateway offline"
+    assert catalog["provider_default_models"]["gemini"] == "gemini-2.5-flash"
+    assert catalog["provider_models"]["gemini"] == [
+        "gemini-3.1-pro-preview",
+        "gemini-3-flash-preview",
+        "gemini-3.1-flash-lite-preview",
+        "gemini-2.5-pro",
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
+    ]
 
 
 @patch("armorer.tools.app_setup._provider_runtime_auth_statuses")

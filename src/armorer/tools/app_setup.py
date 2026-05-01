@@ -33,6 +33,7 @@ from armorer.compose_runtime import (
 )
 from armorer.apps.openclaw.credential_help import CREDENTIAL_HELP
 from armorer.config import ConfigManager
+from armorer.cli.model_catalog import CURATED_MODELS, DEFAULT_MODELS
 from armorer.openclaw_config import (
     ensure_openclaw_runtime_bootstrap,
     resolve_openclaw_registered_install_path,
@@ -216,21 +217,17 @@ def _resolve_app(agent: str):
 
 
 def _default_model(provider: str) -> str:
-    return {
-        "openai": "gpt-4o",
-        "anthropic": "claude-sonnet-4-20250514",
-        "gemini": "gemini-2.0-flash",
-        "google": "gemini-2.0-flash",
-        "groq": "llama-3.3-70b-versatile",
-        "xai": "grok-3-mini",
-        "moonshot": "kimi-k2-0711-preview",
-        "kimi": "kimi-k2-0711-preview",
-        "mistral": "mistral-large-latest",
-        "together": "meta-llama/Meta-Llama-3.1-70B-Instruct-Turbo",
-        "cerebras": "llama3.1-70b",
-        "openrouter": "qwen/qwen-2.5-coder-32b-instruct",
-        "ollama": "llama3",
-    }.get(provider, "gpt-4o")
+    provider_n = str(provider or "").strip().lower()
+    return DEFAULT_MODELS.get(provider_n) or (CURATED_MODELS.get(provider_n, []) or ["gpt-4o"])[0]
+
+
+def _fallback_provider_models(provider: str) -> List[str]:
+    provider_n = str(provider or "").strip().lower()
+    default = _default_model(provider_n)
+    models = list(CURATED_MODELS.get(provider_n, []))
+    if default and default not in models:
+        models.insert(0, default)
+    return models or [default]
 
 
 def _build_openclaw_runtime_env(install_dir: Path) -> Dict[str, str]:
@@ -314,7 +311,7 @@ def _openclaw_provider_catalog(agent: str, install_dir: Path) -> Dict[str, Any]:
     if cached and cached[0] > now:
         return dict(cached[1])
     fallback_providers = list(_PROVIDER_CHOICES)
-    fallback_models = {provider: [_default_model(provider)] for provider in fallback_providers}
+    fallback_models = {provider: _fallback_provider_models(provider) for provider in fallback_providers}
     models, discovery_error = openclaw_discovered_catalog(
         agent,
         resolve_install_dir=lambda candidate: install_dir if candidate == agent else None,
