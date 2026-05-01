@@ -240,13 +240,13 @@ def list_apps_impl(*, is_ignorable_cli_exit_fn: Callable[[str, str], bool]) -> N
         try:
             result = subprocess.run(
                 ["docker", "ps", "-a", "--format", "{{.Names}}\t{{.Status}}"],
-                capture_output=True, text=True,
+                capture_output=True, text=True, timeout=8,
             )
             for line in (result.stdout or "").strip().splitlines():
                 if "\t" in line:
                     name, status = line.split("\t", 1)
                     container_statuses[name] = status
-        except Exception:
+        except (Exception, subprocess.TimeoutExpired):
             pass
 
     table = Table(title="🛡️  Installed Agents", border_style="cyan", show_lines=True)

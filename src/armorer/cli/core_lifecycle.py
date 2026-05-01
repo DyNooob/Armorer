@@ -64,12 +64,23 @@ _UI_API_REBUILD_PATHS: tuple[str, ...] = (
 )
 _LOCAL_UI_API_HOSTS = {"127.0.0.1", "localhost", "0.0.0.0", "::1", "::"}
 _HOST_MANAGED_COMMANDS = {
+    "alerts",
+    "app",
+    "cleanup",
+    "config",
     "install",
-    "uninstall",
+    "ebpf-plan",
+    "ebpf-status",
+    "gateway",
+    "github",
+    "list",
+    "monitor",
     "rebuild",
+    "scan",
+    "stop",
     "ui-api",
     "ui-token",
-    "gateway",
+    "uninstall",
     "core",
 }
 
@@ -112,6 +123,8 @@ def should_skip_self_dockerize(argv: Optional[List[str]] = None) -> bool:
     args = [str(arg or "").strip() for arg in (argv or sys.argv[1:]) if str(arg or "").strip()]
     if not args:
         return False
+    if any(arg in {"--help", "-h", "--show-completion", "--install-completion"} for arg in args):
+        return True
     return args[0] in _HOST_MANAGED_COMMANDS
 
 

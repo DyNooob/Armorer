@@ -251,6 +251,10 @@ def test_ensure_host_ui_api_process_restarts_when_backend_fingerprint_changes(tm
 
 
 def test_should_skip_self_dockerize_for_host_managed_commands():
+    assert should_skip_self_dockerize(["--help"]) is True
+    assert should_skip_self_dockerize(["app", "--help"]) is True
+    assert should_skip_self_dockerize(["list"]) is True
+    assert should_skip_self_dockerize(["config"]) is True
     assert should_skip_self_dockerize(["rebuild", "all", "--clean"]) is True
     assert should_skip_self_dockerize(["ui-api"]) is True
     assert should_skip_self_dockerize(["core", "status"]) is True
