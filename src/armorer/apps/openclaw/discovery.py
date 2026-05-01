@@ -13,7 +13,7 @@ import yaml
 from armorer.openclaw_config import resolve_openclaw_runtime_image_from_compose_dir
 
 
-MODEL_DISCOVERY_TIMEOUT_SECONDS = 1
+MODEL_DISCOVERY_TIMEOUT_SECONDS = int(os.getenv("ARMORER_OPENCLAW_MODEL_DISCOVERY_TIMEOUT_SECONDS", "60"))
 
 
 def extract_json_object(text: str) -> Optional[Any]:

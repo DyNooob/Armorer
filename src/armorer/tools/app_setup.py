@@ -52,6 +52,8 @@ _PROVIDER_CHOICES = ["openai", "anthropic", "gemini", "openrouter", "ollama"]
 _WEB_CHOICES = ["disabled", "brave", "perplexity", "gemini", "grok", "kimi"]
 _CHANNEL_CHOICES = ["telegram", "discord", "slack"]
 _OPENCLAW_SETUP_CACHE_TTL_SECONDS = 15.0
+_OPENCLAW_SETUP_RUNTIME_START_TIMEOUT_SECONDS = 30
+_OPENCLAW_SETUP_RUNTIME_WAIT_SECONDS = 8.0
 _OPENCLAW_PROVIDER_CATALOG_CACHE: Dict[tuple[str, str], tuple[float, Dict[str, Any]]] = {}
 _OPENCLAW_PROVIDER_AUTH_CACHE: Dict[tuple[str, str], tuple[float, Dict[str, Dict[str, Any]]]] = {}
 _TELEGRAM_CHANNEL_MODE_PROXY_WEBHOOK = "proxy-webhook"
@@ -365,6 +367,60 @@ def _openclaw_provider_catalog(agent: str, install_dir: Path) -> Dict[str, Any]:
     return payload
 
 
+def _openclaw_runtime_status(agent: str) -> Dict[str, Any]:
+    try:
+        from armorer.tools.orchestrator import get_agent_status
+
+        payload = get_agent_status(agent)
+        status = payload.get("status") if isinstance(payload, dict) else {}
+        return status if isinstance(status, dict) else {}
+    except Exception:
+        return {}
+
+
+def _openclaw_runtime_is_running(status: Dict[str, Any]) -> bool:
+    state = str(status.get("state") or "").strip().lower()
+    return state in {"running", "partial"}
+
+
+def _ensure_openclaw_runtime_for_catalog(agent: str, install_dir: Path) -> Dict[str, Any]:
+    status = _openclaw_runtime_status(agent)
+    if _openclaw_runtime_is_running(status):
+        return {"attempted": False, "running": True, "status": status}
+
+    try:
+        from armorer.tools.orchestrator import run_agent
+
+        result = run_agent(
+            agent,
+            mode="background",
+            timeout=_OPENCLAW_SETUP_RUNTIME_START_TIMEOUT_SECONDS,
+        )
+    except Exception as exc:
+        return {
+            "attempted": True,
+            "running": False,
+            "ok": False,
+            "status": status,
+            "message": f"Armorer could not start OpenClaw for model discovery: {exc}",
+        }
+
+    _OPENCLAW_PROVIDER_CATALOG_CACHE.pop((str(install_dir.resolve()), str(agent or "").strip() or "openclaw"), None)
+    deadline = time.monotonic() + _OPENCLAW_SETUP_RUNTIME_WAIT_SECONDS
+    next_status = _openclaw_runtime_status(agent)
+    while not _openclaw_runtime_is_running(next_status) and time.monotonic() < deadline:
+        time.sleep(0.5)
+        next_status = _openclaw_runtime_status(agent)
+
+    return {
+        "attempted": True,
+        "running": _openclaw_runtime_is_running(next_status),
+        "ok": bool(result.get("ok")) if isinstance(result, dict) else False,
+        "status": next_status or status,
+        "message": (str(result.get("stderr") or result.get("stdout") or "").strip()[-700:] if isinstance(result, dict) else ""),
+    }
+
+
 def _normalize_csv_list(raw: Any) -> List[str]:
     if raw is None:
         return []
@@ -662,7 +718,7 @@ def _collect_effective_secrets(
 
 
 @tool(category="setup_state", verification_level="live_state", safe_for_retrieval=True)
-def get_openclaw_setup_context(agent: str) -> Dict[str, Any]:
+def get_openclaw_setup_context(agent: str, ensure_runtime: bool = False) -> Dict[str, Any]:
     """Return current OpenClaw config state, available options, credential hints, and skill readiness."""
     _, app_meta, resolved = _resolve_app(agent)
     if not app_meta:
@@ -674,6 +730,11 @@ def get_openclaw_setup_context(agent: str) -> Dict[str, Any]:
         app_meta.app_config_state if isinstance(app_meta.app_config_state, dict) else {},
     )
     tailscale = _openclaw_tailscale_state(current)
+    runtime_start = (
+        _ensure_openclaw_runtime_for_catalog(agent, install_dir)
+        if ensure_runtime
+        else {"attempted": False, "running": _openclaw_runtime_is_running(_openclaw_runtime_status(agent))}
+    )
     provider_catalog = _openclaw_provider_catalog(agent, install_dir)
     provider_auth_statuses = _provider_runtime_auth_statuses(
         agent,
@@ -814,6 +875,7 @@ def get_openclaw_setup_context(agent: str) -> Dict[str, Any]:
                 or {provider: [_default_model(provider)] for provider in _PROVIDER_CHOICES}
             ),
             "provider_discovery_error": str(provider_catalog.get("discovery_error") or ""),
+            "runtime_start": runtime_start,
             "skill_runtime": {
                 "execution_mode": runtime.execution_mode,
                 "os_family": runtime.os_family,

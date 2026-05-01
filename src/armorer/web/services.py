@@ -1869,7 +1869,7 @@ def _openclaw_setup_snapshot(agent: str) -> dict[str, Any]:
 
 
 def openclaw_setup_summary(agent: str) -> dict[str, Any]:
-    context = get_openclaw_setup_context(agent)
+    context = get_openclaw_setup_context(agent, ensure_runtime=True)
     if not context.get("ok"):
         return context
     registry = AppRegistry()

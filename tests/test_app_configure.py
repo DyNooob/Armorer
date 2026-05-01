@@ -8,6 +8,7 @@ from armorer.apps.openclaw import OpenClawInstanceConfig, apply_openclaw_instanc
 from armorer.apps.openclaw.skills import OpenClawSkill
 from armorer.tools.app_setup import (
     _OPENCLAW_PROVIDER_CATALOG_CACHE,
+    _ensure_openclaw_runtime_for_catalog,
     _openclaw_provider_catalog,
     _openclaw_tailscale_state,
     apply_openclaw_config,
@@ -43,6 +44,32 @@ def test_openclaw_provider_catalog_fallback_uses_curated_models(monkeypatch, tmp
         "gemini-2.5-flash",
         "gemini-2.5-flash-lite",
     ]
+
+
+def test_ensure_openclaw_runtime_for_catalog_starts_stopped_runtime(monkeypatch, tmp_path):
+    install_dir = tmp_path / "openclaw"
+    install_dir.mkdir()
+    states = [
+        {"state": "not_running", "summary": "Not running"},
+        {"state": "running", "summary": "Running (1 container)"},
+    ]
+    run_calls = []
+
+    monkeypatch.setattr(
+        "armorer.tools.app_setup._openclaw_runtime_status",
+        lambda _agent: states.pop(0) if states else {"state": "running", "summary": "Running (1 container)"},
+    )
+    monkeypatch.setattr(
+        "armorer.tools.orchestrator.run_agent",
+        lambda agent, mode="background", timeout=None, command=None: run_calls.append((agent, mode, timeout))
+        or {"ok": True, "stdout": "started"},
+    )
+
+    result = _ensure_openclaw_runtime_for_catalog("openclaw", install_dir)
+
+    assert result["attempted"] is True
+    assert result["running"] is True
+    assert run_calls == [("openclaw", "background", 30)]
 
 
 @patch("armorer.tools.app_setup._provider_runtime_auth_statuses")

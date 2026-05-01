@@ -585,7 +585,12 @@ def start_install_agent_job(agent: str, alias: Optional[str] = None, skip_scan: 
 
 
 @tool(category="lifecycle", verification_level="cli_mutation")
-def run_agent(agent: str, mode: str = "background", command: Optional[str] = None) -> Dict[str, Any]:
+def run_agent(
+    agent: str,
+    mode: str = "background",
+    command: Optional[str] = None,
+    timeout: Optional[int] = None,
+) -> Dict[str, Any]:
     """
     Run an installed agent.
 
@@ -602,7 +607,7 @@ def run_agent(agent: str, mode: str = "background", command: Optional[str] = Non
         if parts:
             args.append("--")
             args.extend(parts)
-    return _run_armorer(args)
+    return _run_armorer(args, timeout=timeout)
 
 
 @tool(category="lifecycle", verification_level="job_start")
