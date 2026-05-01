@@ -1088,7 +1088,11 @@ def ensure_otel_bridge_autostart() -> None:
         image,
         "--config=/etc/otelcol-contrib/config.yaml",
     ]
-    result = subprocess.run(run_cmd, capture_output=True, text=True)
+    try:
+        result = subprocess.run(run_cmd, capture_output=True, text=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        console.print("[dim]Skipping OTEL bridge autostart: Docker did not respond in time.[/dim]")
+        return
     if result.returncode != 0:
         console.print(f"[yellow]⚠️ OTEL bridge autostart failed: {(result.stderr or result.stdout).strip()}[/yellow]")
         return

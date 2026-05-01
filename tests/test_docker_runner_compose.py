@@ -49,6 +49,19 @@ def test_docker_ps_timeout_returns_124(monkeypatch):
     assert "timed out" in (res.stderr or "").lower()
 
 
+def test_docker_rm_timeout_returns_124(monkeypatch):
+    from armorer import docker_runner
+
+    def fake_run(cmd, **kwargs):
+        raise subprocess.TimeoutExpired(cmd, timeout=kwargs.get("timeout"))
+
+    monkeypatch.setattr(docker_runner.subprocess, "run", fake_run)
+
+    res = docker_runner.docker_rm(["stale-container"], timeout=3)
+    assert res.returncode == 124
+    assert "timed out" in (res.stderr or "").lower()
+
+
 def test_compose_config_quiet(monkeypatch, tmp_path):
     from armorer import docker_runner
 

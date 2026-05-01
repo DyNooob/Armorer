@@ -201,46 +201,32 @@ def docker_rm(
     targets: Sequence[str],
     *,
     force: bool = True,
+    timeout: float = 12,
 ) -> DockerResult:
     """Remove one or more containers.
 
-    Prefer SDK when available; otherwise use Docker CLI.
+    Use the Docker CLI so removals are bounded by a subprocess timeout. The
+    Docker SDK can block indefinitely on Docker Desktop when the engine is
+    wedged during startup or container inspection.
     """
-    if docker is not None:
-        client = docker.from_env()
-        removed: List[str] = []
-        errors: List[str] = []
-        for name in targets:
-            try:
-                container = client.containers.get(name)
-                container.remove(force=force)
-                removed.append(str(name))
-            except Exception as exc:
-                # Match CLI semantics: non-existent containers are not fatal.
-                errors.append(f"{name}: {exc}")
-        if errors:
-            return DockerResult(
-                args=["docker", "rm", "-f" if force else "", *map(str, targets)],
-                returncode=1,
-                stdout="\n".join(removed),
-                stderr="\n".join(errors),
-            )
-        return DockerResult(
-            args=["docker", "rm", "-f" if force else "", *map(str, targets)],
-            returncode=0,
-            stdout="\n".join(removed),
-            stderr="",
-        )
-
     cmd = ["docker", "rm"]
     if force:
         cmd.append("-f")
     cmd.extend(list(targets))
-    proc = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-    )
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        return DockerResult(
+            args=cmd,
+            returncode=124,
+            stdout=(exc.stdout or "") if isinstance(exc.stdout, str) else (exc.stdout or b"").decode(errors="replace"),
+            stderr=f"Timed out after {timeout}s while running {' '.join(cmd)}",
+        )
     return DockerResult(
         args=cmd,
         returncode=proc.returncode,
