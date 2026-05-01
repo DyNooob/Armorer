@@ -56,6 +56,7 @@ def _compose_cmd(*parts: str) -> List[str]:
 def docker_ps(
     *,
     args: Optional[Iterable[str]] = None,
+    timeout: float = 8,
 ) -> DockerResult:
     """Run `docker ps` with additional args and return structured result.
 
@@ -66,11 +67,20 @@ def docker_ps(
     cmd: List[str] = ["docker", "ps"]
     if args:
         cmd.extend(list(args))
-    proc = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-    )
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        return DockerResult(
+            args=cmd,
+            returncode=124,
+            stdout=(exc.stdout or "") if isinstance(exc.stdout, str) else (exc.stdout or b"").decode(errors="replace"),
+            stderr=f"Timed out after {timeout}s while running {' '.join(cmd)}",
+        )
     return DockerResult(
         args=cmd,
         returncode=proc.returncode,

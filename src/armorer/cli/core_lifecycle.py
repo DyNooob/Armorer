@@ -1072,12 +1072,8 @@ def ensure_otel_bridge_autostart() -> None:
     image = (cm.get_key("ARMORER_OTEL_COLLECTOR_IMAGE") or "otel/opentelemetry-collector-contrib:0.120.0").strip()
     name = "armorer-otel-collector"
 
-    ps = subprocess.run(
-        ["docker", "ps", "--filter", f"name={name}", "--format", "{{.Names}}"],
-        capture_output=True,
-        text=True,
-    )
-    if name in (ps.stdout or ""):
+    ps = docker_runner.docker_ps(args=["--filter", f"name={name}", "--format", "{{.Names}}"])
+    if ps.ok and name in (ps.stdout or ""):
         return
 
     docker_runner.docker_rm([name])

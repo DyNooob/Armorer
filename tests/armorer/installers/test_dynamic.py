@@ -27,14 +27,16 @@ def isolate_armorer_state(tmp_path, monkeypatch):
     monkeypatch.setattr(AppRegistry, "REGISTRY_FILE", armorer_home / "registry.json")
 
 def test_dynamic_installer_init(mock_profile):
-    installer = DynamicInstaller(
-        app_name="test-app",
-        profile=mock_profile,
-        mount_paths=["/tmp"],
-        options={"confirm": False}
-    )
+    with patch("armorer.installers.dynamic.ArmorerAgent.init_agent") as mock_init_agent:
+        installer = DynamicInstaller(
+            app_name="test-app",
+            profile=mock_profile,
+            mount_paths=["/tmp"],
+            options={"confirm": False}
+        )
     assert installer.app_name == "test-app"
     assert "test-app" in str(installer.install_dir)
+    mock_init_agent.assert_not_called()
 
 @patch("armorer.installers.dynamic.subprocess.run")
 def test_ensure_docker_running(mock_run, mock_profile):

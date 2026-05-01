@@ -453,12 +453,9 @@ class DynamicInstaller(BaseInstaller):
         self._safe_app_name = safe_app_name
         self.session_id = f"armorer-{safe_app_name}-{uuid.uuid4()}"
         
-        # Initialize the persistent agent explicitly requirements
-        self.armorer.init_agent(
-            system_prompt=self.ARMORER_SYSTEM_PROMPT,
-            session_id=self.session_id,
-            agent_name=f"armorer:{safe_app_name}"
-        )
+        # Defer model initialization until an LLM-backed planning/repair step is
+        # actually needed. Known playbook installs should not require Armorer's
+        # own model credential just to clone and register a catalog app.
         self._lock_dir = _pick_writable_lock_dir()
         self._install_lock_path = self._lock_dir / f"{self._safe_app_name}.lock"
         self._install_lock_fd = None
