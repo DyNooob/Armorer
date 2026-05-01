@@ -506,13 +506,14 @@ class DynamicInstaller(BaseInstaller):
         shell: bool = False,
         env: Optional[Dict[str, str]] = None,
         check: bool = False,
+        timeout: Optional[int] = None,
     ) -> subprocess.CompletedProcess:
         """Run subprocess and stream output in a live panel when available."""
         effective_env = env
         if self._looks_like_docker_build_invocation(cmd, shell=shell):
             effective_env = self._docker_build_env(env)
         panel = _LiveLogPanel("Armorer Live", enabled=bool(self.options.get("live_ui", True)))
-        if not panel.enabled:
+        if timeout is not None or not panel.enabled:
             return subprocess.run(
                 cmd,
                 cwd=cwd,
@@ -521,6 +522,7 @@ class DynamicInstaller(BaseInstaller):
                 check=check,
                 capture_output=True,
                 text=True,
+                timeout=timeout,
             )
 
         panel.start()

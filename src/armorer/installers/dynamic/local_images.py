@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import tempfile
 import time
@@ -312,13 +313,20 @@ def ensure_local_compose_images_impl(
             console.print(
                 f"  [dim]Building missing local image via compose: {svc_name} -> {image}[/dim]"
             )
-            result = installer._run_with_live_logs(
-                installer._compose_cmd() + ["build", svc_name],
-                cwd=installer._docker_compose_cwd,
-                label=f"Building image for {svc_name}",
-                check=False,
-                env=installer._docker_compose_env(),
-            )
+            try:
+                result = installer._run_with_live_logs(
+                    installer._compose_cmd() + ["build", svc_name],
+                    cwd=installer._docker_compose_cwd,
+                    label=f"Building image for {svc_name}",
+                    check=False,
+                    env=installer._docker_compose_env(),
+                    timeout=int(os.getenv("ARMORER_DOCKER_BUILD_TIMEOUT", "900")),
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise typer.Exit(
+                    f"Docker compose build timed out for {svc_name} after {exc.timeout}s. "
+                    "Restart Docker Desktop or increase ARMORER_DOCKER_BUILD_TIMEOUT and retry."
+                )
             if getattr(result, "returncode", 1) != 0:
                 output = (getattr(result, "stdout", "") or "") + "\n" + (getattr(result, "stderr", "") or "")
                 if _looks_like_compose_buildkit_unavailable(output):
