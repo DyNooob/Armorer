@@ -2383,6 +2383,13 @@ def apply_openclaw_setup(agent: str, payload: dict[str, Any], *, public_base_url
     enabled_skills = [str(item or "").strip() for item in (payload.get("enabledSkills") or []) if str(item or "").strip()]
     web_search_provider = str(payload.get("webSearchProvider") or "disabled").strip() or "disabled"
     pairing_code = str(payload.get("pairingCode") or "").strip()
+    public_webhook_base_url = str(public_base_url or "").strip()
+    proxy_webhook_enabled = (
+        telegram_enabled
+        and telegram_mode == TELEGRAM_CHANNEL_MODE_PROXY_WEBHOOK
+        and public_webhook_base_url.lower().startswith("https://")
+    )
+    effective_telegram_mode = TELEGRAM_CHANNEL_MODE_PROXY_WEBHOOK if proxy_webhook_enabled else "direct"
 
     provider_key_map = dict(OPENCLAW_PROVIDER_ENV_KEYS)
     web_key_map = {
@@ -2401,12 +2408,15 @@ def apply_openclaw_setup(agent: str, payload: dict[str, Any], *, public_base_url
         "enabled_channels": ["telegram"] if telegram_enabled else [],
         "enabled_skills": enabled_skills,
         "web_search_provider": web_search_provider,
-        "telegram_channel_mode": telegram_mode,
+        "telegram_channel_mode": effective_telegram_mode,
         "telegram_public_webhook_url": build_openclaw_public_webhook_url(public_base_url, agent)
-        if telegram_enabled and telegram_mode == TELEGRAM_CHANNEL_MODE_PROXY_WEBHOOK
+        if proxy_webhook_enabled
         else "",
         "telegram_internal_webhook_url": default_openclaw_internal_webhook_url()
-        if telegram_enabled and telegram_mode == TELEGRAM_CHANNEL_MODE_PROXY_WEBHOOK
+        if proxy_webhook_enabled
+        else "",
+        "telegram_webhook_secret": ensure_openclaw_telegram_webhook_secret("")
+        if proxy_webhook_enabled
         else "",
     }
     secrets: dict[str, str] = {}

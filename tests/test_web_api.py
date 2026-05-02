@@ -838,6 +838,7 @@ def test_openclaw_telegram_proxy_sends_typing_and_dm_without_reply_target(tmp_pa
         "intercept_gateway_credential_submission",
         lambda **kwargs: SimpleNamespace(handled=False, should_submit=True, prompt_for_core="", user_notice=""),
     )
+
     monkeypatch.setattr(
         services,
         "run_openclaw_chat_turn",
@@ -869,6 +870,90 @@ def test_openclaw_telegram_proxy_sends_typing_and_dm_without_reply_target(tmp_pa
     gateway = FakeGateway.instances[-1]
     assert gateway.actions == [("777", "typing")]
     assert gateway.messages == [("777", "OPENCLAW_OK", {"reply_to": None, "message_thread_id": None})]
+
+
+def test_apply_openclaw_setup_generates_proxy_webhook_secret(monkeypatch):
+    from armorer.web import services
+
+    captured = {}
+
+    monkeypatch.setattr(
+        services,
+        "apply_openclaw_config",
+        lambda agent, **kwargs: captured.update({"agent": agent, **kwargs})
+        or {
+            "ok": True,
+            "message": "ok",
+            "result": {"channels_enabled": ["telegram"], "skills_enabled": []},
+        },
+    )
+    monkeypatch.setattr(services, "ConfigManager", lambda *args, **kwargs: SimpleNamespace(
+        get_armorer_telegram_bot_token=lambda: "",
+        get_key=lambda key: "",
+        get_scoped_secret=lambda *a, **k: "",
+    ))
+    monkeypatch.setattr(services, "discover_openclaw_pairing_requests", lambda *args, **kwargs: [])
+    monkeypatch.setattr(services, "AppRegistry", lambda: SimpleNamespace(get_app=lambda agent: None))
+
+    result = services.apply_openclaw_setup(
+        "openclaw",
+        {
+            "provider": "gemini",
+            "model": "gemini-3.1-flash-lite-preview",
+            "telegramEnabled": True,
+            "telegramMode": "proxy-webhook",
+            "enabledSkills": [],
+        },
+        public_base_url="https://armorer.example",
+    )
+
+    assert result["ok"] is True
+    config_patch = captured["config_patch"]
+    assert config_patch["telegram_public_webhook_url"] == "https://armorer.example/api/openclaw/telegram/openclaw/webhook"
+    assert config_patch["telegram_webhook_secret"]
+    assert len(config_patch["telegram_webhook_secret"]) >= 24
+
+
+def test_apply_openclaw_setup_uses_direct_telegram_without_https_origin(monkeypatch):
+    from armorer.web import services
+
+    captured = {}
+
+    monkeypatch.setattr(
+        services,
+        "apply_openclaw_config",
+        lambda agent, **kwargs: captured.update({"agent": agent, **kwargs})
+        or {
+            "ok": True,
+            "message": "ok",
+            "result": {"channels_enabled": ["telegram"], "skills_enabled": []},
+        },
+    )
+    monkeypatch.setattr(services, "ConfigManager", lambda *args, **kwargs: SimpleNamespace(
+        get_armorer_telegram_bot_token=lambda: "",
+        get_key=lambda key: "",
+        get_scoped_secret=lambda *a, **k: "",
+    ))
+    monkeypatch.setattr(services, "discover_openclaw_pairing_requests", lambda *args, **kwargs: [])
+    monkeypatch.setattr(services, "AppRegistry", lambda: SimpleNamespace(get_app=lambda agent: None))
+
+    result = services.apply_openclaw_setup(
+        "openclaw",
+        {
+            "provider": "gemini",
+            "model": "gemini-3.1-flash-lite-preview",
+            "telegramEnabled": True,
+            "telegramMode": "proxy-webhook",
+            "enabledSkills": [],
+        },
+        public_base_url="http://127.0.0.1:8788",
+    )
+
+    assert result["ok"] is True
+    config_patch = captured["config_patch"]
+    assert config_patch["telegram_channel_mode"] == "direct"
+    assert config_patch["telegram_public_webhook_url"] == ""
+    assert config_patch["telegram_webhook_secret"] == ""
 
 
 def test_openclaw_telegram_typing_refresher_repeats_until_stopped():

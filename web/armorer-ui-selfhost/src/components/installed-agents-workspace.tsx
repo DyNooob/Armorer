@@ -954,11 +954,19 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
                 ) : null}
                 <div>
                   <dt className="text-[11px] uppercase tracking-[0.24em] text-zinc-500">Channels</dt>
-                  <dd className="mt-1">{agent.channels_enabled?.length ? agent.channels_enabled.join(", ") : "none"}</dd>
+                  <dd className="mt-1">
+                    {(agent.setup?.enabled_channels?.length ? agent.setup.enabled_channels : agent.channels_enabled)?.length
+                      ? (agent.setup?.enabled_channels?.length ? agent.setup.enabled_channels : agent.channels_enabled).join(", ")
+                      : "none"}
+                  </dd>
                 </div>
                 <div>
                   <dt className="text-[11px] uppercase tracking-[0.24em] text-zinc-500">Skills</dt>
-                  <dd className="mt-1">{agent.skills_enabled?.length ? agent.skills_enabled.join(", ") : "none"}</dd>
+                  <dd className="mt-1">
+                    {(agent.setup?.enabled_skills?.length ? agent.setup.enabled_skills : agent.skills_enabled)?.length
+                      ? (agent.setup?.enabled_skills?.length ? agent.setup.enabled_skills : agent.skills_enabled).join(", ")
+                      : "none"}
+                  </dd>
                 </div>
                 {isOpenClaw && setup && !setupRequired ? (
                   <>
