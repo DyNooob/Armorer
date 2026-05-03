@@ -103,7 +103,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "anthropic", specifier = ">=0.3.0" },
-    { name = "armorer-guard", specifier = ">=0.1.1" },
+    { name = "armorer-guard", specifier = ">=0.1.2" },
     { name = "boto3", specifier = ">=1.34.0" },
     { name = "cryptography", specifier = ">=46.0.6" },
     { name = "docker", specifier = ">=7.1.0" },
@@ -140,14 +140,14 @@ dev = [{ name = "openai-agents", specifier = ">=0.9.0" }]
 
 [[package]]
 name = "armorer-guard"
-version = "0.1.1"
+version = "0.1.2"
 source = { registry = "https://pypi.org/simple" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/58/21/a8a43956536e4a8c8b6adb82e72d261ab42cdaeb95413f5dda680fcfe665/armorer_guard-0.1.1-py3-none-macosx_11_0_arm64.whl", hash = "sha256:44bc408bf4140bf3c7bfdedb13a8b13b050c7ed69937d2ed68dcae0af59daf29", size = 212445 },
-    { url = "https://files.pythonhosted.org/packages/47/3b/c10a6a14c5f82934c1466c30761aa35743912fefe1c96518350735576c11/armorer_guard-0.1.1-py3-none-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:d062c5daf85ca2d5ec45567be281a9cfdc573608f1928ade2b4f1d953db5825d", size = 228898 },
-    { url = "https://files.pythonhosted.org/packages/ea/01/8e6a418f3a2a57bad8b58ecb1944f3c208fd7a2cddb3345a67558bf9a38d/armorer_guard-0.1.1-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:685379c41cd63eb9c10e6c2b0c12f04257a904fdc485403c258e520dbb68554a", size = 233691 },
-    { url = "https://files.pythonhosted.org/packages/38/af/35bab105e13b7bf2b0bbe30a77ceed801aa9c3026c0e1eeffffb005f55c3/armorer_guard-0.1.1-py3-none-win32.whl", hash = "sha256:48cc6885eff023a9f416bef739d52ad30e90151f63518484e2c415f6ab0ba82d", size = 109670 },
-    { url = "https://files.pythonhosted.org/packages/1e/83/161f23d249209d7f85a9c6f6b3eb53c1e1e3346a952e2cf4d4c1af0ba7ac/armorer_guard-0.1.1-py3-none-win_amd64.whl", hash = "sha256:2d56237e201e2b4ea243442a00fc2cc91eba3537e4b062a2273a743036d5e793", size = 109675 },
+    { url = "https://files.pythonhosted.org/packages/9f/d6/1f0f908375987e4faa88d5b80dd8c028cb252a3ff9efe06198e63bb93679/armorer_guard-0.1.2-py3-none-macosx_11_0_arm64.whl", hash = "sha256:50927e0a7411c4b47525e5bebdc16d1020d7f8713473e7f63899c0070a57899c", size = 231401 },
+    { url = "https://files.pythonhosted.org/packages/b0/18/5db0a1100bb0e499a91151b3b5df91dfb56167b570bd039a71d492483a7e/armorer_guard-0.1.2-py3-none-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:858cf0e218e5f6fd680d67c3e20b4275044c6830e87ac0f8b7e7dbd33deeee7a", size = 248989 },
+    { url = "https://files.pythonhosted.org/packages/74/0d/398e9c5e92e6b71de395857e5715a63eea6947f8d6807e33e751e4d08859/armorer_guard-0.1.2-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:f32561c96e831afde1b61c8047f3344666733eaa970bbd0abaec83d4bd595d10", size = 253207 },
+    { url = "https://files.pythonhosted.org/packages/f9/f7/5764fbc2d2be1a6b2c749195f4f882f9fc60c5d36bfafdb098cc8cdd80a6/armorer_guard-0.1.2-py3-none-win32.whl", hash = "sha256:c501e20732f8a0514b19f9267b5cb1f9d7533a3b80102965f65130dc00022d2a", size = 126754 },
+    { url = "https://files.pythonhosted.org/packages/1f/46/74af3653a537368ecdbafad46e84f3ab245d73001e7a3ccbf60eeaf759b6/armorer_guard-0.1.2-py3-none-win_amd64.whl", hash = "sha256:ee8a01ff8e5f80af64e437dd131dcbc9ac25827fb0c74a08f4fdceea34c313a3", size = 126761 },
 ]
 
 [[package]]
