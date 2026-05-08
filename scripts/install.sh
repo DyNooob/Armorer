@@ -1,7 +1,7 @@
 #!/usr/bin/env sh
 set -eu
 
-REPO_URL="${ARMORER_REPO_URL:-https://github.com/SecureNeural/Armorer.git}"
+REPO_URL="${ARMORER_REPO_URL:-https://github.com/ArmorerLabs/Armorer.git}"
 BRANCH="${ARMORER_BRANCH:-main}"
 INSTALL_DIR="${ARMORER_INSTALL_DIR:-$HOME/.armorer/source}"
 YES="0"

@@ -1,5 +1,8 @@
 const INSTALL_SCRIPT_URL =
-  "https://raw.githubusercontent.com/SecureNeural/Armorer/main/scripts/install.sh";
+  "https://raw.githubusercontent.com/ArmorerLabs/Armorer/main/scripts/install.sh";
+
+const FAVICON =
+  "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cpath d='M32 6 51 13v16c0 14-8 24-19 29C21 53 13 43 13 29V13L32 6Z' fill='none' stroke='%2362d69a' stroke-width='6' stroke-linejoin='round'/%3E%3C/svg%3E";
 
 function wantsShellScript(request) {
   const url = new URL(request.url);
@@ -23,6 +26,7 @@ function installPage() {
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Install Armorer</title>
+    <link rel="icon" href="${FAVICON}" />
     <style>
       :root {
         color-scheme: dark;
@@ -99,7 +103,7 @@ function installPage() {
       <pre><code>${command}</code></pre>
       <p class="secondary">Automated mode: <code>${automated}</code></p>
       <p class="secondary">
-        Source: <a href="https://github.com/SecureNeural/Armorer">github.com/SecureNeural/Armorer</a>
+        Source: <a href="https://github.com/ArmorerLabs/Armorer">github.com/ArmorerLabs/Armorer</a>
       </p>
     </main>
   </body>

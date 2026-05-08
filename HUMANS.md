@@ -31,7 +31,7 @@ The installer:
 ## Manual Install
 
 ```bash
-git clone https://github.com/SecureNeural/Armorer.git
+git clone https://github.com/ArmorerLabs/Armorer.git
 cd Armorer
 uv run armorer setup --yes --open
 ```
@@ -60,7 +60,7 @@ Or use the UI:
 ## Development
 
 ```bash
-git clone https://github.com/SecureNeural/Armorer.git
+git clone https://github.com/ArmorerLabs/Armorer.git
 cd Armorer
 uv run armorer --help
 uv run pytest
