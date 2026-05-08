@@ -3372,10 +3372,9 @@ def setup(
     api_base = str(os.getenv("ARMORER_API_BASE", "http://127.0.0.1:8788")).strip()
     ui_token = _resolve_ui_api_token()
 
-    try:
-        _ensure_armorer_core()
-    except SystemExit as exc:
-        raise typer.Exit(code=int(getattr(exc, "code", 1) or 1))
+    if not _ensure_host_core_process():
+        console.print("[bold red]Armorer Core could not be started.[/bold red]")
+        raise typer.Exit(code=1)
 
     if not _ensure_host_ui_api_process(api_base, project_root=Path.cwd()):
         console.print("[bold red]Armorer UI API could not be started.[/bold red]")
