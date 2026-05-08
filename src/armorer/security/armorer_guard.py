@@ -51,10 +51,10 @@ def _find_binary() -> Path | None:
     return None
 
 
-def _inspect_with_python_backend(text: str) -> RustGuardResult:
+def _inspect_with_python_backend(text: str, context: dict | None = None) -> RustGuardResult:
     from armorer.security.guard_backend import inspect_input_text
 
-    result = inspect_input_text(str(text or ""))
+    result = inspect_input_text(str(text or ""), context=context)
     return RustGuardResult(
         sanitized_text=result.sanitized_text,
         suspicious=result.suspicious,
@@ -63,9 +63,7 @@ def _inspect_with_python_backend(text: str) -> RustGuardResult:
     )
 
 
-def armorer_guard_available() -> bool:
-    if _find_binary() is not None:
-        return True
+def _python_backend_available() -> bool:
     try:
         from armorer.security.guard_backend import backend_status
 
@@ -74,26 +72,42 @@ def armorer_guard_available() -> bool:
         return False
 
 
+def armorer_guard_available() -> bool:
+    return _python_backend_available() or _find_binary() is not None
+
+
 def armorer_guard_backend() -> str:
-    if _find_binary() is not None:
-        return "external_binary"
     try:
         from armorer.security.guard_backend import backend_status
 
-        return str(backend_status().get("source") or "unavailable")
+        status = backend_status()
+        if status.get("available"):
+            return str(status.get("source") or "unavailable")
     except Exception:
-        return "unavailable"
+        pass
+    if _find_binary() is not None:
+        return "external_binary"
+    return "unavailable"
 
 
-def inspect_text(text: str) -> RustGuardResult:
+def inspect_text(text: str, context: dict | None = None) -> RustGuardResult:
+    if not str(os.getenv("ARMORER_GUARD_BIN", "") or "").strip() and _python_backend_available():
+        return _inspect_with_python_backend(text, context=context)
+
     binary = _find_binary()
     if binary is None:
-        return _inspect_with_python_backend(text)
+        return _inspect_with_python_backend(text, context=context)
 
     try:
+        mode = "inspect-json" if context is not None else "inspect"
+        payload = (
+            json.dumps({"text": str(text or ""), "context": context}, separators=(",", ":"))
+            if context is not None
+            else str(text or "")
+        )
         completed = _SUBPROCESS_RUN(
-            [str(binary)],
-            input=str(text or ""),
+            [str(binary), mode],
+            input=payload,
             capture_output=True,
             text=True,
             timeout=2,

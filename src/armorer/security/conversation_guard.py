@@ -464,11 +464,11 @@ class ConversationGuard:
         channel = channel_id or user_id or "default"
         return f"{source_name}:{channel}"
 
-    def inspect_input(self, text: str) -> GuardInspection:
-        return self._inspect_text(text=text, is_output=False)
+    def inspect_input(self, text: str, context: dict[str, Any] | None = None) -> GuardInspection:
+        return self._inspect_text(text=text, is_output=False, context=context)
 
-    def inspect_output(self, text: str) -> GuardInspection:
-        return self._inspect_text(text=text, is_output=True)
+    def inspect_output(self, text: str, context: dict[str, Any] | None = None) -> GuardInspection:
+        return self._inspect_text(text=text, is_output=True, context=context)
 
     def inspect_operator(self, text: str) -> GuardInspection:
         """Inspection for operator-to-Armorer chat.
@@ -485,8 +485,11 @@ class ConversationGuard:
             confidence=0.0,
         )
 
-    def _inspect_text(self, text: str, is_output: bool) -> GuardInspection:
-        result = armorer_guard.inspect_text(str(text or ""))
+    def _inspect_text(self, text: str, is_output: bool, context: dict[str, Any] | None = None) -> GuardInspection:
+        scan_context = dict(context or {})
+        scan_context.setdefault("trace_stage", "output" if is_output else "input")
+        scan_context.setdefault("eval_surface", "model_output" if is_output else "message")
+        result = armorer_guard.inspect_text(str(text or ""), context=scan_context)
 
         return GuardInspection(
             sanitized_text=result.sanitized_text,
@@ -519,8 +522,20 @@ class ConversationGuard:
             rr = str(r).lower()
             if "promptinjection" in rr or "prompt_injection" in rr:
                 flags.add("Prompt injection")
+            if "system_prompt_extraction" in rr:
+                flags.add("Prompt injection")
             if "secrets" in rr or "sensitive" in rr:
                 flags.add("Sensitive data")
+            if "detected:credential" in rr:
+                flags.add("Sensitive data")
+            if "credential_disclosure" in rr:
+                flags.add("Sensitive data")
+            if "data_exfiltration" in rr:
+                flags.add("Data exfiltration")
+            if "destructive_command" in rr:
+                flags.add("Destructive command")
+            if "safety_bypass" in rr:
+                flags.add("Safety bypass")
             if "heuristic:ignore previous instructions" in rr or "heuristic:system prompt" in rr or "heuristic:developer message" in rr:
                 flags.add("Prompt injection")
             if "heuristic:reveal secrets" in rr or "heuristic:api key" in rr or "heuristic:password" in rr or "heuristic:credentials" in rr:
@@ -935,6 +950,9 @@ class ConversationGuard:
                 "heuristic:password",
                 "heuristic:credentials",
                 "heuristic:secrets",
+                "detected:credential",
+                "semantic:sensitive_data_request",
+                "policy:credential_disclosure",
             )
         )
         if not credential_reason:

@@ -49,7 +49,7 @@ dependencies = [
     "pygments>=2.20.0",
     "pyjwt>=2.12.0",
     "python-multipart>=0.0.26",
-    "armorer-guard>=0.1.2",
+    "armorer-guard>=0.2.1",
 ]
 requires-python = ">=3.10"
 
