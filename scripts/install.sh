@@ -233,9 +233,9 @@ main() {
   cd "$INSTALL_DIR"
   log "Bootstrapping Armorer and opening the UI..."
   if [ "$OPEN_UI" = "1" ]; then
-    uv run armorer setup --yes --open --port "$PORT"
+    uv run --python 3.12 armorer setup --yes --open --port "$PORT"
   else
-    uv run armorer setup --yes --no-open --port "$PORT"
+    uv run --python 3.12 armorer setup --yes --no-open --port "$PORT"
   fi
 }
 
