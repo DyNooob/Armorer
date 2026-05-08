@@ -4,36 +4,39 @@ This is the short path for people installing Armorer without asking an agent to 
 
 ## Requirements
 
-- Python 3.10+
-- Docker Desktop or Docker Engine
-- `pipx` recommended for isolated CLI installs
+- macOS or Linux
+- A Docker-compatible runtime. On macOS, Armorer can use Docker Desktop, OrbStack, Rancher Desktop, or the open-source Colima path.
 
 ## Install
 
 ```bash
-pipx install "armorer[guard]"
+curl -fsSL https://raw.githubusercontent.com/SecureNeural/Armorer/main/scripts/install.sh | sh
 ```
 
-Or:
+For a fully automated install:
 
 ```bash
-pip install "armorer[guard]"
+curl -fsSL https://raw.githubusercontent.com/SecureNeural/Armorer/main/scripts/install.sh | sh -s -- --yes
 ```
 
-If Guard is not available for your platform, use:
+The installer:
+
+- installs or finds `uv`
+- checks for a working Docker-compatible runtime
+- on macOS, installs and starts Colima if no runtime is available
+- downloads Armorer into `~/.armorer/source`
+- starts Armorer Core and the local UI
+- opens the browser
+
+## Manual Install
 
 ```bash
-pipx install armorer
+git clone https://github.com/SecureNeural/Armorer.git
+cd Armorer
+uv run armorer setup --yes --open
 ```
 
-## Configure
-
-```bash
-armorer config
-armorer rebuild all --clean --prune
-```
-
-Open the local UI:
+Open the local UI if the browser does not open automatically:
 
 ```text
 http://127.0.0.1:3000

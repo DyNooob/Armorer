@@ -207,6 +207,11 @@ def get_status() -> dict:
     return status_summary()
 
 
+@app.get("/api/healthz")
+def get_healthz() -> dict:
+    return {"ok": True, "version": get_version()}
+
+
 @app.get("/api/alerts")
 def get_alerts(
     limit: int = Query(default=50, ge=1, le=200),

@@ -1,0 +1,242 @@
+#!/usr/bin/env sh
+set -eu
+
+REPO_URL="${ARMORER_REPO_URL:-https://github.com/SecureNeural/Armorer.git}"
+BRANCH="${ARMORER_BRANCH:-main}"
+INSTALL_DIR="${ARMORER_INSTALL_DIR:-$HOME/.armorer/source}"
+YES="0"
+OPEN_UI="1"
+PORT="${ARMORER_UI_PORT:-3000}"
+
+log() {
+  printf '%s\n' "$*"
+}
+
+fail() {
+  printf 'Armorer install failed: %s\n' "$*" >&2
+  exit 1
+}
+
+usage() {
+  cat <<'USAGE'
+Install Armorer and open the local UI.
+
+Usage:
+  curl -fsSL https://get.armorer.dev | sh
+  curl -fsSL https://get.armorer.dev | sh -s -- --yes
+
+Options:
+  --yes          Use safe defaults and avoid prompts.
+  --no-open      Do not open the browser after setup.
+  --repo URL     Git repository to install from.
+  --branch NAME  Git branch to install from.
+  --dir PATH     Managed source checkout directory.
+  --port PORT    Local UI port. Defaults to 3000.
+USAGE
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --yes|-y)
+      YES="1"
+      ;;
+    --no-open)
+      OPEN_UI="0"
+      ;;
+    --repo)
+      shift
+      [ "$#" -gt 0 ] || fail "--repo needs a URL"
+      REPO_URL="$1"
+      ;;
+    --branch)
+      shift
+      [ "$#" -gt 0 ] || fail "--branch needs a name"
+      BRANCH="$1"
+      ;;
+    --dir)
+      shift
+      [ "$#" -gt 0 ] || fail "--dir needs a path"
+      INSTALL_DIR="$1"
+      ;;
+    --port)
+      shift
+      [ "$#" -gt 0 ] || fail "--port needs a value"
+      PORT="$1"
+      ;;
+    --help|-h)
+      usage
+      exit 0
+      ;;
+    *)
+      fail "unknown option: $1"
+      ;;
+  esac
+  shift
+done
+
+case "$(uname -s)" in
+  Darwin)
+    OS="darwin"
+    ;;
+  Linux)
+    OS="linux"
+    ;;
+  *)
+    fail "unsupported OS: $(uname -s). Use the DMG or Windows installer when available."
+    ;;
+esac
+
+# Prefer Homebrew's modern Docker CLI on Apple Silicon. Older Docker Desktop
+# clients in /usr/local/bin can fail against current Colima engines.
+if [ "$OS" = "darwin" ]; then
+  PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+else
+  PATH="$HOME/.local/bin:$PATH"
+fi
+export PATH
+
+confirm() {
+  prompt="$1"
+  if [ "$YES" = "1" ]; then
+    return 0
+  fi
+  printf '%s [y/N] ' "$prompt"
+  read ans || ans=""
+  case "$ans" in
+    y|Y|yes|YES)
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+have() {
+  command -v "$1" >/dev/null 2>&1
+}
+
+ensure_homebrew() {
+  if have brew; then
+    return 0
+  fi
+  [ "$OS" = "darwin" ] || return 1
+  confirm "Homebrew is required to install the open-source container runtime. Install Homebrew now?" || fail "Homebrew is required on macOS when dependencies are missing."
+  /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+  PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+  export PATH
+  have brew || fail "Homebrew install did not put brew on PATH"
+}
+
+ensure_uv() {
+  if have uv; then
+    return 0
+  fi
+  log "Installing uv..."
+  curl -LsSf https://astral.sh/uv/install.sh | sh
+  PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
+  export PATH
+  have uv || fail "uv install did not put uv on PATH"
+}
+
+docker_works() {
+  docker version >/dev/null 2>&1 && docker compose version >/dev/null 2>&1
+}
+
+ensure_macos_runtime() {
+  if docker_works; then
+    return 0
+  fi
+
+  ensure_homebrew
+  log "Installing lightweight open-source container runtime dependencies..."
+  brew install colima docker docker-compose
+
+  if ! colima status >/dev/null 2>&1; then
+    log "Starting Colima..."
+    colima start --cpu "${ARMORER_COLIMA_CPU:-4}" --memory "${ARMORER_COLIMA_MEMORY:-8}" --disk "${ARMORER_COLIMA_DISK:-40}"
+  fi
+
+  docker context use colima >/dev/null 2>&1 || true
+  docker_works || fail "Docker is still unavailable after starting Colima"
+}
+
+ensure_node() {
+  if have npm; then
+    return 0
+  fi
+  if [ "$OS" = "darwin" ]; then
+    ensure_homebrew
+    log "Installing Node.js for the local Armorer UI..."
+    brew install node
+    have npm || fail "Node.js install did not put npm on PATH"
+    return 0
+  fi
+  log "npm is not installed; Armorer will fall back to its Docker UI runtime."
+}
+
+ensure_linux_runtime() {
+  if docker_works; then
+    return 0
+  fi
+  cat >&2 <<'LINUX_DOCKER'
+Docker is not available.
+
+Install Docker Engine and Compose for your Linux distribution, then run:
+
+  docker run --rm hello-world
+
+After that, rerun the Armorer installer.
+LINUX_DOCKER
+  exit 1
+}
+
+ensure_git() {
+  if have git; then
+    return 0
+  fi
+  if [ "$OS" = "darwin" ]; then
+    ensure_homebrew
+    brew install git
+  else
+    fail "git is required. Install git with your package manager, then rerun this installer."
+  fi
+}
+
+sync_source() {
+  mkdir -p "$(dirname "$INSTALL_DIR")"
+  if [ -d "$INSTALL_DIR/.git" ]; then
+    log "Updating Armorer source in $INSTALL_DIR..."
+    git -C "$INSTALL_DIR" fetch --depth 1 origin "$BRANCH"
+    git -C "$INSTALL_DIR" checkout "$BRANCH"
+    git -C "$INSTALL_DIR" reset --hard "origin/$BRANCH"
+  elif [ -e "$INSTALL_DIR" ]; then
+    fail "$INSTALL_DIR exists but is not a git checkout"
+  else
+    log "Downloading Armorer..."
+    git clone --depth 1 --branch "$BRANCH" "$REPO_URL" "$INSTALL_DIR"
+  fi
+}
+
+main() {
+  log "Installing Armorer..."
+  ensure_uv
+  ensure_git
+  if [ "$OS" = "darwin" ]; then
+    ensure_macos_runtime
+  else
+    ensure_linux_runtime
+  fi
+  ensure_node
+  sync_source
+
+  cd "$INSTALL_DIR"
+  log "Bootstrapping Armorer and opening the UI..."
+  if [ "$OPEN_UI" = "1" ]; then
+    uv run armorer setup --yes --open --port "$PORT"
+  else
+    uv run armorer setup --yes --no-open --port "$PORT"
+  fi
+}
+
+main "$@"

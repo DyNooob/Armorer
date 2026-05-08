@@ -3220,6 +3220,212 @@ app_cli = typer.Typer(help="Configure installed applications")
 app.add_typer(app_cli, name="app")
 
 
+def _wait_for_http_ok(url: str, *, timeout_s: float = 30.0) -> bool:
+    from urllib.error import HTTPError, URLError
+    from urllib.request import Request, urlopen
+
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        try:
+            req = Request(url, method="GET")
+            with urlopen(req, timeout=1.0) as resp:
+                if int(getattr(resp, "status", 200) or 200) < 500:
+                    return True
+        except HTTPError as exc:
+            if int(getattr(exc, "code", 500) or 500) < 500:
+                return True
+        except (URLError, TimeoutError, OSError, ValueError):
+            pass
+        time.sleep(1.0)
+    return False
+
+
+def _print_docker_setup_hint(detail: str) -> None:
+    console.print("[bold yellow]Armorer needs a working Docker-compatible runtime.[/bold yellow]")
+    if detail:
+        console.print(f"[dim]{detail[:800]}[/dim]", markup=False)
+    if sys.platform == "darwin":
+        console.print(
+            "On macOS, the easiest open-source path is:\n"
+            "[bold]brew install colima docker docker-compose[/bold]\n"
+            "[bold]colima start --cpu 4 --memory 8 --disk 40[/bold]"
+        )
+    elif sys.platform.startswith("linux"):
+        console.print(
+            "On Linux, install Docker Engine and Compose, then verify with "
+            "[bold]docker run --rm hello-world[/bold]."
+        )
+    else:
+        console.print(
+            "Install Docker Desktop, Rancher Desktop, Podman Desktop, or another Docker-compatible runtime."
+        )
+
+
+def _start_host_ui_server(
+    *,
+    port: int,
+    api_base: str,
+    ui_token: str,
+    project_root: Path,
+) -> bool:
+    ui_dir = project_root / "web" / "armorer-ui-selfhost"
+    package_json = ui_dir / "package.json"
+    if not package_json.exists():
+        return False
+    npm_exe = shutil.which("npm")
+    if not npm_exe:
+        return False
+
+    url = f"http://127.0.0.1:{int(port)}/"
+    if _wait_for_http_ok(url, timeout_s=2.0):
+        return True
+
+    log_dir = _armorer_config_dir() / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_path = log_dir / "ui-host.log"
+
+    if not (ui_dir / "node_modules").is_dir():
+        install_cmd = [npm_exe, "install", "--no-audit", "--no-fund"]
+        if (ui_dir / "package-lock.json").exists():
+            install_cmd = [npm_exe, "ci", "--no-audit", "--no-fund"]
+        console.print("[dim]Installing Armorer UI dependencies...[/dim]")
+        install_result = subprocess.run(
+            install_cmd,
+            cwd=str(ui_dir),
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        if install_result.returncode != 0:
+            detail = ((install_result.stderr or "") + "\n" + (install_result.stdout or "")).strip()
+            console.print("[yellow]Could not install Armorer UI dependencies.[/yellow]")
+            if detail:
+                console.print(f"[dim]{detail[-1200:]}[/dim]", markup=False)
+            return False
+
+    env = os.environ.copy()
+    env["ARMORER_API_BASE"] = api_base
+    env["ARMORER_UI_API_TOKEN"] = ui_token
+    env["ARMORER_UI_DEFAULT_TOKEN"] = ui_token
+    env["NEXT_TELEMETRY_DISABLED"] = "1"
+
+    with open(log_path, "a", encoding="utf-8") as logf:
+        logf.write(f"[{datetime.datetime.now().isoformat()}] Starting Armorer UI host server on {url}\n")
+        subprocess.Popen(
+            [
+                npm_exe,
+                "run",
+                "dev",
+                "--",
+                "--hostname",
+                "127.0.0.1",
+                "--port",
+                str(int(port)),
+            ],
+            cwd=str(ui_dir),
+            stdout=logf,
+            stderr=logf,
+            stdin=subprocess.DEVNULL,
+            start_new_session=True,
+            env=env,
+        )
+    return _wait_for_http_ok(url, timeout_s=45.0)
+
+
+@app.command("setup")
+def setup(
+    yes: Annotated[
+        bool,
+        typer.Option("--yes", "-y", help="Run without interactive prompts where possible."),
+    ] = False,
+    open_ui: Annotated[
+        bool,
+        typer.Option("--open/--no-open", help="Open the Armorer UI after setup."),
+    ] = True,
+    port: Annotated[
+        int,
+        typer.Option("--port", min=1, max=65535, help="Local port for the Armorer UI."),
+    ] = 3000,
+    ui_runtime: Annotated[
+        str,
+        typer.Option("--ui-runtime", help="UI runtime: auto, host, or docker."),
+    ] = "auto",
+):
+    """Bootstrap Armorer Core and the local UI."""
+    load_dotenv(override=True)
+    config_dir = _armorer_config_dir()
+    config_dir.mkdir(parents=True, exist_ok=True)
+
+    console.print("[bold]Setting up Armorer.[/bold]")
+    docker_detail = _probe_docker_daemon(detail_limit=1200)
+    if docker_detail is not None:
+        _print_docker_setup_hint(docker_detail)
+        raise typer.Exit(code=1)
+
+    from armorer.cli import first_run as first_run_mod
+
+    if yes and not first_run_mod.is_first_run_setup_complete(config_dir):
+        # The web UI owns the friendly onboarding path. Mark this so the
+        # one-command installer can boot straight into the browser.
+        first_run_mod.mark_first_run_setup_complete(config_dir)
+
+    api_base = str(os.getenv("ARMORER_API_BASE", "http://127.0.0.1:8788")).strip()
+    ui_token = _resolve_ui_api_token()
+
+    try:
+        _ensure_armorer_core()
+    except SystemExit as exc:
+        raise typer.Exit(code=int(getattr(exc, "code", 1) or 1))
+
+    if not _ensure_host_ui_api_process(api_base, project_root=Path.cwd()):
+        console.print("[bold red]Armorer UI API could not be started.[/bold red]")
+        raise typer.Exit(code=1)
+
+    ui_url = f"http://127.0.0.1:{int(port)}/"
+    runtime = str(ui_runtime or "auto").strip().lower()
+    if runtime not in {"auto", "host", "docker"}:
+        console.print("[bold red]--ui-runtime must be one of: auto, host, docker.[/bold red]")
+        raise typer.Exit(code=2)
+
+    reachable = False
+    if runtime in {"auto", "host"}:
+        reachable = _start_host_ui_server(
+            port=int(port),
+            api_base=api_base,
+            ui_token=ui_token,
+            project_root=Path.cwd(),
+        )
+        if not reachable and runtime == "host":
+            console.print("[bold red]Armorer host UI could not be started.[/bold red]")
+            raise typer.Exit(code=1)
+
+    if not reachable and runtime in {"auto", "docker"}:
+        ui_api_for_container = str(
+            os.getenv("ARMORER_UI_CONTAINER_API_BASE", "http://host.docker.internal:8788")
+        ).strip()
+        if not _ensure_armorer_ui_container(
+            host_port=int(port),
+            api_base=ui_api_for_container,
+            default_ui_token=ui_token,
+        ):
+            console.print("[bold red]Armorer UI could not be started.[/bold red]")
+            raise typer.Exit(code=1)
+        reachable = _wait_for_http_ok(ui_url, timeout_s=45.0)
+
+    if reachable:
+        console.print(f"[green]Armorer is running:[/green] {ui_url}")
+    else:
+        console.print(f"[yellow]Armorer UI was started, but did not answer yet:[/yellow] {ui_url}")
+
+    if open_ui and reachable:
+        try:
+            import webbrowser
+
+            webbrowser.open(ui_url, new=2)
+        except Exception:
+            pass
+
+
 def _resolve_configure_target(agent: str) -> AppMetadata:
     return app_configure_cli.resolve_configure_target(
         agent,

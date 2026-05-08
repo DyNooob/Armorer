@@ -16,6 +16,18 @@
 
 ## Use Your Agent To Install It
 
+One command:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/SecureNeural/Armorer/main/scripts/install.sh | sh
+```
+
+Fully automated:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/SecureNeural/Armorer/main/scripts/install.sh | sh -s -- --yes
+```
+
 Point Codex, Claude Code, or another coding agent at this repository and ask:
 
 ```text

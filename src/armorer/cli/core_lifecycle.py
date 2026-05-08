@@ -42,7 +42,9 @@ _DOCKER_IMAGE_REBUILD_PATHS: dict[str, tuple[str, ...]] = {
     _SELF_DOCKER_IMAGE: ("Dockerfile", "pyproject.toml", "uv.lock"),
     _UI_DOCKER_IMAGE: (
         "web/armorer-ui-selfhost/Dockerfile",
+        "web/armorer-ui-selfhost/.dockerignore",
         "web/armorer-ui-selfhost/package.json",
+        "web/armorer-ui-selfhost/package-lock.json",
         "web/armorer-ui-selfhost/next.config.ts",
         "web/armorer-ui-selfhost/postcss.config.mjs",
         "web/armorer-ui-selfhost/tailwind.config.ts",
@@ -77,6 +79,7 @@ _HOST_MANAGED_COMMANDS = {
     "monitor",
     "rebuild",
     "scan",
+    "setup",
     "stop",
     "ui-api",
     "ui-token",
@@ -465,7 +468,7 @@ def _ensure_host_ui_api_process(api_base: str, *, force_restart: bool = False, p
     if not is_local:
         return False
 
-    status_url = f"{scheme}://{connect_host}:{port}/api/status"
+    status_url = f"{scheme}://{connect_host}:{port}/api/healthz"
     root = Path(project_root or Path.cwd())
     config_dir = armorer_config_dir()
     config_dir.mkdir(parents=True, exist_ok=True)
@@ -546,7 +549,7 @@ def _ensure_host_ui_api_process(api_base: str, *, force_restart: bool = False, p
         except Exception:
             pass
 
-    for _ in range(20):
+    for _ in range(120):
         time.sleep(0.5)
         if _reachable():
             return True
