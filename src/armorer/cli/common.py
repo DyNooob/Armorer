@@ -67,7 +67,10 @@ def probe_docker_daemon(detail_limit: int = 300) -> Optional[str]:
             ["docker", "version", "--format", "{{.Server.Version}}"],
             capture_output=True,
             text=True,
+            timeout=8,
         )
+    except subprocess.TimeoutExpired:
+        return "Docker daemon probe timed out"[:detail_limit]
     except Exception as exc:
         return _sanitize_bridge_user_text(str(exc))[:detail_limit]
     if probe.returncode == 0:

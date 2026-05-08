@@ -27,16 +27,21 @@ function buildUpstreamUrl(base: string, path: string): string {
   return `${base}${path.startsWith("/") ? path : `/${path}`}`;
 }
 
+const API_TIMEOUT_MS = 15000;
+
 async function proxyUpstream(
   path: string,
   init?: RequestInit,
 ): Promise<NextResponse> {
   let lastError = "Could not reach Armorer UI API.";
   for (const base of candidateApiBases()) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), API_TIMEOUT_MS);
     try {
       const upstream = await fetch(buildUpstreamUrl(base, path), {
         cache: "no-store",
         ...init,
+        signal: controller.signal,
       });
       const body = await upstream.text();
       const contentType = upstream.headers.get("content-type") || "application/json; charset=utf-8";
@@ -49,6 +54,8 @@ async function proxyUpstream(
     } catch (error) {
       lastError =
         error instanceof Error ? error.message : "Could not reach Armorer UI API.";
+    } finally {
+      clearTimeout(timeout);
     }
   }
   return NextResponse.json(

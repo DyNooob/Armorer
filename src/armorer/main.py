@@ -3246,7 +3246,7 @@ def _print_docker_setup_hint(detail: str) -> None:
         console.print(f"[dim]{detail[:800]}[/dim]", markup=False)
     if sys.platform == "darwin":
         console.print(
-            "On macOS, the easiest open-source path is:\n"
+            "On macOS, Armorer uses Colima:\n"
             "[bold]brew install colima docker docker-compose[/bold]\n"
             "[bold]colima start --cpu 4 --memory 8 --disk 40[/bold]"
         )

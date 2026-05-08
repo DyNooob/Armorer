@@ -11,6 +11,7 @@ from threading import Thread  # noqa: F401 – tests patch armorer.core.Thread
 
 from armorer.core.singleton import (
     _is_pid_alive,
+    _process_matches_config_dir,
     _list_running_host_core_pids,
     _advisory_lock,
     _release_owned_pid_file,

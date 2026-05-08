@@ -1,6 +1,7 @@
 """PID/lock/singleton helpers for host core process management."""
 
 import os
+import re
 import subprocess
 import sys
 from contextlib import contextmanager
@@ -19,14 +20,42 @@ def _is_pid_alive(pid: int) -> bool:
         return False
 
 
-def _list_running_host_core_pids(exclude_pid: int | None = None) -> list[int]:
+def _process_matches_config_dir(pid: int, config_dir: Path) -> bool:
+    try:
+        result = subprocess.run(
+            ["ps", "eww", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except subprocess.TimeoutExpired:
+        return False
+    except Exception:
+        return False
+    if result.returncode != 0:
+        return False
+    output = " ".join((result.stdout or "").split())
+    config_match = re.search(r"\bARMORER_CONFIG_DIR=([^ ]+)", output)
+    if config_match:
+        return Path(config_match.group(1)).expanduser() == config_dir
+    home_match = re.search(r"\bHOME=([^ ]+)", output)
+    if not home_match:
+        return False
+    return (Path(home_match.group(1)).expanduser() / ".armorer") == config_dir
+
+
+def _list_running_host_core_pids(exclude_pid: int | None = None, config_dir: Path | None = None) -> list[int]:
     current_pid = int(exclude_pid or 0)
+    target_dir = Path(config_dir).expanduser() if config_dir is not None else None
     try:
         result = subprocess.run(
             ["ps", "-axo", "pid=,args="],
             capture_output=True,
             text=True,
+            timeout=5,
         )
+    except subprocess.TimeoutExpired:
+        return []
     except Exception:
         return []
     if result.returncode != 0:
@@ -46,6 +75,8 @@ def _list_running_host_core_pids(exclude_pid: int | None = None) -> list[int]:
         if "src/armorer/core.py" not in normalized_args:
             continue
         if current_pid and pid == current_pid:
+            continue
+        if target_dir is not None and not _process_matches_config_dir(pid, target_dir):
             continue
         pids.append(pid)
     return pids
@@ -103,14 +134,27 @@ def _claim_host_core_singleton(config_dir: Path, *, pid: int | None = None) -> b
             except Exception:
                 existing_pid = 0
             if existing_pid and existing_pid != owner_pid and _pid_alive(existing_pid):
-                return False
+                if _process_matches_config_dir(existing_pid, config_dir):
+                    return False
+                try:
+                    pid_file.unlink()
+                except Exception:
+                    pass
+                existing_pid = 0
             if existing_pid != owner_pid:
                 try:
                     pid_file.unlink()
                 except Exception:
                     pass
 
-        running_pids = _list_pids(exclude_pid=owner_pid)
+        try:
+            running_pids = _list_pids(exclude_pid=owner_pid, config_dir=config_dir)
+        except TypeError:
+            running_pids = [
+                running_pid
+                for running_pid in _list_pids(exclude_pid=owner_pid)
+                if _process_matches_config_dir(running_pid, config_dir)
+            ]
         if running_pids:
             try:
                 pid_file.write_text(str(running_pids[0]))

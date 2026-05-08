@@ -22,8 +22,8 @@ usage() {
 Install Armorer and open the local UI.
 
 Usage:
-  curl -fsSL https://get.armorer.dev | sh
-  curl -fsSL https://get.armorer.dev | sh -s -- --yes
+  curl -fsSL https://armorerlabs.com/install | sh
+  curl -fsSL https://armorerlabs.com/install | sh -s -- --yes
 
 Options:
   --yes          Use safe defaults and avoid prompts.
@@ -143,13 +143,20 @@ docker_works() {
   docker version >/dev/null 2>&1 && docker compose version >/dev/null 2>&1
 }
 
+colima_docker_works() {
+  have colima || return 1
+  colima status >/dev/null 2>&1 || return 1
+  docker context use colima >/dev/null 2>&1 || return 1
+  docker_works
+}
+
 ensure_macos_runtime() {
-  if docker_works; then
+  if colima_docker_works; then
     return 0
   fi
 
   ensure_homebrew
-  log "Installing lightweight open-source container runtime dependencies..."
+  log "Installing Armorer's macOS container runtime: Colima..."
   brew install colima docker docker-compose
 
   if ! colima status >/dev/null 2>&1; then
@@ -158,7 +165,7 @@ ensure_macos_runtime() {
   fi
 
   docker context use colima >/dev/null 2>&1 || true
-  docker_works || fail "Docker is still unavailable after starting Colima"
+  colima_docker_works || fail "Docker is still unavailable after starting Colima"
 }
 
 ensure_node() {

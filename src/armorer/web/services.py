@@ -573,7 +573,10 @@ def core_service_running() -> bool:
             ],
             capture_output=True,
             text=True,
+            timeout=8,
         )
+    except subprocess.TimeoutExpired:
+        return False
     except Exception:
         return False
     if result.returncode != 0:

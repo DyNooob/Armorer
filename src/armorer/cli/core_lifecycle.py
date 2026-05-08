@@ -602,15 +602,22 @@ def _process_matches_armorer_config_dir(pid: int, config_dir: Optional[Path] = N
             ["ps", "eww", "-p", str(pid)],
             capture_output=True,
             text=True,
+            timeout=5,
         )
+    except subprocess.TimeoutExpired:
+        return False
     except Exception:
-        return True
+        return False
     if result.returncode != 0:
         return False
     output = " ".join((result.stdout or "").split())
+    config_match = re.search(r"\bARMORER_CONFIG_DIR=([^ ]+)", output)
+    if config_match:
+        process_config_dir = Path(config_match.group(1)).expanduser()
+        return process_config_dir == target_dir
     home_match = re.search(r"\bHOME=([^ ]+)", output)
     if not home_match:
-        return True
+        return False
     process_home = Path(home_match.group(1)).expanduser()
     return (process_home / ".armorer") == target_dir
 
@@ -796,13 +803,18 @@ def ensure_host_core_process() -> bool:
             except Exception:
                 pid = 0
             if is_pid_alive(pid):
-                return True
+                if _process_matches_armorer_config_dir(pid, config_dir):
+                    return True
+                try:
+                    pid_file.unlink()
+                except Exception:
+                    pass
             try:
                 pid_file.unlink()
             except Exception:
                 pass
 
-        running_pids = list_running_host_core_pids()
+        running_pids = list_running_host_core_pids(config_dir=config_dir)
         if running_pids:
             try:
                 pid_file.write_text(str(running_pids[0]))
@@ -812,6 +824,7 @@ def ensure_host_core_process() -> bool:
 
         env = os.environ.copy()
         env.setdefault("PYTHONPATH", str(Path.cwd() / "src"))
+        env["ARMORER_CONFIG_DIR"] = str(config_dir)
         with open(log_file, "a") as logh:
             proc = subprocess.Popen(
                 [sys.executable, "src/armorer/core.py"],

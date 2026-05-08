@@ -813,19 +813,25 @@ def get_agent_details(agent: str) -> Dict[str, Any]:
 
 
 def _collect_agent_statuses(apps: List[Any]) -> Dict[str, Dict[str, Any]]:
+    if not apps:
+        return {}
     container_statuses: dict[str, str] = {}
     try:
         result = subprocess.run(
             ["docker", "ps", "-a", "--format", "{{.Names}}\t{{.Status}}"],
             capture_output=True,
             text=True,
+            timeout=8,
         )
+    except subprocess.TimeoutExpired:
+        result = None
+    except Exception:
+        result = None
+    if result is not None:
         for line in result.stdout.strip().splitlines():
             if "\t" in line:
                 name, status = line.split("\t", 1)
                 container_statuses[name] = status
-    except Exception:
-        pass
 
     out: Dict[str, Dict[str, Any]] = {}
     for app in apps:

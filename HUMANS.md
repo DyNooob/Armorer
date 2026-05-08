@@ -5,18 +5,18 @@ This is the short path for people installing Armorer without asking an agent to 
 ## Requirements
 
 - macOS or Linux
-- A Docker-compatible runtime. On macOS, Armorer can use Docker Desktop, OrbStack, Rancher Desktop, or the open-source Colima path.
+- A Docker-compatible runtime. On macOS, Armorer uses the open-source Colima path.
 
 ## Install
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/SecureNeural/Armorer/main/scripts/install.sh | sh
+curl -fsSL https://armorerlabs.com/install | sh
 ```
 
 For a fully automated install:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/SecureNeural/Armorer/main/scripts/install.sh | sh -s -- --yes
+curl -fsSL https://armorerlabs.com/install | sh -s -- --yes
 ```
 
 The installer:
