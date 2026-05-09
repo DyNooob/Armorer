@@ -306,14 +306,23 @@ def _openclaw_gateway_can_continue_warming(ready_result: Dict[str, Any]) -> bool
     return True
 
 
-def _openclaw_provider_catalog(agent: str, install_dir: Path) -> Dict[str, Any]:
-    cache_key = (str(install_dir.resolve()), str(agent or "").strip() or "openclaw")
+def _openclaw_provider_catalog(agent: str, install_dir: Path, *, live: bool = False) -> Dict[str, Any]:
+    cache_key = (str(install_dir.resolve()), str(agent or "").strip() or "openclaw", "live" if live else "fallback")
     now = time.monotonic()
     cached = _OPENCLAW_PROVIDER_CATALOG_CACHE.get(cache_key)
     if cached and cached[0] > now:
         return dict(cached[1])
     fallback_providers = list(_PROVIDER_CHOICES)
     fallback_models = {provider: _fallback_provider_models(provider) for provider in fallback_providers}
+    if not live:
+        payload = {
+            "providers": fallback_providers,
+            "provider_default_models": {provider: _default_model(provider) for provider in fallback_providers},
+            "provider_models": fallback_models,
+            "discovery_error": "",
+        }
+        _OPENCLAW_PROVIDER_CATALOG_CACHE[cache_key] = (now + _OPENCLAW_SETUP_CACHE_TTL_SECONDS, dict(payload))
+        return payload
     models, discovery_error = openclaw_discovered_catalog(
         agent,
         resolve_install_dir=lambda candidate: install_dir if candidate == agent else None,

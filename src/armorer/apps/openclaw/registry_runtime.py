@@ -71,8 +71,6 @@ def fallback_openclaw_default_app(
         _add((Path(host_root) / "installed" / "openclaw").resolve())
     _add((Path.cwd() / "installed" / "openclaw").resolve())
     _add(Path("/app/installed") / "openclaw")
-    _add((Path.home() / "workplace" / "SecureNeural" / "Armorer" / "installed" / "openclaw").resolve())
-
     for install_root in candidates:
         compose_dir = resolve_openclaw_runtime_dir(install_root, compose_subdir)
         if compose_dir is not None:
