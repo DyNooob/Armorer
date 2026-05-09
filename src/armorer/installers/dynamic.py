@@ -83,7 +83,7 @@ _DOCKER_STORAGE_IO_PATTERNS = (
 )
 
 _OPENCLAW_MIN_DOCKER_MEMORY_GIB = 12.0
-_OPENCLAW_MIN_FREE_DISK_GIB = 30.0
+_OPENCLAW_MIN_FREE_DISK_GIB = 20.0
 _OPENCLAW_ESTIMATED_FINAL_IMAGE_GIB = 5.0
 
 
@@ -1237,7 +1237,7 @@ class DynamicInstaller(BaseInstaller):
                     "The final OpenClaw runtime image is usually around "
                     f"{_OPENCLAW_ESTIMATED_FINAL_IMAGE_GIB:.0f} GiB, but Docker needs extra temporary "
                     "build/cache space while compiling and staging dependencies. Armorer checks for "
-                    f"{_OPENCLAW_MIN_FREE_DISK_GIB:.0f} GiB by default so the install fails early with a "
+                    f"{self._format_bytes(min_disk) if min_disk is not None else 'enough free disk'} by default so the install fails early with a "
                     "clear fix instead of failing halfway through a Docker build.\n\n"
                     f"[bold]Docker runtime:[/bold] {runtime_name}\n"
                     f"[bold]Detected memory:[/bold] {self._format_bytes(memory_bytes)}\n"

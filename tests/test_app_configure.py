@@ -34,7 +34,7 @@ def test_openclaw_provider_catalog_fallback_uses_curated_models(monkeypatch, tmp
 
     catalog = _openclaw_provider_catalog("openclaw", install_dir)
 
-    assert catalog["discovery_error"] == "gateway offline"
+    assert catalog["discovery_error"] == ""
     assert catalog["provider_default_models"]["gemini"] == "gemini-2.5-flash"
     assert catalog["provider_models"]["gemini"] == [
         "gemini-3.1-pro-preview",
@@ -44,6 +44,10 @@ def test_openclaw_provider_catalog_fallback_uses_curated_models(monkeypatch, tmp
         "gemini-2.5-flash",
         "gemini-2.5-flash-lite",
     ]
+
+    live_catalog = _openclaw_provider_catalog("openclaw", install_dir, live=True)
+
+    assert live_catalog["discovery_error"] == "gateway offline"
 
 
 def test_ensure_openclaw_runtime_for_catalog_starts_stopped_runtime(monkeypatch, tmp_path):

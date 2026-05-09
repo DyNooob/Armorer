@@ -18,6 +18,9 @@ _OPENCLAW_LOCAL_BINDS = {"local", "loopback", "127.0.0.1", "::1", "localhost"}
 _OPENCLAW_NON_HOST_BINDS = {"lan", "tailnet", "all", "0.0.0.0", "::"}
 _OPENCLAW_CONFIG_DIR_DEFAULT = "./.openclaw"
 _OPENCLAW_WORKSPACE_DIR_DEFAULT = "./workspace"
+_OPENCLAW_CONTAINER_CONFIG_DIR = "/home/node/.openclaw"
+_OPENCLAW_CONTAINER_WORKSPACE_DIR = "/home/node/.openclaw/workspace"
+_OPENCLAW_CONTAINER_CONFIG_PATH = "/home/node/.openclaw/openclaw.json"
 _OPENCLAW_LEGACY_LOCAL_IMAGE = "openclaw:local"
 # Armorer-managed OpenClaw installs should rebuild the checked-out source tree
 # instead of relying on the upstream "main" image, which can lag releases.
@@ -286,12 +289,67 @@ def canonicalize_openclaw_mount_env_paths(compose_dir: Path, env: Dict[str, str]
         ("OPENCLAW_CONFIG_DIR", _OPENCLAW_CONFIG_DIR_DEFAULT),
         ("OPENCLAW_WORKSPACE_DIR", _OPENCLAW_WORKSPACE_DIR_DEFAULT),
     ):
-        resolved = _resolve_openclaw_runtime_mount_path(runtime_dir, normalized, key, default)
+        resolved = (runtime_dir / default).resolve()
         rendered = str(resolved)
         if str(normalized.get(key) or "").strip() != rendered:
             normalized[key] = rendered
             changed = True
     return normalized, changed
+
+
+def _ensure_openclaw_host_permissions(config_dir: Path, workspace_dir: Path, config_path: Path) -> None:
+    """Make Armorer-created bind mounts readable by the non-root OpenClaw user."""
+    for path in (config_dir, workspace_dir):
+        try:
+            path.chmod(0o755)
+        except Exception:
+            pass
+    for path in (config_path, config_dir / ".env"):
+        try:
+            if path.exists():
+                path.chmod(0o644)
+        except Exception:
+            pass
+
+
+def _ensure_openclaw_compose_container_paths(compose_dir: Path) -> bool:
+    compose_path = compose_dir / "docker-compose.yml"
+    if not compose_path.exists():
+        compose_path = compose_dir / "docker-compose.yaml"
+    if not compose_path.exists():
+        return False
+    try:
+        data = yaml.safe_load(compose_path.read_text()) or {}
+    except Exception:
+        return False
+    services = data.get("services")
+    if not isinstance(services, dict):
+        return False
+
+    changed = False
+    desired = {
+        "OPENCLAW_CONFIG_DIR": _OPENCLAW_CONTAINER_CONFIG_DIR,
+        "OPENCLAW_WORKSPACE_DIR": _OPENCLAW_CONTAINER_WORKSPACE_DIR,
+        "OPENCLAW_CONFIG_PATH": _OPENCLAW_CONTAINER_CONFIG_PATH,
+        "OPENCLAW_STATE_DIR": _OPENCLAW_CONTAINER_CONFIG_DIR,
+    }
+    for service_name in ("openclaw-gateway", "openclaw-cli"):
+        service = services.get(service_name)
+        if not isinstance(service, dict):
+            continue
+        service_env = service.get("environment")
+        if not isinstance(service_env, dict):
+            service_env = {}
+            service["environment"] = service_env
+            changed = True
+        for key, value in desired.items():
+            if service_env.get(key) != value:
+                service_env[key] = value
+                changed = True
+
+    if changed:
+        compose_path.write_text(yaml.safe_dump(data, sort_keys=False))
+    return changed
 
 
 def _resolve_compose_value(raw: Any, env: Dict[str, str]) -> str:
@@ -485,13 +543,27 @@ def ensure_openclaw_runtime_bootstrap(compose_dir: Path) -> Dict[str, Path]:
     config_dir.mkdir(parents=True, exist_ok=True)
     workspace_dir.mkdir(parents=True, exist_ok=True)
 
+    config_path = config_dir / "openclaw.json"
+    host_config_path = str(config_path)
+    if str(env.get("OPENCLAW_CONFIG_PATH") or "").strip() != host_config_path:
+        env["OPENCLAW_CONFIG_PATH"] = host_config_path
+        changed = True
+    host_state_dir = str(config_dir)
+    if str(env.get("OPENCLAW_STATE_DIR") or "").strip() != host_state_dir:
+        env["OPENCLAW_STATE_DIR"] = host_state_dir
+        changed = True
+    if changed or not env_path.exists():
+        env_path.parent.mkdir(parents=True, exist_ok=True)
+        _save_env_map(env_path, env)
+
     runtime_env_path = config_dir / ".env"
     runtime_env_path.parent.mkdir(parents=True, exist_ok=True)
     if not runtime_env_path.exists():
         runtime_env_path.write_text("")
 
-    config_path = config_dir / "openclaw.json"
     ensure_openclaw_bootstrap_config(config_path, runtime_dir)
+    _ensure_openclaw_host_permissions(config_dir, workspace_dir, config_path)
+    _ensure_openclaw_compose_container_paths(runtime_dir)
 
     return {
         "compose_dir": runtime_dir,
