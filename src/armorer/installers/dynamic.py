@@ -157,9 +157,11 @@ def _render_docker_storage_fault_panel(context: str, err_text: str) -> None:
         f"[bold]Context:[/bold] {context}\n\n"
         "This is a host Docker/desktop-containerd fault, not an app compose bug.\n\n"
         "[bold]Fix:[/bold]\n"
-        "1) Restart Docker Desktop\n"
-        "2) Run `docker system prune -af` and `docker builder prune -af`\n"
-        "3) If it persists, reset Docker data or check disk health/available space\n\n"
+        "1) Run `docker system prune -af --volumes` and `docker builder prune -af`\n"
+        "2) On macOS/Colima, run `colima restart`; if the I/O error persists, recreate the VM with "
+        "`colima stop && colima delete --force && colima start --cpu 4 --memory 8 --disk 40`\n"
+        "3) On Docker Desktop, restart Docker Desktop; if it persists, reset Docker data\n"
+        "4) Check host disk health and keep enough free space for Docker build caches\n\n"
         "[bold]Raw error (tail):[/bold]\n"
         + (str(err_text or "").strip()[-700:] or "(no output)")
     )
