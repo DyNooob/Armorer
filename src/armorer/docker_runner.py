@@ -53,6 +53,25 @@ def _compose_cmd(*parts: str) -> List[str]:
     return ["docker", "compose", *parts]
 
 
+def _docker_client():
+    """Return a connected Docker SDK client, or None if CLI fallback is safer.
+
+    Docker SDK for Python does not honor Docker CLI contexts such as Colima's
+    active context. In those cases the CLI can still work while SDK probes
+    default to /var/run/docker.sock and fail. Keeping this probe centralized
+    lets host-side web/API code work across Docker Desktop and Colima.
+    """
+    if docker is None:
+        return None
+    try:
+        client = docker.from_env()
+        client.ping()
+        return client
+    except Exception as exc:  # pragma: no cover - depends on local Docker setup
+        logger.debug("Docker SDK unavailable, falling back to Docker CLI: %s", exc)
+        return None
+
+
 def docker_ps(
     *,
     args: Optional[Iterable[str]] = None,
@@ -94,8 +113,8 @@ def docker_image_inspect(image: str) -> DockerResult:
 
     Prefer Docker SDK when available; otherwise fall back to CLI.
     """
-    if docker is not None:
-        client = docker.from_env()
+    client = _docker_client()
+    if client is not None:
         try:
             # Use low-level inspect for maximum compatibility with existing callers.
             low_level = client.api
@@ -110,20 +129,9 @@ def docker_image_inspect(image: str) -> DockerResult:
                 stderr="",
             )
         except docker.errors.ImageNotFound:  # type: ignore[attr-defined]
-            return DockerResult(
-                args=[f"docker image inspect {image}"],
-                returncode=1,
-                stdout="",
-                stderr="Error: No such image",
-            )
-        except Exception as exc:
-            # Fall through to CLI-style error.
-            return DockerResult(
-                args=[f"docker image inspect {image}"],
-                returncode=1,
-                stdout="",
-                stderr=str(exc),
-            )
+            logger.debug("Docker SDK image not found; falling back to CLI", exc_info=True)
+        except Exception:
+            logger.debug("Docker SDK image inspect failed; falling back to CLI", exc_info=True)
 
     # Fallback: defer to Docker CLI.
     cmd = ["docker", "image", "inspect", image]
@@ -152,9 +160,9 @@ def docker_run(
     that existing call sites use (`docker inspect`, not arbitrary `docker run`).
     """
     # Current call sites only use `docker inspect -f ... <id>`.
-    if docker is not None and args[:2] == ["inspect", "-f"] and len(args) >= 4:
+    client = _docker_client()
+    if client is not None and args[:2] == ["inspect", "-f"] and len(args) >= 4:
         target = str(args[3])
-        client = docker.from_env()
         low_level = client.api
         try:
             data = low_level.inspect_container(target)
@@ -171,14 +179,8 @@ def docker_run(
                 stdout=stdout,
                 stderr="",
             )
-        except Exception as exc:
-            # Fall back to CLI below.
-            return DockerResult(
-                args=["docker", *[str(a) for a in args]],
-                returncode=1,
-                stdout="",
-                stderr=str(exc),
-            )
+        except Exception:
+            logger.debug("Docker SDK inspect failed; falling back to CLI", exc_info=True)
 
     # Fallback to CLI for unsupported patterns to preserve behavior.
     cmd = ["docker", *[str(a) for a in args]]
@@ -240,8 +242,8 @@ def docker_version_api() -> DockerResult:
 
     Prefer SDK when available; otherwise fall back to CLI.
     """
-    if docker is not None:
-        client = docker.from_env()
+    client = _docker_client()
+    if client is not None:
         try:
             version = client.version() or {}
             api_version = str(version.get("ApiVersion", "")).strip()
@@ -251,13 +253,8 @@ def docker_version_api() -> DockerResult:
                 stdout=api_version,
                 stderr="",
             )
-        except Exception as exc:
-            return DockerResult(
-                args=["docker", "version", "--format", "{{.Server.APIVersion}}"],
-                returncode=1,
-                stdout="",
-                stderr=str(exc),
-            )
+        except Exception:
+            logger.debug("Docker SDK version probe failed; falling back to CLI", exc_info=True)
 
     cmd = ["docker", "version", "--format", "{{.Server.APIVersion}}"]
     proc = subprocess.run(
@@ -283,8 +280,8 @@ def docker_build(
 
     Prefer SDK when available; otherwise use Docker CLI.
     """
-    if docker is not None:
-        client = docker.from_env()
+    client = _docker_client()
+    if client is not None:
         try:
             _, logs = client.images.build(
                 path=str(context),
@@ -304,13 +301,8 @@ def docker_build(
                 stdout=stdout,
                 stderr="",
             )
-        except Exception as exc:
-            return DockerResult(
-                args=["docker", "build", "-t", tag, "."],
-                returncode=1,
-                stdout="",
-                stderr=str(exc),
-            )
+        except Exception:
+            logger.debug("Docker SDK build failed; falling back to CLI", exc_info=True)
 
     cmd: List[str] = ["docker", "build", "-t", tag, "."]
     for k, v in (build_args or {}).items():
@@ -337,8 +329,8 @@ def docker_build_file(
     build_args: Optional[Mapping[str, str]] = None,
 ) -> DockerResult:
     """Build a Docker image with an explicit Dockerfile path."""
-    if docker is not None:
-        client = docker.from_env()
+    client = _docker_client()
+    if client is not None:
         try:
             _, logs = client.images.build(
                 path=str(context),
@@ -358,13 +350,8 @@ def docker_build_file(
                 stdout="\n".join(stdout_lines),
                 stderr="",
             )
-        except Exception as exc:
-            return DockerResult(
-                args=["docker", "build", "-t", tag, "-f", str(dockerfile), "."],
-                returncode=1,
-                stdout="",
-                stderr=str(exc),
-            )
+        except Exception:
+            logger.debug("Docker SDK build failed; falling back to CLI", exc_info=True)
 
     cmd: List[str] = ["docker", "build", "-t", tag, "-f", str(dockerfile), "."]
     for k, v in (build_args or {}).items():
@@ -392,8 +379,8 @@ def docker_container_inspect_format(container: str, format_template: str) -> Doc
         "{{.Config.Image}}": ("Config", "Image"),
         "{{.Config.User}}": ("Config", "User"),
     }
-    if docker is not None and format_template in supported:
-        client = docker.from_env()
+    client = _docker_client()
+    if client is not None and format_template in supported:
         try:
             data = client.api.inspect_container(container)
             section, key = supported[format_template]
@@ -404,13 +391,8 @@ def docker_container_inspect_format(container: str, format_template: str) -> Doc
                 stdout=value,
                 stderr="",
             )
-        except Exception as exc:
-            return DockerResult(
-                args=["docker", "inspect", container, "--format", format_template],
-                returncode=1,
-                stdout="",
-                stderr=str(exc),
-            )
+        except Exception:
+            logger.debug("Docker SDK container inspect failed; falling back to CLI", exc_info=True)
 
     cmd = ["docker", "inspect", container, "--format", format_template]
     proc = subprocess.run(cmd, capture_output=True, text=True)
@@ -491,9 +473,9 @@ def docker_info(
 
     SDK path returns a JSON blob when no template is given.
     """
-    if docker is not None:
+    client = _docker_client()
+    if client is not None:
         try:
-            client = docker.from_env()
             data = client.info() or {}
             stdout = _json.dumps(data)
             return DockerResult(
@@ -502,13 +484,8 @@ def docker_info(
                 stdout=stdout,
                 stderr="",
             )
-        except Exception as exc:
-            return DockerResult(
-                args=["docker", "info"],
-                returncode=1,
-                stdout="",
-                stderr=str(exc),
-            )
+        except Exception:
+            logger.debug("Docker SDK info failed; falling back to CLI", exc_info=True)
 
     cmd: List[str] = ["docker", "info"]
     if format_template:
@@ -527,9 +504,9 @@ def docker_logs(
 
     Prefer SDK when available.
     """
-    if docker is not None:
+    client = _docker_client()
+    if client is not None:
         try:
-            client = docker.from_env()
             ctr = client.containers.get(container)
             output = ctr.logs(tail=tail if tail is not None else "all")
             text = output.decode("utf-8", errors="replace") if isinstance(output, bytes) else str(output)
@@ -539,13 +516,8 @@ def docker_logs(
                 stdout=text,
                 stderr="",
             )
-        except Exception as exc:
-            return DockerResult(
-                args=["docker", "logs", container],
-                returncode=1,
-                stdout="",
-                stderr=str(exc),
-            )
+        except Exception:
+            logger.debug("Docker SDK logs failed; falling back to CLI", exc_info=True)
 
     cmd: List[str] = ["docker", "logs"]
     if tail is not None:
@@ -573,9 +545,9 @@ def docker_image_inspect_format(
 
 def docker_image_repo_digests(image: str) -> DockerResult:
     """Return RepoDigests for an image via SDK or CLI."""
-    if docker is not None:
+    client = _docker_client()
+    if client is not None:
         try:
-            client = docker.from_env()
             img = client.images.get(image)
             digests = img.attrs.get("RepoDigests") or []
             return DockerResult(
@@ -584,13 +556,8 @@ def docker_image_repo_digests(image: str) -> DockerResult:
                 stdout=_json.dumps(digests),
                 stderr="",
             )
-        except Exception as exc:
-            return DockerResult(
-                args=["docker", "image", "inspect", image],
-                returncode=1,
-                stdout="",
-                stderr=str(exc),
-            )
+        except Exception:
+            logger.debug("Docker SDK repo digest inspect failed; falling back to CLI", exc_info=True)
 
     return docker_image_inspect_format(image, "{{json .RepoDigests}}")
 

@@ -27,7 +27,7 @@ function buildUpstreamUrl(base: string, path: string): string {
   return `${base}${path.startsWith("/") ? path : `/${path}`}`;
 }
 
-const API_TIMEOUT_MS = 15000;
+const API_TIMEOUT_MS = 90000;
 
 async function proxyUpstream(
   path: string,
