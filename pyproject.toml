@@ -4,7 +4,7 @@ version = "0.1.9"
 description = "A secure installer for agentic applications."
 readme = { file = "README.md", content-type = "text/markdown" }
 authors = [
-    { name = "Armorer Team", email = "armorer@example.com" }
+    { name = "Armorer Labs", email = "dev@armorerlabs.com" }
 ]
 license = { text = "MIT" }
 keywords = ["agentic", "security", "installer", "ai", "orchestration"]
@@ -57,10 +57,10 @@ requires-python = ">=3.10"
 guard = []
 
 [project.urls]
-Homepage = "https://github.com/SecureNeural/Armorer"
-Repository = "https://github.com/SecureNeural/Armorer"
-Documentation = "https://github.com/SecureNeural/Armorer#readme"
-Issues = "https://github.com/SecureNeural/Armorer/issues"
+Homepage = "https://armorerlabs.com"
+Repository = "https://github.com/ArmorerLabs/Armorer"
+Documentation = "https://github.com/ArmorerLabs/Armorer#readme"
+Issues = "https://github.com/ArmorerLabs/Armorer/issues"
 
 [project.scripts]
 armorer = "armorer.main:app"

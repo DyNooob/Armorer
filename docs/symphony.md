@@ -48,7 +48,7 @@ Then point Symphony at this repository's workflow file:
 
 ```bash
 export LINEAR_API_KEY=...
-mise exec -- ./bin/symphony /Users/cristianleo/workplace/SecureNeural/Armorer/WORKFLOW.md
+mise exec -- ./bin/symphony /Users/cristianleo/workplace/ArmorerLabs/Armorer/WORKFLOW.md
 ```
 
 ## Workflow Configuration
@@ -60,7 +60,7 @@ The repo workflow currently expects:
 Optional environment variables:
 
 - `SOURCE_REPO_URL`
-  - defaults to `https://github.com/SecureNeural/Armorer.git`
+  - defaults to `https://github.com/ArmorerLabs/Armorer.git`
 - `SOURCE_REPO_BRANCH`
   - defaults to `main`
 
@@ -69,7 +69,7 @@ Example:
 ```bash
 export LINEAR_API_KEY=...
 export SOURCE_REPO_BRANCH=main
-mise exec -- ./bin/symphony /Users/cristianleo/workplace/SecureNeural/Armorer/WORKFLOW.md
+mise exec -- ./bin/symphony /Users/cristianleo/workplace/ArmorerLabs/Armorer/WORKFLOW.md
 ```
 
 ## Repo Skills

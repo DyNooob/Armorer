@@ -18,8 +18,8 @@ def main() -> None:
     payload = {
         "version": version,
         "tag": f"v{version}",
-        "ghcr_image": f"ghcr.io/secureneural/armorer:{version}",
-        "ghcr_latest": "ghcr.io/secureneural/armorer:latest",
+        "ghcr_image": f"ghcr.io/armorerlabs/armorer:{version}",
+        "ghcr_latest": "ghcr.io/armorerlabs/armorer:latest",
     }
     print(json.dumps(payload))
 

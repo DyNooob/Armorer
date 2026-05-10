@@ -83,7 +83,7 @@ For local development from source:
 curl -LsSf https://astral.sh/uv/install.sh | sh
 source ~/.local/bin/env
 
-git clone https://github.com/SecureNeural/Armorer.git
+git clone https://github.com/ArmorerLabs/Armorer.git
 cd Armorer
 uv sync
 uv run armorer list
@@ -122,7 +122,7 @@ If you are contributing to Armorer, you can run it from the source directory.
 
 1.  Clone the repository:
     ```bash
-    git clone https://github.com/secureneural/armorer.git
+    git clone https://github.com/ArmorerLabs/Armorer.git
     cd armorer
     ```
 

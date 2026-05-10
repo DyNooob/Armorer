@@ -51,7 +51,7 @@ Then configure it against the repository:
 
 ```bash
 ./config.sh \
-  --url https://github.com/SecureNeural/Armorer \
+  --url https://github.com/ArmorerLabs/Armorer \
   --token <RUNNER_REGISTRATION_TOKEN> \
   --name windows-wsl-armorer \
   --labels self-hosted,linux,x64,armorer-e2e,wsl2 \
@@ -128,7 +128,7 @@ scripts/e2e/run_armorer_stack.py
 Before trusting GitHub Actions, run the harness manually from Ubuntu:
 
 ```bash
-git clone https://github.com/SecureNeural/Armorer.git
+git clone https://github.com/ArmorerLabs/Armorer.git
 cd Armorer
 
 export GEMINI_API_KEY=...

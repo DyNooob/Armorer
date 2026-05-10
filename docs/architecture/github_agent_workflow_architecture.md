@@ -345,25 +345,25 @@ In GitHub Actions, these are uploaded as workflow artifacts.
 Plan an issue:
 
 ```bash
-ARMORER_SANDBOX=0 PYTHONPATH="$PWD/src" ./.venv/bin/python -m armorer.main github plan --repo SecureNeural/Armorer --issue-number 25
+ARMORER_SANDBOX=0 PYTHONPATH="$PWD/src" ./.venv/bin/python -m armorer.main github plan --repo ArmorerLabs/Armorer --issue-number 25
 ```
 
 Pick the next eligible issue:
 
 ```bash
-ARMORER_SANDBOX=0 PYTHONPATH="$PWD/src" ./.venv/bin/python -m armorer.main github pick --repo SecureNeural/Armorer
+ARMORER_SANDBOX=0 PYTHONPATH="$PWD/src" ./.venv/bin/python -m armorer.main github pick --repo ArmorerLabs/Armorer
 ```
 
 Run a specific issue:
 
 ```bash
-ARMORER_SANDBOX=0 PYTHONPATH="$PWD/src" ./.venv/bin/python -m armorer.main github run-issue --repo SecureNeural/Armorer --issue-number 25
+ARMORER_SANDBOX=0 PYTHONPATH="$PWD/src" ./.venv/bin/python -m armorer.main github run-issue --repo ArmorerLabs/Armorer --issue-number 25
 ```
 
 Inspect issue status:
 
 ```bash
-gh issue view 25 --repo SecureNeural/Armorer --json number,title,labels,comments
+gh issue view 25 --repo ArmorerLabs/Armorer --json number,title,labels,comments
 ```
 
 ## Current Limitations

@@ -33,7 +33,7 @@ How to test:
 - Run `armorer`.
 EOF
 uv run python -m armorer.main github plan \
-  --repo SecureNeural/Armorer \
+  --repo ArmorerLabs/Armorer \
   --issue-number 999 \
   --title "CI smoke issue" \
   --body-file "$tmp_issue" \
