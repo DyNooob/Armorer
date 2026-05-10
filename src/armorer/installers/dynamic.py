@@ -1156,7 +1156,51 @@ class DynamicInstaller(BaseInstaller):
                 return int(value)
         return None
 
+    def _docker_runtime_free_disk_from_container(self) -> tuple[Optional[int], Optional[Path]]:
+        """Measure free disk from inside Docker's runtime VM.
+
+        Docker Desktop and Colima report DockerRootDir as a Linux path such as
+        /var/lib/docker. On macOS that path is not host-visible, so checking it
+        with shutil.disk_usage can read the Mac host filesystem and produce a
+        false low-space failure. A tiny container gives us the runtime's real
+        available space.
+        """
+        cmd = [
+            "docker",
+            "run",
+            "--rm",
+            "--pull",
+            "missing",
+            "alpine:3.20",
+            "sh",
+            "-lc",
+            "df -Pk /var/lib/docker 2>/dev/null || df -Pk /",
+        ]
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=45,
+            )
+        except Exception:
+            return None, None
+        if proc.returncode != 0:
+            return None, None
+        lines = [line.split() for line in (proc.stdout or "").splitlines() if line.strip()]
+        if len(lines) < 2 or len(lines[-1]) < 4:
+            return None, None
+        try:
+            available_kib = int(lines[-1][3])
+        except ValueError:
+            return None, None
+        return available_kib * 1024, Path("/var/lib/docker")
+
     def _docker_runtime_free_disk_bytes(self, info: Optional[dict[str, Any]]) -> tuple[Optional[int], Optional[Path]]:
+        runtime_free, runtime_path = self._docker_runtime_free_disk_from_container()
+        if runtime_free is not None:
+            return runtime_free, runtime_path
+
         candidates: list[Path] = []
         if isinstance(info, dict):
             root_dir = str(info.get("DockerRootDir") or "").strip()
