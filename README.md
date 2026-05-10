@@ -4,25 +4,29 @@
   <img src="assets/armorer-hero.png" alt="Armorer Labs: run any agent securely" width="100%" />
 </a>
 
-# Armorer
+# Armorer Labs
 
-**The secure local control plane for AI agents.**
+**Run any agent. Securely.**
 
-[Website](https://armorerlabs.com) · [Install](https://armorerlabs.com/install) · [Human docs](HUMANS.md) · [Issues](https://github.com/ArmorerLabs/Armorer/issues)
+[Website](https://armorerlabs.com) · [Install](https://armorerlabs.com/install) · [Docs for humans](HUMANS.md) · [Issues](https://github.com/ArmorerLabs/Armorer/issues)
 
-If you want safer local agent runtimes to exist, star the repo so more builders find it.
+Armorer is the local control plane for running AI agents with sandboxes, approvals, guardrails, credentials, logs, and runtime health in one place.
+
+Star [ArmorerLabs/Armorer](https://github.com/ArmorerLabs/Armorer) if you want safer local agent runtimes to exist.
 
 </div>
 
 ---
 
-## Install
+## One Command
 
 ```bash
 curl -fsSL https://armorerlabs.com/install | sh
 ```
 
-Or point Codex, Claude Code, or another coding agent at this repository and ask:
+Then open the local UI and install agents like OpenClaw through Armorer.
+
+## Use Your Agent
 
 ```text
 Set up Armorer from https://github.com/ArmorerLabs/Armorer on this machine.
@@ -31,15 +35,33 @@ Install Armorer, verify Docker, start the local UI, then help me install and con
 Do not report success until the Armorer CLI works, the UI is reachable, and runtime health checks pass.
 ```
 
-## What It Does
+## Why Armorer
 
-- Installs and runs AI agents inside local Docker sandboxes.
-- Guides setup for models, credentials, channels, and skills.
-- Adds approvals, guardrails, runtime status, jobs, and audit visibility.
-- Keeps control local-first on your machine.
+| Running agents directly | Running agents through Armorer Labs |
+| --- | --- |
+| Each agent has its own setup path | One local control plane |
+| Credentials are easy to scatter | Guided credential handling |
+| Risky actions are hard to review | Human approvals and guardrails |
+| Logs live wherever the agent puts them | Jobs, runtime status, and audit trails |
+| Local networking gets messy | Local-first with optional private remote access |
+
+## What Exists Today
+
+- Local agent runtime and UI.
+- Docker sandbox orchestration for installed agents.
+- Guided setup for providers, models, credentials, channels, and skills.
+- OpenClaw as a first-class managed agent.
+- Guardrails for suspicious inputs, leaked credentials, and risky actions.
+- Jobs, logs, runtime health, and setup state in one operator surface.
 
 ## Humans
 
-Prefer doing it yourself?
+Prefer doing it yourself instead of handing the repo to an agent?
 
 Start here: [HUMANS.md](HUMANS.md)
+
+## Positioning
+
+Armorer Labs is not another model provider.
+It is not a hosted agent platform.
+It is a self-hosted, local-first agent runtime layer for builders who want control, sandboxing, and security posture before they scale agent usage.
