@@ -354,6 +354,51 @@ def reconcile_job_state(job_id: str, data: Optional[Dict[str, Any]] = None, pers
     return stale
 
 
+def _clean_job_output_line(line: str) -> str:
+    return str(line or "").replace("│", " ").strip()
+
+
+def _summarize_failed_job_output(recent: deque[str]) -> str:
+    """Return the most actionable final message for a failed background job."""
+    lines = [
+        _clean_job_output_line(line)
+        for entry in recent
+        for line in str(entry or "").splitlines()
+    ]
+    lines = [line for line in lines if line]
+
+    memory_line = next((line for line in lines if "Docker memory is too low" in line), "")
+    detected_memory = next((line for line in lines if line.lower().startswith("detected memory:")), "")
+    if memory_line:
+        suffix = f" {detected_memory}" if detected_memory else ""
+        return f"{memory_line}{suffix} Increase Docker memory, then retry the install."
+
+    disk_line = next((line for line in lines if "Free disk space" in line and "required" in line), "")
+    detected_disk = next((line for line in lines if line.lower().startswith("detected free disk:")), "")
+    if disk_line:
+        suffix = f" {detected_disk}" if detected_disk else ""
+        return f"{disk_line}{suffix} Free Docker build cache, then retry the install."
+
+    docker_api_line = next((line for line in lines if "client version" in line.lower() and "too old" in line.lower()), "")
+    if docker_api_line:
+        return f"{docker_api_line} Upgrade or restart the Docker/Colima client, then retry."
+
+    storage_line = next(
+        (
+            line
+            for line in lines
+            if "no space left on device" in line.lower()
+            or "enospc" in line.lower()
+            or "input/output error" in line.lower()
+        ),
+        "",
+    )
+    if storage_line:
+        return f"{storage_line} Free Docker disk/cache or restart Docker, then retry."
+
+    return "Job failed."
+
+
 def _start_background_job(job_type: str, args: List[str], description: str) -> Dict[str, Any]:
     job_id = str(uuid.uuid4())
     command_prefix, command_cwd = _resolve_armorer_invocation()
@@ -465,7 +510,7 @@ def _start_background_job(job_type: str, args: List[str], description: str) -> D
             returncode = proc.wait()
             status = "completed" if returncode == 0 else "failed"
             phase = "done" if returncode == 0 else "failed"
-            message = "Job completed successfully." if returncode == 0 else "Job failed."
+            message = "Job completed successfully." if returncode == 0 else _summarize_failed_job_output(recent)
             _write_job(
                 job_id,
                 {

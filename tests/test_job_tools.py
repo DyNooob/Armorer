@@ -25,6 +25,23 @@ class _FakePopen:
         return 0
 
 
+class _FakeMemoryFailureStdout:
+    def __iter__(self):
+        yield "  ✗ Checking OpenClaw build prerequisites  resource check failed\n"
+        yield "│ Detected memory: 4.0 GiB                                                     │\n"
+        yield "│ - Docker memory is too low (4.0 GiB available, 7.5 GiB required).             │\n"
+        yield "│ - Increase Docker memory to at least 7.5 GiB                                  │\n"
+
+
+class _FakeMemoryFailurePopen:
+    def __init__(self, *args, **kwargs):
+        self.stdout = _FakeMemoryFailureStdout()
+        self.pid = 99998
+
+    def wait(self):
+        return 1
+
+
 def test_start_install_agent_job_writes_and_completes(monkeypatch, tmp_path):
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setattr("armorer.tools.orchestrator.subprocess.Popen", _FakePopen)
@@ -45,6 +62,29 @@ def test_start_install_agent_job_writes_and_completes(monkeypatch, tmp_path):
     assert status["ok"] is True
     assert status["status"] == "completed"
     assert "Provisioning complete" in "\n".join(status.get("recent_output") or [])
+
+
+def test_failed_install_job_surfaces_docker_memory_error(monkeypatch, tmp_path):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr("armorer.tools.orchestrator.subprocess.Popen", _FakeMemoryFailurePopen)
+
+    result = start_install_agent_job("openclaw")
+
+    assert result["ok"] is True
+    job_id = result["job_id"]
+
+    deadline = time.time() + 2
+    status = {}
+    while time.time() < deadline:
+        status = get_job_status(job_id)
+        if status.get("status") == "failed":
+            break
+        time.sleep(0.05)
+
+    assert status["status"] == "failed"
+    assert "Docker memory is too low" in status["message"]
+    assert "Increase Docker memory" in status["message"]
+    assert status["message"] != "Job failed."
 
 
 def test_resolve_armorer_invocation_prefers_repo_local_venv(monkeypatch, tmp_path):
