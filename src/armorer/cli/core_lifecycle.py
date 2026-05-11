@@ -184,6 +184,19 @@ def _docker_rebuild_watch_paths(project_root: Path, image: str) -> list[Path]:
     return _project_watch_paths(project_root, _DOCKER_IMAGE_REBUILD_PATHS.get(image, ()))
 
 
+def resolve_armorer_project_root() -> Path:
+    """Return the Armorer source root even when the CLI is invoked from elsewhere."""
+    explicit = str(os.getenv("ARMORER_PROJECT_ROOT") or "").strip()
+    if explicit:
+        return Path(explicit).expanduser().resolve()
+
+    package_root = Path(__file__).resolve().parents[3]
+    if (package_root / "pyproject.toml").is_file() and (package_root / "src" / "armorer").is_dir():
+        return package_root
+
+    return Path.cwd().resolve()
+
+
 def _docker_build_fingerprint(project_root: Path, image: str) -> str:
     digest = hashlib.sha256()
     for path in _docker_rebuild_watch_paths(project_root, image):
@@ -232,7 +245,7 @@ def _docker_image_fingerprint(image: str) -> str:
 
 
 def docker_image_status(project_root: Optional[Path] = None, image: str = _SELF_DOCKER_IMAGE) -> SelfDockerImageStatus:
-    root = Path(project_root or Path.cwd())
+    root = Path(project_root or resolve_armorer_project_root())
     try:
         inspect_result = subprocess.run(
             ["docker", "image", "inspect", image],
@@ -469,7 +482,7 @@ def _ensure_host_ui_api_process(api_base: str, *, force_restart: bool = False, p
         return False
 
     status_url = f"{scheme}://{connect_host}:{port}/api/healthz"
-    root = Path(project_root or Path.cwd())
+    root = Path(project_root or resolve_armorer_project_root())
     config_dir = armorer_config_dir()
     config_dir.mkdir(parents=True, exist_ok=True)
     pid_file = config_dir / "ui-api.pid"
@@ -823,7 +836,8 @@ def ensure_host_core_process() -> bool:
             return True
 
         env = os.environ.copy()
-        env.setdefault("PYTHONPATH", str(Path.cwd() / "src"))
+        project_root = resolve_armorer_project_root()
+        env.setdefault("PYTHONPATH", str(project_root / "src"))
         env["ARMORER_CONFIG_DIR"] = str(config_dir)
         with open(log_file, "a") as logh:
             proc = subprocess.Popen(
@@ -833,7 +847,7 @@ def ensure_host_core_process() -> bool:
                 stdin=subprocess.DEVNULL,
                 env=env,
                 start_new_session=True,
-                cwd=str(Path.cwd()),
+                cwd=str(project_root),
             )
         pid_file.write_text(str(proc.pid))
     return True
@@ -922,7 +936,8 @@ def ensure_telegram_gateway_autostart() -> None:
         env["ARMORER_TELEGRAM_BOT_TOKEN"] = token
         env["TELEGRAM_BOT_TOKEN"] = token
         env["ARMORER_TASK_SIGNING_KEY"] = signing_key
-        env.setdefault("PYTHONPATH", str(Path.cwd() / "src"))
+        project_root = resolve_armorer_project_root()
+        env.setdefault("PYTHONPATH", str(project_root / "src"))
         try:
             with open(log_file, "a") as logh:
                 proc = subprocess.Popen(
@@ -932,7 +947,7 @@ def ensure_telegram_gateway_autostart() -> None:
                     stdin=subprocess.DEVNULL,
                     env=env,
                     start_new_session=True,
-                    cwd=str(Path.cwd()),
+                    cwd=str(project_root),
                 )
             pid_file.write_text(str(proc.pid))
         except PermissionError:
@@ -1117,7 +1132,7 @@ def ensure_otel_bridge_autostart() -> None:
 
 
 def ensure_self_docker_image(project_root: Optional[Path] = None, *, force_rebuild: Optional[bool] = None) -> bool:
-    root = Path(project_root or Path.cwd())
+    root = Path(project_root or resolve_armorer_project_root())
     rebuild = force_rebuild
     if rebuild is None:
         rebuild = str(os.getenv("ARMORER_REBUILD_IMAGE", "")).strip().lower() in {"1", "true", "yes", "on"}
@@ -1237,7 +1252,8 @@ def ensure_armorer_core() -> None:
             return
 
     core_state = inspect_named_container(core_name)
-    image_status = docker_image_status(Path.cwd(), _SELF_DOCKER_IMAGE)
+    project_root = resolve_armorer_project_root()
+    image_status = docker_image_status(project_root, _SELF_DOCKER_IMAGE)
     if core_state.get("running") and not is_dev and not image_status.needs_rebuild:
         if _container_env_value(core_name, "ARMORER_TASK_SIGNING_KEY") == task_signing_key:
             best_effort_core_autostarts()
@@ -1253,7 +1269,6 @@ def ensure_armorer_core() -> None:
         if image_status.needs_rebuild:
             console.print(f"[dim]{image_status.reason} Restarting Armorer Core with a rebuilt sandbox image.[/dim]")
 
-    project_root = Path.cwd()
     host_root = os.getenv("HOST_PROJECT_ROOT", str(project_root))
     host_config = os.getenv("HOST_ARMORER_CONFIG", str(armorer_config_dir()))
     host_installed = str(Path(host_root) / "installed")
@@ -1383,7 +1398,7 @@ def ensure_armorer_ui_container(
     # endregion
 
     ui_name = _UI_DOCKER_IMAGE
-    project_root = Path.cwd()
+    project_root = resolve_armorer_project_root()
     ui_dir = project_root / "web" / "armorer-ui-selfhost"
     dockerfile = ui_dir / "Dockerfile"
     managed_ui_api_base = resolve_managed_host_ui_api_base(str(api_base or "").strip())
@@ -1500,7 +1515,7 @@ def check_self_dockerize() -> None:
         return
 
     args = sys.argv[1:]
-    project_root = Path.cwd()
+    project_root = resolve_armorer_project_root()
     armorer_config = armorer_config_dir()
     armorer_config.mkdir(parents=True, exist_ok=True)
 

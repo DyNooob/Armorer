@@ -8,11 +8,18 @@ from armorer.cli.core_lifecycle import (
     docker_image_status,
     ensure_armorer_ui_container,
     ensure_self_docker_image,
+    resolve_armorer_project_root,
     resolve_managed_host_ui_api_base,
     should_skip_self_dockerize,
     stop_host_ui_api_process,
     self_docker_image_status,
 )
+
+
+def test_resolve_armorer_project_root_respects_env_override(monkeypatch, tmp_path):
+    monkeypatch.setenv("ARMORER_PROJECT_ROOT", str(tmp_path))
+
+    assert resolve_armorer_project_root() == tmp_path.resolve()
 
 
 @patch("armorer.cli.core_lifecycle.subprocess.run")
@@ -133,7 +140,7 @@ def test_ensure_armorer_ui_container_rebuilds_when_image_is_stale(
     ]
     mock_rm.return_value = SimpleNamespace(ok=True, stdout="", stderr="")
 
-    with patch("armorer.cli.core_lifecycle.Path.cwd", return_value=tmp_path):
+    with patch("armorer.cli.core_lifecycle.resolve_armorer_project_root", return_value=tmp_path):
         with patch("armorer.cli.core_lifecycle.docker_image_status", return_value=SimpleNamespace(exists=True, needs_rebuild=True, reason="UI changed")):
             with patch("armorer.cli.core_lifecycle._docker_build_fingerprint", return_value="fp-ui"):
                 mock_run.side_effect = [
@@ -168,7 +175,7 @@ def test_ensure_armorer_ui_container_aborts_when_ui_api_cannot_start(
     ui_dir.mkdir(parents=True)
     (ui_dir / "Dockerfile").write_text("FROM node:20-alpine\n")
 
-    with patch("armorer.cli.core_lifecycle.Path.cwd", return_value=tmp_path):
+    with patch("armorer.cli.core_lifecycle.resolve_armorer_project_root", return_value=tmp_path):
         assert ensure_armorer_ui_container(force_rebuild=True) is False
 
     mock_resolve_ui_api_base.assert_called_once_with("")

@@ -53,7 +53,7 @@ def test_ensure_armorer_core_runs_container_with_user_scoped_config_mount(
     ]
 
     with (
-        patch("armorer.cli.core_lifecycle.Path.cwd", return_value=tmp_path),
+        patch("armorer.cli.core_lifecycle.resolve_armorer_project_root", return_value=tmp_path),
         patch("armorer.cli.core_lifecycle.armorer_config_dir", return_value=config_dir),
         patch("armorer.cli.core_lifecycle.list_running_host_core_pids", return_value=[]),
         patch("armorer.cli.core_lifecycle.docker_image_status", return_value=SelfDockerImageStatus(exists=True, needs_rebuild=False)),
