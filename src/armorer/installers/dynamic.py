@@ -1552,7 +1552,8 @@ class DynamicInstaller(BaseInstaller):
         """Install using Universal Swarm Architecture."""
         # Bootstrap known repositories when app name is a catalog alias
         # (e.g. "AutoGPT"), so fallback planning has concrete repo context.
-        self._bootstrap_known_repo()
+        if self._bootstrap_known_repo() is False:
+            raise typer.Exit(1)
         if self._install_known_playbook_without_planner():
             return
 
@@ -1660,7 +1661,7 @@ class DynamicInstaller(BaseInstaller):
         """Clone/update well-known agent repos for deterministic install paths."""
         playbook = resolve_playbook(self.app_name)
         if not playbook:
-            return
+            return None
         self._active_playbook = playbook
         repo_url = playbook.repo_url
 
@@ -1682,7 +1683,7 @@ class DynamicInstaller(BaseInstaller):
                 best = self._find_best_compose()
                 if best:
                     self._compose_dir = best.parent
-            return
+            return True
 
         if self.install_dir.exists() and not (self.install_dir / ".git").exists():
             import shutil
@@ -1696,7 +1697,7 @@ class DynamicInstaller(BaseInstaller):
 
         label = f"Cloning known repo for {self.app_name}"
         res = self._run_with_live_logs(
-            ["git", "clone", repo_url, str(self.install_dir)],
+            ["git", "clone", "--depth", "1", repo_url, str(self.install_dir)],
             label=label,
             check=False,
         )
@@ -1710,8 +1711,10 @@ class DynamicInstaller(BaseInstaller):
                 best = self._find_best_compose()
                 if best:
                     self._compose_dir = best.parent
+            return True
         else:
-            _step_fail(label, "clone failed; falling back to generic planner")
+            _step_fail(label, "clone failed; aborting deterministic install")
+            return False
 
     def _prime_known_repo_playbook(self, playbook):
         """Run deterministic setup early when a known repo needs prep before compose discovery."""

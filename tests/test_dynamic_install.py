@@ -116,6 +116,28 @@ def _make_installer_for_env(tmp_path):
         return installer
 
 
+def test_known_repo_clone_uses_shallow_clone(tmp_path):
+    installer = _make_installer_for_env(tmp_path)
+    installer.app_name = "openclaw"
+    installer.install_dir = tmp_path / "installed" / "openclaw"
+    installer._run_with_live_logs = MagicMock(return_value=subprocess.CompletedProcess(args=[], returncode=0))
+    installer._prime_known_repo_playbook = MagicMock()
+
+    assert installer._bootstrap_known_repo() is True
+
+    clone_cmd = installer._run_with_live_logs.call_args.args[0]
+    assert clone_cmd[:4] == ["git", "clone", "--depth", "1"]
+
+
+def test_known_repo_clone_failure_does_not_fall_back_to_model_planner(tmp_path):
+    installer = _make_installer_for_env(tmp_path)
+    installer.app_name = "openclaw"
+    installer.install_dir = tmp_path / "installed" / "openclaw"
+    installer._run_with_live_logs = MagicMock(return_value=subprocess.CompletedProcess(args=[], returncode=1))
+
+    assert installer._bootstrap_known_repo() is False
+
+
 def test_register_tolerates_monitor_sidecar_write_failure(tmp_path, monkeypatch):
     installer = _make_installer_for_env(tmp_path)
     install_dir = tmp_path / "installed" / "openclaw"
