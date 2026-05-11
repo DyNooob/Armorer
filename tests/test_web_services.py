@@ -233,6 +233,28 @@ def test_openclaw_setup_state_still_requires_setup_when_provider_auth_is_missing
     assert setup["requires_setup"] is True
 
 
+def test_openclaw_setup_state_allows_provider_ready_without_channels():
+    setup = _openclaw_setup_state_from_context(
+        {
+            "current_config": {
+                "primary_provider": "gemini",
+                "default_model": "gemini-3.1-flash-lite-preview",
+                "enabled_channels": [],
+                "enabled_skills": [],
+            },
+            "state_summary": {
+                "provider_credential_present": True,
+                "channel_state": {},
+            },
+            "options": {"provider_auth_statuses": {}},
+        }
+    )
+
+    assert setup["provider_ready"] is True
+    assert setup["telegram_ready"] is True
+    assert setup["requires_setup"] is False
+
+
 @patch("armorer.web.services._telegram_bot_identity")
 @patch("armorer.web.services.discover_openclaw_pairing_requests")
 @patch("armorer.web.services.ConfigManager")

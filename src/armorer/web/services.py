@@ -1794,7 +1794,7 @@ def _openclaw_setup_state_from_context(context: dict[str, Any]) -> dict[str, Any
     telegram_enabled = "telegram" in enabled_channels
     telegram_channel = dict(channel_state.get("telegram") or {})
     telegram_ready = (not telegram_enabled) or not list(telegram_channel.get("missing_keys") or [])
-    requires_setup = bool((not enabled_channels) or (not provider_ready) or (telegram_enabled and not telegram_ready))
+    requires_setup = bool((not provider_ready) or (telegram_enabled and not telegram_ready))
     return {
         "requires_setup": requires_setup,
         "provider": provider,

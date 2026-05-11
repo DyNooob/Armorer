@@ -17,6 +17,10 @@ function rewriteDashboardUrl(origin: string, agentId: string, alias: string, val
     if (!["127.0.0.1", "localhost", "[::1]"].includes(parsed.hostname)) {
       return raw;
     }
+    const originUrl = new URL(origin);
+    if (["127.0.0.1", "localhost", "[::1]"].includes(originUrl.hostname)) {
+      return raw;
+    }
     const normalizedAgent = String(agentId || "").trim().toLowerCase();
     let nativePath = "";
     if (normalizedAgent === "openclaw") {
@@ -26,7 +30,6 @@ function rewriteDashboardUrl(origin: string, agentId: string, alias: string, val
     } else {
       return raw;
     }
-    const originUrl = new URL(origin);
     originUrl.pathname = nativePath;
     originUrl.search = parsed.search;
     originUrl.hash = parsed.hash;
