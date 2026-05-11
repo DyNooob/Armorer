@@ -126,10 +126,12 @@ _WEB_ENV_KEYS = {
 _PROVIDER_SETUP_HINTS = {
     "openai-codex": {
         "title": "OpenAI Codex OAuth",
-        "summary": "This provider uses OpenClaw's Codex OAuth flow instead of a plain API key. Sign in through OpenClaw so it can store the per-agent OAuth profile.",
+        "summary": "Codex uses OpenClaw CLI login, not an API key. Verify the login once, then OpenClaw can reuse its saved Codex auth profile.",
         "where": "",
         "input_required": False,
         "interactive_required": True,
+        "setup_kind": "cli_oauth",
+        "action_label": "Verify Codex login",
         "login_command": "",
         "check_command": "",
     },
@@ -184,8 +186,8 @@ def _provider_setup_hints_for_agent(agent: str) -> Dict[str, Dict[str, Any]]:
         login_command = _armorer_run_instruction(agent, ["models", "auth", "login", "--provider", "openai-codex"])
         check_command = _armorer_run_instruction(agent, ["models", "status", "--json"])
         codex_hint["where"] = (
-            f"Run `{login_command}` on the machine where this OpenClaw instance runs. "
-            f"After the browser sign-in finishes, come back here and Armorer will verify it with `{check_command}`."
+            f"Run `{login_command}` on the machine where OpenClaw is installed. "
+            f"After Codex sign-in finishes, come back here and Armorer will verify it with `{check_command}`."
         )
         codex_hint["login_command"] = login_command
         codex_hint["check_command"] = check_command

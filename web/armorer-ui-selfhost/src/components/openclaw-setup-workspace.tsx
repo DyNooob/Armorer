@@ -86,6 +86,8 @@ type OpenClawSetupContext = {
       where?: string;
       input_required?: boolean;
       interactive_required?: boolean;
+      setup_kind?: string;
+      action_label?: string;
       login_command?: string;
       check_command?: string;
     }>;
@@ -99,6 +101,8 @@ type OpenClawSetupContext = {
       interactive_required?: boolean;
       login_command?: string;
       check_command?: string;
+      setup_kind?: string;
+      action_label?: string;
       profiles?: string[];
       missing_in_use?: boolean;
       checked?: boolean;
@@ -440,6 +444,16 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
     providerAuthSessionForProvider?.session?.needs_input
     || providerAuthSessionForProvider?.session?.manual_callback_capture_required,
   );
+  const providerAuthStatusLabel = useMemo(() => {
+    if (!providerAuthMeta?.required) return "Provider-specific sign-in";
+    if (providerAuthMeta.ready) return "Signed in";
+    if (providerAuthAction === "refresh") return "Checking";
+    if (providerAuthMeta.status === "runtime_timeout") return "Still starting";
+    if (providerAuthMeta.status === "runtime_unreachable") return "Runtime unavailable";
+    if (providerAuthMeta.checked === false) return "Not signed in";
+    return "Not signed in";
+  }, [providerAuthAction, providerAuthMeta]);
+  const providerAuthCommand = providerAuthMeta?.login_command || providerSetupHint?.login_command || "";
   const webSearchMeta = useMemo(() => {
     if (!payload || !form || !form.webSearchProvider || form.webSearchProvider === "disabled") return null;
     const entry = Object.entries(payload.context.credentials || {}).find(
@@ -709,6 +723,7 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
     setMessage("");
     setMessageTone("info");
     try {
+      const appliedProvider = form.provider;
       const extraSecrets = Object.fromEntries(
         Object.entries(form.extraSecrets || {}).filter(([, value]) => String(value || "").trim()),
       );
@@ -737,6 +752,18 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
       if (ok) {
         setPayload(setupData);
         setForm(newSetupForm(setupData));
+        const refreshedProviderAuth = setupData?.context?.options?.provider_auth_statuses?.[appliedProvider];
+        if (refreshedProviderAuth?.required && !refreshedProviderAuth.ready) {
+          setCurrentStep(1);
+          setMessage(
+            `OpenClaw setup was saved. ${
+              refreshedProviderAuth.message
+              || "Finish Codex login, then verify it before continuing."
+            }`,
+          );
+          setMessageTone("info");
+          return;
+        }
         if (showPairStep) {
           setCurrentStep(6);
         }
@@ -1350,9 +1377,7 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
                 <div className="flex flex-wrap items-center gap-2">
                   <div className="text-sm font-medium text-sky-100">{providerSetupHint.title || `${form.provider} setup`}</div>
                   {tonePill(
-                    providerAuthMeta?.required
-                      ? (providerAuthMeta.ready ? "Authentication verified" : "Authentication required")
-                      : "Provider-specific sign-in",
+                    providerAuthStatusLabel,
                     providerAuthMeta?.ready ? "good" : "neutral",
                   )}
                 </div>
@@ -1365,13 +1390,29 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
                 {providerAuthMeta ? (
                   <div className="mt-4 rounded-2xl border border-sky-400/15 bg-sky-950/30 p-4">
                     <div className="flex flex-wrap items-center justify-between gap-3">
-                      <div className="text-sm font-medium text-sky-50">Runtime auth check</div>
-                      {tonePill(providerAuthMeta.ready ? "Verified" : "Missing", providerAuthMeta.ready ? "good" : "warn")}
+                      <div className="text-sm font-medium text-sky-50">
+                        {providerAuthMeta.setup_kind === "cli_oauth" ? "Codex CLI login" : "Runtime auth check"}
+                      </div>
+                      {tonePill(providerAuthStatusLabel, providerAuthMeta.ready ? "good" : "warn")}
                     </div>
+                    {providerAuthMeta.setup_kind === "cli_oauth" ? (
+                      <p className="mt-2 text-xs leading-6 text-sky-100/70">
+                        Codex uses OpenClaw CLI login, not an API key.
+                      </p>
+                    ) : null}
                     <p className="mt-2 text-sm leading-7 text-sky-100/85">{providerAuthMeta.message}</p>
-                    {providerAuthMeta.login_command ? (
-                      <div className="mt-3 rounded-2xl border border-sky-400/10 bg-black/20 px-4 py-3 font-mono text-xs text-sky-100/85">
-                        {providerAuthMeta.login_command}
+                    {providerAuthCommand ? (
+                      <div className="mt-3 rounded-2xl border border-sky-400/10 bg-black/20 p-3">
+                        <div className="flex flex-wrap items-center justify-between gap-3">
+                          <code className="break-all font-mono text-xs text-sky-100/85">{providerAuthCommand}</code>
+                          <button
+                            type="button"
+                            onClick={() => void navigator.clipboard?.writeText(providerAuthCommand)}
+                            className="rounded-full border border-sky-400/20 px-3 py-1.5 text-[11px] font-medium text-sky-50 hover:bg-sky-500/10"
+                          >
+                            Copy command
+                          </button>
+                        </div>
                       </div>
                     ) : null}
                     {providerAuthMeta.interactive_required ? (
@@ -1379,8 +1420,8 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
                         <div className="mt-3 rounded-2xl border border-sky-400/10 bg-black/20 p-4 text-sm leading-7 text-sky-100/85">
                           <div className="font-medium text-sky-50">How to finish this step</div>
                           <div className="mt-2">1. Run the login command on the machine where OpenClaw is installed.</div>
-                          <div>2. Complete the browser sign-in flow there.</div>
-                          <div>3. Come back here and click <span className="font-medium text-sky-50">I completed login, check again</span>.</div>
+                          <div>2. Complete Codex sign-in in the terminal/browser flow.</div>
+                          <div>3. Come back here and click <span className="font-medium text-sky-50">{providerAuthMeta.action_label || "Verify login"}</span>.</div>
                         </div>
                         <div className="mt-4 flex flex-wrap items-center gap-3">
                           <button
@@ -1396,12 +1437,12 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
                             {providerAuthAction === "refresh" ? (
                               <>
                                 <LoaderCircle className="h-3.5 w-3.5 animate-spin" />
-                                Checking
+                                Checking Codex login
                               </>
                             ) : providerAuthMeta.ready ? (
-                              "Connected"
+                              "Codex signed in"
                             ) : (
-                              "I completed login, check again"
+                              providerAuthMeta.action_label || "Verify Codex login"
                             )}
                           </button>
                           <Link

@@ -45,7 +45,7 @@ _INPUT_PROMPTS = (
 )
 _AUTH_SESSIONS: Dict[str, "ProviderAuthSession"] = {}
 _AUTH_LOCK = threading.Lock()
-PROVIDER_AUTH_STATUS_TIMEOUT_SECONDS = 1
+PROVIDER_AUTH_STATUS_TIMEOUT_SECONDS = 4
 
 
 def _display_command(args: list[str]) -> str:
@@ -211,26 +211,52 @@ def provider_auth_statuses(install_dir: Path, agent_alias: str = "openclaw") -> 
         missing = provider in missing_in_use or status in {"missing", "invalid", "expired", "error", "unusable", "revoked"}
         ready = bool(payload) and not missing and (bool(profiles) or status in {"ok", "ready", "configured", "active", "valid"})
         if not payload:
-            message = "Armorer could not verify this provider auth from the OpenClaw runtime."
+            if snapshot.returncode == 124:
+                status_value = "runtime_timeout"
+                message = (
+                    "OpenClaw is still starting or did not answer quickly enough. "
+                    "Wait a few seconds, then verify Codex login again."
+                )
+            else:
+                status_value = "runtime_unreachable"
+                last_detail = detail.splitlines()[-1] if detail else ""
+                lowered = last_detail.lower()
+                if "cannot connect to the docker daemon" in lowered:
+                    message = "Docker is not available to OpenClaw yet. Start Docker, then verify Codex login again."
+                elif "no such service" in lowered:
+                    message = (
+                        "OpenClaw is installed, but its CLI service is not available yet. "
+                        "Start OpenClaw, then verify Codex login again."
+                    )
+                elif "is not running" in lowered:
+                    message = "OpenClaw is installed but not running yet. Start OpenClaw, then verify Codex login again."
+                else:
+                    message = "OpenClaw could not report Codex login status yet. Start OpenClaw, then verify again."
         elif missing:
+            status_value = "missing"
             message = (
-                f"OpenClaw is using {provider}, but it has no saved auth profile yet. "
-                f"Run `{_armorer_run_command(agent_alias, meta['login_command'])}` on the machine where this OpenClaw instance runs, then come back and check again."
+                "Codex login is not complete yet. "
+                f"Run `{_armorer_run_command(agent_alias, meta['login_command'])}` on the machine where OpenClaw is installed, "
+                "then click Verify Codex login."
             )
         elif ready:
-            message = f"OpenClaw has a saved auth profile for {provider}."
+            status_value = status or "configured"
+            message = "Codex login is ready. OpenClaw has a saved Codex auth profile."
         else:
-            message = f"Armorer could not confirm that {provider} is authenticated yet."
+            status_value = status or "unknown"
+            message = "Armorer could not confirm Codex login yet. Run the login command, then verify again."
         statuses[provider] = {
             "provider": provider,
             "required": True,
             "ready": ready,
-            "status": status or ("missing" if missing else "unknown"),
+            "status": status_value,
             "message": message,
             "detail": detail.splitlines()[-1] if detail else "",
             "interactive_required": bool(meta.get("interactive_required")),
             "login_command": _armorer_run_command(agent_alias, meta["login_command"]),
             "check_command": _armorer_run_command(agent_alias, meta["check_command"]),
+            "setup_kind": "cli_oauth",
+            "action_label": "Verify Codex login",
             "profiles": [str(item).strip() for item in profiles if str(item).strip()],
             "missing_in_use": missing,
             "checked": bool(payload),

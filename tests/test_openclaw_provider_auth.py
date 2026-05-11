@@ -59,8 +59,27 @@ def test_provider_auth_statuses_use_armorer_run_alias_commands(mock_run, tmp_pat
 
     assert status["login_command"] == "armorer run myclaw -- models auth login --provider openai-codex"
     assert status["check_command"] == "armorer run myclaw -- models status --json"
+    assert status["status"] == "missing"
+    assert status["action_label"] == "Verify Codex login"
+    assert status["setup_kind"] == "cli_oauth"
     assert "armorer run myclaw -- models auth login --provider openai-codex" in status["message"]
     mock_run.assert_called_once_with(install_dir, ["models", "status", "--json"])
+
+
+@patch("armorer.apps.openclaw.provider_auth._run_openclaw_cli_json")
+def test_provider_auth_statuses_explains_runtime_timeout(mock_run, tmp_path):
+    install_dir = tmp_path / "openclaw"
+    install_dir.mkdir()
+    mock_run.return_value.returncode = 124
+    mock_run.return_value.stdout = ""
+    mock_run.return_value.stderr = "Timed out after 4s while running: models status --json"
+
+    status = provider_auth_statuses(install_dir, "openclaw")["openai-codex"]
+
+    assert status["ready"] is False
+    assert status["status"] == "runtime_timeout"
+    assert "still starting" in status["message"]
+    assert status["checked"] is False
 
 
 @patch("armorer.apps.openclaw.provider_auth.load_compose_services")
