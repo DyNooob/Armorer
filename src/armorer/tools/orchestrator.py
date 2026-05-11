@@ -383,6 +383,18 @@ def _summarize_failed_job_output(recent: deque[str]) -> str:
     if docker_api_line:
         return f"{docker_api_line} Upgrade or restart the Docker/Colima client, then retry."
 
+    build_timeout_line = next(
+        (
+            line
+            for line in lines
+            if "docker compose build timed out" in line.lower()
+            or ("build timed out" in line.lower() and "docker" in line.lower())
+        ),
+        "",
+    )
+    if build_timeout_line:
+        return build_timeout_line
+
     storage_line = next(
         (
             line
