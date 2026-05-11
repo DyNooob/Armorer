@@ -48,7 +48,56 @@ from armorer.tailscale import (
 from dotenv import dotenv_values
 
 
-_PROVIDER_CHOICES = ["openai", "anthropic", "gemini", "openrouter", "ollama"]
+_PROVIDER_CHOICES = [
+    "openai",
+    "openai-codex",
+    "anthropic",
+    "gemini",
+    "google",
+    "github-copilot",
+    "openrouter",
+    "ollama",
+    "groq",
+    "xai",
+    "mistral",
+    "together",
+    "perplexity",
+    "deepseek",
+    "moonshot",
+    "kimi",
+    "kimi-coding",
+    "qwen",
+    "alibaba",
+    "modelstudio",
+    "zai",
+    "cerebras",
+    "huggingface",
+    "nvidia",
+    "chutes",
+    "arcee",
+    "fireworks",
+    "venice",
+    "qianfan",
+    "volcengine",
+    "byteplus",
+    "minimax",
+    "xiaomi",
+    "synthetic",
+    "litellm",
+    "vercel-ai-gateway",
+    "cloudflare-ai-gateway",
+    "kilocode",
+    "amazon-bedrock",
+    "anthropic-vertex",
+    "microsoft-foundry",
+    "lmstudio",
+    "sglang",
+    "vllm",
+    "opencode",
+    "opencode-go",
+    "stepfun",
+]
+
 _WEB_CHOICES = ["disabled", "brave", "perplexity", "gemini", "grok", "kimi"]
 _CHANNEL_CHOICES = ["telegram", "discord", "slack"]
 _OPENCLAW_SETUP_CACHE_TTL_SECONDS = 15.0
@@ -108,6 +157,12 @@ _PROVIDER_SETUP_HINTS = {
         "where": "Configure ADC or service-account credentials for the OpenClaw runtime, then use the Google Vertex provider.",
         "input_required": False,
     },
+    "anthropic-vertex": {
+        "title": "Anthropic on Vertex auth",
+        "summary": "This provider expects Google Cloud / Vertex credentials rather than a single Anthropic API key field.",
+        "where": "Configure ADC or service-account credentials for the OpenClaw runtime, then use the Anthropic Vertex provider.",
+        "input_required": False,
+    },
     "github-copilot": {
         "title": "GitHub Copilot auth",
         "summary": "GitHub Copilot uses its own sign-in flow instead of a plain API key field in Armorer.",
@@ -135,6 +190,28 @@ def _provider_setup_hints_for_agent(agent: str) -> Dict[str, Dict[str, Any]]:
         codex_hint["login_command"] = login_command
         codex_hint["check_command"] = check_command
     return hints
+
+
+def _provider_options_for_current(provider_catalog: Dict[str, Any], current_provider: str) -> List[str]:
+    providers = [
+        str(provider).strip()
+        for provider in (provider_catalog.get("providers") or _PROVIDER_CHOICES)
+        if str(provider).strip()
+    ]
+    for provider in [current_provider, *PROVIDER_AUTH_FLOWS.keys(), *_PROVIDER_SETUP_HINTS.keys()]:
+        normalized = str(provider or "").strip()
+        if normalized and normalized not in providers:
+            providers.append(normalized)
+    return providers
+
+
+def _supported_setup_providers(provider_catalog: Dict[str, Any], current_provider: str = "") -> set[str]:
+    providers = set(_provider_options_for_current(provider_catalog, current_provider))
+    providers.update(_PROVIDER_ENV_KEYS.keys())
+    providers.update(PROVIDER_AUTH_FLOWS.keys())
+    providers.update(_PROVIDER_SETUP_HINTS.keys())
+    return providers
+
 
 
 def _normalize_openclaw_access_mode(value: Any) -> str:
@@ -745,6 +822,7 @@ def get_openclaw_setup_context(agent: str, ensure_runtime: bool = False) -> Dict
         else {"attempted": False, "running": _openclaw_runtime_is_running(_openclaw_runtime_status(agent))}
     )
     provider_catalog = _openclaw_provider_catalog(agent, install_dir)
+    provider_options = _provider_options_for_current(provider_catalog, current.primary_provider)
     provider_auth_statuses = _provider_runtime_auth_statuses(
         agent,
         install_dir,
@@ -809,10 +887,10 @@ def get_openclaw_setup_context(agent: str, ensure_runtime: bool = False) -> Dict
     next_questions: List[str] = []
     if current.primary_provider:
         next_questions.append(
-            f"Confirm whether to keep provider '{current.primary_provider}' or switch to one of: {', '.join(provider_catalog.get('providers') or _PROVIDER_CHOICES)}."
+            f"Confirm whether to keep provider '{current.primary_provider}' or switch to one of: {', '.join(provider_options)}."
         )
     else:
-        next_questions.append(f"Ask which provider to use: {', '.join(provider_catalog.get('providers') or _PROVIDER_CHOICES)}.")
+        next_questions.append(f"Ask which provider to use: {', '.join(provider_options)}.")
     if current.default_model:
         next_questions.append(
             f"Confirm whether to keep model '{current.default_model}' or replace it with an exact model id."
@@ -867,7 +945,7 @@ def get_openclaw_setup_context(agent: str, ensure_runtime: bool = False) -> Dict
             "tailscale": tailscale,
         },
         "options": {
-            "providers": list(provider_catalog.get("providers") or _PROVIDER_CHOICES),
+            "providers": provider_options,
             "provider_credential_keys": {
                 provider: env_key
                 for provider, env_key in _PROVIDER_ENV_KEYS.items()
@@ -949,8 +1027,7 @@ def validate_openclaw_selection(
     warnings: List[str] = []
     missing_credentials: List[Dict[str, Any]] = []
 
-    supported_providers = set(provider_catalog.get("providers") or [])
-    supported_providers.update(_PROVIDER_ENV_KEYS.keys())
+    supported_providers = _supported_setup_providers(provider_catalog, current.primary_provider)
     if proposed.primary_provider not in supported_providers:
         errors.append(f"Unsupported provider '{proposed.primary_provider}'.")
 
