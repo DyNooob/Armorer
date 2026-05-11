@@ -28,6 +28,7 @@ from armorer.web.schemas import (
     OpenClawSetupApplyRequest,
     OpenClawChatRequest,
     RunActionRequest,
+    StopActionRequest,
     SettingsUpdateRequest,
     UninstallActionRequest,
 )
@@ -506,6 +507,11 @@ def post_run(req: RunActionRequest) -> dict:
         mode=req.mode,
         command=req.command,
     )
+
+
+@app.post("/api/actions/stop", dependencies=[Depends(require_ui_token)])
+def post_stop(req: StopActionRequest) -> dict:
+    return orchestrator.stop_agent(agent=req.agent)
 
 
 @app.post("/api/actions/uninstall", dependencies=[Depends(require_ui_token)])

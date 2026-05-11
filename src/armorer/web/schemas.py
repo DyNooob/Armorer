@@ -17,6 +17,10 @@ class RunActionRequest(BaseModel):
     command: str | None = None
 
 
+class StopActionRequest(BaseModel):
+    agent: str = Field(min_length=1)
+
+
 class UninstallActionRequest(BaseModel):
     agent: str = Field(min_length=1)
     force: bool = True

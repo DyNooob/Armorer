@@ -201,6 +201,12 @@ function agentStatusLabel(status?: InstalledAgent["status"]): string {
   return "Status unavailable";
 }
 
+function agentIsRunning(status?: InstalledAgent["status"]): boolean {
+  const state = String(status?.state || "").toLowerCase();
+  const health = String(status?.health || "").toLowerCase();
+  return state === "running" || health === "running" || health === "healthy";
+}
+
 function installStepState(activePhase: string, step: "prepare" | "install" | "verify" | "setup"): "done" | "current" | "pending" {
   const order = ["prepare", "install", "verify", "setup"];
   const currentIndex = Math.max(order.indexOf(activePhase), 0);
@@ -580,6 +586,7 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
         return;
       }
       setMessage(data?.message || `${successLabel} requested.`);
+      await fetchInstalled();
     } catch (error) {
       const detail = error instanceof Error ? error.message : `${successLabel} failed.`;
       setMessage(detail);
@@ -915,6 +922,13 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
             : isInstalling
             ? (pendingInstallJob?.message || `Installing ${agent.agent_id}...`)
             : (agent.status?.summary || "No runtime status available yet.");
+          const isRunning = agentIsRunning(agent.status);
+          const runtimeActionLabel = isRunning ? "Stop" : "Run";
+          const runtimeActionPath = isRunning ? "/api/actions/stop" : "/api/actions/run";
+          const runtimeActionBody: Record<string, unknown> = isRunning
+            ? { agent: agent.alias }
+            : { agent: agent.alias, mode: "background" };
+          const runtimeActionSuccessLabel = `${runtimeActionLabel} ${agent.alias}`;
           const awaitingUninstallConfirmation = confirmUninstallAlias === agent.alias;
           return (
             <article key={agent.alias} className={`${panelClass()} p-5`}>
@@ -1043,19 +1057,21 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
                   </button>
                 ) : null}
                 <button
-                  disabled={isBusy || isInstalling || isUninstalling || runBlockedBySetup}
+                  disabled={isBusy || isInstalling || isUninstalling || (!isRunning && runBlockedBySetup)}
                   onClick={() =>
                     triggerJob(
                       agent.alias,
-                      "/api/actions/run",
-                      { agent: agent.alias, mode: "background" },
-                      `Run ${agent.alias}`,
+                      runtimeActionPath,
+                      runtimeActionBody,
+                      runtimeActionSuccessLabel,
                     )
                   }
-                  className="inline-flex min-h-10 items-center justify-center rounded-2xl bg-emerald-600 px-4 py-2 text-sm font-medium text-white hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-60"
-                  title={runBlockedBySetup ? "Finish setup first" : undefined}
+                  className={`inline-flex min-h-10 items-center justify-center rounded-2xl px-4 py-2 text-sm font-medium text-white disabled:cursor-not-allowed disabled:opacity-60 ${
+                    isRunning ? "bg-zinc-700 hover:bg-zinc-600" : "bg-emerald-600 hover:bg-emerald-500"
+                  }`}
+                  title={!isRunning && runBlockedBySetup ? "Finish setup first" : undefined}
                 >
-                  Run
+                  {runtimeActionLabel}
                 </button>
                 {showDashboardButton ? (
                   <button
