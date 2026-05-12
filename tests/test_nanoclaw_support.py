@@ -1,4 +1,6 @@
 import socket
+import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -55,6 +57,40 @@ def test_nanoclaw_host_process_install_registers_without_compose(tmp_path, monke
         "corepack pnpm run ncl",
         "corepack pnpm run typecheck",
     }
+
+
+def test_nanoclaw_command_jobs_run_from_host_process_install_dir(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    install_dir = tmp_path / "nanoclaw"
+    install_dir.mkdir()
+    monkeypatch.setattr(AppRegistry, "REGISTRY_FILE", tmp_path / "registry.json")
+    registry = AppRegistry()
+    registry.add_app(
+        AppMetadata(
+            name="nanoclaw",
+            agent_id="nanoclaw",
+            install_path=str(install_dir),
+            install_type="host-process",
+        )
+    )
+
+    marker = install_dir / "addon-marker.txt"
+    command = f"{sys.executable} -c \"from pathlib import Path; Path('addon-marker.txt').write_text('ok')\""
+
+    job = orchestrator.start_run_agent_job("nanoclaw", mode="interactive", command=command)
+
+    deadline = time.time() + 10
+    status = {}
+    while time.time() < deadline:
+        status = orchestrator.get_job_status(job["job_id"])
+        if status.get("status") in {"completed", "failed"}:
+            break
+        time.sleep(0.1)
+
+    assert status["status"] == "completed"
+    assert "armorer run" not in status["command"]
+    assert status["cwd"] == str(install_dir.resolve())
+    assert marker.read_text() == "ok"
 
 
 def test_host_process_runtime_state_reports_running_and_stops(tmp_path, monkeypatch):

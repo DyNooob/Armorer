@@ -576,6 +576,159 @@ def _start_background_job(job_type: str, args: List[str], description: str) -> D
     }
 
 
+def _start_shell_background_job(
+    job_type: str,
+    *,
+    command: str,
+    cwd: Path,
+    description: str,
+) -> Dict[str, Any]:
+    job_id = str(uuid.uuid4())
+    cwd = Path(cwd).expanduser().resolve()
+    initial = {
+        "job_id": job_id,
+        "type": job_type,
+        "status": "queued",
+        "phase": "queued",
+        "message": description,
+        "command": command,
+        "cwd": str(cwd),
+        "started_at": time.time(),
+        "recent_output": [],
+        "returncode": None,
+        "result": None,
+    }
+    _write_job(job_id, initial)
+
+    def runner() -> None:
+        recent: deque[str] = deque(maxlen=60)
+        last_heartbeat = time.time()
+        with _JOB_LOCK:
+            _write_job(
+                job_id,
+                {
+                    **initial,
+                    "status": "running",
+                    "phase": "starting",
+                    "heartbeat_at": time.time(),
+                },
+            )
+        try:
+            env = os.environ.copy()
+            env.setdefault("COREPACK_ENABLE_DOWNLOAD_PROMPT", "0")
+            proc = subprocess.Popen(
+                command,
+                cwd=str(cwd),
+                env=env,
+                shell=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+            )
+            _write_job(
+                job_id,
+                {
+                    **initial,
+                    "status": "running",
+                    "phase": "starting",
+                    "worker_pid": proc.pid,
+                    "heartbeat_at": time.time(),
+                },
+            )
+            assert proc.stdout is not None
+            for raw_line in proc.stdout:
+                now = time.time()
+                line = str(raw_line or "").rstrip()
+                if line:
+                    recent.append(line[-500:])
+                lowered = line.lower()
+                phase = "running"
+                if "build" in lowered or "install" in lowered:
+                    phase = "installing"
+                elif "config" in lowered or "setup" in lowered or "saving" in lowered:
+                    phase = "configuring"
+                elif "success" in lowered or "complete" in lowered or "ready" in lowered:
+                    phase = "verifying"
+                if line or now - last_heartbeat >= _HEARTBEAT_INTERVAL_S:
+                    _write_job(
+                        job_id,
+                        {
+                            "job_id": job_id,
+                            "type": job_type,
+                            "status": "running",
+                            "phase": phase,
+                            "message": line[-200:] if line else description,
+                            "command": command,
+                            "cwd": str(cwd),
+                            "started_at": initial["started_at"],
+                            "recent_output": list(recent),
+                            "worker_pid": proc.pid,
+                            "returncode": None,
+                            "result": None,
+                            "heartbeat_at": now,
+                        },
+                    )
+                    last_heartbeat = now
+            returncode = proc.wait()
+            status = "completed" if returncode == 0 else "failed"
+            phase = "done" if returncode == 0 else "failed"
+            message = "Job completed successfully." if returncode == 0 else _summarize_failed_job_output(recent)
+            _write_job(
+                job_id,
+                {
+                    "job_id": job_id,
+                    "type": job_type,
+                    "status": status,
+                    "phase": phase,
+                    "message": message,
+                    "command": command,
+                    "cwd": str(cwd),
+                    "started_at": initial["started_at"],
+                    "recent_output": list(recent),
+                    "worker_pid": proc.pid,
+                    "returncode": returncode,
+                    "heartbeat_at": time.time(),
+                    "result": {
+                        "ok": returncode == 0,
+                        "returncode": returncode,
+                        "stdout_tail": "\n".join(recent)[-12000:],
+                    },
+                },
+            )
+        except Exception as e:
+            _write_job(
+                job_id,
+                {
+                    "job_id": job_id,
+                    "type": job_type,
+                    "status": "failed",
+                    "phase": "failed",
+                    "message": f"Job failed: {e}",
+                    "command": command,
+                    "cwd": str(cwd),
+                    "started_at": initial["started_at"],
+                    "recent_output": list(recent),
+                    "worker_pid": getattr(locals().get("proc", None), "pid", None),
+                    "returncode": 1,
+                    "heartbeat_at": time.time(),
+                    "result": {"ok": False, "error": str(e)},
+                },
+            )
+
+    thread = Thread(target=runner, daemon=True)
+    _JOB_THREADS[job_id] = thread
+    thread.start()
+    return {
+        "ok": True,
+        "job_id": job_id,
+        "status": "queued",
+        "message": description,
+        "command": command,
+        "cwd": str(cwd),
+    }
+
+
 def _run_armorer(args: List[str], timeout: Optional[int] = None) -> Dict[str, Any]:
     """Run an armorer CLI command non-interactively and capture output."""
     command_prefix, command_cwd = _resolve_armorer_invocation()
@@ -671,6 +824,20 @@ def run_agent(
 @tool(category="lifecycle", verification_level="job_start")
 def start_run_agent_job(agent: str, mode: str = "background", command: Optional[str] = None) -> Dict[str, Any]:
     """Start a long-running `armorer run` job in the background and return a job id."""
+    app = AppRegistry().get_app(agent)
+    if app and command and str(getattr(app, "install_type", "") or "").lower() == "host-process":
+        install_dir = Path(str(getattr(app, "install_path", "") or "")).expanduser()
+        if not install_dir.exists():
+            return {
+                "ok": False,
+                "message": f"Install path no longer exists: {install_dir}",
+            }
+        return _start_shell_background_job(
+            "run_agent",
+            command=str(command),
+            cwd=install_dir,
+            description=f"Running {agent}...",
+        )
     args = ["run", agent]
     if mode:
         args.extend(["--mode", mode])
