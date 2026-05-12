@@ -550,6 +550,7 @@ export function NanoClawSetupWorkspace({ alias }: { alias: string }) {
   const telegramConfigured = Boolean(telegramChannel?.configured);
   const telegramPaired = Boolean(telegramChannel?.paired);
   const setupJobRunning = Boolean(setupJob && !isTerminalJobStatus(setupJobPayload?.status));
+  const pairingJobRunning = Boolean(pairingJob && !isTerminalJobStatus(pairingJobPayload?.status));
   const selectedProviderInstalled = installedProviders.has(form.provider);
   const selectedProviderAddon = payload.options.provider_addons?.find((addon) => addon.key === form.provider);
   const selectedProviderDisplayName = selectedProviderAddon?.name || form.provider;
@@ -641,6 +642,11 @@ export function NanoClawSetupWorkspace({ alias }: { alias: string }) {
     }
     if (setupJobRunning) {
       setPairingMessage("Wait for NanoClaw setup to finish before starting Telegram pairing.");
+      setPairingMessageTone("warn");
+      return;
+    }
+    if (pairingJobRunning) {
+      setPairingMessage("Telegram pairing is already running. Send the code shown here to your bot.");
       setPairingMessageTone("warn");
       return;
     }
@@ -1364,12 +1370,18 @@ export function NanoClawSetupWorkspace({ alias }: { alias: string }) {
               ) : null}
               <button
                 type="button"
-                disabled={busy || telegramPaired || setupJobRunning || !telegramSelected}
+                disabled={busy || telegramPaired || setupJobRunning || pairingJobRunning || !telegramSelected}
                 onClick={() => void startTelegramPairing()}
                 className="mt-5 inline-flex w-full items-center justify-center gap-2 rounded-2xl border border-emerald-500/25 bg-emerald-500/10 px-4 py-3 text-sm font-semibold text-emerald-100 hover:bg-emerald-500/15 disabled:cursor-not-allowed disabled:border-zinc-800 disabled:bg-zinc-900/60 disabled:text-zinc-500"
               >
-                {busy && !pairingJob ? <LoaderCircle className="h-4 w-4 animate-spin" /> : null}
-                {telegramPaired ? "Telegram paired" : telegramConfigured ? "Start Telegram pairing" : "Apply setup before pairing"}
+                {(busy && !pairingJob) || pairingJobRunning ? <LoaderCircle className="h-4 w-4 animate-spin" /> : null}
+                {telegramPaired
+                  ? "Telegram paired"
+                  : pairingJobRunning
+                    ? "Pairing in progress"
+                    : telegramConfigured
+                      ? "Start Telegram pairing"
+                      : "Apply setup before pairing"}
               </button>
               {telegramPaired ? (
                 <Link

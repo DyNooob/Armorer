@@ -1,3 +1,4 @@
+import json
 import socket
 import sys
 import time
@@ -131,6 +132,74 @@ def test_nanoclaw_setup_prefetches_channels_before_telegram_adapter(tmp_path, mo
     command = captured["command"]
     assert "git fetch origin +channels:refs/remotes/origin/channels" in command
     assert command.index("+channels:refs/remotes/origin/channels") < command.index("setup/add-telegram.sh")
+
+
+def test_nanoclaw_pairing_reuses_active_job(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    install_dir = tmp_path / "nanoclaw"
+    install_dir.mkdir()
+    (install_dir / "setup").mkdir()
+    (install_dir / "setup" / "pair-telegram.ts").write_text("", encoding="utf-8")
+    (install_dir / ".env").write_text("TELEGRAM_BOT_TOKEN=123456:abc\n", encoding="utf-8")
+    jobs_dir = tmp_path / ".armorer" / "jobs"
+    jobs_dir.mkdir(parents=True)
+    job_id = "pair-job-1"
+    (jobs_dir / f"{job_id}.json").write_text(
+        json.dumps(
+            {
+                "job_id": job_id,
+                "type": "run_agent",
+                "status": "running",
+                "phase": "running",
+                "message": "waiting",
+                "command": "bash -c 'corepack pnpm exec tsx setup/index.ts --step pair-telegram'",
+                "cwd": str(install_dir.resolve()),
+                "started_at": time.time(),
+                "heartbeat_at": time.time(),
+                "recent_output": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    app = SimpleNamespace(name="nanoclaw", agent_id="nanoclaw")
+    monkeypatch.setattr(web_services, "_resolve_nanoclaw_app", lambda agent: (True, "", app, install_dir))
+    start_job = MagicMock(return_value={"ok": True, "job_id": "new-job"})
+    monkeypatch.setattr(web_services, "start_run_agent_job", start_job)
+
+    result = web_services.start_nanoclaw_telegram_pairing("nanoclaw")
+
+    assert result["ok"] is True
+    assert result["job_id"] == job_id
+    assert result["reused"] is True
+    start_job.assert_not_called()
+
+
+def test_nanoclaw_pairing_verifies_native_database_module_before_rebuild(tmp_path, monkeypatch):
+    install_dir = tmp_path / "nanoclaw"
+    install_dir.mkdir()
+    (install_dir / "setup").mkdir()
+    (install_dir / "setup" / "pair-telegram.ts").write_text("", encoding="utf-8")
+    (install_dir / ".env").write_text("TELEGRAM_BOT_TOKEN=123456:abc\n", encoding="utf-8")
+    app = SimpleNamespace(name="nanoclaw", agent_id="nanoclaw")
+    monkeypatch.setattr(web_services, "_resolve_nanoclaw_app", lambda agent: (True, "", app, install_dir))
+    monkeypatch.setattr(web_services, "_active_nanoclaw_telegram_pairing_job", lambda install_dir: None)
+    monkeypatch.setattr(host_process, "host_process_status", lambda alias: {"state": "running"})
+    captured: dict[str, str] = {}
+
+    def fake_start_run_agent_job(agent: str, mode: str = "background", command: str | None = None):
+        captured["command"] = command or ""
+        return {"ok": True, "job_id": "pair-job"}
+
+    monkeypatch.setattr(web_services, "start_run_agent_job", fake_start_run_agent_job)
+
+    result = web_services.start_nanoclaw_telegram_pairing("nanoclaw")
+
+    assert result["ok"] is True
+    assert "node -e" in captured["command"]
+    assert "better-sqlite3" in captured["command"]
+    assert "corepack pnpm rebuild better-sqlite3" in captured["command"]
+    assert captured["command"].index("node -e") < captured["command"].index("pnpm rebuild better-sqlite3")
+    assert captured["command"].index("pnpm rebuild better-sqlite3") < captured["command"].index("--step pair-telegram")
 
 
 def test_host_process_runtime_state_reports_running_and_stops(tmp_path, monkeypatch):

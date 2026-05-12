@@ -54,12 +54,21 @@ def is_pid_alive(pid: Any) -> bool:
         return False
 
 
-def _port_is_available(port: int, host: str = "127.0.0.1") -> bool:
+def _port_is_available(port: int, host: str = "0.0.0.0") -> bool:
     if port <= 0 or port > 65535:
         return False
+    connect_hosts = ("127.0.0.1", "::1")
+    for connect_host in connect_hosts:
+        family = socket.AF_INET6 if ":" in connect_host else socket.AF_INET
+        try:
+            with socket.socket(family, socket.SOCK_STREAM) as probe:
+                probe.settimeout(0.2)
+                if probe.connect_ex((connect_host, port)) == 0:
+                    return False
+        except OSError:
+            pass
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             sock.bind((host, port))
             return True
     except OSError:

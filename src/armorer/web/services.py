@@ -97,6 +97,7 @@ except ModuleNotFoundError:
         return _CredentialInterception()
 from armorer.tailscale import tailscale_host_is_local_machine, tailscale_serve_status_summary, tailscale_status_summary
 from armorer.tools.orchestrator import list_agents_structured
+from armorer.tools.orchestrator import reconcile_job_state
 from armorer.tools.orchestrator import start_run_agent_job
 from armorer.apps import host_process
 
@@ -1875,6 +1876,30 @@ def _nanoclaw_telegram_pairing_state(install_dir: Path) -> dict[str, Any]:
         return {"paired": False, "paired_groups": 0, "error": str(exc)}
 
 
+def _active_nanoclaw_telegram_pairing_job(install_dir: Path) -> dict[str, Any] | None:
+    jobs_dir = Path.home() / ".armorer" / "jobs"
+    if not jobs_dir.exists():
+        return None
+    install_dir_text = str(install_dir.expanduser().resolve())
+    for path in sorted(jobs_dir.glob("*.json"), key=lambda item: item.stat().st_mtime, reverse=True):
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(raw, dict):
+            continue
+        command = str(raw.get("command") or "")
+        cwd = str(raw.get("cwd") or "")
+        if "setup/index.ts --step pair-telegram" not in command:
+            continue
+        if cwd and cwd != install_dir_text:
+            continue
+        reconciled = reconcile_job_state(str(raw.get("job_id") or path.stem), raw)
+        if str(reconciled.get("status") or "").lower() in {"queued", "running"}:
+            return reconciled
+    return None
+
+
 def _update_nanoclaw_primary_group_config(
     install_dir: Path,
     *,
@@ -2644,6 +2669,17 @@ def start_nanoclaw_telegram_pairing(agent: str) -> dict[str, Any]:
             "message": "NanoClaw Telegram pairing is not installed yet. Apply setup first so Armorer can install the Telegram adapter.",
         }
 
+    active_job = _active_nanoclaw_telegram_pairing_job(install_dir)
+    if active_job:
+        return {
+            "ok": True,
+            "message": "NanoClaw Telegram pairing is already running. Send the code shown in setup to your bot.",
+            "job_id": active_job.get("job_id"),
+            "agent": str(app.name),
+            "runtime_started": False,
+            "reused": True,
+        }
+
     runtime = host_process.host_process_status(str(app.name))
     started_runtime = False
     if runtime.get("state") != "running":
@@ -2662,6 +2698,8 @@ def start_nanoclaw_telegram_pairing(agent: str) -> dict[str, Any]:
 
     steps = [
         "printf '%s\\n' '[armorer] Starting NanoClaw Telegram pairing'",
+        "printf '%s\\n' '[armorer] Verifying NanoClaw native database module'",
+        "node -e \"require('better-sqlite3')\" || corepack pnpm rebuild better-sqlite3",
         "printf '%s\\n' '[armorer] Keep this setup page open and send the pairing code to your Telegram bot.'",
         "corepack pnpm exec tsx setup/index.ts --step pair-telegram",
         "printf '%s\\n' '[armorer] Wiring paired Telegram chat to the default NanoClaw agent'",

@@ -1649,6 +1649,18 @@ class ArmorerCoreHandler(FileSystemEventHandler):
 
     def _is_monitor_target(self, file_path: Path, app):
         path_s = str(file_path)
+        lower_parts = {part.lower() for part in file_path.parts}
+        if lower_parts.intersection({".git", ".tmp", "node_modules"}):
+            return False
+        if file_path.name.lower() == "auth.json" and (
+            "v2-sessions" in lower_parts
+            or ".codex" in lower_parts
+            or ".claude" in lower_parts
+            or ".opencode" in lower_parts
+        ):
+            return False
+        if "v2-sessions" in lower_parts and lower_parts.intersection({"codex", ".codex", ".claude", ".opencode"}):
+            return False
         roots = [
             os.path.abspath(app.install_path),
             os.path.abspath(self._translate_to_container_path(app.install_path)),
@@ -1672,6 +1684,14 @@ class ArmorerCoreHandler(FileSystemEventHandler):
             os.path.abspath(app.install_path),
             os.path.abspath(self._translate_to_container_path(app.install_path)),
         ]
+        lower_parts = {part.lower() for part in file_path.parts}
+        if file_path.name.lower() == "auth.json" and (
+            "v2-sessions" in lower_parts
+            or ".codex" in lower_parts
+            or ".claude" in lower_parts
+            or ".opencode" in lower_parts
+        ):
+            return True
         config_files = dict(getattr(app, "config_files", {}) or {})
         for rel_path in config_files.values():
             if not rel_path:

@@ -101,6 +101,61 @@ def test_file_monitor_overwrites_redacted_sk_proj_content(tmp_path: Path, monkey
     assert leaked_key not in redacted
 
 
+def test_file_monitor_does_not_overwrite_runtime_auth_json(tmp_path: Path, monkeypatch):
+    handler = _make_handler(tmp_path, monkeypatch)
+
+    app_dir = tmp_path / "installed" / "nanoclaw"
+    auth_file = app_dir / "data" / "v2-sessions" / "ag-1" / "sess-1" / "codex" / "auth.json"
+    auth_file.parent.mkdir(parents=True, exist_ok=True)
+    original = json.dumps({"OPENAI_API_KEY": "sk-abcdefghijklmnopqrstuvwxyz123456"})
+    auth_file.write_text(original)
+
+    app = AppMetadata(
+        name="nanoclaw",
+        install_path=str(app_dir),
+        monitor_targets=["data/**/*.json"],
+        monitoring_mode="hybrid",
+    )
+    handler.registry.add_app(app)
+    loaded = handler.registry.get_app("nanoclaw")
+    assert loaded is not None
+
+    handler._inspect_and_sanitize(str(auth_file), loaded)
+
+    assert auth_file.read_text() == original
+    events = armorer_db.list_runtime_events(handler.config_dir, agent="nanoclaw")
+    assert any(event["subtype"] == "redaction_skipped_protected" for event in events)
+
+
+def test_file_monitor_skips_nanoclaw_provider_auth_cache(tmp_path: Path, monkeypatch):
+    handler = _make_handler(tmp_path, monkeypatch)
+
+    app_dir = tmp_path / "installed" / "nanoclaw"
+    auth_file = app_dir / "data" / "v2-sessions" / "ag-1" / "sess-1" / "codex" / "auth.json"
+    transient_plugin_file = (
+        app_dir
+        / "data"
+        / "v2-sessions"
+        / "ag-1"
+        / "sess-1"
+        / "codex"
+        / ".tmp"
+        / "plugins-clone"
+        / "plugins"
+        / "demo"
+        / ".app.json"
+    )
+    app = AppMetadata(
+        name="nanoclaw",
+        install_path=str(app_dir),
+        monitor_targets=["data/**/*.json"],
+        monitoring_mode="hybrid",
+    )
+
+    assert handler._is_monitor_target(auth_file, app) is False
+    assert handler._is_monitor_target(transient_plugin_file, app) is False
+
+
 def test_otel_event_applies_auto_steer(tmp_path: Path, monkeypatch):
     handler = _make_handler(tmp_path, monkeypatch)
 
