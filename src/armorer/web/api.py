@@ -21,6 +21,9 @@ from armorer.web.auth import require_ui_token, ui_token_is_valid
 from armorer.web.schemas import (
     ChatRequest,
     InstallActionRequest,
+    NanoClawProviderAddonInstallRequest,
+    NanoClawSetupApplyRequest,
+    NanoClawTelegramPairRequest,
     OpenClawProviderAuthCancelRequest,
     OpenClawProviderAuthStartRequest,
     OpenClawProviderAuthSubmitRequest,
@@ -39,6 +42,9 @@ from armorer.web.services import (
     cancel_openclaw_provider_auth,
     installed_agents_summary,
     influencerpy_dashboard_upstream,
+    apply_nanoclaw_setup,
+    install_nanoclaw_provider_addon,
+    nanoclaw_setup_summary,
     openclaw_native_ui_upstream,
     openclaw_provider_auth_status,
     openclaw_setup_summary,
@@ -51,6 +57,7 @@ from armorer.web.services import (
     save_openclaw_secret,
     sanitize_job_payload,
     settings_summary,
+    start_nanoclaw_telegram_pairing,
     start_openclaw_provider_auth,
     submit_openclaw_provider_auth,
     sync_telegram_setup,
@@ -286,6 +293,38 @@ def post_openclaw_setup(request: Request, req: OpenClawSetupApplyRequest, agent:
     payload = apply_openclaw_setup(agent, req.model_dump(exclude_none=True), public_base_url=_request_origin(request))
     if payload.get("ok") is False:
         raise HTTPException(status_code=400, detail=payload.get("message", "Failed to apply OpenClaw setup"))
+    return payload
+
+
+@app.get("/api/nanoclaw/setup", dependencies=[Depends(require_ui_token)])
+def get_nanoclaw_setup(agent: str = Query(min_length=1)) -> dict:
+    payload = nanoclaw_setup_summary(agent)
+    if not payload.get("ok"):
+        raise HTTPException(status_code=404, detail=payload.get("message", "NanoClaw setup context not found"))
+    return payload
+
+
+@app.post("/api/nanoclaw/setup", dependencies=[Depends(require_ui_token)])
+def post_nanoclaw_setup(req: NanoClawSetupApplyRequest, agent: str = Query(min_length=1)) -> dict:
+    payload = apply_nanoclaw_setup(agent, req.model_dump(exclude_none=True))
+    if payload.get("ok") is False:
+        raise HTTPException(status_code=400, detail=payload.get("message", "Failed to apply NanoClaw setup"))
+    return payload
+
+
+@app.post("/api/nanoclaw/provider-addon", dependencies=[Depends(require_ui_token)])
+def post_nanoclaw_provider_addon(req: NanoClawProviderAddonInstallRequest, agent: str = Query(min_length=1)) -> dict:
+    payload = install_nanoclaw_provider_addon(agent, req.provider)
+    if payload.get("ok") is False:
+        raise HTTPException(status_code=400, detail=payload.get("message", "Failed to install NanoClaw provider add-on"))
+    return payload
+
+
+@app.post("/api/nanoclaw/telegram-pair", dependencies=[Depends(require_ui_token)])
+def post_nanoclaw_telegram_pair(_req: NanoClawTelegramPairRequest, agent: str = Query(min_length=1)) -> dict:
+    payload = start_nanoclaw_telegram_pairing(agent)
+    if payload.get("ok") is False:
+        raise HTTPException(status_code=400, detail=payload.get("message", "Failed to start NanoClaw Telegram pairing"))
     return payload
 
 

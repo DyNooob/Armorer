@@ -53,6 +53,7 @@ type TailscaleState = {
 type InstalledAgent = {
   alias: string;
   agent_id: string;
+  install_type?: string;
   install_path: string;
   description: string;
   run_commands: Array<Record<string, string>>;
@@ -63,6 +64,13 @@ type InstalledAgent = {
     summary?: string;
     health?: string;
     container_statuses?: string[];
+    child_containers?: Array<{
+      id?: string;
+      name?: string;
+      status?: string;
+      confident?: boolean;
+      reason?: string;
+    }>;
   };
   dashboard_url?: string;
   dashboard_ready?: boolean;
@@ -163,12 +171,201 @@ type OpenClawSetupForm = {
   remoteHost: string;
 };
 
+type NanoClawSetupPayload = {
+  ok: boolean;
+  agent: string;
+  install_path: string;
+  runtime: {
+    state?: string;
+    summary?: string;
+    started_at?: number | null;
+  };
+  docker: {
+    available: boolean;
+    running: boolean;
+    message: string;
+  };
+  database: {
+    present: boolean;
+    users: number;
+    agent_groups: number;
+    messaging_group_agents: number;
+    cli_display_name?: string;
+    error?: string;
+  };
+  model_config: {
+    provider: string;
+    model: string;
+    assistant_name: string;
+    provider_credential_present: boolean;
+  };
+  channels: {
+    enabled: string[];
+    options: Array<{
+      key: string;
+      name: string;
+      description: string;
+      configured: boolean;
+      setup_mode: string;
+    }>;
+  };
+  options: {
+    providers: string[];
+    provider_default_models: Record<string, string>;
+    provider_models: Record<string, string[]>;
+  };
+  environment: {
+    env_file_present: boolean;
+    timezone: string;
+    onecli_api_host: string;
+    onecli_token_present: boolean;
+    anthropic_token_present: boolean;
+  };
+  setup: {
+    requires_setup: boolean;
+    cli_agent_ready: boolean;
+    container_ready: boolean;
+    service_managed_by_armorer: boolean;
+    child_containers: Array<{
+      id?: string;
+      name?: string;
+      status?: string;
+      confident?: boolean;
+      reason?: string;
+    }>;
+  };
+  defaults: {
+    display_name: string;
+    agent_name: string;
+    provider: string;
+    model: string;
+    enabled_channels: string[];
+    timezone: string;
+    build_container: boolean;
+    init_cli_agent: boolean;
+    setup_service: boolean;
+  };
+};
+
+type NanoClawSetupForm = {
+  displayName: string;
+  agentName: string;
+  provider: string;
+  model: string;
+  anthropicApiKey: string;
+  anthropicBaseUrl: string;
+  onecliApiHost: string;
+  onecliApiToken: string;
+  enabledChannels: string[];
+  telegramBotToken: string;
+  slackBotToken: string;
+  slackSigningSecret: string;
+  discordBotToken: string;
+  discordApplicationId: string;
+  discordPublicKey: string;
+  timezone: string;
+  buildContainer: boolean;
+  initCliAgent: boolean;
+  setupService: boolean;
+};
+
 type InstalledAgentsWorkspaceProps = {
   detailAlias?: string;
 };
 
 function panelClass() {
   return "rounded-[28px] border border-zinc-800/70 bg-[linear-gradient(180deg,rgba(24,24,27,0.82),rgba(9,9,11,0.9))] shadow-[0_18px_50px_rgba(0,0,0,0.22)]";
+}
+
+const setupLoadStages = [
+  {
+    title: "Connect",
+    detail: "Loading the installed agent and UI session.",
+  },
+  {
+    title: "Runtime",
+    detail: "Checking OpenClaw and Docker health.",
+  },
+  {
+    title: "Models",
+    detail: "Preparing provider and model choices.",
+  },
+  {
+    title: "Secrets",
+    detail: "Checking saved credentials and channels.",
+  },
+  {
+    title: "Ready",
+    detail: "Building the guided setup form.",
+  },
+];
+
+function SetupLoadingCard({
+  alias,
+  stageIndex,
+  message,
+}: {
+  alias: string;
+  stageIndex: number;
+  message?: string;
+}) {
+  const clampedStage = Math.min(Math.max(stageIndex, 0), setupLoadStages.length - 1);
+  const progress = `${((clampedStage + 1) / setupLoadStages.length) * 100}%`;
+  return (
+    <div className="mt-6 rounded-[24px] border border-zinc-800/80 bg-zinc-950/55 p-5">
+      <div className="flex items-start justify-between gap-4">
+        <div>
+          <div className="text-[11px] uppercase tracking-[0.24em] text-zinc-500">OpenClaw setup</div>
+          <h3 className="mt-2 text-[1.15rem] font-semibold tracking-tight text-zinc-50">Preparing setup for {alias}</h3>
+          <p className="mt-2 max-w-2xl text-sm leading-7 text-zinc-400">
+            Armorer is doing a live setup read before showing editable settings. Fresh installs can take a moment while OpenClaw warms up.
+          </p>
+        </div>
+        <LoaderCircle className="h-5 w-5 animate-spin text-emerald-300" />
+      </div>
+      <div className="mt-5 h-1.5 overflow-hidden rounded-full bg-zinc-900">
+        <div
+          className="h-full rounded-full bg-[linear-gradient(90deg,#34d399,#a7f3d0)] transition-all duration-500"
+          style={{ width: progress }}
+        />
+      </div>
+      <div className="mt-5 grid gap-2 md:grid-cols-5">
+        {setupLoadStages.map((stage, index) => {
+          const done = index < clampedStage;
+          const active = index === clampedStage;
+          return (
+            <div
+              key={stage.title}
+              className={`rounded-2xl border p-3 ${
+                active
+                  ? "border-emerald-400/30 bg-emerald-400/10"
+                  : done
+                    ? "border-emerald-500/15 bg-emerald-500/[0.04]"
+                    : "border-zinc-800 bg-black/20"
+              }`}
+            >
+              <div className="flex items-center gap-2">
+                {done ? (
+                  <CheckCircle2 className="h-4 w-4 text-emerald-300" />
+                ) : active ? (
+                  <LoaderCircle className="h-4 w-4 animate-spin text-emerald-300" />
+                ) : (
+                  <span className="h-2 w-2 rounded-full bg-zinc-700" />
+                )}
+                <span className="text-xs font-semibold text-zinc-200">{stage.title}</span>
+              </div>
+              <p className="mt-2 text-xs leading-5 text-zinc-500">{stage.detail}</p>
+            </div>
+          );
+        })}
+      </div>
+      {message ? (
+        <div className="mt-4 rounded-2xl border border-amber-500/20 bg-amber-500/10 px-4 py-3 text-sm text-amber-200">
+          {message}
+        </div>
+      ) : null}
+    </div>
+  );
 }
 
 function statusPill(label: string, tone: "good" | "warn" | "neutral" = "neutral") {
@@ -340,6 +537,38 @@ function newSetupForm(payload: OpenClawSetupPayload): OpenClawSetupForm {
   };
 }
 
+function newNanoClawSetupForm(payload: NanoClawSetupPayload): NanoClawSetupForm {
+  const defaults = payload.defaults || {
+    display_name: "Operator",
+    agent_name: "Terminal Agent",
+    timezone: "UTC",
+    build_container: true,
+    init_cli_agent: true,
+    setup_service: false,
+  };
+  return {
+    displayName: defaults.display_name || "Operator",
+    agentName: defaults.agent_name || "Terminal Agent",
+    provider: defaults.provider || payload.model_config?.provider || "claude",
+    model: defaults.model || payload.model_config?.model || "claude-sonnet-4-5-20250514",
+    anthropicApiKey: "",
+    anthropicBaseUrl: payload.environment?.onecli_api_host ? "" : "",
+    onecliApiHost: payload.environment?.onecli_api_host || "https://app.onecli.sh",
+    onecliApiToken: "",
+    enabledChannels: defaults.enabled_channels || payload.channels?.enabled || ["telegram"],
+    telegramBotToken: "",
+    slackBotToken: "",
+    slackSigningSecret: "",
+    discordBotToken: "",
+    discordApplicationId: "",
+    discordPublicKey: "",
+    timezone: defaults.timezone || "UTC",
+    buildContainer: defaults.build_container !== false,
+    initCliAgent: defaults.init_cli_agent !== false,
+    setupService: Boolean(defaults.setup_service),
+  };
+}
+
 function dashboardAccessLabel(agent: InstalledAgent): string {
   return agent.access_mode === "remote_tailscale" ? "Remote via Tailscale" : "Local";
 }
@@ -347,6 +576,9 @@ function dashboardAccessLabel(agent: InstalledAgent): string {
 function agentSettingsUrl(agent: InstalledAgent): string {
   const agentId = String(agent.agent_id || "").trim().toLowerCase();
   if (agentId === "openclaw") {
+    return `/agents/installed/${encodeURIComponent(String(agent.alias || "").trim())}/setup`;
+  }
+  if (agentId === "nanoclaw") {
     return `/agents/installed/${encodeURIComponent(String(agent.alias || "").trim())}/setup`;
   }
   if (agentId === "influencerpy") {
@@ -387,6 +619,12 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
   const [setupForm, setSetupForm] = useState<OpenClawSetupForm | null>(null);
   const [setupBusy, setSetupBusy] = useState(false);
   const [setupMessage, setSetupMessage] = useState("");
+  const [setupLoadingStageIndex, setSetupLoadingStageIndex] = useState(0);
+  const [nanoSetupAgentAlias, setNanoSetupAgentAlias] = useState("");
+  const [nanoSetupPayload, setNanoSetupPayload] = useState<NanoClawSetupPayload | null>(null);
+  const [nanoSetupForm, setNanoSetupForm] = useState<NanoClawSetupForm | null>(null);
+  const [nanoSetupBusy, setNanoSetupBusy] = useState(false);
+  const [nanoSetupMessage, setNanoSetupMessage] = useState("");
   const [openingNativeUiAlias, setOpeningNativeUiAlias] = useState("");
 
   const fetchInstalled = async () => {
@@ -409,17 +647,35 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
       const raw = localStorage.getItem(PENDING_INSTALL_KEY);
       if (raw) {
         setPendingInstall(JSON.parse(raw) as PendingInstall);
+        return;
+      }
+      const params = new URLSearchParams(window.location.search);
+      const jobId = String(params.get("job") || "").trim();
+      if (detailAlias && jobId) {
+        const pending = {
+          jobId,
+          agentId: detailAlias,
+          alias: detailAlias,
+        };
+        localStorage.setItem(PENDING_INSTALL_KEY, JSON.stringify(pending));
+        setPendingInstall(pending);
       }
     } catch {
       setPendingInstall(null);
     }
-  }, []);
+  }, [detailAlias]);
 
   useEffect(() => {
     setSetupPayload(null);
     setSetupForm(null);
     setSetupMessage("");
   }, [setupAgentAlias]);
+
+  useEffect(() => {
+    setNanoSetupPayload(null);
+    setNanoSetupForm(null);
+    setNanoSetupMessage("");
+  }, [nanoSetupAgentAlias]);
 
   useEffect(() => {
     if (!pendingInstall?.jobId) return;
@@ -441,7 +697,7 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
             // Ignore storage errors.
           }
           setPendingInstall(null);
-          if ((installedAgent.agent_id || "").toLowerCase() === "openclaw") {
+          if (["openclaw", "nanoclaw"].includes((installedAgent.agent_id || "").toLowerCase())) {
             router.replace(`/agents/installed/${encodeURIComponent(installedAgent.alias)}/setup`);
           }
           return;
@@ -528,6 +784,10 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
     () => agents.find((agent) => agent.alias === setupAgentAlias && String(agent.agent_id || "").toLowerCase() === "openclaw") || null,
     [agents, setupAgentAlias],
   );
+  const nanoSetupAgent = useMemo(
+    () => agents.find((agent) => agent.alias === nanoSetupAgentAlias && String(agent.agent_id || "").toLowerCase() === "nanoclaw") || null,
+    [agents, nanoSetupAgentAlias],
+  );
 
   useEffect(() => {
     if (!setupAgentAlias || !token || !setupAgent) return;
@@ -556,11 +816,59 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
     };
   }, [setupAgentAlias, setupAgent, token]);
 
+  useEffect(() => {
+    if (!nanoSetupAgentAlias || !token || !nanoSetupAgent) return;
+    let cancelled = false;
+    const loadSetup = async () => {
+      try {
+        const res = await authorizedFetch(`/api/nanoclaw/setup?agent=${encodeURIComponent(nanoSetupAgentAlias)}`, {
+          method: "GET",
+        }, {
+          token,
+          onTokenChange: setToken,
+        });
+        const data = (await res.json()) as NanoClawSetupPayload;
+        if (!res.ok || cancelled) {
+          if (!cancelled) setNanoSetupMessage((data as any)?.detail || "Armorer could not load the NanoClaw setup context.");
+          return;
+        }
+        setNanoSetupPayload(data);
+        setNanoSetupForm((current) => current || newNanoClawSetupForm(data));
+      } catch {
+        if (!cancelled) {
+          setNanoSetupMessage("Armorer could not load the NanoClaw setup context.");
+        }
+      }
+    };
+    void loadSetup();
+    return () => {
+      cancelled = true;
+    };
+  }, [nanoSetupAgentAlias, nanoSetupAgent, token]);
+
+  useEffect(() => {
+    const setupLoading = Boolean(setupAgentAlias && setupAgent && !setupPayload);
+    if (!setupLoading) {
+      setSetupLoadingStageIndex(0);
+      return;
+    }
+    const startedAt = Date.now();
+    const timer = window.setInterval(() => {
+      const nextStage = Math.min(
+        setupLoadStages.length - 1,
+        Math.floor((Date.now() - startedAt) / 3500),
+      );
+      setSetupLoadingStageIndex(nextStage);
+    }, 500);
+    return () => window.clearInterval(timer);
+  }, [setupAgentAlias, setupAgent, setupPayload]);
+
   const triggerJob = async (
     alias: string,
     path: string,
     body: Record<string, unknown>,
     successLabel: string,
+    options?: { redirectToJob?: boolean },
   ) => {
     setBusyAgent(alias);
     setMessage("");
@@ -583,6 +891,9 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
       if (data?.job_id) {
         localStorage.setItem("armorer.activeJobId", data.job_id);
         setMessage(`${successLabel} started. Tracking job ${String(data.job_id).slice(0, 8)}.`);
+        if (options?.redirectToJob) {
+          router.push(`/jobs/${encodeURIComponent(data.job_id)}`);
+        }
         return;
       }
       setMessage(data?.message || `${successLabel} requested.`);
@@ -672,6 +983,41 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
       setSetupMessage(error instanceof Error ? error.message : "OpenClaw setup failed.");
     } finally {
       setSetupBusy(false);
+    }
+  };
+
+  const applyNanoSetup = async () => {
+    if (!nanoSetupAgentAlias || !nanoSetupForm) return;
+    setNanoSetupBusy(true);
+    setNanoSetupMessage("");
+    try {
+      const res = await authorizedFetch(`/api/nanoclaw/setup?agent=${encodeURIComponent(nanoSetupAgentAlias)}`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(nanoSetupForm),
+      }, {
+        token,
+        onTokenChange: setToken,
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setNanoSetupMessage(data?.detail || data?.message || "NanoClaw setup failed.");
+        return;
+      }
+      if (data?.job_id) {
+        localStorage.setItem("armorer.activeJobId", data.job_id);
+        setNanoSetupMessage(data?.message || "NanoClaw setup started.");
+        router.push(`/jobs/${encodeURIComponent(data.job_id)}`);
+        return;
+      }
+      setNanoSetupMessage(data?.message || "NanoClaw setup requested.");
+      await fetchInstalled();
+    } catch (error) {
+      setNanoSetupMessage(error instanceof Error ? error.message : "NanoClaw setup failed.");
+    } finally {
+      setNanoSetupBusy(false);
     }
   };
 
@@ -783,10 +1129,17 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
         ]
       : [];
 
-  const pendingInstallCardVisible =
+  const pendingInstallCardVisible = Boolean(
     pendingInstall &&
     (!agents.some((agent) => agent.alias === pendingInstall.alias) ||
-      !["completed", "failed"].includes(String(pendingInstallJob?.status || "").toLowerCase()));
+      !["completed", "failed"].includes(String(pendingInstallJob?.status || "").toLowerCase())),
+  );
+  const detailPendingInstallVisible = Boolean(
+    detailAlias &&
+      pendingInstallCardVisible &&
+      pendingInstall &&
+      pendingInstall.alias === detailAlias,
+  );
 
   return (
     <div className="space-y-6">
@@ -886,7 +1239,14 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
             .filter(Boolean);
           const isBusy = busyAgent === agent.alias;
           const isOpenClaw = String(agent.agent_id || "").toLowerCase() === "openclaw";
+          const isNanoClaw = String(agent.agent_id || "").toLowerCase() === "nanoclaw";
           const isInfluencerPy = String(agent.agent_id || "").toLowerCase() === "influencerpy";
+          const isHostProcess = String(agent.install_type || "").toLowerCase() === "host-process";
+          const nativeSetupCommand = (agent.run_commands || []).find((cmd) => {
+            const category = String(cmd?.category || "").toLowerCase();
+            const label = String(cmd?.label || "").toLowerCase();
+            return category === "setup" || label.includes("setup");
+          });
           const setup = agent.setup;
           const setupRequired = Boolean(setup?.requires_setup);
           const isInstalling = Boolean(
@@ -901,6 +1261,7 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
           );
           const runBlockedBySetup = isOpenClaw && setupRequired;
           const isExpanded = setupAgentAlias === agent.alias && isOpenClaw;
+          const isNanoExpanded = nanoSetupAgentAlias === agent.alias && isNanoClaw;
           const accessLabel = dashboardAccessLabel(agent);
           const remoteTailscale = agent.access_mode === "remote_tailscale";
           const settingsUrl = agentSettingsUrl(agent);
@@ -908,7 +1269,14 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
             settingsUrl &&
               !isInstalling &&
               !isUninstalling &&
-              (isOpenClaw || (isInfluencerPy && agent.dashboard_url)),
+              (isOpenClaw || isNanoClaw || (isInfluencerPy && agent.dashboard_url)),
+          );
+          const canRunNativeSetup = Boolean(
+            isHostProcess &&
+              !isNanoClaw &&
+              nativeSetupCommand?.command &&
+              !isInstalling &&
+              !isUninstalling,
           );
           const remoteChecklist = tailscaleChecklist(agent.tailscale);
           const showDashboardButton = Boolean(
@@ -930,6 +1298,18 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
             : { agent: agent.alias, mode: "background" };
           const runtimeActionSuccessLabel = `${runtimeActionLabel} ${agent.alias}`;
           const awaitingUninstallConfirmation = confirmUninstallAlias === agent.alias;
+          const nanoProviderModels =
+            nanoSetupPayload && nanoSetupForm
+              ? [
+                  ...new Set(
+                    [
+                      ...(nanoSetupPayload.options.provider_models?.[nanoSetupForm.provider] || []),
+                      nanoSetupPayload.options.provider_default_models?.[nanoSetupForm.provider] || "",
+                      nanoSetupForm.model,
+                    ].filter(Boolean),
+                  ),
+                ]
+              : [];
           return (
             <article key={agent.alias} className={`${panelClass()} p-5`}>
               <div className="flex items-start justify-between gap-3">
@@ -960,6 +1340,22 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
                   <dt className="text-[11px] uppercase tracking-[0.24em] text-zinc-500">Health</dt>
                   <dd className="mt-1">{statusLabel}</dd>
                 </div>
+                {isHostProcess ? (
+                  <>
+                    <div>
+                      <dt className="text-[11px] uppercase tracking-[0.24em] text-zinc-500">Runtime kind</dt>
+                      <dd className="mt-1">Host process</dd>
+                    </div>
+                    <div>
+                      <dt className="text-[11px] uppercase tracking-[0.24em] text-zinc-500">Observed containers</dt>
+                      <dd className="mt-1">
+                        {agent.status?.child_containers?.length
+                          ? `${agent.status.child_containers.length} child container${agent.status.child_containers.length === 1 ? "" : "s"}`
+                          : "none"}
+                      </dd>
+                    </div>
+                  </>
+                ) : null}
                 {isOpenClaw || isInfluencerPy ? (
                   <div>
                     <dt className="text-[11px] uppercase tracking-[0.24em] text-zinc-500">Dashboard access</dt>
@@ -1039,7 +1435,7 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
                   <button
                     type="button"
                     onClick={() => {
-                      if (isOpenClaw) {
+                      if (isOpenClaw || isNanoClaw) {
                         router.push(settingsUrl);
                         return;
                       }
@@ -1050,10 +1446,36 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
                       }
                       setMessage(`Opening ${agent.alias} settings.`);
                     }}
-                    className={`inline-flex items-center gap-2 rounded-2xl px-4 py-2 text-sm font-medium ${setupRequired ? "bg-emerald-400 text-zinc-950" : "border border-zinc-700 text-zinc-200 hover:bg-zinc-800"}`}
+                    className={`inline-flex items-center gap-2 rounded-2xl px-4 py-2 text-sm font-medium ${
+                      setupRequired || isNanoClaw ? "bg-emerald-400 text-zinc-950" : "border border-zinc-700 text-zinc-200 hover:bg-zinc-800"
+                    }`}
                   >
                     <Settings2 className="h-4 w-4" />
-                    {setupRequired ? "Continue setup" : "Edit setup"}
+                    {isNanoClaw ? "Setup" : setupRequired ? "Continue setup" : "Edit setup"}
+                  </button>
+                ) : null}
+                {canRunNativeSetup ? (
+                  <button
+                    type="button"
+                    disabled={isBusy || isInstalling || isUninstalling}
+                    onClick={() =>
+                      triggerJob(
+                        agent.alias,
+                        "/api/actions/run",
+                        {
+                          agent: agent.alias,
+                          mode: "interactive",
+                          command: nativeSetupCommand?.command,
+                        },
+                        `Setup ${agent.alias}`,
+                        { redirectToJob: true },
+                      )
+                    }
+                    title="Runs the app's native setup command and opens the live job output."
+                    className="inline-flex min-h-10 items-center gap-2 rounded-2xl border border-zinc-700 px-4 py-2 text-sm text-zinc-200 hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-60"
+                  >
+                    <Settings2 className="h-4 w-4" />
+                    Setup
                   </button>
                 ) : null}
                 <button
@@ -1133,24 +1555,313 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
                 </div>
               ) : null}
 
-              {isExpanded && !setupPayload ? (
+              {isNanoExpanded && !nanoSetupPayload ? (
                 <div className="mt-6 rounded-[24px] border border-zinc-800/80 bg-zinc-950/55 p-5">
                   <div className="flex items-start justify-between gap-4">
                     <div>
-                      <div className="text-[11px] uppercase tracking-[0.24em] text-zinc-500">OpenClaw setup</div>
-                      <h3 className="mt-2 text-[1.15rem] font-semibold tracking-tight text-zinc-50">Loading setup context</h3>
-                      <p className="mt-2 text-sm leading-7 text-zinc-400">
-                        Armorer is loading the current OpenClaw configuration, available providers, models, and skills for this agent.
+                      <div className="text-[11px] uppercase tracking-[0.24em] text-zinc-500">NanoClaw setup</div>
+                      <h3 className="mt-2 text-[1.15rem] font-semibold tracking-tight text-zinc-50">Reading setup state for {agent.alias}</h3>
+                      <p className="mt-2 max-w-2xl text-sm leading-7 text-zinc-400">
+                        Armorer is checking Docker, NanoClaw local storage, existing CLI wiring, and runtime state before showing setup choices.
                       </p>
                     </div>
                     <LoaderCircle className="h-5 w-5 animate-spin text-emerald-300" />
                   </div>
-                  {setupMessage ? (
+                  {nanoSetupMessage ? (
                     <div className="mt-4 rounded-2xl border border-amber-500/20 bg-amber-500/10 px-4 py-3 text-sm text-amber-200">
-                      {setupMessage}
+                      {nanoSetupMessage}
                     </div>
                   ) : null}
                 </div>
+              ) : null}
+
+              {isNanoExpanded && nanoSetupPayload && nanoSetupForm ? (
+                <div className="mt-6 rounded-[24px] border border-zinc-800/80 bg-zinc-950/55 p-5">
+                  <div className="flex items-start justify-between gap-4">
+                    <div>
+                      <div className="text-[11px] uppercase tracking-[0.24em] text-zinc-500">NanoClaw setup</div>
+                      <h3 className="mt-2 text-[1.15rem] font-semibold tracking-tight text-zinc-50">Local host process, Docker image, CLI agent</h3>
+                      <p className="mt-2 text-sm leading-7 text-zinc-400">
+                        Armorer configures NanoClaw with non-interactive setup steps. NanoClaw still owns its per-agent containers; Armorer manages the host process and observes child containers.
+                      </p>
+                    </div>
+                    <Sparkles className="h-5 w-5 text-zinc-500" />
+                  </div>
+
+                  <div className="mt-5 grid gap-3 md:grid-cols-4">
+                    <div className="rounded-2xl border border-zinc-800 bg-black/20 p-4">
+                      <div className="text-[11px] uppercase tracking-[0.22em] text-zinc-500">Docker</div>
+                      <div className="mt-2">{statusPill(nanoSetupPayload.docker.running ? "Running" : "Needs attention", nanoSetupPayload.docker.running ? "good" : "warn")}</div>
+                      <p className="mt-3 text-xs leading-5 text-zinc-500">{nanoSetupPayload.docker.message}</p>
+                    </div>
+                    <div className="rounded-2xl border border-zinc-800 bg-black/20 p-4">
+                      <div className="text-[11px] uppercase tracking-[0.22em] text-zinc-500">CLI agent</div>
+                      <div className="mt-2">{statusPill(nanoSetupPayload.setup.cli_agent_ready ? "Configured" : "Missing", nanoSetupPayload.setup.cli_agent_ready ? "good" : "warn")}</div>
+                      <p className="mt-3 text-xs leading-5 text-zinc-500">
+                        {nanoSetupPayload.database.agent_groups || 0} agent group{nanoSetupPayload.database.agent_groups === 1 ? "" : "s"} wired.
+                      </p>
+                    </div>
+                    <div className="rounded-2xl border border-zinc-800 bg-black/20 p-4">
+                      <div className="text-[11px] uppercase tracking-[0.22em] text-zinc-500">Runtime</div>
+                      <div className="mt-2">{statusPill(nanoSetupPayload.runtime.state === "running" ? "Running" : "Stopped", nanoSetupPayload.runtime.state === "running" ? "good" : "neutral")}</div>
+                      <p className="mt-3 text-xs leading-5 text-zinc-500">Managed by Armorer as a host process.</p>
+                    </div>
+                    <div className="rounded-2xl border border-zinc-800 bg-black/20 p-4">
+                      <div className="text-[11px] uppercase tracking-[0.22em] text-zinc-500">Containers</div>
+                      <div className="mt-2">{statusPill(`${nanoSetupPayload.setup.child_containers.length} observed`, nanoSetupPayload.setup.child_containers.length ? "good" : "neutral")}</div>
+                      <p className="mt-3 text-xs leading-5 text-zinc-500">Armorer observes NanoClaw-owned children conservatively.</p>
+                    </div>
+                  </div>
+
+                  <div className="mt-6 grid gap-5 xl:grid-cols-2">
+                    <div className="space-y-4">
+                      <div className="rounded-[22px] border border-emerald-500/20 bg-emerald-500/[0.06] p-4">
+                        <div className="text-sm font-medium text-zinc-100">Model provider</div>
+                        <p className="mt-1 text-sm leading-7 text-zinc-400">
+                          NanoClaw currently exposes Claude Code as the production provider in this install. Mock is available for local smoke tests.
+                        </p>
+                        <div className="mt-4 grid gap-3 sm:grid-cols-2">
+                          <div>
+                            <label className="text-xs font-medium uppercase tracking-[0.2em] text-zinc-500">Provider</label>
+                            <select
+                              value={nanoSetupForm.provider}
+                              onChange={(event) =>
+                                setNanoSetupForm((current) =>
+                                  current
+                                    ? {
+                                        ...current,
+                                        provider: event.target.value,
+                                        model: nanoSetupPayload.options.provider_default_models?.[event.target.value] || current.model,
+                                      }
+                                    : current,
+                                )
+                              }
+                              className="mt-2 w-full rounded-2xl border border-zinc-800 bg-zinc-950/80 px-4 py-3 text-sm text-zinc-100"
+                            >
+                              {nanoSetupPayload.options.providers.map((provider) => (
+                                <option key={provider} value={provider}>{provider}</option>
+                              ))}
+                            </select>
+                          </div>
+                          <div>
+                            <label className="text-xs font-medium uppercase tracking-[0.2em] text-zinc-500">Model</label>
+                            <select
+                              value={nanoSetupForm.model}
+                              onChange={(event) => setNanoSetupForm((current) => current ? { ...current, model: event.target.value } : current)}
+                              className="mt-2 w-full rounded-2xl border border-zinc-800 bg-zinc-950/80 px-4 py-3 text-sm text-zinc-100"
+                            >
+                              {nanoProviderModels.map((model) => (
+                                <option key={model} value={model}>{model}</option>
+                              ))}
+                            </select>
+                          </div>
+                        </div>
+                        {nanoSetupForm.provider === "claude" ? (
+                          <div className="mt-4 space-y-3">
+                            <input
+                              type="password"
+                              value={nanoSetupForm.anthropicApiKey}
+                              onChange={(event) => setNanoSetupForm((current) => current ? { ...current, anthropicApiKey: event.target.value } : current)}
+                              className="w-full rounded-2xl border border-zinc-800 bg-zinc-950/80 px-4 py-3 text-sm text-zinc-100"
+                              placeholder={nanoSetupPayload.model_config.provider_credential_present ? "Leave blank to keep existing Claude/Anthropic credential" : "Anthropic API key or Claude-compatible token"}
+                            />
+                            <input
+                              value={nanoSetupForm.anthropicBaseUrl}
+                              onChange={(event) => setNanoSetupForm((current) => current ? { ...current, anthropicBaseUrl: event.target.value } : current)}
+                              className="w-full rounded-2xl border border-zinc-800 bg-zinc-950/80 px-4 py-3 text-sm text-zinc-100"
+                              placeholder="Optional Anthropic-compatible base URL"
+                            />
+                          </div>
+                        ) : null}
+                      </div>
+
+                      <div>
+                        <label className="text-sm font-medium text-zinc-100">Your display name</label>
+                        <input
+                          value={nanoSetupForm.displayName}
+                          onChange={(event) => setNanoSetupForm((current) => current ? { ...current, displayName: event.target.value } : current)}
+                          className="mt-2 w-full rounded-2xl border border-zinc-800 bg-zinc-950/80 px-4 py-3 text-sm text-zinc-100"
+                          placeholder="Cristian"
+                        />
+                        <p className="mt-2 text-xs text-zinc-500">Used by NanoClaw when creating the local CLI identity.</p>
+                      </div>
+                      <div>
+                        <label className="text-sm font-medium text-zinc-100">CLI agent name</label>
+                        <input
+                          value={nanoSetupForm.agentName}
+                          onChange={(event) => setNanoSetupForm((current) => current ? { ...current, agentName: event.target.value } : current)}
+                          className="mt-2 w-full rounded-2xl border border-zinc-800 bg-zinc-950/80 px-4 py-3 text-sm text-zinc-100"
+                          placeholder="Terminal Agent"
+                        />
+                      </div>
+                      <div>
+                        <label className="text-sm font-medium text-zinc-100">Timezone</label>
+                        <input
+                          value={nanoSetupForm.timezone}
+                          onChange={(event) => setNanoSetupForm((current) => current ? { ...current, timezone: event.target.value } : current)}
+                          className="mt-2 w-full rounded-2xl border border-zinc-800 bg-zinc-950/80 px-4 py-3 text-sm text-zinc-100"
+                          placeholder="America/New_York"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="space-y-4">
+                    <div className="rounded-[22px] border border-zinc-800/80 bg-zinc-900/70 p-4">
+                      <div className="text-sm font-medium text-zinc-100">Channels</div>
+                      <p className="mt-1 text-sm leading-7 text-zinc-400">
+                        Pick the channels this NanoClaw agent should use. Telegram can be installed from Armorer; QR/pairing-heavy channels stay visible but defer to a native pairing job.
+                      </p>
+                      <div className="mt-4 space-y-3">
+                        {nanoSetupPayload.channels.options.map((channel) => {
+                          const selected = nanoSetupForm.enabledChannels.includes(channel.key);
+                          return (
+                            <label key={channel.key} className="flex items-start gap-3 rounded-2xl border border-zinc-800/70 bg-zinc-950/60 p-3 text-sm text-zinc-200">
+                              <input
+                                type="checkbox"
+                                checked={selected}
+                                onChange={(event) =>
+                                  setNanoSetupForm((current) =>
+                                    current
+                                      ? {
+                                          ...current,
+                                          enabledChannels: event.target.checked
+                                            ? [...new Set([...current.enabledChannels, channel.key])]
+                                            : current.enabledChannels.filter((value) => value !== channel.key),
+                                        }
+                                      : current,
+                                  )
+                                }
+                              />
+                              <span className="min-w-0">
+                                <span className="block font-medium text-zinc-100">{channel.name}</span>
+                                <span className="mt-1 block text-xs leading-5 text-zinc-500">{channel.description}</span>
+                                <span className="mt-2 flex flex-wrap gap-2">
+                                  {statusPill(channel.configured ? "Configured" : "Needs setup", channel.configured ? "good" : "warn")}
+                                  {statusPill(channel.setup_mode.replace("_", " "), "neutral")}
+                                </span>
+                              </span>
+                            </label>
+                          );
+                        })}
+                      </div>
+                      {nanoSetupForm.enabledChannels.includes("telegram") ? (
+                        <input
+                          type="password"
+                          value={nanoSetupForm.telegramBotToken}
+                          onChange={(event) => setNanoSetupForm((current) => current ? { ...current, telegramBotToken: event.target.value } : current)}
+                          className="mt-4 w-full rounded-2xl border border-zinc-800 bg-zinc-950/80 px-4 py-3 text-sm text-zinc-100"
+                          placeholder="Telegram bot token for NanoClaw"
+                        />
+                      ) : null}
+                      {nanoSetupForm.enabledChannels.includes("slack") ? (
+                        <div className="mt-4 grid gap-3 sm:grid-cols-2">
+                          <input type="password" value={nanoSetupForm.slackBotToken} onChange={(event) => setNanoSetupForm((current) => current ? { ...current, slackBotToken: event.target.value } : current)} className="rounded-2xl border border-zinc-800 bg-zinc-950/80 px-4 py-3 text-sm text-zinc-100" placeholder="Slack bot token" />
+                          <input type="password" value={nanoSetupForm.slackSigningSecret} onChange={(event) => setNanoSetupForm((current) => current ? { ...current, slackSigningSecret: event.target.value } : current)} className="rounded-2xl border border-zinc-800 bg-zinc-950/80 px-4 py-3 text-sm text-zinc-100" placeholder="Slack signing secret" />
+                        </div>
+                      ) : null}
+                      {nanoSetupForm.enabledChannels.includes("discord") ? (
+                        <div className="mt-4 grid gap-3">
+                          <input type="password" value={nanoSetupForm.discordBotToken} onChange={(event) => setNanoSetupForm((current) => current ? { ...current, discordBotToken: event.target.value } : current)} className="rounded-2xl border border-zinc-800 bg-zinc-950/80 px-4 py-3 text-sm text-zinc-100" placeholder="Discord bot token" />
+                          <div className="grid gap-3 sm:grid-cols-2">
+                            <input value={nanoSetupForm.discordApplicationId} onChange={(event) => setNanoSetupForm((current) => current ? { ...current, discordApplicationId: event.target.value } : current)} className="rounded-2xl border border-zinc-800 bg-zinc-950/80 px-4 py-3 text-sm text-zinc-100" placeholder="Discord application id" />
+                            <input type="password" value={nanoSetupForm.discordPublicKey} onChange={(event) => setNanoSetupForm((current) => current ? { ...current, discordPublicKey: event.target.value } : current)} className="rounded-2xl border border-zinc-800 bg-zinc-950/80 px-4 py-3 text-sm text-zinc-100" placeholder="Discord public key" />
+                          </div>
+                        </div>
+                      ) : null}
+                    </div>
+
+                    <div className="rounded-[22px] border border-zinc-800/80 bg-zinc-900/70 p-4">
+                      <div className="text-sm font-medium text-zinc-100">Runtime setup actions</div>
+                      <p className="mt-1 text-sm leading-7 text-zinc-400">
+                        Infrastructure steps stay last. Native OS service install is off because Armorer already owns runtime start/stop.
+                      </p>
+                      <div className="mt-4 space-y-3">
+                        <label className="flex items-start gap-3 rounded-2xl border border-zinc-800/70 bg-zinc-950/60 p-3 text-sm text-zinc-200">
+                          <input
+                            type="checkbox"
+                            checked={nanoSetupForm.buildContainer}
+                            onChange={(event) => setNanoSetupForm((current) => current ? { ...current, buildContainer: event.target.checked } : current)}
+                          />
+                          <span>
+                            Build or verify NanoClaw container image
+                            <span className="mt-1 block text-xs leading-5 text-zinc-500">Required before NanoClaw can create isolated per-agent containers.</span>
+                          </span>
+                        </label>
+                        <label className="flex items-start gap-3 rounded-2xl border border-zinc-800/70 bg-zinc-950/60 p-3 text-sm text-zinc-200">
+                          <input
+                            type="checkbox"
+                            checked={nanoSetupForm.initCliAgent}
+                            onChange={(event) => setNanoSetupForm((current) => current ? { ...current, initCliAgent: event.target.checked } : current)}
+                          />
+                          <span>
+                            Create local CLI agent wiring
+                            <span className="mt-1 block text-xs leading-5 text-zinc-500">Creates NanoClaw’s scratch CLI identity and message routing.</span>
+                          </span>
+                        </label>
+                        <label className="flex items-start gap-3 rounded-2xl border border-amber-500/20 bg-amber-500/10 p-3 text-sm text-amber-100">
+                          <input
+                            type="checkbox"
+                            checked={nanoSetupForm.setupService}
+                            onChange={(event) => setNanoSetupForm((current) => current ? { ...current, setupService: event.target.checked } : current)}
+                          />
+                          <span>
+                            Install NanoClaw native OS service
+                            <span className="mt-1 block text-xs leading-5 text-amber-100/70">Optional. Usually leave this off so Armorer remains the single runtime manager.</span>
+                          </span>
+                        </label>
+                      </div>
+                    </div>
+                    </div>
+                  </div>
+
+                  <div className="mt-6 rounded-[22px] border border-zinc-800/80 bg-zinc-900/70 p-4">
+                    <div className="flex items-start gap-3">
+                      <ShieldCheck className="mt-0.5 h-4 w-4 text-emerald-300" />
+                      <div className="text-sm leading-7 text-zinc-300">
+                        Review: Armorer will configure provider <span className="font-medium text-zinc-100">{nanoSetupForm.provider}</span>, model <span className="font-medium text-zinc-100">{nanoSetupForm.model}</span>, {nanoSetupForm.enabledChannels.length} channel{nanoSetupForm.enabledChannels.length === 1 ? "" : "s"}, then run NanoClaw environment checks, {nanoSetupForm.buildContainer ? "build/verify the container image, " : ""}write timezone <span className="font-medium text-zinc-100">{nanoSetupForm.timezone}</span>, and {nanoSetupForm.initCliAgent ? "create local CLI routing" : "skip CLI routing"}.
+                      </div>
+                    </div>
+                  </div>
+
+                  {nanoSetupMessage ? (
+                    <div className="mt-4 rounded-2xl border border-emerald-500/20 bg-emerald-500/10 px-4 py-3 text-sm text-emerald-200">
+                      {nanoSetupMessage}
+                    </div>
+                  ) : null}
+
+                  <div className="mt-5 flex flex-wrap gap-3">
+                    <button
+                      type="button"
+                      onClick={() => void applyNanoSetup()}
+                      disabled={nanoSetupBusy || !nanoSetupForm.displayName.trim()}
+                      className="inline-flex items-center gap-2 rounded-2xl bg-emerald-400 px-5 py-3 text-sm font-semibold text-zinc-950 disabled:cursor-not-allowed disabled:opacity-60"
+                    >
+                      {nanoSetupBusy ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <CheckCircle2 className="h-4 w-4" />}
+                      Apply NanoClaw setup
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setNanoSetupAgentAlias("")}
+                      className="rounded-2xl border border-zinc-700 px-5 py-3 text-sm text-zinc-200 hover:bg-zinc-800"
+                    >
+                      Close
+                    </button>
+                    <Link
+                      href={`/jobs`}
+                      className="rounded-2xl border border-zinc-700 px-5 py-3 text-sm text-zinc-200 hover:bg-zinc-800"
+                    >
+                      View jobs
+                    </Link>
+                  </div>
+                </div>
+              ) : null}
+
+              {isExpanded && !setupPayload ? (
+                <SetupLoadingCard
+                  alias={setupAgentAlias}
+                  stageIndex={setupLoadingStageIndex}
+                  message={setupMessage}
+                />
               ) : null}
 
               {isExpanded && setupPayload && setupForm ? (
@@ -1373,7 +2084,7 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
         })}
       </section>
 
-      {detailAlias && payload && !visibleAgents.length ? (
+      {detailAlias && payload && !visibleAgents.length && !detailPendingInstallVisible ? (
         <section className={`${panelClass()} p-6`}>
           <div className="text-[11px] uppercase tracking-[0.24em] text-zinc-500">Agent detail</div>
           <h2 className="mt-2 text-[1.2rem] font-semibold tracking-tight text-zinc-50">Agent not found</h2>

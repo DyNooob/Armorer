@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Optional
 from armorer.agent_sdk import tool
 from armorer.registry import AppRegistry
 from armorer.security.conversation_guard import ConversationGuard
+from armorer.apps import host_process
 
 
 _JOB_LOCK = Lock()
@@ -660,7 +661,7 @@ def run_agent(
     if mode:
         args.extend(["--mode", mode])
     if command:
-        parts = [p for p in str(command).strip().split(" ") if p]
+        parts = shlex.split(str(command).strip())
         if parts:
             args.append("--")
             args.extend(parts)
@@ -674,7 +675,7 @@ def start_run_agent_job(agent: str, mode: str = "background", command: Optional[
     if mode:
         args.extend(["--mode", mode])
     if command:
-        parts = [p for p in str(command).strip().split(" ") if p]
+        parts = shlex.split(str(command).strip())
         if parts:
             args.append("--")
             args.extend(parts)
@@ -829,6 +830,7 @@ def list_agents_structured() -> Dict[str, Any]:
                 "alias": app.name,
                 "agent_id": app.agent_id or app.name,
                 "install_path": app.install_path,
+                "install_type": app.install_type,
                 "description": app.description,
                 "config_files": dict(app.config_files or {}),
                 "managed_files": list(app.managed_files or []),
@@ -893,6 +895,34 @@ def _collect_agent_statuses(apps: List[Any]) -> Dict[str, Dict[str, Any]]:
     out: Dict[str, Dict[str, Any]] = {}
     for app in apps:
         app_agent_id = str(getattr(app, "agent_id", "") or getattr(app, "name", "") or "").strip()
+        install_type = str(getattr(app, "install_type", "") or "").lower()
+        install_path = Path(str(getattr(app, "install_path", "") or ""))
+        if install_type == "host-process":
+            status = host_process.host_process_status(app.name)
+            children: list[dict[str, Any]] = []
+            if app_agent_id.lower() == "nanoclaw":
+                children = host_process.nanoclaw_child_containers(
+                    alias=app.name,
+                    agent_id=app_agent_id or app.name,
+                    install_dir=install_path,
+                    confident_only=False,
+                )
+            state = str(status.get("state") or "not_running")
+            summary = "Running (host process)" if state == "running" else "Not running"
+            if status.get("stale"):
+                summary = "Stopped (stale PID cleared)"
+            if children:
+                summary += f"; observing {len(children)} child container{'s' if len(children) != 1 else ''}"
+            out[app.name] = {
+                "state": state,
+                "summary": summary,
+                "health": "running" if state == "running" else "unknown",
+                "pid": status.get("pid"),
+                "log_path": status.get("log_path"),
+                "started_at": status.get("started_at"),
+                "child_containers": children,
+            }
+            continue
         agent_statuses: List[str] = []
         agent_health: List[str] = []
         for cname, cstatus in container_statuses.items():

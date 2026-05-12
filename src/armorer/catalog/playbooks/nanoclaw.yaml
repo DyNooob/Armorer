@@ -1,0 +1,44 @@
+id: nanoclaw
+repo_url: https://github.com/nanocoai/nanoclaw.git
+runtime_kind: host_process
+compose_subdir: .
+monitoring_mode: hybrid
+monitor_targets:
+  - data/**/*.sqlite
+  - data/**/*.db
+  - logs/**/*.log
+  - .nanoclaw/**/*.json
+setup:
+  commands:
+    - label: Enable Corepack
+      command: corepack enable
+      cwd: .
+    - label: Install NanoClaw dependencies
+      command: pnpm install --frozen-lockfile
+      cwd: .
+    - label: Build NanoClaw
+      command: pnpm run build
+      cwd: .
+run:
+  startup_services: []
+  commands:
+    - label: Setup NanoClaw
+      service: host
+      command: bash nanoclaw.sh
+      category: setup
+      description: Run NanoClaw's native interactive setup flow.
+    - label: Start NanoClaw
+      service: host
+      command: pnpm run start
+      category: run
+      description: Start NanoClaw as a host process; NanoClaw manages its own agent containers.
+    - label: NanoClaw CLI
+      service: host
+      command: pnpm run ncl
+      category: run
+      description: Run the NanoClaw CLI.
+    - label: Typecheck
+      service: host
+      command: pnpm run typecheck
+      category: run
+      description: Run NanoClaw's type checks.

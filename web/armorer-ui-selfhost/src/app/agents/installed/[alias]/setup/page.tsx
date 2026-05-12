@@ -1,4 +1,4 @@
-import { OpenClawSetupWorkspace } from "@/components/openclaw-setup-workspace";
+import { AgentSetupWorkspace } from "@/components/agent-setup-workspace";
 
 export const dynamic = "force-dynamic";
 
@@ -8,5 +8,5 @@ export default async function InstalledAgentSetupPage({
   params: Promise<{ alias: string }>;
 }) {
   const { alias } = await params;
-  return <OpenClawSetupWorkspace alias={alias} />;
+  return <AgentSetupWorkspace alias={alias} />;
 }

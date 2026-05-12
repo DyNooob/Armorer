@@ -1,5 +1,7 @@
 """Shared CLI utilities: UI helpers, Docker probe, config dir, stdio kwargs."""
 
+import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -23,6 +25,74 @@ except Exception:
 Separator = InquirerSeparator if _HAS_INQUIRERPY else questionary.Separator
 
 console = Console()
+
+
+def _socket_path_from_docker_host(host: str) -> Optional[Path]:
+    raw = str(host or "").strip()
+    if not raw:
+        return None
+    if raw.startswith("unix://"):
+        path = Path(raw.removeprefix("unix://")).expanduser()
+    elif raw.startswith("/"):
+        path = Path(raw).expanduser()
+    else:
+        return None
+    try:
+        if path.exists():
+            return path
+    except Exception:
+        return None
+    return None
+
+
+def resolve_docker_socket_path() -> Path:
+    """Return the active Docker Unix socket for host-to-container Docker access.
+
+    Docker Desktop usually exposes `/var/run/docker.sock`, while Colima/Rancher
+    Desktop use per-user sockets selected through the Docker context. Armorer's
+    sandbox should mount the daemon the current `docker` CLI is actually using.
+    """
+    env_socket = _socket_path_from_docker_host(os.getenv("DOCKER_HOST", ""))
+    if env_socket is not None:
+        return env_socket
+
+    try:
+        context = subprocess.run(
+            ["docker", "context", "show"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        context_name = (context.stdout or "").strip()
+        if context.returncode == 0 and context_name:
+            inspected = subprocess.run(
+                [
+                    "docker",
+                    "context",
+                    "inspect",
+                    context_name,
+                    "--format",
+                    "{{json .Endpoints.docker.Host}}",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if inspected.returncode == 0:
+                endpoint = (inspected.stdout or "").strip()
+                try:
+                    endpoint = json.loads(endpoint)
+                except Exception:
+                    pass
+                if context_name == "colima" or ".colima/" in str(endpoint):
+                    return Path("/var/run/docker.sock")
+                context_socket = _socket_path_from_docker_host(str(endpoint or ""))
+                if context_socket is not None:
+                    return context_socket
+    except Exception:
+        pass
+
+    return Path("/var/run/docker.sock")
 
 
 def docker_cli_missing(detail: str) -> bool:

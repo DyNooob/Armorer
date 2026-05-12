@@ -1,8 +1,10 @@
 from armorer.apps.openclaw.skills import (
     OpenClawRuntimeDescriptor,
+    OpenClawSkill,
     _resolve_runtime_base_image,
     _select_runtime_install_option,
     assess_openclaw_skill_feasibility,
+    bootstrap_openclaw_skill_runtime_auth,
     check_openclaw_skill,
     describe_openclaw_runtime,
     discover_openclaw_skills,
@@ -228,6 +230,9 @@ services:
     image: openclaw:local
 """
     )
+    (tmp_path / ".openclaw").mkdir()
+    (tmp_path / ".openclaw" / ".env").write_text("GEMINI_API_KEY=gm-existing\n")
+    (tmp_path / ".env").write_text("OPENCLAW_IMAGE=openclaw:armorer-current\n")
     skill = discover_openclaw_skills(tmp_path)[0]
     calls = []
 
@@ -275,11 +280,87 @@ services:
     assert result["skills"]["demo"]["runtime_verify_failed"] is False
     dockerfile = (tmp_path / ".armorer" / "openclaw-runtime.Dockerfile").read_text()
     override = (tmp_path / "docker-compose.override.yml").read_text()
+    assert "ARG OPENCLAW_BASE_IMAGE=openclaw:armorer-current" in dockerfile
+    assert "OPENCLAW_BASE_IMAGE: openclaw:armorer-current" in override
     assert "USER root" in dockerfile
     assert "npm install -g demo-cli" in dockerfile
+    assert "armorer-github-credential-helper" in dockerfile
+    assert "credential.https://github.com.helper" in dockerfile
+    assert "armorer-github-askpass" in dockerfile
+    assert "printf '%s\\n'" in dockerfile
+    assert "> /usr/local/bin/git" in dockerfile
+    assert 'exec /usr/bin/git "$@"' in dockerfile
     assert "openclaw:armorer-" in override
+    assert "env_file:" in override
+    assert "- .openclaw/.env" in override
+    assert "GEMINI_API_KEY:" not in override
+    assert "GH_TOKEN:" not in override
+    assert "CHROME_BIN: /usr/bin/chromium" in override
+    assert "GIT_CONFIG_GLOBAL: /home/node/.openclaw/.gitconfig" in override
+    env_text = (tmp_path / ".env").read_text()
+    assert "GEMINI_API_KEY=gm-existing" in env_text
+    assert "OPENCLAW_IMAGE=openclaw:armorer-" in env_text
     assert any(call[0][:3] == ["docker", "build", "-t"] for call in calls)
     assert any(call[0] == ["docker", "compose", "up", "-d", "--force-recreate"] for call in calls)
+
+
+def test_bootstrap_openclaw_skill_runtime_auth_sets_github_git_helper(tmp_path, monkeypatch):
+    skill = OpenClawSkill(
+        key="github",
+        name="github",
+        description="GitHub",
+        skill_dir=tmp_path / "skills" / "github",
+        required_bins=["gh"],
+    )
+    captured = {}
+
+    def fake_runtime_shell_capture(install_dir, shell_cmd, **kwargs):
+        captured["cmd"] = shell_cmd
+        return 0, "github_git_auth_ready\n"
+
+    monkeypatch.setattr("armorer.apps.openclaw.skills._runtime_shell_capture", fake_runtime_shell_capture)
+
+    result = bootstrap_openclaw_skill_runtime_auth(
+        tmp_path,
+        [skill],
+        env_lookup=lambda name: "ghp_test" if name == "GH_TOKEN" else None,
+    )
+
+    assert result["ok"] is True
+    assert result["actions"] == ["github_git_auth"]
+    assert "GIT_CONFIG_GLOBAL" in captured["cmd"]
+    assert "gh auth setup-git --hostname github.com" in captured["cmd"]
+    assert "GIT_TERMINAL_PROMPT=0 git ls-remote" in captured["cmd"]
+
+
+def test_bootstrap_openclaw_skill_runtime_auth_skips_without_github_skill(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "armorer.apps.openclaw.skills._runtime_shell_capture",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("runtime should not be called")),
+    )
+
+    result = bootstrap_openclaw_skill_runtime_auth(tmp_path, [], env_lookup=lambda _name: None)
+
+    assert result == {"ok": True, "actions": [], "warnings": []}
+
+
+def test_github_runtime_helper_readiness_requires_git_wrapper(tmp_path, monkeypatch):
+    from armorer.apps.openclaw import skills as skills_mod
+
+    captured = {}
+
+    def fake_runtime_shell_capture(_install_dir, shell_cmd, **_kwargs):
+        captured["cmd"] = shell_cmd
+        return 0, ""
+
+    monkeypatch.setattr(skills_mod, "_runtime_shell_capture", fake_runtime_shell_capture)
+
+    assert skills_mod._runtime_github_system_git_helper_ready(tmp_path) is True
+    assert "test -x /usr/local/bin/git" in captured["cmd"]
+    assert "armorer-github-askpass" in captured["cmd"]
+    assert "command -v git | grep -q '^/usr/local/bin/git$'" in captured["cmd"]
+    assert "grep -q 'exec /usr/bin/git' /usr/local/bin/git" in captured["cmd"]
+    assert "grep -q 'x-access-token' /usr/local/bin/armorer-github-askpass" in captured["cmd"]
 
 
 def test_ensure_openclaw_skill_runtime_dependencies_reports_unsupported_runtime_installer(tmp_path, monkeypatch):

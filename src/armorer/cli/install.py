@@ -18,6 +18,7 @@ from armorer.cli import common as cli_common
 from armorer.cli import registry_helpers as cli_registry
 from armorer.cli import core_lifecycle as cli_lifecycle
 from armorer import docker_runner
+from armorer.apps import host_process
 
 
 def is_ignorable_cli_exit(container_name: str, status_text: str) -> bool:
@@ -179,6 +180,11 @@ def install_impl(
     ))
 
     if yes:
+        registry_view = AppRegistry()
+        installed_meta = get_app_with_openclaw_fallback(registry_view, app_name)
+        if installed_meta and str(getattr(installed_meta, "install_type", "") or "").lower() == "host-process":
+            cli_common.console.print(Panel(f"Agent [bold]{app_name}[/bold] is installed and ready for native setup or run.", border_style="green"))
+            return
         compose_cwd = getattr(installer, "_docker_compose_cwd", installer.install_dir)
         install_dir = cli_registry.resolve_install_path(compose_cwd)
         if is_profile_only_compose(install_dir):
@@ -258,6 +264,36 @@ def list_apps_impl(*, is_ignorable_cli_exit_fn: Callable[[str, str], bool]) -> N
 
     with cli_common.console.status("[bold cyan]Building agent status table...[/bold cyan]"):
         for app_meta in apps:
+            install_path = cli_registry.resolve_install_path(app_meta.install_path)
+            if str(getattr(app_meta, "install_type", "") or "").lower() == "host-process":
+                status = host_process.host_process_status(app_meta.name)
+                children = []
+                if str(getattr(app_meta, "agent_id", "") or "").lower() == "nanoclaw":
+                    children = host_process.nanoclaw_child_containers(
+                        alias=app_meta.name,
+                        agent_id=app_meta.agent_id or app_meta.name,
+                        install_dir=install_path,
+                        confident_only=False,
+                    )
+                if status.get("state") == "running":
+                    child_note = f", {len(children)} observed child container{'s' if len(children) != 1 else ''}" if children else ""
+                    status_str = f"[green]● Running[/green]  [dim](host process{child_note})[/dim]"
+                    health_str = "[green]Running[/green]"
+                elif status.get("stale"):
+                    status_str = "[yellow]○ Stale PID[/yellow]"
+                    health_str = "[yellow]Stale[/yellow]"
+                else:
+                    status_str = "[dim]○ Not running[/dim]"
+                    health_str = "[dim]-[/dim]"
+                table.add_row(
+                    app_meta.name,
+                    (app_meta.agent_id or app_meta.name),
+                    status_str,
+                    health_str,
+                    str(install_path),
+                )
+                continue
+
             agent_statuses = []
             agent_health = []
             for cname, cstatus in container_statuses.items():
@@ -273,7 +309,6 @@ def list_apps_impl(*, is_ignorable_cli_exit_fn: Callable[[str, str], bool]) -> N
                     elif "health: starting" in lower or "starting" in lower:
                         agent_health.append("starting")
 
-            install_path = cli_registry.resolve_install_path(app_meta.install_path)
             if not agent_statuses:
                 try:
                     res = docker_runner.compose_ps(
@@ -375,6 +410,31 @@ def stop_impl(agent: str) -> None:
     if not install_dir.exists():
         cli_common.console.print(f"[red]Error: Install path no longer exists:[/red] {install_dir}")
         raise SystemExit(1)
+    if str(getattr(app, "install_type", "") or "").lower() == "host-process":
+        stopped = host_process.stop_host_process(app.name)
+        if str(getattr(app, "agent_id", "") or "").lower() == "nanoclaw":
+            removed = host_process.remove_confident_nanoclaw_containers(
+                alias=app.name,
+                agent_id=app.agent_id or app.name,
+                install_dir=install_dir,
+            )
+            observed = host_process.nanoclaw_child_containers(
+                alias=app.name,
+                agent_id=app.agent_id or app.name,
+                install_dir=install_dir,
+            )
+            ambiguous = [c for c in observed if not c.get("confident")]
+            if removed:
+                cli_common.console.print(f"[green]✓ Removed {len(removed)} clearly owned NanoClaw child container(s).[/green]")
+            if ambiguous:
+                cli_common.console.print(
+                    f"[yellow]Left {len(ambiguous)} ambiguous NanoClaw-like container(s) running; ownership was not clear.[/yellow]"
+                )
+        if stopped.get("ok"):
+            cli_common.console.print(f"[green]✓ {app.name} stopped.[/green]")
+        else:
+            cli_common.console.print(f"[yellow]{stopped.get('message', f'{app.name} was not running.')}[/yellow]")
+        return
     try:
         res = docker_runner.compose_stop(cwd=install_dir)
     except Exception as exc:
@@ -436,6 +496,36 @@ def uninstall_impl(agent: str, force: bool) -> None:
         return
 
     install_dir = cli_registry.resolve_install_path(app.install_path)
+
+    if str(getattr(app, "install_type", "") or "").lower() == "host-process":
+        if install_dir.exists():
+            cli_common.console.print(f"[dim]Stopping host process for {app.name}...[/dim]")
+            host_process.stop_host_process(app.name)
+            if str(getattr(app, "agent_id", "") or "").lower() == "nanoclaw":
+                removed = host_process.remove_confident_nanoclaw_containers(
+                    alias=app.name,
+                    agent_id=app.agent_id or app.name,
+                    install_dir=install_dir,
+                )
+                observed = host_process.nanoclaw_child_containers(
+                    alias=app.name,
+                    agent_id=app.agent_id or app.name,
+                    install_dir=install_dir,
+                )
+                ambiguous = [c for c in observed if not c.get("confident")]
+                if removed:
+                    cli_common.console.print(f"[green]✓ Removed {len(removed)} clearly owned NanoClaw child container(s).[/green]")
+                if ambiguous:
+                    cli_common.console.print(
+                        f"[yellow]Left {len(ambiguous)} ambiguous NanoClaw-like container(s) running; ownership was not clear.[/yellow]"
+                    )
+            shutil.rmtree(install_dir, ignore_errors=True)
+            cli_common.console.print(f"[dim]Removed {install_dir}[/dim]")
+        host_process.clear_host_process_state(app.name)
+        registry.remove_app(app.name)
+        _cleanup_uninstalled_agent_artifacts(app.name)
+        cli_common.console.print(f"[green]✓ {app.name} uninstalled successfully.[/green]")
+        return
 
     if install_dir.exists():
         cli_common.console.print(f"[dim]Stopping containers in {install_dir}...[/dim]")

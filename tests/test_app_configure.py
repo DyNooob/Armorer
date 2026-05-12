@@ -44,6 +44,68 @@ def test_openclaw_provider_catalog_fallback_uses_curated_models(monkeypatch, tmp
         "gemini-2.5-flash",
         "gemini-2.5-flash-lite",
     ]
+    for provider in [
+        "openai-codex",
+        "github-copilot",
+        "groq",
+        "xai",
+        "mistral",
+        "deepseek",
+        "chutes",
+        "vercel-ai-gateway",
+        "amazon-bedrock",
+        "anthropic-vertex",
+        "lmstudio",
+    ]:
+        assert provider in catalog["providers"]
+        assert catalog["provider_default_models"][provider]
+        assert catalog["provider_models"][provider]
+
+
+def test_openclaw_provider_catalog_live_fallback_reports_discovery_error(monkeypatch, tmp_path):
+    _OPENCLAW_PROVIDER_CATALOG_CACHE.clear()
+    install_dir = tmp_path / "openclaw"
+    install_dir.mkdir()
+    monkeypatch.setattr(
+        "armorer.tools.app_setup.openclaw_discovered_catalog",
+        lambda *args, **kwargs: ([], "gateway offline"),
+    )
+
+    catalog = _openclaw_provider_catalog("openclaw", install_dir, live=True)
+
+    assert catalog["discovery_error"] == "gateway offline"
+    assert catalog["provider_default_models"]["gemini"] == "gemini-2.5-flash"
+
+
+def test_openclaw_provider_auth_status_uses_static_profile_by_default(monkeypatch, tmp_path):
+    install_dir = tmp_path / "openclaw"
+    config_dir = install_dir / ".openclaw"
+    config_dir.mkdir(parents=True)
+    (config_dir / "openclaw.json").write_text(
+        json.dumps(
+            {
+                "auth": {
+                    "profiles": {
+                        "openai-codex:default": {
+                            "mode": "oauth",
+                            "provider": "openai-codex",
+                        }
+                    }
+                }
+            }
+        )
+    )
+    monkeypatch.setattr(
+        "armorer.tools.app_setup.provider_auth_statuses",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("live auth should not run")),
+    )
+
+    from armorer.tools.app_setup import _provider_runtime_auth_statuses
+
+    status = _provider_runtime_auth_statuses("openclaw", install_dir, provider="openai-codex")
+
+    assert status["openai-codex"]["ready"] is True
+    assert status["openai-codex"]["checked"] is False
 
     live_catalog = _openclaw_provider_catalog("openclaw", install_dir, live=True)
 
@@ -171,6 +233,65 @@ def test_get_openclaw_setup_context_includes_openai_codex_oauth_hint(
     assert context["options"]["provider_setup_hints"]["amazon-bedrock"]["title"] == "Amazon Bedrock credentials"
     assert context["options"]["provider_credential_keys"]["kimi-coding"] == "KIMI_API_KEY"
     assert context["options"]["provider_credential_keys"]["vercel-ai-gateway"] == "AI_GATEWAY_API_KEY"
+
+
+@patch("armorer.tools.app_setup._provider_runtime_auth_statuses")
+@patch("armorer.tools.app_setup._openclaw_provider_catalog")
+@patch("armorer.tools.app_setup._openclaw_tailscale_state")
+@patch("armorer.tools.app_setup.discover_openclaw_skills")
+@patch("armorer.tools.app_setup.ConfigManager")
+@patch("armorer.tools.app_setup.AppRegistry")
+def test_openclaw_setup_accepts_current_oauth_provider_missing_from_catalog(
+    mock_registry_cls,
+    mock_cfg_cls,
+    mock_discover_skills,
+    mock_tailscale,
+    mock_provider_catalog,
+    mock_provider_auth,
+    tmp_path,
+):
+    install_dir = tmp_path / "openclaw"
+    install_dir.mkdir()
+    (install_dir / ".env").write_text("OPENCLAW_CONFIG_DIR=./.openclaw\nOPENCLAW_WORKSPACE_DIR=./workspace\n")
+    (install_dir / ".openclaw").mkdir()
+    (install_dir / ".openclaw" / "openclaw.json").write_text(
+        json.dumps({"agents": {"defaults": {"model": {"primary": "openai-codex/gpt-5.5"}}}}) + "\n"
+    )
+    app_meta = SimpleNamespace(
+        agent_id="openclaw",
+        name="openclaw",
+        install_path=str(install_dir),
+        app_config_state={},
+        managed_files=[],
+        channels_enabled=[],
+        skills_enabled=[],
+        injected_skills=[],
+    )
+    registry = MagicMock()
+    registry.get_app.return_value = app_meta
+    mock_registry_cls.return_value = registry
+
+    cfg = MagicMock()
+    cfg.find_vault_key.return_value = None
+    cfg.get_key.return_value = None
+    mock_cfg_cls.return_value = cfg
+    mock_discover_skills.return_value = []
+    mock_provider_catalog.return_value = {
+        "providers": ["gemini"],
+        "provider_default_models": {"gemini": "gemini-3-flash-preview"},
+        "provider_models": {"gemini": ["gemini-3-flash-preview"]},
+        "discovery_error": "",
+    }
+    mock_provider_auth.return_value = {"openai-codex": {"ready": True}}
+    mock_tailscale.return_value = {"configured": False}
+
+    context = get_openclaw_setup_context("openclaw")
+    validation = validate_openclaw_selection("openclaw", config_patch={})
+
+    assert context["current_config"]["primary_provider"] == "openai-codex"
+    assert "openai-codex" in context["options"]["providers"]
+    assert validation["ok"] is True
+    assert not any("Unsupported provider" in error for error in validation["errors"])
 
 
 @patch("armorer.tools.app_setup._provider_runtime_auth_statuses")
@@ -1083,6 +1204,63 @@ def test_apply_openclaw_instance_config_removes_stale_runtime_env_for_unselected
     assert "OPENAI_API_KEY=" not in runtime_env_text
     assert "TELEGRAM_BOT_TOKEN=" not in runtime_env_text
     assert "UNMANAGED_KEY=keep-me" in runtime_env_text
+
+
+@patch("armorer.apps.openclaw.config_adapter.ensure_openclaw_instance_ports")
+def test_apply_openclaw_instance_config_preserves_existing_required_runtime_env_in_compose_env(mock_ports, tmp_path):
+    (tmp_path / ".env").write_text("OPENCLAW_CONFIG_DIR=./.openclaw\nOPENCLAW_WORKSPACE_DIR=./workspace\n")
+    (tmp_path / ".openclaw").mkdir()
+    (tmp_path / ".openclaw" / ".env").write_text("GEMINI_API_KEY=gm-existing\nGH_TOKEN=gh-existing\n")
+    (tmp_path / ".openclaw" / "openclaw.json").write_text(
+        json.dumps(
+            {
+                "models": {
+                    "providers": {
+                        "gemini": {
+                            "apiKey": {
+                                "source": "env",
+                                "provider": "default",
+                                "id": "GEMINI_API_KEY",
+                            },
+                        },
+                    },
+                },
+            }
+        )
+    )
+    skill_dir = tmp_path / "skills" / "gh-issues"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        """---
+name: gh-issues
+description: GitHub issues
+metadata:
+  openclaw:
+    primaryEnv: GH_TOKEN
+    requires:
+      env: [GH_TOKEN]
+---
+"""
+    )
+    cfg = OpenClawInstanceConfig(
+        access_mode="local",
+        primary_provider="openai-codex",
+        default_model="gpt-5.5",
+        enabled_channels=[],
+        enabled_skills=["gh-issues"],
+        trusted_proxies=[],
+        skill_settings={"gh-issues": {"enabled": True, "apiKey": "gh-existing"}},
+        web_search_provider="disabled",
+    )
+
+    apply_openclaw_instance_config(tmp_path, cfg, secrets_map={})
+
+    env_text = (tmp_path / ".env").read_text()
+    runtime_env_text = (tmp_path / ".openclaw" / ".env").read_text()
+    assert "GEMINI_API_KEY=gm-existing" in env_text
+    assert "GH_TOKEN=gh-existing" in env_text
+    assert "GEMINI_API_KEY=gm-existing" in runtime_env_text
+    assert "GH_TOKEN=gh-existing" in runtime_env_text
 
 
 @patch("armorer.apps.openclaw.config_adapter.discover_openclaw_skills")

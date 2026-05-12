@@ -391,6 +391,14 @@ def _resolve_runtime_base_image(install_dir: Path, service_name: str, default_im
     return image_ref or default_image
 
 
+def _compose_image_default(image_ref: str, fallback: str) -> str:
+    normalized = _normalize_metadata_value(image_ref)
+    match = re.fullmatch(r"\$\{[A-Z_][A-Z0-9_]*(?::?-([^}]+))?\}", normalized)
+    if match:
+        return _normalize_metadata_value(match.group(1)) or fallback
+    return normalized or fallback
+
+
 def _resolve_runtime_user(install_dir: Path, service_name: str, base_image: str, service_config: Optional[Dict[str, Any]] = None) -> str:
     configured_user = ""
     if isinstance(service_config, dict):
@@ -512,6 +520,31 @@ def runtime_openclaw_bin_exists(install_dir: Path, bin_name: str, service_name: 
     service = service_name or _runtime_service_name(install_dir)
     shell_cmd = f"command -v {shlex.quote(bin_name)} >/dev/null 2>&1"
     code, _stdout = _runtime_shell_capture(install_dir, shell_cmd, service_name=service)
+    return code == 0
+
+
+def _selected_skills_need_github_git_helper(selected_skills: Iterable[OpenClawSkill]) -> bool:
+    return any(
+        isinstance(skill, OpenClawSkill) and skill.key in {"github", "gh-issues"}
+        for skill in selected_skills
+    )
+
+
+def _runtime_github_system_git_helper_ready(install_dir: Path) -> bool:
+    shell_cmd = "\n".join(
+        [
+            "command -v git >/dev/null 2>&1 || exit 1",
+            "command -v armorer-github-credential-helper >/dev/null 2>&1 || exit 1",
+            "test -x /usr/local/bin/git || exit 1",
+            "test -x /usr/local/bin/armorer-github-askpass || exit 1",
+            "command -v git | grep -q '^/usr/local/bin/git$' || exit 1",
+            "grep -q 'exec /usr/bin/git' /usr/local/bin/git || exit 1",
+            "grep -q 'x-access-token' /usr/local/bin/armorer-github-askpass || exit 1",
+            "grep -q 'x-access-token' /usr/local/bin/armorer-github-credential-helper || exit 1",
+            "git config --system --get-all credential.https://github.com.helper 2>/dev/null | grep -q armorer-github-credential-helper",
+        ]
+    )
+    code, _stdout = _runtime_shell_capture(install_dir, shell_cmd)
     return code == 0
 
 
@@ -702,6 +735,112 @@ def _runtime_overlay_paths(install_dir: Path) -> tuple[Path, Path]:
     return armorer_dir / "openclaw-runtime.Dockerfile", install_dir / "docker-compose.override.yml"
 
 
+def _dockerfile_write_file(path: str, lines: List[str]) -> str:
+    quoted_lines = " ".join(shlex.quote(line) for line in lines)
+    return f"RUN printf '%s\\n' {quoted_lines} > {shlex.quote(path)}"
+
+
+_COMMON_OPENCLAW_SECRET_ENV_KEYS = {
+    "ANTHROPIC_API_KEY",
+    "BRAVE_API_KEY",
+    "GEMINI_API_KEY",
+    "GH_TOKEN",
+    "GOOGLE_API_KEY",
+    "NOTION_API_KEY",
+    "OPENAI_API_KEY",
+    "OPENROUTER_API_KEY",
+    "TELEGRAM_BOT_TOKEN",
+}
+
+
+def _read_env_file(path: Path) -> Dict[str, str]:
+    values: Dict[str, str] = {}
+    if not path.exists():
+        return values
+    try:
+        lines = path.read_text().splitlines()
+    except Exception:
+        return values
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        if key:
+            values[key] = value
+    return values
+
+
+def _looks_like_secret_env_key(key: str) -> bool:
+    if not re.fullmatch(r"[A-Z][A-Z0-9_]*", key):
+        return False
+    if key in _COMMON_OPENCLAW_SECRET_ENV_KEYS:
+        return True
+    return key.endswith(("_API_KEY", "_TOKEN", "_SECRET", "_CLIENT_SECRET", "_PRIVATE_KEY", "_PASSWORD"))
+
+
+def _runtime_credential_env_keys(install_dir: Path, selected_skills: Iterable[OpenClawSkill]) -> List[str]:
+    keys = set(_COMMON_OPENCLAW_SECRET_ENV_KEYS)
+    for skill in selected_skills:
+        if skill.primary_env:
+            keys.add(skill.primary_env)
+        keys.update(skill.required_env)
+    for path in (install_dir / ".env", install_dir / ".openclaw" / ".env"):
+        for key, value in _read_env_file(path).items():
+            if value and _looks_like_secret_env_key(key):
+                keys.add(key)
+    return sorted(key for key in keys if _looks_like_secret_env_key(key))
+
+
+def _persist_runtime_image_env(install_dir: Path, image_tag: str, credential_env_keys: Iterable[str] = ()) -> None:
+    env_path = install_dir / ".env"
+    lines: List[str] = []
+    if env_path.exists():
+        try:
+            lines = env_path.read_text().splitlines()
+        except Exception:
+            lines = []
+
+    runtime_env = _read_env_file(install_dir / ".openclaw" / ".env")
+    compose_env = _read_env_file(env_path)
+    synced_values = {
+        key: runtime_env[key]
+        for key in credential_env_keys
+        if runtime_env.get(key) and not compose_env.get(key)
+    }
+
+    output: List[str] = []
+    replaced = False
+    replaced_synced: set[str] = set()
+    for line in lines:
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#") and "=" in line:
+            key, _value = line.split("=", 1)
+            normalized_key = key.strip()
+            if normalized_key == "OPENCLAW_IMAGE":
+                output.append(f"OPENCLAW_IMAGE={image_tag}")
+                replaced = True
+                continue
+            if normalized_key in synced_values:
+                output.append(f"{normalized_key}={synced_values[normalized_key]}")
+                replaced_synced.add(normalized_key)
+                continue
+        output.append(line)
+
+    for key in sorted(set(synced_values) - replaced_synced):
+        if output and output[-1].strip():
+            output.append("")
+        output.append(f"{key}={synced_values[key]}")
+
+    if not replaced:
+        if output and output[-1].strip():
+            output.append("")
+        output.append(f"OPENCLAW_IMAGE={image_tag}")
+
+    env_path.write_text("\n".join(output).rstrip() + "\n")
+
+
 _OPENCLAW_COMMON_RUNTIME_NPM_PACKAGES = [
     "@anthropic-ai/sdk@0.91.0",
     "@anthropic-ai/vertex-sdk@^0.16.0",
@@ -721,9 +860,11 @@ def _render_runtime_overlay(
     npm_packages: List[str],
     root_npm_packages: List[str],
     go_modules: List[str],
+    credential_env_keys: List[str],
     runtime_user: str = "",
 ) -> tuple[str, str]:
     dockerfile_lines: List[str] = []
+    needs_github_git_helper = "GH_TOKEN" in set(credential_env_keys or [])
     if go_modules:
         dockerfile_lines.extend(
             [
@@ -734,9 +875,9 @@ def _render_runtime_overlay(
                 "",
             ]
         )
-    dockerfile_lines.append(f"ARG OPENCLAW_IMAGE={base_image}")
-    dockerfile_lines.append("FROM ${OPENCLAW_IMAGE}")
-    needs_root = bool(apt_packages or npm_packages or root_npm_packages)
+    dockerfile_lines.append(f"ARG OPENCLAW_BASE_IMAGE={base_image}")
+    dockerfile_lines.append("FROM ${OPENCLAW_BASE_IMAGE}")
+    needs_root = bool(apt_packages or npm_packages or root_npm_packages or needs_github_git_helper)
     normalized_user = _normalize_metadata_value(runtime_user)
     if needs_root:
         dockerfile_lines.append("USER root")
@@ -755,9 +896,71 @@ def _render_runtime_overlay(
         )
     if go_modules:
         dockerfile_lines.append("COPY --from=armorer_go_builder /opt/armorer/bin/ /usr/local/bin/")
+    if needs_github_git_helper:
+        dockerfile_lines.extend(
+            [
+                _dockerfile_write_file(
+                    "/usr/local/bin/armorer-github-credential-helper",
+                    [
+                        "#!/bin/sh",
+                        "case \"${1:-get}\" in",
+                        "  get) ;;",
+                        "  *) exit 0 ;;",
+                        "esac",
+                        "token=\"${GH_TOKEN:-${GITHUB_TOKEN:-}}\"",
+                        "if [ -z \"$token\" ] && [ -r /home/node/.openclaw/.env ]; then",
+                        "  token=\"$(awk -F= '/^(GH_TOKEN|GITHUB_TOKEN)=/ {print $2; exit}' /home/node/.openclaw/.env)\"",
+                        "fi",
+                        "if [ -n \"$token\" ]; then",
+                        "  printf 'protocol=https\\nhost=github.com\\nusername=x-access-token\\npassword=%s\\n\\n' \"$token\"",
+                        "fi",
+                    ],
+                ),
+                "RUN chmod 755 /usr/local/bin/armorer-github-credential-helper "
+                "&& git config --system --replace-all credential.https://github.com.helper '!/usr/local/bin/armorer-github-credential-helper'",
+                _dockerfile_write_file(
+                    "/usr/local/bin/armorer-github-askpass",
+                    [
+                        "#!/bin/sh",
+                        "case \"$1\" in",
+                        "  *Username*) printf '%s\\n' x-access-token ;;",
+                        "  *Password*)",
+                        "    token=\"${GH_TOKEN:-${GITHUB_TOKEN:-}}\"",
+                        "    if [ -z \"$token\" ] && [ -r /home/node/.openclaw/.env ]; then",
+                        "      token=\"$(awk -F= '/^(GH_TOKEN|GITHUB_TOKEN)=/ {print $2; exit}' /home/node/.openclaw/.env)\"",
+                        "    fi",
+                        "    printf '%s\\n' \"$token\"",
+                        "    ;;",
+                        "  *) printf '\\n' ;;",
+                        "esac",
+                    ],
+                ),
+                _dockerfile_write_file(
+                    "/usr/local/bin/git",
+                    [
+                        "#!/bin/sh",
+                        "export GIT_TERMINAL_PROMPT=\"${GIT_TERMINAL_PROMPT:-0}\"",
+                        "export GIT_ASKPASS=\"${GIT_ASKPASS:-/usr/local/bin/armorer-github-askpass}\"",
+                        "unset GIT_CONFIG_NOSYSTEM",
+                        "exec /usr/bin/git \"$@\"",
+                    ],
+                ),
+                "RUN chmod 755 /usr/local/bin/armorer-github-askpass /usr/local/bin/git",
+            ]
+        )
     if needs_root and normalized_user and normalized_user not in {"root", "0"}:
         dockerfile_lines.append(f"USER {normalized_user}")
     dockerfile_text = "\n".join(dockerfile_lines).rstrip() + "\n"
+
+    runtime_environment = {
+        "NPM_CONFIG_CACHE": "/home/node/.openclaw/.npm-cache",
+        "npm_config_cache": "/home/node/.openclaw/.npm-cache",
+        "CHROME_BIN": "/usr/bin/chromium",
+        "GIT_CONFIG_GLOBAL": "/home/node/.openclaw/.gitconfig",
+        "XDG_CACHE_HOME": "/tmp/openclaw-cache",
+        "XDG_CONFIG_HOME": "/tmp/openclaw-config",
+        "XDG_DATA_HOME": "/tmp/openclaw-data",
+    }
 
     override = {
         "services": {
@@ -766,17 +969,57 @@ def _render_runtime_overlay(
                     "context": ".",
                     "dockerfile": ".armorer/openclaw-runtime.Dockerfile",
                     "args": {
-                        "OPENCLAW_IMAGE": base_image,
+                        "OPENCLAW_BASE_IMAGE": base_image,
                     },
                 },
                 "image": image_tag,
+                "env_file": [".openclaw/.env"],
+                "environment": dict(runtime_environment),
             },
             "openclaw-cli": {
                 "image": image_tag,
+                "env_file": [".openclaw/.env"],
+                "environment": dict(runtime_environment),
             },
         }
     }
     return dockerfile_text, yaml.safe_dump(override, sort_keys=False)
+
+
+def bootstrap_openclaw_skill_runtime_auth(
+    install_dir: Path,
+    selected_skills: List[OpenClawSkill],
+    env_lookup: Optional[Callable[[str], Optional[str]]] = None,
+) -> Dict[str, Any]:
+    skill_keys = {skill.key for skill in selected_skills if isinstance(skill, OpenClawSkill)}
+    needs_github = bool(skill_keys & {"github", "gh-issues"})
+    if not needs_github:
+        return {"ok": True, "actions": [], "warnings": []}
+
+    resolver = env_lookup or (lambda key: None)
+    if not str(resolver("GH_TOKEN") or "").strip():
+        return {"ok": True, "actions": [], "warnings": ["GitHub git auth was not configured because GH_TOKEN is missing."]}
+
+    shell_cmd = "\n".join(
+        [
+            'set -eu',
+            'if ! command -v gh >/dev/null 2>&1 || ! command -v git >/dev/null 2>&1; then exit 0; fi',
+            'export GIT_CONFIG_GLOBAL="${GIT_CONFIG_GLOBAL:-/home/node/.openclaw/.gitconfig}"',
+            'mkdir -p "$(dirname "$GIT_CONFIG_GLOBAL")"',
+            'touch "$GIT_CONFIG_GLOBAL"',
+            'GH_TOKEN="${GH_TOKEN:-}" gh auth setup-git --hostname github.com >/dev/null',
+            'GIT_TERMINAL_PROMPT=0 git ls-remote https://github.com/cli/cli HEAD >/dev/null',
+            'echo github_git_auth_ready',
+        ]
+    )
+    code, stdout = _runtime_shell_capture(install_dir, shell_cmd)
+    if code == 0 and "github_git_auth_ready" in stdout:
+        return {"ok": True, "actions": ["github_git_auth"], "warnings": []}
+    return {
+        "ok": False,
+        "actions": [],
+        "warnings": ["GitHub token is present, but OpenClaw runtime git auth could not be configured."],
+    }
 
 
 def ensure_openclaw_skill_runtime_dependencies(
@@ -787,6 +1030,10 @@ def ensure_openclaw_skill_runtime_dependencies(
     selected = [skill for skill in selected_skills if isinstance(skill, OpenClawSkill)]
 
     runtime = describe_openclaw_runtime(install_dir)
+    github_helper_missing = (
+        _selected_skills_need_github_git_helper(selected)
+        and not _runtime_github_system_git_helper_ready(install_dir)
+    )
     missing_runtime: List[tuple[OpenClawSkill, OpenClawSkillFeasibility]] = []
     warnings: List[str] = []
     blocked: List[str] = []
@@ -824,12 +1071,15 @@ def ensure_openclaw_skill_runtime_dependencies(
         if feasibility.missing_bins and feasibility.auto_install_supported:
             missing_runtime.append((skill, feasibility))
 
-    if not missing_runtime:
+    if not missing_runtime and not github_helper_missing:
         return {"installed": [], "warnings": warnings, "blocked": blocked, "skills": skill_results, "runtime": _runtime_descriptor_payload(runtime)}
 
     services = _load_compose_services(install_dir)
     gateway = services.get("openclaw-gateway", {}) if isinstance(services.get("openclaw-gateway"), dict) else {}
-    compose_image = str(gateway.get("image") or "").strip() or "openclaw:local"
+    compose_image = _compose_image_default(str(gateway.get("image") or ""), "openclaw:local")
+    env_image = _normalize_metadata_value(_read_env_file(install_dir / ".env").get("OPENCLAW_IMAGE"))
+    if env_image and compose_image == "openclaw:local":
+        compose_image = env_image
     base_image = _resolve_runtime_base_image(install_dir, "openclaw-gateway", compose_image)
     runtime_user = _resolve_runtime_user(install_dir, "openclaw-gateway", base_image, gateway)
 
@@ -881,6 +1131,7 @@ def ensure_openclaw_skill_runtime_dependencies(
     key_parts = [base_image, *sorted(apt_packages), *sorted(npm_packages), *root_npm_packages, *sorted(go_modules)]
     image_hash = hashlib.sha256("|".join(key_parts).encode()).hexdigest()[:12]
     image_tag = f"openclaw:armorer-{image_hash}"
+    credential_env_keys = _runtime_credential_env_keys(install_dir, selected)
     dockerfile_path, override_path = _runtime_overlay_paths(install_dir)
     dockerfile_path.parent.mkdir(parents=True, exist_ok=True)
     dockerfile_text, override_text = _render_runtime_overlay(
@@ -890,6 +1141,7 @@ def ensure_openclaw_skill_runtime_dependencies(
         npm_packages=sorted(set(npm_packages)),
         root_npm_packages=root_npm_packages,
         go_modules=sorted(set(go_modules)),
+        credential_env_keys=credential_env_keys,
         runtime_user=runtime_user,
     )
     dockerfile_path.write_text(dockerfile_text)
@@ -906,6 +1158,7 @@ def ensure_openclaw_skill_runtime_dependencies(
         raise subprocess.CalledProcessError(
             build_result.returncode, list(build_result.args), output=build_result.stdout, stderr=build_result.stderr
         )
+    _persist_runtime_image_env(install_dir, image_tag, credential_env_keys)
     up_result = docker_runner.compose_up(
         cwd=install_dir,
         detach=True,

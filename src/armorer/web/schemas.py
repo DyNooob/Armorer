@@ -64,6 +64,37 @@ class OpenClawSetupApplyRequest(BaseModel):
     pairingCode: str | None = None
 
 
+class NanoClawSetupApplyRequest(BaseModel):
+    displayName: str = Field(min_length=1)
+    agentName: str | None = None
+    provider: str | None = "claude"
+    model: str | None = None
+    anthropicApiKey: str | None = None
+    anthropicBaseUrl: str | None = None
+    credentialGateway: str | None = "local"
+    onecliApiHost: str | None = None
+    onecliApiToken: str | None = None
+    enabledChannels: list[str] | None = None
+    telegramBotToken: str | None = None
+    slackBotToken: str | None = None
+    slackSigningSecret: str | None = None
+    discordBotToken: str | None = None
+    discordApplicationId: str | None = None
+    discordPublicKey: str | None = None
+    timezone: str | None = None
+    buildContainer: bool = True
+    initCliAgent: bool = True
+    setupService: bool = False
+
+
+class NanoClawProviderAddonInstallRequest(BaseModel):
+    provider: str = Field(min_length=1)
+
+
+class NanoClawTelegramPairRequest(BaseModel):
+    intent: str | None = "main"
+
+
 class OpenClawSecretSaveRequest(BaseModel):
     key: str = Field(min_length=1)
     value: str = Field(min_length=1)

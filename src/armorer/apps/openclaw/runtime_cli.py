@@ -14,6 +14,7 @@ from armorer.openclaw_config import (
     OPENCLAW_RUNTIME_IMAGE_DEFAULT,
     resolve_openclaw_runtime_image,
     resolve_openclaw_runtime_image_from_compose_dir,
+    sync_openclaw_compose_secrets_from_runtime_env,
 )
 
 
@@ -553,9 +554,34 @@ def wait_openclaw_gateway_reachable(
     wait_budget = max(10, min(int(timeout_seconds), 75))
     deadline = time.time() + wait_budget
     probe_cmd = ["node", "dist/index.js", "gateway", "probe"]
+
+    def _docker_health_says_ready() -> bool:
+        try:
+            ps = docker_runner.compose_ps(
+                cwd=compose_dir,
+                args=["--format", "json", "openclaw-gateway"],
+                timeout=8,
+            )
+        except Exception:
+            return False
+        if ps.returncode != 0:
+            return False
+        for line in (ps.stdout or "").splitlines():
+            try:
+                item = json.loads(line)
+            except Exception:
+                continue
+            state = str(item.get("State") or item.get("Status") or "").strip().lower()
+            health = str(item.get("Health") or "").strip().lower()
+            if "healthy" in state or health == "healthy":
+                return True
+        return False
+
     while time.time() < deadline:
         remaining = max(1, int(deadline - time.time()))
         probe_timeout = min(8, remaining)
+        if _docker_health_says_ready():
+            return True
         try:
             res = docker_runner.compose_exec(
                 cwd=compose_dir,
@@ -584,6 +610,8 @@ def wait_openclaw_gateway_reachable(
             _report_probe_failure(out)
             return False
         time.sleep(2)
+    if _docker_health_says_ready():
+        return True
     return False
 
 
@@ -1011,6 +1039,40 @@ def ensure_openclaw_runtime_defaults(
     persist: bool = True,
 ) -> None:
     env_path = compose_dir / ".env"
+    if persist and env_path.exists():
+        try:
+            env_values: Dict[str, str] = {}
+            for line in env_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#") or "=" not in line:
+                    continue
+                key, value = line.split("=", 1)
+                env_values[key.strip()] = value
+            env_values, synced = sync_openclaw_compose_secrets_from_runtime_env(compose_dir, env_values)
+            if synced:
+                lines = env_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+                out: List[str] = []
+                seen: set[str] = set()
+                for line in lines:
+                    stripped = line.strip()
+                    if stripped and not stripped.startswith("#") and "=" in line:
+                        key, _value = line.split("=", 1)
+                        normalized = key.strip()
+                        if normalized in env_values:
+                            out.append(f"{normalized}={env_values[normalized]}")
+                            seen.add(normalized)
+                            continue
+                    out.append(line)
+                for key, value in env_values.items():
+                    if key in seen:
+                        continue
+                    if out and out[-1].strip():
+                        out.append("")
+                    out.append(f"{key}={value}")
+                env_path.write_text("\n".join(out).rstrip() + "\n", encoding="utf-8")
+                run_env.update({key: value for key, value in env_values.items() if key not in run_env})
+        except Exception:
+            pass
     image = resolve_openclaw_runtime_image_from_compose_dir(compose_dir, run_env)
     if not image:
         image = OPENCLAW_RUNTIME_IMAGE_DEFAULT

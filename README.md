@@ -50,7 +50,7 @@ Do not report success until the Armorer CLI works, the UI is reachable, and runt
 - Local agent runtime and UI.
 - Docker sandbox orchestration for installed agents.
 - Guided setup for providers, models, credentials, channels, and skills.
-- OpenClaw as a first-class managed agent.
+- OpenClaw and NanoClaw as first-class managed agents.
 - Guardrails for suspicious inputs, leaked credentials, and risky actions.
 - Jobs, logs, runtime health, and setup state in one operator surface.
 

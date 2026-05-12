@@ -24,6 +24,24 @@ explicitly testing native Windows fallback behavior.
 
 ## Before Pushing
 
+## Commit Attribution
+
+Commits intended for the main Armorer history should use the Armorer machine
+user identity instead of a personal identity.
+
+After the `armorer-bot` GitHub account exists and has access to this repository,
+configure this clone with:
+
+```bash
+scripts/git/configure-armorer-identity.sh armorer-bot
+```
+
+This sets the local Git author to `Armorer` and the bot account's GitHub noreply
+email. Add `Co-authored-by:` trailers when Cristian, Daniel, or an agent did
+meaningful work that should remain visible in the audit trail.
+
+See [docs/github_machine_user.md](docs/github_machine_user.md).
+
 Run the focused tests for the area you changed. For broad changes, run:
 
 ```bash

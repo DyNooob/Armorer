@@ -13,6 +13,7 @@ class KnownAgent:
     aliases: List[str]
     repo_url: str = ""
     compose_subdir: str = "."
+    runtime_kind: str = "compose"
     startup_services: List[str] = field(default_factory=list)
     project_name: Optional[str] = None
     playbook: Optional[str] = None
@@ -40,6 +41,7 @@ class AgentPlaybook:
     id: str
     repo_url: str
     compose_subdir: str = "."
+    runtime_kind: str = "compose"
     startup_services: List[str] = field(default_factory=list)
     startup_timeout_seconds: int = 120
     monitor_targets: List[str] = field(default_factory=list)
@@ -77,6 +79,7 @@ def _load() -> List[KnownAgent]:
                 aliases=[str(a) for a in item.get("aliases", []) if a],
                 repo_url=str(item.get("repo_url", "")).strip(),
                 compose_subdir=str(item.get("compose_subdir", ".")).strip() or ".",
+                runtime_kind=str(item.get("runtime_kind", "compose")).strip().lower() or "compose",
                 startup_services=[str(s) for s in item.get("startup_services", []) if s],
                 project_name=(str(item.get("project_name")).strip() if item.get("project_name") else None),
                 playbook=(str(item.get("playbook")).strip() if item.get("playbook") else None),
@@ -120,12 +123,12 @@ def _load_playbook(name: str) -> Optional[AgentPlaybook]:
         )
     run_cmd_objs: List[PlaybookRunCommand] = []
     for c in run.get("commands", []) if isinstance(run.get("commands"), list) else []:
-        if not isinstance(c, dict) or not c.get("command") or not c.get("service"):
+        if not isinstance(c, dict) or not c.get("command"):
             continue
         run_cmd_objs.append(
             PlaybookRunCommand(
                 label=str(c.get("label", "run")).strip(),
-                service=str(c.get("service")).strip(),
+                service=str(c.get("service", "host")).strip() or "host",
                 command=str(c.get("command")).strip(),
                 category=str(c.get("category", "run")).strip() or "run",
                 description=str(c.get("description", "")).strip(),
@@ -135,6 +138,7 @@ def _load_playbook(name: str) -> Optional[AgentPlaybook]:
         id=str(raw.get("id", name)).strip(),
         repo_url=str(raw.get("repo_url", "")).strip(),
         compose_subdir=str(raw.get("compose_subdir", ".")).strip() or ".",
+        runtime_kind=str(raw.get("runtime_kind", "compose")).strip().lower() or "compose",
         startup_services=[str(s) for s in run.get("startup_services", []) if s],
         startup_timeout_seconds=int(run.get("startup_timeout_seconds", 120) or 120),
         monitor_targets=[str(t) for t in raw.get("monitor_targets", []) if t],
@@ -178,6 +182,7 @@ def resolve_playbook(name_or_url: str) -> Optional[AgentPlaybook]:
             id=spec.id,
             repo_url=spec.repo_url,
             compose_subdir=spec.compose_subdir,
+            runtime_kind=spec.runtime_kind,
             startup_services=spec.startup_services or [],
             startup_timeout_seconds=120,
             monitor_targets=[],

@@ -1,13 +1,4 @@
 agents:
-  - id: autogpt
-    aliases:
-      - autogpt
-      - AutoGPT
-      - significant-gravitas/autogpt
-      - https://github.com/Significant-Gravitas/AutoGPT.git
-      - https://github.com/Significant-Gravitas/AutoGPT
-    playbook: autogpt
-
   - id: openclaw
     aliases:
       - openclaw
@@ -17,67 +8,19 @@ agents:
       - https://github.com/openclaw/openclaw
     playbook: openclaw
 
-  - id: openhands
+  - id: nanoclaw
     aliases:
-      - openhands
-      - OpenHands
-      - opendevin
-      - OpenDevin
-      - OpenHands/OpenHands
-      - All-Hands-AI/OpenHands
-      - https://github.com/OpenHands/OpenHands.git
-      - https://github.com/OpenHands/OpenHands
-      - https://github.com/All-Hands-AI/OpenHands.git
-      - https://github.com/All-Hands-AI/OpenHands
-    playbook: openhands
+      - nanoclaw
+      - NanoClaw
+      - nanocoai/nanoclaw
+      - qwibitai/nanoclaw
+      - https://github.com/nanocoai/nanoclaw.git
+      - https://github.com/nanocoai/nanoclaw
+      - https://github.com/qwibitai/nanoclaw.git
+      - https://github.com/qwibitai/nanoclaw
+    playbook: nanoclaw
 
-  - id: open-webui
+  - id: hermes
     aliases:
-      - open-webui
-      - Open WebUI
-      - OpenWebUI
-      - open-webui/open-webui
-      - https://github.com/open-webui/open-webui.git
-      - https://github.com/open-webui/open-webui
-    playbook: open-webui
-
-  - id: librechat
-    aliases:
-      - librechat
-      - LibreChat
-      - danny-avila/LibreChat
-      - https://github.com/danny-avila/LibreChat.git
-      - https://github.com/danny-avila/LibreChat
-    playbook: librechat
-
-  - id: anythingllm
-    aliases:
-      - anythingllm
-      - AnythingLLM
-      - anything-llm
-      - Mintplex-Labs/anything-llm
-      - https://github.com/Mintplex-Labs/anything-llm.git
-      - https://github.com/Mintplex-Labs/anything-llm
-    playbook: anythingllm
-
-  - id: flowise
-    aliases:
-      - flowise
-      - Flowise
-      - flowiseai/flowise
-      - https://github.com/FlowiseAI/Flowise.git
-      - https://github.com/FlowiseAI/Flowise
-    repo_url: https://github.com/FlowiseAI/Flowise.git
-    compose_subdir: docker
-    startup_services: []
-
-  - id: langflow
-    aliases:
-      - langflow
-      - Langflow
-      - langflow-ai/langflow
-      - https://github.com/langflow-ai/langflow.git
-      - https://github.com/langflow-ai/langflow
-    repo_url: https://github.com/langflow-ai/langflow.git
-    compose_subdir: docker_example
-    startup_services: []
+      - hermes
+      - Hermes

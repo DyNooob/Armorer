@@ -250,6 +250,18 @@ services:
     assert data["gateway"]["controlUi"]["allowedOrigins"]
 
 
+def test_ensure_openclaw_runtime_bootstrap_preserves_runtime_secrets_in_compose_env(tmp_path):
+    (tmp_path / ".env").write_text("OPENCLAW_IMAGE=openclaw:armorer-current\n")
+    (tmp_path / ".openclaw").mkdir()
+    (tmp_path / ".openclaw" / ".env").write_text("GEMINI_API_KEY=gm-existing\n")
+
+    ensure_openclaw_runtime_bootstrap(tmp_path)
+
+    env_text = (tmp_path / ".env").read_text()
+    assert "OPENCLAW_IMAGE=openclaw:armorer-current" in env_text
+    assert "GEMINI_API_KEY=gm-existing" in env_text
+
+
 def test_repair_openclaw_runtime_access_ignores_stale_nested_workspace(tmp_path, monkeypatch):
     config_dir = tmp_path / ".openclaw"
     workspace_dir = tmp_path / "workspace"
@@ -271,6 +283,29 @@ def test_repair_openclaw_runtime_access_ignores_stale_nested_workspace(tmp_path,
 
     monkeypatch.setattr(Path, "chmod", fake_chmod)
     monkeypatch.setattr(os, "chown", lambda *args, **kwargs: None)
+
+    issues = _repair_openclaw_runtime_access(tmp_path, config_path, runtime_env_path)
+
+    assert issues == []
+
+
+def test_repair_openclaw_runtime_access_ignores_broken_runtime_symlinks(tmp_path, monkeypatch):
+    config_dir = tmp_path / ".openclaw"
+    workspace_dir = tmp_path / "workspace"
+    plugin_dist = config_dir / "plugin-runtime-deps" / "openclaw-current" / "dist"
+    browser_profile = config_dir / "browser" / "openclaw" / "user-data"
+    plugin_dist.mkdir(parents=True)
+    browser_profile.mkdir(parents=True)
+    workspace_dir.mkdir(parents=True)
+    config_path = config_dir / "openclaw.json"
+    runtime_env_path = config_dir / ".env"
+    config_path.write_text("{}\n")
+    runtime_env_path.write_text("GEMINI_API_KEY=test\n")
+    (plugin_dist / "missing-plugin.js").symlink_to(plugin_dist / "missing-target.js")
+    (browser_profile / "SingletonLock").symlink_to(browser_profile / "gone")
+
+    monkeypatch.setattr(os, "chown", lambda *args, **kwargs: None)
+    monkeypatch.setattr("armorer.apps.openclaw.config_adapter.platform.system", lambda: "Linux")
 
     issues = _repair_openclaw_runtime_access(tmp_path, config_path, runtime_env_path)
 

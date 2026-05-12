@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
+import sqlite3
 import subprocess
 import sys
 import time
@@ -86,6 +88,8 @@ except ModuleNotFoundError:
         return _CredentialInterception()
 from armorer.tailscale import tailscale_host_is_local_machine, tailscale_serve_status_summary, tailscale_status_summary
 from armorer.tools.orchestrator import list_agents_structured
+from armorer.tools.orchestrator import start_run_agent_job
+from armorer.apps import host_process
 
 
 _SECRET_PATTERNS = (
@@ -423,6 +427,8 @@ def sanitize_job_payload(payload: dict[str, Any]) -> dict[str, Any]:
     safe = dict(payload)
     if isinstance(safe.get("message"), str):
         safe["message"] = _redact_text(safe["message"])
+    if isinstance(safe.get("command"), str):
+        safe["command"] = _redact_text(safe["command"])
     if isinstance(safe.get("recent_output"), list):
         safe["recent_output"] = [_redact_text(str(line)) for line in safe["recent_output"][-80:]]
     result = safe.get("result")
@@ -1727,6 +1733,7 @@ def installed_agents_summary() -> dict[str, Any]:
             {
                 "alias": a.name,
                 "agent_id": a.agent_id or a.name,
+                "install_type": getattr(a, "install_type", "docker-compose"),
                 "install_path": a.install_path,
                 "description": a.description,
                 "run_commands": list(a.run_commands or []),
@@ -1740,6 +1747,952 @@ def installed_agents_summary() -> dict[str, Any]:
             }
             for a in apps
         ],
+    }
+
+
+def _resolve_nanoclaw_app(agent: str) -> tuple[bool, str, Any | None, Path | None]:
+    alias = str(agent or "").strip()
+    if not alias:
+        return False, "NanoClaw agent alias is required.", None, None
+    reg = AppRegistry()
+    app = reg.get_app(alias)
+    if not app:
+        return False, f"Armorer could not find an installed NanoClaw agent named {alias}.", None, None
+    agent_id = str(app.agent_id or app.name or "").strip().lower()
+    if agent_id != "nanoclaw":
+        return False, f"Agent '{alias}' is not a NanoClaw install.", None, None
+    install_dir = Path(str(app.install_path or "")).expanduser()
+    if not install_dir.exists():
+        return False, f"NanoClaw install path no longer exists: {install_dir}", app, install_dir
+    return True, "", app, install_dir
+
+
+def _read_nanoclaw_env(install_dir: Path) -> dict[str, str]:
+    env_path = install_dir / ".env"
+    out: dict[str, str] = {}
+    try:
+        lines = env_path.read_text(encoding="utf-8").splitlines()
+    except Exception:
+        return out
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in stripped:
+            continue
+        key, value = stripped.split("=", 1)
+        out[key.strip()] = value.strip().strip('"').strip("'")
+    return out
+
+
+def _nanoclaw_db_counts(install_dir: Path) -> dict[str, Any]:
+    db_path = install_dir / "data" / "v2.db"
+    if not db_path.exists():
+        return {
+            "present": False,
+            "users": 0,
+            "agent_groups": 0,
+            "messaging_group_agents": 0,
+            "cli_display_name": "",
+        }
+    counts: dict[str, Any] = {"present": True}
+    try:
+        with sqlite3.connect(str(db_path), timeout=2.0) as conn:
+            for table in ("users", "agent_groups", "messaging_group_agents"):
+                try:
+                    counts[table] = int(conn.execute(f"select count(*) from {table}").fetchone()[0] or 0)
+                except Exception:
+                    counts[table] = 0
+            try:
+                row = conn.execute(
+                    "select display_name from users where id = 'cli:local' limit 1"
+                ).fetchone()
+                counts["cli_display_name"] = str(row[0] or "") if row else ""
+            except Exception:
+                counts["cli_display_name"] = ""
+    except Exception as exc:
+        counts.update({"present": True, "error": str(exc)})
+    return counts
+
+
+def _nanoclaw_groups_and_config(install_dir: Path) -> dict[str, Any]:
+    db_path = install_dir / "data" / "v2.db"
+    if not db_path.exists():
+        return {"groups": [], "primary_group_id": "", "primary_config": {}}
+    try:
+        with sqlite3.connect(str(db_path), timeout=2.0) as conn:
+            conn.row_factory = sqlite3.Row
+            groups = [
+                dict(row)
+                for row in conn.execute(
+                    "select id, name, folder from agent_groups order by created_at asc"
+                ).fetchall()
+            ]
+            primary_group_id = str(groups[0]["id"]) if groups else ""
+            config: dict[str, Any] = {}
+            if primary_group_id:
+                row = conn.execute(
+                    "select * from container_configs where agent_group_id = ?",
+                    (primary_group_id,),
+                ).fetchone()
+                if row:
+                    config = dict(row)
+            return {
+                "groups": groups,
+                "primary_group_id": primary_group_id,
+                "primary_config": config,
+            }
+    except Exception as exc:
+        return {"groups": [], "primary_group_id": "", "primary_config": {}, "error": str(exc)}
+
+
+def _nanoclaw_telegram_pairing_state(install_dir: Path) -> dict[str, Any]:
+    db_path = install_dir / "data" / "v2.db"
+    if not db_path.exists():
+        return {"paired": False, "paired_groups": 0}
+    try:
+        with sqlite3.connect(str(db_path), timeout=2.0) as conn:
+            count = int(
+                conn.execute(
+                    """
+                    select count(*)
+                      from messaging_groups
+                     where channel_type = 'telegram'
+                       and coalesce(denied_at, '') = ''
+                    """
+                ).fetchone()[0]
+                or 0
+            )
+        return {"paired": count > 0, "paired_groups": count}
+    except Exception as exc:
+        return {"paired": False, "paired_groups": 0, "error": str(exc)}
+
+
+def _update_nanoclaw_primary_group_config(
+    install_dir: Path,
+    *,
+    provider: str,
+    model: str,
+    assistant_name: str,
+) -> None:
+    state = _nanoclaw_groups_and_config(install_dir)
+    group_id = str(state.get("primary_group_id") or "").strip()
+    if not group_id:
+        return
+    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    with sqlite3.connect(str(install_dir / "data" / "v2.db"), timeout=4.0) as conn:
+        conn.execute(
+            """
+            update container_configs
+               set provider = ?,
+                   model = ?,
+                   assistant_name = ?,
+                   updated_at = ?
+             where agent_group_id = ?
+            """,
+            (provider or None, model or None, assistant_name or None, now, group_id),
+        )
+        conn.commit()
+
+
+def _docker_status() -> dict[str, Any]:
+    try:
+        result = subprocess.run(
+            ["docker", "info", "--format", "{{json .ServerVersion}}"],
+            capture_output=True,
+            text=True,
+            timeout=8,
+            check=False,
+        )
+    except FileNotFoundError:
+        return {"available": False, "running": False, "message": "Docker CLI is not installed."}
+    except Exception as exc:
+        return {"available": True, "running": False, "message": str(exc)}
+    if result.returncode != 0:
+        return {
+            "available": True,
+            "running": False,
+            "message": (result.stderr or result.stdout or "Docker is not running.").strip(),
+        }
+    return {"available": True, "running": True, "message": "Docker is running."}
+
+
+def _nanoclaw_container_images() -> list[str]:
+    try:
+        result = subprocess.run(
+            ["docker", "image", "ls", "--format", "{{.Repository}}:{{.Tag}}", "nanoclaw-agent-v2-*"],
+            capture_output=True,
+            text=True,
+            timeout=8,
+            check=False,
+        )
+    except Exception:
+        return []
+    if result.returncode != 0:
+        return []
+    return [line.strip() for line in (result.stdout or "").splitlines() if line.strip()]
+
+
+_NANOCLAW_PROVIDER_MODELS: dict[str, list[str]] = {
+    "claude": [
+        "claude-sonnet-4-5-20250514",
+        "claude-opus-4-5-20251101",
+        "claude-haiku-4-5-20251001",
+        "sonnet",
+        "opus",
+        "haiku",
+    ],
+    "codex": [
+        "gpt-5.4",
+        "gpt-5.4-mini",
+        "gpt-5",
+        "gpt-4.1",
+    ],
+    "opencode": [
+        "opencode/default",
+        "openai/gpt-5.4",
+        "anthropic/claude-sonnet-4-6",
+        "google/gemini-2.5-pro",
+        "deepseek/deepseek-v3.2",
+    ],
+    "ollama": [
+        "llama3.2",
+        "qwen2.5-coder",
+        "mistral",
+    ],
+    "mock": ["mock"],
+}
+
+_NANOCLAW_PROVIDER_DEFAULTS: dict[str, str] = {
+    "claude": "claude-sonnet-4-5-20250514",
+    "codex": "gpt-5.4",
+    "opencode": "opencode/default",
+    "ollama": "llama3.2",
+    "mock": "mock",
+}
+
+
+def _nanoclaw_provider_file_installed(install_dir: Path, provider: str) -> bool:
+    provider_name = provider.strip().lower()
+    if provider_name in {"claude", "mock"}:
+        return True
+    required = [
+        install_dir / "src" / "providers" / f"{provider_name}.ts",
+        install_dir / "container" / "agent-runner" / "src" / "providers" / f"{provider_name}.ts",
+    ]
+    return all(path.exists() for path in required)
+
+
+def _nanoclaw_provider_import_present(install_dir: Path, provider: str) -> bool:
+    provider_name = provider.strip().lower()
+    if provider_name in {"claude", "mock"}:
+        return True
+    expected = f"./{provider_name}.js"
+    barrels = [
+        install_dir / "src" / "providers" / "index.ts",
+        install_dir / "container" / "agent-runner" / "src" / "providers" / "index.ts",
+    ]
+    for barrel in barrels:
+        try:
+            if expected not in barrel.read_text(encoding="utf-8"):
+                return False
+        except OSError:
+            return False
+    return True
+
+
+def _nanoclaw_installed_providers(install_dir: Path) -> list[str]:
+    providers = ["claude"]
+    for provider in ("codex", "opencode"):
+        if _nanoclaw_provider_file_installed(install_dir, provider) and _nanoclaw_provider_import_present(install_dir, provider):
+            providers.append(provider)
+    providers.append("mock")
+    return providers
+
+
+def _nanoclaw_provider_addons(install_dir: Path) -> list[dict[str, Any]]:
+    addons = [
+        {
+            "key": "codex",
+            "name": "Codex",
+            "skill": "/add-codex",
+            "summary": "OpenAI Codex provider with ChatGPT subscription or OPENAI_API_KEY auth.",
+            "credential_hint": "Run Codex login on the host or provide OPENAI_API_KEY after the provider skill is installed.",
+        },
+        {
+            "key": "opencode",
+            "name": "OpenCode",
+            "skill": "/add-opencode",
+            "summary": "OpenRouter, OpenAI, Google, DeepSeek, and other backends through OpenCode.",
+            "credential_hint": "Configure OpenCode credentials after the provider skill is installed.",
+        },
+        {
+            "key": "ollama",
+            "name": "Ollama",
+            "skill": "/add-ollama-provider",
+            "summary": "Local open-weight models through Ollama's Anthropic-compatible API path.",
+            "credential_hint": "Requires a running Ollama server and a pulled local model.",
+        },
+    ]
+    for addon in addons:
+        provider = str(addon["key"])
+        addon["installed"] = provider == "ollama" and bool(_read_nanoclaw_env(install_dir).get("ANTHROPIC_BASE_URL", "").startswith("http://localhost:11434")) or (
+            provider != "ollama" and _nanoclaw_provider_file_installed(install_dir, provider) and _nanoclaw_provider_import_present(install_dir, provider)
+        )
+        addon["available"] = (install_dir / ".claude" / "skills" / str(addon["skill"]).lstrip("/") / "SKILL.md").exists()
+    return addons
+
+
+def _nanoclaw_provider_install_python(provider: str) -> str:
+    if provider == "codex":
+        files = [
+            "src/providers/codex.ts",
+            "container/agent-runner/src/providers/codex.ts",
+            "container/agent-runner/src/providers/codex-app-server.ts",
+            "container/agent-runner/src/providers/codex.factory.test.ts",
+        ]
+        docker_updates = r"""
+ensure_after("container/Dockerfile", "ARG CLAUDE_CODE_VERSION=", "ARG CODEX_VERSION=0.124.0\n")
+ensure_before(
+    "container/Dockerfile",
+    "# ---- ncl CLI wrapper",
+    """ + repr(
+            "\nRUN --mount=type=cache,target=/root/.cache/pnpm \\\n"
+            "    pnpm install -g \"@openai/codex@${CODEX_VERSION}\"\n\n"
+        ) + r""",
+)
+"""
+    elif provider == "opencode":
+        files = [
+            "src/providers/opencode.ts",
+            "container/agent-runner/src/providers/opencode.ts",
+            "container/agent-runner/src/providers/mcp-to-opencode.ts",
+            "container/agent-runner/src/providers/mcp-to-opencode.test.ts",
+            "container/agent-runner/src/providers/opencode.factory.test.ts",
+        ]
+        docker_updates = r"""
+ensure_after("container/Dockerfile", "ARG VERCEL_VERSION=", "ARG OPENCODE_VERSION=1.4.17\n")
+ensure_before(
+    "container/Dockerfile",
+    "# ---- ncl CLI wrapper",
+    """ + repr(
+            "\nRUN --mount=type=cache,target=/root/.cache/pnpm \\\n"
+            "    pnpm install -g \"opencode-ai@${OPENCODE_VERSION}\"\n\n"
+        ) + r""",
+)
+update_json_dependency("container/agent-runner/package.json", "dependencies", "@opencode-ai/sdk", "1.4.17")
+"""
+    else:
+        return ""
+
+    file_list = repr(files)
+    provider_import = repr(f"import './{provider}.js';\n")
+    return f"""
+import json
+import pathlib
+import subprocess
+import sys
+
+root = pathlib.Path.cwd()
+provider = {provider!r}
+files = {file_list}
+
+def run(cmd):
+    print("+", " ".join(cmd), flush=True)
+    subprocess.run(cmd, check=True)
+
+def ensure_after(path, marker, insertion):
+    target = root / path
+    text = target.read_text(encoding="utf-8")
+    if insertion.strip() in text:
+        return
+    lines = text.splitlines(keepends=True)
+    for index, line in enumerate(lines):
+        if marker in line:
+            lines.insert(index + 1, insertion)
+            target.write_text("".join(lines), encoding="utf-8")
+            return
+    raise SystemExit(f"Could not find marker {{marker!r}} in {{path}}")
+
+def ensure_before(path, marker, insertion):
+    target = root / path
+    text = target.read_text(encoding="utf-8")
+    if insertion.strip() in text:
+        return
+    index = text.find(marker)
+    if index < 0:
+        raise SystemExit(f"Could not find marker {{marker!r}} in {{path}}")
+    target.write_text(text[:index] + insertion + text[index:], encoding="utf-8")
+
+def append_import(path, import_line):
+    target = root / path
+    text = target.read_text(encoding="utf-8")
+    if import_line.strip() in text:
+        return
+    if not text.endswith("\\n"):
+        text += "\\n"
+    target.write_text(text + import_line, encoding="utf-8")
+
+def update_json_dependency(path, section, name, version):
+    target = root / path
+    data = json.loads(target.read_text(encoding="utf-8"))
+    data.setdefault(section, {{}})[name] = version
+    target.write_text(json.dumps(data, indent=2) + "\\n", encoding="utf-8")
+
+run(["git", "fetch", "origin", "providers"])
+for file_path in files:
+    content = subprocess.check_output(["git", "show", f"origin/providers:{{file_path}}"], text=True)
+    target = root / file_path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(content, encoding="utf-8")
+append_import("src/providers/index.ts", {provider_import})
+append_import("container/agent-runner/src/providers/index.ts", {provider_import})
+{docker_updates}
+"""
+
+
+def _nanoclaw_armorer_gateway_patch_python() -> str:
+    return r'''
+import pathlib
+
+root = pathlib.Path.cwd()
+
+def replace_once(path, old, new):
+    target = root / path
+    text = target.read_text(encoding="utf-8")
+    if new in text:
+        return
+    if old not in text:
+        raise SystemExit(f"Could not find expected text in {path}")
+    target.write_text(text.replace(old, new, 1), encoding="utf-8")
+
+replace_once(
+    "src/config.ts",
+    "const envConfig = readEnvFile(['ASSISTANT_NAME', 'ASSISTANT_HAS_OWN_NUMBER', 'ONECLI_URL', 'ONECLI_API_KEY', 'TZ']);",
+    "const envConfig = readEnvFile(['ASSISTANT_NAME', 'ASSISTANT_HAS_OWN_NUMBER', 'ONECLI_URL', 'ONECLI_API_KEY', 'ONECLI_DISABLED', 'NANOCLAW_ONECLI_DISABLED', 'TZ']);",
+)
+replace_once(
+    "src/config.ts",
+    "export const ONECLI_API_KEY = process.env.ONECLI_API_KEY || envConfig.ONECLI_API_KEY;",
+    "export const ONECLI_API_KEY = process.env.ONECLI_API_KEY || envConfig.ONECLI_API_KEY;\nexport const ONECLI_DISABLED = ['1', 'true', 'yes'].includes(String(process.env.ONECLI_DISABLED || process.env.NANOCLAW_ONECLI_DISABLED || envConfig.ONECLI_DISABLED || envConfig.NANOCLAW_ONECLI_DISABLED || '').toLowerCase());",
+)
+replace_once(
+    "src/container-runner.ts",
+    "  ONECLI_API_KEY,\n  ONECLI_URL,\n  TIMEZONE,",
+    "  ONECLI_API_KEY,\n  ONECLI_DISABLED,\n  ONECLI_URL,\n  TIMEZONE,",
+)
+replace_once(
+    "src/container-runner.ts",
+    """  // OneCLI gateway — injects HTTPS_PROXY + certs so container API calls
+  // are routed through the agent vault for credential injection. Treated as
+  // a transient hard failure: if we can't wire the gateway, we don't spawn.
+  // The caller (router or host-sweep) catches the throw, leaves the inbound
+  // message pending, and the next sweep tick retries.
+  if (agentIdentifier) {
+    await onecli.ensureAgent({ name: agentGroup.name, identifier: agentIdentifier });
+  }
+  const onecliApplied = await onecli.applyContainerConfig(args, { addHostMapping: false, agent: agentIdentifier });
+  if (!onecliApplied) {
+    throw new Error('OneCLI gateway not applied — refusing to spawn container without credentials');
+  }
+  log.info('OneCLI gateway applied', { containerName });
+""",
+    """  // OneCLI gateway — recommended for managed credential injection. Armorer
+  // can also run NanoClaw in local credential mode, where explicit provider
+  // credentials from .env are passed directly to the container instead.
+  if (ONECLI_DISABLED) {
+    log.warn('OneCLI gateway disabled; using local provider credentials', { containerName });
+  } else {
+    if (agentIdentifier) {
+      await onecli.ensureAgent({ name: agentGroup.name, identifier: agentIdentifier });
+    }
+    const onecliApplied = await onecli.applyContainerConfig(args, { addHostMapping: false, agent: agentIdentifier });
+    if (!onecliApplied) {
+      throw new Error('OneCLI gateway not applied — refusing to spawn container without credentials');
+    }
+    log.info('OneCLI gateway applied', { containerName });
+  }
+""",
+)
+replace_once(
+    "src/providers/claude.ts",
+    "  const dotenv = readEnvFile(['ANTHROPIC_BASE_URL']);",
+    "  const dotenv = readEnvFile(['ANTHROPIC_BASE_URL', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ONECLI_DISABLED', 'NANOCLAW_ONECLI_DISABLED']);",
+)
+replace_once(
+    "src/providers/claude.ts",
+    """  if (dotenv.ANTHROPIC_BASE_URL) {
+    env.ANTHROPIC_BASE_URL = dotenv.ANTHROPIC_BASE_URL;
+    env.ANTHROPIC_AUTH_TOKEN = 'placeholder';
+  }
+""",
+    """  if (dotenv.ANTHROPIC_BASE_URL) {
+    env.ANTHROPIC_BASE_URL = dotenv.ANTHROPIC_BASE_URL;
+  }
+  const onecliDisabled = ['1', 'true', 'yes'].includes(String(dotenv.ONECLI_DISABLED || dotenv.NANOCLAW_ONECLI_DISABLED || process.env.ONECLI_DISABLED || process.env.NANOCLAW_ONECLI_DISABLED || '').toLowerCase());
+  const localToken = dotenv.ANTHROPIC_API_KEY || dotenv.ANTHROPIC_AUTH_TOKEN;
+  if (onecliDisabled && localToken) {
+    env.ANTHROPIC_API_KEY = localToken;
+    env.ANTHROPIC_AUTH_TOKEN = localToken;
+  } else if (dotenv.ANTHROPIC_BASE_URL) {
+    env.ANTHROPIC_AUTH_TOKEN = 'placeholder';
+  }
+""",
+)
+print("[armorer] NanoClaw local credential gateway compatibility is installed.")
+'''
+
+
+def install_nanoclaw_provider_addon(agent: str, provider: str) -> dict[str, Any]:
+    ok, message, app, install_dir = _resolve_nanoclaw_app(agent)
+    if not ok or app is None or install_dir is None:
+        return {"ok": False, "message": message}
+    provider_name = str(provider or "").strip().lower()
+    valid = {"codex", "opencode", "ollama"}
+    if provider_name not in valid:
+        return {"ok": False, "message": f"NanoClaw provider add-on '{provider_name}' is not supported by Armorer yet."}
+    if provider_name in {"codex", "opencode"} and provider_name in _nanoclaw_installed_providers(install_dir):
+        return {"ok": False, "message": f"NanoClaw provider '{provider_name}' is already installed. Refresh setup to select it."}
+
+    if provider_name == "ollama":
+        steps = [
+            "printf '%s\\n' '[armorer] Checking local Ollama server'",
+            "if curl -fsS http://localhost:11434/api/tags >/tmp/armorer-ollama-tags.json; then cat /tmp/armorer-ollama-tags.json; else printf '%s\\n' '[armorer] Ollama is not reachable at http://localhost:11434. Install/start Ollama and pull a model before enabling this provider.'; exit 2; fi",
+            "printf '%s\\n' '[armorer] Ollama is available. Refresh NanoClaw setup, then choose Claude with an Anthropic-compatible local base URL or complete /add-ollama-provider from NanoClaw for a specific agent group/model.'",
+        ]
+        command = "bash -c " + shlex.quote("set -e\n" + "\n".join(steps))
+    else:
+        script = _nanoclaw_provider_install_python(provider_name)
+        steps = [
+            f"printf '%s\\n' '[armorer] Installing NanoClaw {provider_name} provider add-on'",
+            f"{shlex.quote(sys.executable)} - <<'PY'\n{script}\nPY",
+            "printf '%s\\n' '[armorer] Building NanoClaw host code'",
+            "pnpm run build",
+            "printf '%s\\n' '[armorer] Installing NanoClaw agent-runner dependencies'",
+            "cd container/agent-runner && bun install && cd -",
+            "printf '%s\\n' '[armorer] Typechecking NanoClaw agent runner'",
+            "pnpm exec tsc -p container/agent-runner/tsconfig.json --noEmit",
+            "printf '%s\\n' '[armorer] Rebuilding NanoClaw agent container image'",
+            "./container/build.sh",
+            "printf '%s\\n' '[armorer] Provider add-on installed. Refresh the NanoClaw setup page to select the new provider.'",
+        ]
+        command = "bash -c " + shlex.quote("set -e\n" + "\n".join(steps))
+
+    job = start_run_agent_job(str(app.name), mode="interactive", command=command)
+    if job.get("ok") is False:
+        return {"ok": False, "message": job.get("message", "Could not start NanoClaw provider add-on install.")}
+    return {
+        "ok": True,
+        "message": f"NanoClaw {provider_name} provider add-on install started. Watch the job, then refresh setup when it completes.",
+        "job_id": job.get("job_id"),
+        "agent": str(app.name),
+        "provider": provider_name,
+        "refresh_required": True,
+    }
+
+
+def nanoclaw_setup_summary(agent: str) -> dict[str, Any]:
+    ok, message, app, install_dir = _resolve_nanoclaw_app(agent)
+    if not ok or app is None or install_dir is None:
+        return {"ok": False, "message": message}
+    env = _read_nanoclaw_env(install_dir)
+    db = _nanoclaw_db_counts(install_dir)
+    group_state = _nanoclaw_groups_and_config(install_dir)
+    telegram_pairing = _nanoclaw_telegram_pairing_state(install_dir)
+    primary_config = dict(group_state.get("primary_config") or {})
+    runtime = host_process.host_process_status(str(app.name))
+    child_containers = host_process.nanoclaw_child_containers(
+        alias=str(app.name),
+        agent_id=str(app.agent_id or "nanoclaw"),
+        install_dir=install_dir,
+        confident_only=False,
+    )
+    docker = _docker_status()
+    images = _nanoclaw_container_images() if docker.get("running") else []
+    default_tz = env.get("TZ") or os.environ.get("TZ") or time.tzname[0] if time.tzname else "UTC"
+    cli_ready = bool(db.get("cli_display_name")) or int(db.get("agent_groups") or 0) > 0
+    container_ready = bool(child_containers) or bool(images)
+    onecli_disabled = str(env.get("ONECLI_DISABLED") or env.get("NANOCLAW_ONECLI_DISABLED") or "").strip().lower() in {"1", "true", "yes"}
+    credential_gateway = "local" if onecli_disabled else "onecli"
+    onecli_ready = bool(env.get("NANOCLAW_ONECLI_API_TOKEN") or env.get("ONECLI_API_TOKEN") or env.get("ONECLI_API_KEY"))
+    provider = str(primary_config.get("provider") or "claude").strip() or "claude"
+    model = str(primary_config.get("model") or "").strip()
+    installed_providers = _nanoclaw_installed_providers(install_dir)
+    visible_providers = ["claude", "codex", "opencode", "ollama"]
+    provider_default_models = {
+        key: value
+        for key, value in _NANOCLAW_PROVIDER_DEFAULTS.items()
+        if key in visible_providers
+    }
+    provider_models = {
+        key: value
+        for key, value in _NANOCLAW_PROVIDER_MODELS.items()
+        if key in visible_providers
+    }
+    available_channels = [
+        {
+            "key": "telegram",
+            "name": "Telegram",
+            "description": "BotFather token plus pairing code. Armorer can install the adapter and then show the pairing job.",
+            "configured": bool(env.get("TELEGRAM_BOT_TOKEN")),
+            "paired": bool(telegram_pairing.get("paired")),
+            "paired_groups": int(telegram_pairing.get("paired_groups") or 0),
+            "setup_mode": "guided",
+        },
+        {
+            "key": "slack",
+            "name": "Slack",
+            "description": "Slack bot token and signing secret. Adapter install remains NanoClaw-native after credentials are saved.",
+            "configured": bool(env.get("SLACK_BOT_TOKEN") and env.get("SLACK_SIGNING_SECRET")),
+            "setup_mode": "credentials",
+        },
+        {
+            "key": "discord",
+            "name": "Discord",
+            "description": "Discord bot token, application id, and public key.",
+            "configured": bool(env.get("DISCORD_BOT_TOKEN") and env.get("DISCORD_APPLICATION_ID") and env.get("DISCORD_PUBLIC_KEY")),
+            "setup_mode": "credentials",
+        },
+        {
+            "key": "whatsapp",
+            "name": "WhatsApp",
+            "description": "QR or pairing-code flow. Needs a live native pairing step.",
+            "configured": bool(env.get("WHATSAPP_AUTH") or (install_dir / "store" / "auth").exists()),
+            "setup_mode": "native_pairing",
+        },
+        {
+            "key": "signal",
+            "name": "Signal",
+            "description": "signal-cli account pairing. Needs a live native pairing step.",
+            "configured": bool(env.get("SIGNAL_ACCOUNT")),
+            "setup_mode": "native_pairing",
+        },
+    ]
+    configured_channels = [str(item["key"]) for item in available_channels if item.get("configured")]
+    return {
+        "ok": True,
+        "agent": str(app.name),
+        "install_path": str(install_dir),
+        "runtime": runtime,
+        "docker": docker,
+        "database": db,
+        "groups": group_state.get("groups") or [],
+        "primary_group_id": str(group_state.get("primary_group_id") or ""),
+        "model_config": {
+            "provider": provider,
+            "model": model,
+            "assistant_name": str(primary_config.get("assistant_name") or ""),
+            "provider_credential_present": bool(
+                env.get("ANTHROPIC_API_KEY")
+                or env.get("ANTHROPIC_AUTH_TOKEN")
+                or env.get("CLAUDE_CODE_OAUTH_TOKEN")
+                or env.get("ONECLI_API_KEY")
+                or env.get("NANOCLAW_ONECLI_API_TOKEN")
+            ),
+        },
+        "environment": {
+            "env_file_present": (install_dir / ".env").exists(),
+            "timezone": env.get("TZ") or "",
+            "onecli_api_host": env.get("NANOCLAW_ONECLI_API_HOST") or env.get("ONECLI_URL") or "",
+            "onecli_token_present": bool(env.get("NANOCLAW_ONECLI_API_TOKEN") or env.get("ONECLI_API_TOKEN") or env.get("ONECLI_API_KEY")),
+            "credential_gateway": credential_gateway,
+            "anthropic_token_present": bool(env.get("ANTHROPIC_AUTH_TOKEN") or env.get("ANTHROPIC_API_KEY")),
+        },
+        "channels": {
+            "enabled": configured_channels,
+            "options": available_channels,
+        },
+        "options": {
+            "providers": visible_providers,
+            "installed_providers": installed_providers,
+            "provider_default_models": provider_default_models,
+            "provider_models": provider_models,
+            "provider_addons": _nanoclaw_provider_addons(install_dir),
+        },
+        "setup": {
+            "requires_setup": bool((not cli_ready) or (credential_gateway == "onecli" and not onecli_ready)),
+            "cli_agent_ready": cli_ready,
+            "container_ready": container_ready,
+            "container_images": images,
+            "service_managed_by_armorer": True,
+            "child_containers": child_containers,
+        },
+        "defaults": {
+            "display_name": str(db.get("cli_display_name") or os.environ.get("USER") or "Operator"),
+            "agent_name": "Terminal Agent",
+            "provider": provider,
+            "model": model or provider_default_models.get(provider) or "claude-sonnet-4-5-20250514",
+            "credential_gateway": credential_gateway,
+            "enabled_channels": configured_channels or ["telegram"],
+            "timezone": default_tz or "UTC",
+            "build_container": True,
+            "init_cli_agent": not cli_ready,
+            "setup_service": False,
+        },
+    }
+
+
+def apply_nanoclaw_setup(agent: str, payload: dict[str, Any]) -> dict[str, Any]:
+    ok, message, app, install_dir = _resolve_nanoclaw_app(agent)
+    if not ok or app is None or install_dir is None:
+        return {"ok": False, "message": message}
+    display_name = str(payload.get("displayName") or "").strip()
+    if not display_name:
+        return {"ok": False, "message": "Tell NanoClaw what to call you before applying setup."}
+    agent_name = str(payload.get("agentName") or "").strip() or "Terminal Agent"
+    timezone_name = str(payload.get("timezone") or "").strip() or "UTC"
+    provider = str(payload.get("provider") or "claude").strip().lower() or "claude"
+    credential_gateway = str(payload.get("credentialGateway") or "local").strip().lower()
+    if credential_gateway not in {"local", "onecli"}:
+        credential_gateway = "local"
+    model = str(payload.get("model") or "").strip()
+    installed_providers = set(_nanoclaw_installed_providers(install_dir))
+    if provider not in installed_providers:
+        return {"ok": False, "message": f"NanoClaw provider '{provider}' is not available in this install yet."}
+    if not model:
+        model = _NANOCLAW_PROVIDER_DEFAULTS.get(provider) or "claude-sonnet-4-5-20250514"
+    _update_nanoclaw_primary_group_config(
+        install_dir,
+        provider=provider,
+        model=model,
+        assistant_name=agent_name,
+    )
+    enabled_channels = {
+        str(item or "").strip().lower()
+        for item in (payload.get("enabledChannels") or [])
+        if str(item or "").strip()
+    }
+
+    env_writes: list[tuple[str, str, bool]] = []
+
+    def add_env(key: str, value: Any, *, sync_container: bool = True) -> None:
+        text = str(value or "").strip()
+        if text:
+            env_writes.append((key, text, sync_container))
+
+    add_env("ANTHROPIC_API_KEY", payload.get("anthropicApiKey"))
+    add_env("ANTHROPIC_BASE_URL", payload.get("anthropicBaseUrl"))
+    if credential_gateway == "onecli":
+        add_env("ONECLI_DISABLED", "0")
+        add_env("NANOCLAW_ONECLI_DISABLED", "0")
+        add_env("NANOCLAW_ONECLI_API_HOST", payload.get("onecliApiHost"))
+        add_env("ONECLI_URL", payload.get("onecliApiHost"))
+        add_env("NANOCLAW_ONECLI_API_TOKEN", payload.get("onecliApiToken"))
+        add_env("ONECLI_API_KEY", payload.get("onecliApiToken"))
+    else:
+        add_env("ONECLI_DISABLED", "1")
+        add_env("NANOCLAW_ONECLI_DISABLED", "1")
+    add_env("TELEGRAM_BOT_TOKEN", payload.get("telegramBotToken"))
+    add_env("SLACK_BOT_TOKEN", payload.get("slackBotToken"))
+    add_env("SLACK_SIGNING_SECRET", payload.get("slackSigningSecret"))
+    add_env("DISCORD_BOT_TOKEN", payload.get("discordBotToken"))
+    add_env("DISCORD_APPLICATION_ID", payload.get("discordApplicationId"))
+    add_env("DISCORD_PUBLIC_KEY", payload.get("discordPublicKey"))
+
+    steps: list[str] = [
+        "printf '%s\\n' '[armorer] Checking NanoClaw environment'",
+        "pnpm exec tsx setup/index.ts --step environment",
+        "printf '%s\\n' '[armorer] Installing Armorer NanoClaw gateway compatibility'",
+        f"{shlex.quote(sys.executable)} - <<'PY'\n{_nanoclaw_armorer_gateway_patch_python()}\nPY",
+        "printf '%s\\n' '[armorer] Rebuilding NanoClaw host process code'",
+        "pnpm run build",
+        "printf '%s\\n' '[armorer] Applying NanoClaw model configuration'",
+        f"printf '%s\\n' 'PROVIDER={shlex.quote(provider)} MODEL={shlex.quote(model)} GATEWAY={shlex.quote(credential_gateway)}'",
+    ]
+    for key, value, sync_container in env_writes:
+        sync_arg = " --sync-container" if sync_container else ""
+        steps.extend([
+            f"printf '%s\\n' '[armorer] Saving {key}'",
+            " ".join([
+                "pnpm",
+                "exec",
+                "tsx",
+                "setup/index.ts",
+                "--step",
+                "set-env",
+                "--key",
+                shlex.quote(key),
+                "--value",
+                shlex.quote(value),
+            ]) + sync_arg,
+        ])
+    if "telegram" in enabled_channels and str(payload.get("telegramBotToken") or "").strip():
+        steps.extend([
+            "printf '%s\\n' '[armorer] Installing Telegram adapter'",
+            f"TELEGRAM_BOT_TOKEN={shlex.quote(str(payload.get('telegramBotToken') or '').strip())} bash setup/add-telegram.sh",
+            "printf '%s\\n' '[armorer] Telegram adapter is installed. Pairing can be completed from the live job output or a follow-up pairing action.'",
+        ])
+    if bool(payload.get("buildContainer", True)):
+        steps.extend([
+            "printf '%s\\n' '[armorer] Building or verifying NanoClaw container image'",
+            "pnpm exec tsx setup/index.ts --step container",
+        ])
+    steps.extend([
+        "printf '%s\\n' '[armorer] Writing timezone'",
+        f"pnpm exec tsx setup/index.ts --step timezone --tz {shlex.quote(timezone_name)}",
+    ])
+    if bool(payload.get("initCliAgent", True)):
+        steps.extend([
+            "printf '%s\\n' '[armorer] Creating local CLI agent wiring'",
+            " ".join([
+                "pnpm",
+                "exec",
+                "tsx",
+                "setup/index.ts",
+                "--step",
+                "cli-agent",
+                "--display-name",
+                shlex.quote(display_name),
+                "--agent-name",
+                shlex.quote(agent_name),
+            ]),
+        ])
+    steps.extend([
+        "printf '%s\\n' '[armorer] Persisting model settings to the NanoClaw agent group'",
+        f"{shlex.quote(sys.executable)} - <<'PY'\n"
+        "import sqlite3\n"
+        "import time\n"
+        "from pathlib import Path\n\n"
+        f"provider = {provider!r}\n"
+        f"model = {model!r}\n"
+        f"assistant_name = {agent_name!r}\n"
+        "db_path = Path('data/v2.db')\n"
+        "now = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())\n"
+        "with sqlite3.connect(db_path) as conn:\n"
+        "    conn.row_factory = sqlite3.Row\n"
+        "    group = conn.execute('select id from agent_groups order by created_at asc limit 1').fetchone()\n"
+        "    if not group:\n"
+        "        raise SystemExit('No NanoClaw agent group was found after setup.')\n"
+        "    conn.execute('''update container_configs\n"
+        "       set provider = ?, model = ?, assistant_name = ?, updated_at = ?\n"
+        "     where agent_group_id = ?''', (provider, model, assistant_name, now, group['id']))\n"
+        "    if conn.total_changes == 0:\n"
+        "        conn.execute('''insert into container_configs\n"
+        "          (agent_group_id, provider, model, assistant_name, skills, mcp_servers, packages_apt, packages_npm, additional_mounts, updated_at, cli_scope)\n"
+        "          values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',\n"
+        "          (group['id'], provider, model, assistant_name, '\"all\"', '{}', '[]', '[]', '[]', now, 'group'))\n"
+        "    conn.commit()\n"
+        "    print(f'[armorer] Model settings written for agent group {group[\"id\"]}: {provider}/{model}')\n"
+        "PY",
+    ])
+    if bool(payload.get("setupService", False)):
+        steps.extend([
+            "printf '%s\\n' '[armorer] Installing NanoClaw native service'",
+            "pnpm exec tsx setup/index.ts --step service",
+        ])
+    else:
+        steps.append("printf '%s\\n' '[armorer] Skipping native service install; Armorer will manage NanoClaw as a host process.'")
+    command = "bash -c " + shlex.quote("set -e\n" + "\n".join(steps))
+    job = start_run_agent_job(str(app.name), mode="interactive", command=command)
+    if job.get("ok") is False:
+        return {"ok": False, "message": job.get("message", "Could not start NanoClaw setup job.")}
+    return {
+        "ok": True,
+        "message": "NanoClaw setup started. Armorer is applying the guided setup steps in a tracked job.",
+        "job_id": job.get("job_id"),
+        "agent": str(app.name),
+        "steps": [
+            "environment",
+            "model-config",
+            *(("secrets",) if env_writes else ()),
+            *(("telegram-adapter",) if "telegram" in enabled_channels and str(payload.get("telegramBotToken") or "").strip() else ()),
+            *(("container",) if bool(payload.get("buildContainer", True)) else ()),
+            "timezone",
+            *(("cli-agent",) if bool(payload.get("initCliAgent", True)) else ()),
+            *(("service",) if bool(payload.get("setupService", False)) else ()),
+        ],
+    }
+
+
+def _nanoclaw_default_run_command(app: Any) -> str:
+    for command in list(getattr(app, "run_commands", []) or []):
+        if str(command.get("category") or "").lower() == "run":
+            value = str(command.get("command") or "").strip()
+            if value:
+                return value
+    for command in list(getattr(app, "run_commands", []) or []):
+        value = str(command.get("command") or "").strip()
+        if value:
+            return value
+    return "pnpm run start"
+
+
+def start_nanoclaw_telegram_pairing(agent: str) -> dict[str, Any]:
+    ok, message, app, install_dir = _resolve_nanoclaw_app(agent)
+    if not ok or app is None or install_dir is None:
+        return {"ok": False, "message": message}
+
+    env = _read_nanoclaw_env(install_dir)
+    if not env.get("TELEGRAM_BOT_TOKEN"):
+        return {
+            "ok": False,
+            "message": "Save a Telegram bot token in NanoClaw setup before starting pairing.",
+        }
+    if not (install_dir / "setup" / "pair-telegram.ts").exists():
+        return {
+            "ok": False,
+            "message": "NanoClaw Telegram pairing is not installed yet. Apply setup first so Armorer can install the Telegram adapter.",
+        }
+
+    runtime = host_process.host_process_status(str(app.name))
+    started_runtime = False
+    if runtime.get("state") != "running":
+        started = host_process.start_host_process(
+            alias=str(app.name),
+            agent_id=str(app.agent_id or "nanoclaw"),
+            install_dir=install_dir,
+            command=_nanoclaw_default_run_command(app),
+        )
+        if not started.get("ok"):
+            return {
+                "ok": False,
+                "message": str(started.get("message") or "Could not start NanoClaw before Telegram pairing."),
+            }
+        started_runtime = True
+
+    steps = [
+        "printf '%s\\n' '[armorer] Starting NanoClaw Telegram pairing'",
+        "printf '%s\\n' '[armorer] Keep this setup page open and send the pairing code to your Telegram bot.'",
+        "pnpm exec tsx setup/index.ts --step pair-telegram",
+        "printf '%s\\n' '[armorer] Wiring paired Telegram chat to the default NanoClaw agent'",
+        f"{shlex.quote(sys.executable)} - <<'PY'\n"
+        "import random\n"
+        "import sqlite3\n"
+        "import string\n"
+        "import time\n"
+        "from pathlib import Path\n\n"
+        "db_path = Path('data/v2.db')\n"
+        "now = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())\n"
+        "def suffix():\n"
+        "    return ''.join(random.choice(string.ascii_lowercase + string.digits) for _ in range(6))\n"
+        "with sqlite3.connect(db_path) as conn:\n"
+        "    conn.row_factory = sqlite3.Row\n"
+        "    mg = conn.execute(\"select * from messaging_groups where channel_type='telegram' order by created_at desc limit 1\").fetchone()\n"
+        "    ag = conn.execute(\"select * from agent_groups order by created_at asc limit 1\").fetchone()\n"
+        "    if not mg or not ag:\n"
+        "        raise SystemExit('No paired Telegram chat or NanoClaw agent group was found.')\n"
+        "    exists = conn.execute('select 1 from messaging_group_agents where messaging_group_id=? and agent_group_id=?', (mg['id'], ag['id'])).fetchone()\n"
+        "    if not exists:\n"
+        "        conn.execute('''insert into messaging_group_agents\n"
+        "           (id, messaging_group_id, agent_group_id, session_mode, priority, created_at,\n"
+        "            engage_mode, engage_pattern, sender_scope, ignored_message_policy)\n"
+        "           values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',\n"
+        "           (f'mga-{int(time.time()*1000)}-{suffix()}', mg['id'], ag['id'], 'shared', 0, now, 'pattern', '.', 'all', 'drop'))\n"
+        "    dest = conn.execute('select 1 from agent_destinations where agent_group_id=? and target_type=? and target_id=?', (ag['id'], 'channel', mg['id'])).fetchone()\n"
+        "    if not dest:\n"
+        "        conn.execute('insert into agent_destinations (agent_group_id, local_name, target_type, target_id, created_at) values (?, ?, ?, ?, ?)', (ag['id'], 'telegram-dm', 'channel', mg['id'], now))\n"
+        "    conn.commit()\n"
+        "    print(f\"[armorer] Telegram chat wired to agent group {ag['id']}\")\n"
+        "PY",
+    ]
+    command = "bash -c " + shlex.quote("set -e\n" + "\n".join(steps))
+    job = start_run_agent_job(str(app.name), mode="interactive", command=command)
+    if job.get("ok") is False:
+        return {"ok": False, "message": job.get("message", "Could not start NanoClaw Telegram pairing.")}
+    return {
+        "ok": True,
+        "message": "NanoClaw Telegram pairing started. Send the pairing code shown in setup to your bot.",
+        "job_id": job.get("job_id"),
+        "agent": str(app.name),
+        "runtime_started": started_runtime,
     }
 
 
@@ -1830,20 +2783,23 @@ def _openclaw_setup_snapshot(agent: str) -> dict[str, Any]:
     except Exception:
         return {}
 
-    provider_env_map = {
-        "openai": "OPENAI_API_KEY",
-        "anthropic": "ANTHROPIC_API_KEY",
-        "gemini": "GEMINI_API_KEY",
-        "openrouter": "OPENROUTER_API_KEY",
-        "ollama": "OLLAMA_BASE_URL",
-    }
     channel_env_keys = {
         "telegram": ["TELEGRAM_BOT_TOKEN"],
         "discord": ["DISCORD_BOT_TOKEN"],
         "slack": ["SLACK_BOT_TOKEN", "SLACK_APP_TOKEN"],
     }
-    provider_env = provider_env_map.get(str(current.primary_provider or "").strip().lower(), "")
+    provider = str(current.primary_provider or "").strip().lower()
+    provider_env = OPENCLAW_PROVIDER_ENV_KEYS.get(provider, "")
     provider_credential_present = bool(provider_env and (cfg.find_vault_key(provider_env) or cfg.get_key(provider_env)))
+    provider_auth_ready = False
+    if provider and not provider_env:
+        try:
+            openclaw_json = json.loads((install_dir / ".openclaw" / "openclaw.json").read_text())
+        except Exception:
+            openclaw_json = {}
+        profiles = (openclaw_json.get("auth") or {}).get("profiles") if isinstance(openclaw_json, dict) else {}
+        profile = profiles.get(f"{provider}:default") if isinstance(profiles, dict) else None
+        provider_auth_ready = isinstance(profile, dict) and str(profile.get("provider") or "").strip().lower() == provider
     channel_state = {
         channel: {
             "missing_keys": [
@@ -1866,6 +2822,9 @@ def _openclaw_setup_snapshot(agent: str) -> dict[str, Any]:
             "model": current.default_model,
             "provider_credential_present": provider_credential_present,
             "channel_state": channel_state,
+        },
+        "options": {
+            "provider_auth_statuses": {provider: {"ready": provider_auth_ready}} if provider else {},
         },
     }
     return _openclaw_setup_state_from_context(context)
@@ -2719,6 +3678,47 @@ def run_openclaw_chat_turn(prompt: str, session_id: str, agent: str = "openclaw"
             app_name=normalized_agent,
             input_preview=in_scan.sanitized_text,
         )
+    should_block, block_reason = guard.should_block_input(in_scan)
+    if should_block:
+        _mark("input_blocked")
+        message = block_reason or "Blocked by Armorer Guard before reaching OpenClaw."
+        guard.append_history(
+            conversation_id=conversation_id,
+            role="assistant",
+            text=message,
+            inspection=guard.inspect_operator(message),
+        )
+        armorer_db.insert_runtime_event(
+            config_dir,
+            {
+                "ts": time.time(),
+                "agent_alias": normalized_agent,
+                "agent_id": "openclaw",
+                "event_type": "chat",
+                "subtype": "guard_blocked_prompt",
+                "severity": "critical",
+                "verdict": "blocked",
+                "raw": {
+                    "session_id": effective_session,
+                    "text": in_scan.sanitized_text[:400],
+                    "reasons": in_scan.reasons,
+                    "confidence": in_scan.confidence,
+                    "block_reason": message,
+                },
+            },
+        )
+        history = openclaw_chat_history(effective_session, limit=60, agent=normalized_agent)
+        _mark("history_load")
+        _mark("total")
+        return {
+            "ok": True,
+            "blocked": True,
+            "session_id": effective_session,
+            "message": message,
+            "raw": {},
+            "history": history.get("messages", []),
+            "timings_ms": timings,
+        }
 
     try:
         payload = _run_openclaw_agent_via_gateway(

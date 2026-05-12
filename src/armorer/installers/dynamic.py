@@ -1503,6 +1503,11 @@ class DynamicInstaller(BaseInstaller):
             )
         return out
 
+    @staticmethod
+    def _is_host_process_playbook(playbook: Any) -> bool:
+        runtime_kind = str(getattr(playbook, "runtime_kind", "") or "").strip().lower()
+        return runtime_kind.replace("-", "_") == "host_process"
+
     # ── Git flow ─────────────────────────────────────────────────────────────
 
     def _install_from_git(self):
@@ -1634,6 +1639,9 @@ class DynamicInstaller(BaseInstaller):
         if not playbook or not self.install_dir.exists():
             return False
 
+        if self._is_host_process_playbook(playbook):
+            return self._install_known_host_process_playbook(playbook)
+
         compose_dir = self._compose_dir or (self.install_dir / str(getattr(playbook, "compose_subdir", ".") or ".")).resolve()
         compose_path = None
         for name in ("docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml"):
@@ -1655,6 +1663,70 @@ class DynamicInstaller(BaseInstaller):
             },
             is_git=True,
         )
+        return True
+
+    def _install_known_host_process_playbook(self, playbook: Any) -> bool:
+        """Install catalog apps that run as a host process instead of a compose stack."""
+        app_dir = (self.install_dir / str(getattr(playbook, "compose_subdir", ".") or ".")).resolve()
+        if not app_dir.exists():
+            app_dir = self.install_dir.resolve()
+        self._compose_dir = app_dir
+
+        console.print("  [dim]Using catalog host-process playbook; skipping model-backed planning.[/dim]")
+        steps: list[Dict[str, Any]] = []
+        for pair in getattr(playbook, "env_copies", []) or []:
+            src_rel = pair.get("from", "")
+            dst_rel = pair.get("to", "")
+            if not src_rel or not dst_rel:
+                continue
+            src = app_dir / src_rel
+            dst = app_dir / dst_rel
+            if src.exists() and not dst.exists():
+                steps.append(
+                    {
+                        "type": "env_copy",
+                        "label": f"Copy {src_rel} -> {dst_rel}",
+                        "source": str(src),
+                        "target": str(dst),
+                    }
+                )
+
+        for cmd in getattr(playbook, "commands", []) or []:
+            raw_cwd = app_dir if getattr(cmd, "cwd", ".") == "." else (self.install_dir / cmd.cwd).resolve()
+            cmd_cwd = self._host_visible_path(raw_cwd)
+            if not Path(cmd_cwd).exists():
+                if bool(getattr(cmd, "required", True)):
+                    raise typer.Exit(1)
+                continue
+            steps.append(
+                {
+                    "type": "command",
+                    "label": cmd.label,
+                    "command": cmd.command,
+                    "cwd": str(cmd_cwd),
+                    "required": bool(getattr(cmd, "required", True)),
+                }
+            )
+
+        if steps:
+            self._execute_setup_sequence(steps, show_banner=True, context="host_process_playbook")
+
+        run_commands = self._verify_run_commands(self._playbook_run_commands())
+        label = "Registering with Armorer"
+        with _step_start(label):
+            self._register(
+                is_git=True,
+                run_commands=run_commands,
+                install_type="host-process",
+                register_path=app_dir,
+            )
+        _step_done(label)
+
+        self._did_autostart_after_install = False
+        console.print("  [dim]Host-process app installed. Run setup/start from Armorer when ready.[/dim]")
+        console.print()
+        console.print(f"[bold green]✅ {self.app_name} installed successfully![/bold green]")
+        console.print()
         return True
 
     def _bootstrap_known_repo(self):
@@ -3998,9 +4070,16 @@ class DynamicInstaller(BaseInstaller):
             pass
         return {"env": ".env", "main": None, "monitor_targets": [], "monitoring_mode": "hybrid"}
 
-    def _register(self, is_git: bool = False, run_commands: List[Dict[str, str]] = None):
+    def _register(
+        self,
+        is_git: bool = False,
+        run_commands: List[Dict[str, str]] = None,
+        *,
+        install_type: str = "docker-compose",
+        register_path: Optional[Path] = None,
+    ):
         discovery = self._discover_config_structure()
-        register_path = self._docker_compose_cwd
+        register_path = register_path or self._docker_compose_cwd
         playbook = self._active_playbook or resolve_playbook(self.app_name) or resolve_playbook(self.instance_name)
         tolerate_registry_failure = (
             bool(playbook)
@@ -4010,15 +4089,17 @@ class DynamicInstaller(BaseInstaller):
         metadata = AppMetadata(
             name=self.instance_name,
             install_path=str(register_path),
-            agent_id=self.app_name,
+            agent_id=str(getattr(playbook, "id", "") or self.app_name),
             installed_at=time.time(),
             description=f"Installed {self.app_name}",
+            install_type=install_type,
             config_files={
                 k: v for k, v in discovery.items() if k in ["env", "main"]
             },
             monitor_targets=discovery.get("monitor_targets", []),
             monitoring_mode=str(discovery.get("monitoring_mode", "file") or "file"),
             run_commands=run_commands or [],
+            capabilities=["host-process"] if install_type == "host-process" else [],
         )
         try:
             self.registry.add_app(metadata)

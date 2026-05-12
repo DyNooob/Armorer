@@ -252,6 +252,54 @@ def _load_json_dict(path: Path) -> Dict[str, Any]:
         return {}
 
 
+def _collect_env_secret_ids(value: Any) -> set[str]:
+    env_ids: set[str] = set()
+    if isinstance(value, dict):
+        key_ref = value.get("keyRef")
+        if isinstance(key_ref, dict) and str(key_ref.get("source") or "").strip() == "env":
+            env_id = str(key_ref.get("id") or "").strip()
+            if env_id:
+                env_ids.add(env_id)
+        if str(value.get("source") or "").strip() == "env":
+            env_id = str(value.get("id") or "").strip()
+            if env_id:
+                env_ids.add(env_id)
+        for child in value.values():
+            env_ids.update(_collect_env_secret_ids(child))
+    elif isinstance(value, list):
+        for child in value:
+            env_ids.update(_collect_env_secret_ids(child))
+    return env_ids
+
+
+def _collect_openclaw_env_secret_ids(install_dir: Path) -> set[str]:
+    env_ids: set[str] = set()
+    for rel_path in (
+        ".openclaw/openclaw.json",
+        ".openclaw/agents/main/agent/auth-profiles.json",
+        ".openclaw/agents/main/agent/models.json",
+    ):
+        env_ids.update(_collect_env_secret_ids(_load_json_dict(install_dir / rel_path)))
+    return env_ids
+
+
+def _load_armorer_secret(config_manager: ConfigManager, key_name: str) -> str:
+    key = str(key_name or "").strip()
+    if not key:
+        return ""
+    for loader in (
+        lambda: config_manager.get_scoped_secret("openclaw", key, fallback_to_global=True),
+        lambda: config_manager.get_key(key),
+    ):
+        try:
+            value = str(loader() or "").strip()
+        except Exception:
+            value = ""
+        if value:
+            return value
+    return ""
+
+
 def _save_json_dict(path: Path, data: Dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, indent=2) + "\n")
@@ -470,11 +518,20 @@ def _repair_openclaw_runtime_access(install_dir: Path, config_path: Path, runtim
 
     def _touch_permissions(path: Path, mode: int) -> None:
         try:
+            if path.is_symlink():
+                return
+        except Exception:
+            return
+        try:
             os.chown(path, _OPENCLAW_RUNTIME_UID, _OPENCLAW_RUNTIME_GID)
+        except FileNotFoundError:
+            return
         except Exception:
             pass
         try:
             path.chmod(mode)
+        except FileNotFoundError:
+            return
         except Exception as exc:
             issues.append(f"Could not set permissions on {path.name}: {exc}")
 
@@ -558,6 +615,7 @@ def _ensure_openclaw_runtime_host_alias(install_dir: Path, config: OpenClawInsta
             "OPENCLAW_BUNDLED_PLUGINS_DIR": "/app/dist/extensions",
             "OPENCLAW_PLUGIN_STAGE_DIR": "/app/dist/extensions",
             "OPENCLAW_DEFER_STARTUP_SIDECARS": "1",
+            "GIT_CONFIG_GLOBAL": "/home/node/.openclaw/.gitconfig",
         }
         for key, value in managed_env.items():
             if service_env.get(key) != value:
@@ -873,6 +931,16 @@ def apply_openclaw_instance_config(
     env_path = install_dir / ".env"
     env = _load_env_map(env_path)
     env, _ = canonicalize_openclaw_mount_env_paths(install_dir, env)
+    runtime_env_path = install_dir / ".openclaw" / ".env"
+    existing_runtime_env = _load_env_map(runtime_env_path)
+    config_manager = ConfigManager(env_path=str(env_path))
+    config_env_secret_ids = _collect_openclaw_env_secret_ids(install_dir)
+    skill_env_keys = {
+        key_name
+        for skill in discover_openclaw_skills(install_dir)
+        for key_name in dict.fromkeys([skill.primary_env, *skill.required_env])
+        if str(key_name or "").strip()
+    }
     env["OPENCLAW_IMAGE"] = resolve_openclaw_runtime_image(env)
     env.setdefault("OPENCLAW_GATEWAY_TOKEN", secrets.token_hex(32))
     gateway_token = str(env.get("OPENCLAW_GATEWAY_TOKEN") or "").strip()
@@ -885,6 +953,28 @@ def apply_openclaw_instance_config(
     provider_key = OPENCLAW_PROVIDER_ENV_KEYS.get(config.primary_provider)
     if provider_key and secrets_map.get(provider_key):
         env[provider_key] = secrets_map[provider_key]
+    for key_name, value in existing_runtime_env.items():
+        if (
+            key_name
+            and value
+            and (
+                key_name in OPENCLAW_PROVIDER_ENV_KEYS.values()
+                or key_name in _WEB_ENV_KEYS.values()
+                or key_name in {env_key for values in _CHANNEL_ENV_KEYS.values() for env_key in values}
+                or key_name in skill_env_keys
+                or key_name in config_env_secret_ids
+            )
+        ):
+            env.setdefault(key_name, value)
+
+    for key_name in config_env_secret_ids:
+        if env.get(key_name):
+            continue
+        referenced_secret = str(secrets_map.get(key_name) or existing_runtime_env.get(key_name) or "").strip()
+        if not referenced_secret:
+            referenced_secret = _load_armorer_secret(config_manager, key_name)
+        if referenced_secret:
+            env[key_name] = referenced_secret
 
     env["MODEL_PROVIDER"] = config.primary_provider
     env["Armorer_MODEL"] = config.default_model
@@ -901,10 +991,20 @@ def apply_openclaw_instance_config(
 
     _save_env_map(env_path, env)
 
-    runtime_env_path = install_dir / ".openclaw" / ".env"
-    existing_runtime_env = _load_env_map(runtime_env_path)
     runtime_env_updates: Dict[str, str] = {}
     runtime_env_managed_keys: List[str] = list(OPENCLAW_PROVIDER_ENV_KEYS.values()) + list(_WEB_ENV_KEYS.values())
+    for key_name in sorted(config_env_secret_ids):
+        if key_name not in runtime_env_managed_keys:
+            runtime_env_managed_keys.append(key_name)
+        referenced_secret = str(
+            secrets_map.get(key_name)
+            or env.get(key_name)
+            or existing_runtime_env.get(key_name)
+            or _load_armorer_secret(config_manager, key_name)
+            or ""
+        ).strip()
+        if referenced_secret:
+            runtime_env_updates[key_name] = referenced_secret
     provider_key = OPENCLAW_PROVIDER_ENV_KEYS.get(config.primary_provider)
     if provider_key:
         provider_secret = str(

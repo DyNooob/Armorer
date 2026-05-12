@@ -12,7 +12,7 @@ type SupportedAgent = {
   repo_url: string;
 };
 
-const INSTALLABLE_AGENT_IDS = new Set(["openclaw"]);
+const INSTALLABLE_AGENT_IDS = new Set(["openclaw", "nanoclaw"]);
 
 function panelClass() {
   return "rounded-[28px] border border-zinc-800/70 bg-[linear-gradient(180deg,rgba(24,24,27,0.82),rgba(9,9,11,0.9))] shadow-[0_18px_50px_rgba(0,0,0,0.22)]";
@@ -240,7 +240,7 @@ export default function SupportedAgentsPage() {
                     <div>
                       <div className="text-[15px] font-medium text-zinc-100">Coming soon</div>
                       <div className="mt-2 text-sm leading-7 text-zinc-400">
-                        This integration is visible in the catalog, but installs are not open yet. OpenClaw is the launch-ready agent today.
+                        This integration is visible in the catalog, but installs are not open yet. OpenClaw and NanoClaw are launch-ready today.
                       </div>
                     </div>
                   </div>
