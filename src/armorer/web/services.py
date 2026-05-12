@@ -7,7 +7,7 @@ import os
 import re
 import shlex
 import sqlite3
-import subprocess
+import subprocess as _subprocess
 import sys
 import time
 import uuid
@@ -18,6 +18,15 @@ from typing import Any
 from urllib.parse import quote, urlparse
 from urllib.error import HTTPError
 from urllib.request import urlopen
+
+
+class _SubprocessProxy:
+    run = staticmethod(_subprocess.run)
+    check_output = staticmethod(_subprocess.check_output)
+    TimeoutExpired = _subprocess.TimeoutExpired
+
+
+subprocess = _SubprocessProxy()
 
 from armorer import db as armorer_db
 from armorer.catalog import all_known_agents

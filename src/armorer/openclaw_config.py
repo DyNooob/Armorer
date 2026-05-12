@@ -108,6 +108,67 @@ def _save_env_map(env_path: Path, env: Dict[str, str]) -> None:
     env_path.write_text("\n".join(output).rstrip() + "\n")
 
 
+def _is_openclaw_secret_env_key(key: str) -> bool:
+    normalized = str(key or "").strip().upper()
+    if not normalized:
+        return False
+    if normalized in {
+        "ANTHROPIC_API_KEY",
+        "DISCORD_BOT_TOKEN",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "OPENAI_API_KEY",
+        "OPENCLAW_GATEWAY_TOKEN",
+        "OPENCLAW_UI_TOKEN",
+        "OPENROUTER_API_KEY",
+        "SLACK_APP_TOKEN",
+        "SLACK_BOT_TOKEN",
+        "SLACK_SIGNING_SECRET",
+        "TELEGRAM_BOT_TOKEN",
+    }:
+        return True
+    return normalized.endswith(("_API_KEY", "_TOKEN", "_SECRET", "_PASSWORD"))
+
+
+def sync_openclaw_compose_secrets_from_runtime_env(
+    compose_dir: Path,
+    runtime_env: Dict[str, str],
+) -> tuple[Dict[str, str], bool]:
+    """Persist runtime-provided secret values into OpenClaw's compose .env.
+
+    Armorer can receive credentials through setup flows after the OpenClaw
+    compose file already exists. Keeping compose .env synchronized lets future
+    runtime starts use the same verified secrets without asking the user again.
+    """
+    env_path = Path(compose_dir) / ".env"
+    merged = _load_env_map(env_path)
+    changed = False
+
+    runtime_secret_env: Dict[str, str] = {}
+    runtime_config_dir = str(merged.get("OPENCLAW_CONFIG_DIR") or _OPENCLAW_CONFIG_DIR_DEFAULT).strip()
+    runtime_env_path = Path(runtime_config_dir).expanduser()
+    if not runtime_env_path.is_absolute():
+        runtime_env_path = Path(compose_dir) / runtime_env_path
+    runtime_env_path = runtime_env_path / ".env"
+    runtime_secret_env.update(_load_env_map(runtime_env_path))
+    runtime_secret_env.update(dict(runtime_env or {}))
+
+    for key, value in runtime_secret_env.items():
+        normalized = str(key or "").strip()
+        secret = str(value or "").strip()
+        if not normalized or not secret or not _is_openclaw_secret_env_key(normalized):
+            continue
+        if merged.get(normalized) != secret:
+            merged[normalized] = secret
+            changed = True
+
+    if changed:
+        env_path.parent.mkdir(parents=True, exist_ok=True)
+        _save_env_map(env_path, merged)
+
+    return merged, changed
+
+
 def resolve_openclaw_registered_install_path(path: Path | str) -> Path:
     raw = Path(str(path or "")).expanduser()
     candidates: List[Path] = []
@@ -560,6 +621,9 @@ def ensure_openclaw_runtime_bootstrap(compose_dir: Path) -> Dict[str, Path]:
     runtime_env_path.parent.mkdir(parents=True, exist_ok=True)
     if not runtime_env_path.exists():
         runtime_env_path.write_text("")
+    env, secrets_synced = sync_openclaw_compose_secrets_from_runtime_env(runtime_dir, env)
+    if secrets_synced:
+        changed = True
 
     ensure_openclaw_bootstrap_config(config_path, runtime_dir)
     _ensure_openclaw_host_permissions(config_dir, workspace_dir, config_path)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict
+import json
 import os
 import time
 from pathlib import Path
@@ -338,6 +339,50 @@ def _build_openclaw_runtime_env(install_dir: Path) -> Dict[str, str]:
             run_env[key] = str((install_dir / sval).resolve())
     return run_env
 
+
+def _static_provider_auth_statuses(
+    install_dir: Path,
+    *,
+    provider: str = "",
+) -> Dict[str, Dict[str, Any]]:
+    config_path = Path(install_dir) / ".openclaw" / "openclaw.json"
+    try:
+        data = json.loads(config_path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    auth = data.get("auth") if isinstance(data, dict) else {}
+    profiles = auth.get("profiles") if isinstance(auth, dict) else {}
+    if not isinstance(profiles, dict):
+        return {}
+
+    statuses: Dict[str, Dict[str, Any]] = {}
+    provider_filter = str(provider or "").strip().lower()
+    for profile_id, profile in profiles.items():
+        if not isinstance(profile, dict):
+            continue
+        profile_provider = str(profile.get("provider") or "").strip().lower()
+        if not profile_provider and ":" in str(profile_id):
+            profile_provider = str(profile_id).split(":", 1)[0].strip().lower()
+        if not profile_provider:
+            continue
+        if provider_filter and profile_provider != provider_filter:
+            continue
+        statuses[profile_provider] = {
+            "provider": profile_provider,
+            "required": True,
+            "ready": True,
+            "status": "configured",
+            "message": "OpenClaw has a saved provider auth profile.",
+            "interactive_required": False,
+            "login_command": "",
+            "check_command": "",
+            "profiles": [str(profile_id)],
+            "missing_in_use": False,
+            "checked": False,
+        }
+    return statuses
+
+
 def _provider_runtime_auth_statuses(
     agent: str,
     install_dir: Path,
@@ -347,6 +392,9 @@ def _provider_runtime_auth_statuses(
     provider = str(provider or "").strip().lower()
     if provider and provider not in PROVIDER_AUTH_FLOWS:
         return {}
+    static_statuses = _static_provider_auth_statuses(install_dir, provider=provider)
+    if static_statuses:
+        return static_statuses
     cache_key = (str(install_dir.resolve()), str(agent or "").strip() or "openclaw")
     now = time.monotonic()
     cached = _OPENCLAW_PROVIDER_AUTH_CACHE.get(cache_key)
@@ -385,6 +433,16 @@ def _openclaw_gateway_can_continue_warming(ready_result: Dict[str, Any]) -> bool
     return True
 
 
+def _normalize_openclaw_discovery_error(message: str) -> str:
+    normalized = str(message or "").strip()
+    if not normalized:
+        return ""
+    lowered = normalized.lower()
+    if "gateway offline" in lowered or "no configuration file provided" in lowered:
+        return "gateway offline"
+    return normalized
+
+
 def _openclaw_provider_catalog(agent: str, install_dir: Path, *, live: bool = False) -> Dict[str, Any]:
     cache_key = (str(install_dir.resolve()), str(agent or "").strip() or "openclaw", "live" if live else "fallback")
     now = time.monotonic()
@@ -412,7 +470,7 @@ def _openclaw_provider_catalog(agent: str, install_dir: Path, *, live: bool = Fa
             "providers": fallback_providers,
             "provider_default_models": {provider: _default_model(provider) for provider in fallback_providers},
             "provider_models": fallback_models,
-            "discovery_error": discovery_error or "",
+            "discovery_error": _normalize_openclaw_discovery_error(discovery_error),
         }
         _OPENCLAW_PROVIDER_CATALOG_CACHE[cache_key] = (now + _OPENCLAW_SETUP_CACHE_TTL_SECONDS, dict(payload))
         return payload
@@ -449,7 +507,7 @@ def _openclaw_provider_catalog(agent: str, install_dir: Path, *, live: bool = Fa
         "providers": providers,
         "provider_default_models": default_models,
         "provider_models": provider_models,
-        "discovery_error": discovery_error or "",
+        "discovery_error": _normalize_openclaw_discovery_error(discovery_error),
     }
     _OPENCLAW_PROVIDER_CATALOG_CACHE[cache_key] = (now + _OPENCLAW_SETUP_CACHE_TTL_SECONDS, dict(payload))
     return payload
