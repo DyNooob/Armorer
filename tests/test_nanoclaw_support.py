@@ -51,9 +51,9 @@ def test_nanoclaw_host_process_install_registers_without_compose(tmp_path, monke
     assert registered.install_path == str(install_dir)
     assert {cmd["command"] for cmd in registered.run_commands} >= {
         "bash nanoclaw.sh",
-        "pnpm run start",
-        "pnpm run ncl",
-        "pnpm run typecheck",
+        "corepack pnpm run start",
+        "corepack pnpm run ncl",
+        "corepack pnpm run typecheck",
     }
 
 

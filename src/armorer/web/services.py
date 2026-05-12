@@ -2274,11 +2274,11 @@ def install_nanoclaw_provider_addon(agent: str, provider: str) -> dict[str, Any]
             f"printf '%s\\n' '[armorer] Installing NanoClaw {provider_name} provider add-on'",
             f"{shlex.quote(sys.executable)} - <<'PY'\n{script}\nPY",
             "printf '%s\\n' '[armorer] Building NanoClaw host code'",
-            "pnpm run build",
+            "corepack pnpm run build",
             "printf '%s\\n' '[armorer] Installing NanoClaw agent-runner dependencies'",
             "cd container/agent-runner && bun install && cd -",
             "printf '%s\\n' '[armorer] Typechecking NanoClaw agent runner'",
-            "pnpm exec tsc -p container/agent-runner/tsconfig.json --noEmit",
+            "corepack pnpm exec tsc -p container/agent-runner/tsconfig.json --noEmit",
             "printf '%s\\n' '[armorer] Rebuilding NanoClaw agent container image'",
             "./container/build.sh",
             "printf '%s\\n' '[armorer] Provider add-on installed. Refresh the NanoClaw setup page to select the new provider.'",
@@ -2498,11 +2498,11 @@ def apply_nanoclaw_setup(agent: str, payload: dict[str, Any]) -> dict[str, Any]:
 
     steps: list[str] = [
         "printf '%s\\n' '[armorer] Checking NanoClaw environment'",
-        "pnpm exec tsx setup/index.ts --step environment",
+        "corepack pnpm exec tsx setup/index.ts --step environment",
         "printf '%s\\n' '[armorer] Installing Armorer NanoClaw gateway compatibility'",
         f"{shlex.quote(sys.executable)} - <<'PY'\n{_nanoclaw_armorer_gateway_patch_python()}\nPY",
         "printf '%s\\n' '[armorer] Rebuilding NanoClaw host process code'",
-        "pnpm run build",
+        "corepack pnpm run build",
         "printf '%s\\n' '[armorer] Applying NanoClaw model configuration'",
         f"printf '%s\\n' 'PROVIDER={shlex.quote(provider)} MODEL={shlex.quote(model)} GATEWAY={shlex.quote(credential_gateway)}'",
     ]
@@ -2511,6 +2511,7 @@ def apply_nanoclaw_setup(agent: str, payload: dict[str, Any]) -> dict[str, Any]:
         steps.extend([
             f"printf '%s\\n' '[armorer] Saving {key}'",
             " ".join([
+                "corepack",
                 "pnpm",
                 "exec",
                 "tsx",
@@ -2532,16 +2533,17 @@ def apply_nanoclaw_setup(agent: str, payload: dict[str, Any]) -> dict[str, Any]:
     if bool(payload.get("buildContainer", True)):
         steps.extend([
             "printf '%s\\n' '[armorer] Building or verifying NanoClaw container image'",
-            "pnpm exec tsx setup/index.ts --step container",
+            "corepack pnpm exec tsx setup/index.ts --step container",
         ])
     steps.extend([
         "printf '%s\\n' '[armorer] Writing timezone'",
-        f"pnpm exec tsx setup/index.ts --step timezone --tz {shlex.quote(timezone_name)}",
+        f"corepack pnpm exec tsx setup/index.ts --step timezone --tz {shlex.quote(timezone_name)}",
     ])
     if bool(payload.get("initCliAgent", True)):
         steps.extend([
             "printf '%s\\n' '[armorer] Creating local CLI agent wiring'",
             " ".join([
+                "corepack",
                 "pnpm",
                 "exec",
                 "tsx",
@@ -2585,7 +2587,7 @@ def apply_nanoclaw_setup(agent: str, payload: dict[str, Any]) -> dict[str, Any]:
     if bool(payload.get("setupService", False)):
         steps.extend([
             "printf '%s\\n' '[armorer] Installing NanoClaw native service'",
-            "pnpm exec tsx setup/index.ts --step service",
+            "corepack pnpm exec tsx setup/index.ts --step service",
         ])
     else:
         steps.append("printf '%s\\n' '[armorer] Skipping native service install; Armorer will manage NanoClaw as a host process.'")
@@ -2621,7 +2623,7 @@ def _nanoclaw_default_run_command(app: Any) -> str:
         value = str(command.get("command") or "").strip()
         if value:
             return value
-    return "pnpm run start"
+    return "corepack pnpm run start"
 
 
 def start_nanoclaw_telegram_pairing(agent: str) -> dict[str, Any]:
@@ -2660,7 +2662,7 @@ def start_nanoclaw_telegram_pairing(agent: str) -> dict[str, Any]:
     steps = [
         "printf '%s\\n' '[armorer] Starting NanoClaw Telegram pairing'",
         "printf '%s\\n' '[armorer] Keep this setup page open and send the pairing code to your Telegram bot.'",
-        "pnpm exec tsx setup/index.ts --step pair-telegram",
+        "corepack pnpm exec tsx setup/index.ts --step pair-telegram",
         "printf '%s\\n' '[armorer] Wiring paired Telegram chat to the default NanoClaw agent'",
         f"{shlex.quote(sys.executable)} - <<'PY'\n"
         "import random\n"

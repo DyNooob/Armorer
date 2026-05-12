@@ -80,6 +80,7 @@ def execute_setup_sequence_impl(
                 effective_env.update({
                     "ARMORER_PYTHON": sys.executable,
                     "ARMORER_REPO_ROOT": str(Path(__file__).resolve().parents[3]),
+                    "COREPACK_ENABLE_DOWNLOAD_PROMPT": "0",
                 })
                 res = installer._run_with_live_logs(
                     cmd,
