@@ -2527,6 +2527,7 @@ def apply_nanoclaw_setup(agent: str, payload: dict[str, Any]) -> dict[str, Any]:
     if "telegram" in enabled_channels and str(payload.get("telegramBotToken") or "").strip():
         steps.extend([
             "printf '%s\\n' '[armorer] Installing Telegram adapter'",
+            "git fetch origin +channels:refs/remotes/origin/channels",
             f"TELEGRAM_BOT_TOKEN={shlex.quote(str(payload.get('telegramBotToken') or '').strip())} bash setup/add-telegram.sh",
             "printf '%s\\n' '[armorer] Telegram adapter is installed. Pairing can be completed from the live job output or a follow-up pairing action.'",
         ])

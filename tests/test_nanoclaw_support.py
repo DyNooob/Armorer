@@ -11,6 +11,7 @@ from armorer.installers.dynamic import DynamicInstaller
 from armorer.profiles import FilesystemPolicy, NetworkPolicy, RiskProfile
 from armorer.registry import AppMetadata, AppRegistry
 from armorer.tools import orchestrator
+from armorer.web import services as web_services
 from armorer.web.services import _nanoclaw_provider_install_python
 
 
@@ -99,6 +100,37 @@ def test_nanoclaw_provider_addon_fetches_remote_tracking_ref():
 
     assert "+providers:refs/remotes/origin/providers" in script
     assert "origin/providers:{file_path}" in script
+
+
+def test_nanoclaw_setup_prefetches_channels_before_telegram_adapter(tmp_path, monkeypatch):
+    app = SimpleNamespace(name="nanoclaw", agent_id="nanoclaw")
+    monkeypatch.setattr(web_services, "_resolve_nanoclaw_app", lambda agent: (True, "", app, tmp_path))
+    monkeypatch.setattr(web_services, "_nanoclaw_installed_providers", lambda install_dir: ["claude", "codex", "mock"])
+    monkeypatch.setattr(web_services, "_update_nanoclaw_primary_group_config", lambda *args, **kwargs: None)
+    captured: dict[str, str] = {}
+
+    def fake_start_run_agent_job(agent: str, mode: str = "background", command: str | None = None):
+        captured["command"] = command or ""
+        return {"ok": True, "job_id": "job-1"}
+
+    monkeypatch.setattr(web_services, "start_run_agent_job", fake_start_run_agent_job)
+
+    result = web_services.apply_nanoclaw_setup(
+        "nanoclaw",
+        {
+            "displayName": "Cristian",
+            "agentName": "NanoClaw",
+            "provider": "codex",
+            "model": "gpt-5.4",
+            "enabledChannels": ["telegram"],
+            "telegramBotToken": "123456:abcDEF",
+        },
+    )
+
+    assert result["ok"] is True
+    command = captured["command"]
+    assert "git fetch origin +channels:refs/remotes/origin/channels" in command
+    assert command.index("+channels:refs/remotes/origin/channels") < command.index("setup/add-telegram.sh")
 
 
 def test_host_process_runtime_state_reports_running_and_stops(tmp_path, monkeypatch):
