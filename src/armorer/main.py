@@ -196,9 +196,19 @@ app.add_typer(ui_token_app, name="ui-token")
 
 _CORE_PROVIDER_ENV_KEYS = {
     "openai": "OPENAI_API_KEY",
+    "openai-codex": "OPENAI_API_KEY",
     "anthropic": "ANTHROPIC_API_KEY",
     "gemini": "GEMINI_API_KEY",
+    "google": "GEMINI_API_KEY",
     "openrouter": "OPENROUTER_API_KEY",
+    "groq": "GROQ_API_KEY",
+    "xai": "XAI_API_KEY",
+    "mistral": "MISTRAL_API_KEY",
+    "together": "TOGETHER_API_KEY",
+    "cerebras": "CEREBRAS_API_KEY",
+    "minimax": "MINIMAX_API_KEY",
+    "xiaomi": "XIAOMI_API_KEY",
+    "custom": "CUSTOM_LLM_API_KEY",
 }
 
 

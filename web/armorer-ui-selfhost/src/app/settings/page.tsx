@@ -16,14 +16,38 @@ import { authorizedFetch } from "@/lib/authed-fetch";
 import { loadInitialUiToken, persistUiToken } from "@/lib/ui-token";
 
 const POLL_MS_KEY = "armorer.pollMs";
-const SECRET_KEYS = ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY", "BEDROCK_API_KEY"] as const;
+const SECRET_KEYS = [
+  "OPENAI_API_KEY",
+  "ANTHROPIC_API_KEY",
+  "GEMINI_API_KEY",
+  "OPENROUTER_API_KEY",
+  "BEDROCK_API_KEY",
+  "GROQ_API_KEY",
+  "XAI_API_KEY",
+  "MISTRAL_API_KEY",
+  "TOGETHER_API_KEY",
+  "CEREBRAS_API_KEY",
+  "MINIMAX_API_KEY",
+  "XIAOMI_API_KEY",
+  "CUSTOM_LLM_API_KEY",
+] as const;
 type SecretKey = (typeof SECRET_KEYS)[number];
 const PROVIDER_KEY_MAP: Record<string, SecretKey | null> = {
   openai: "OPENAI_API_KEY",
+  "openai-codex": "OPENAI_API_KEY",
   anthropic: "ANTHROPIC_API_KEY",
   gemini: "GEMINI_API_KEY",
+  google: "GEMINI_API_KEY",
   openrouter: "OPENROUTER_API_KEY",
   bedrock: "BEDROCK_API_KEY",
+  groq: "GROQ_API_KEY",
+  xai: "XAI_API_KEY",
+  mistral: "MISTRAL_API_KEY",
+  together: "TOGETHER_API_KEY",
+  cerebras: "CEREBRAS_API_KEY",
+  minimax: "MINIMAX_API_KEY",
+  xiaomi: "XIAOMI_API_KEY",
+  custom: "CUSTOM_LLM_API_KEY",
   ollama: null,
 };
 
@@ -37,6 +61,8 @@ type SettingsPayload = {
       provider: string;
       model: string;
       ollama_base_url: string;
+      custom_base_url: string;
+      custom_api_format: string;
       required_key: string;
       credential_present: boolean;
       model_choices: string[];
@@ -440,11 +466,21 @@ export default function SettingsPage() {
     provider: "openai",
     model: "",
     ollama_base_url: "",
+    custom_base_url: "",
+    custom_api_format: "openai",
     OPENAI_API_KEY: "",
     ANTHROPIC_API_KEY: "",
     GEMINI_API_KEY: "",
     OPENROUTER_API_KEY: "",
     BEDROCK_API_KEY: "",
+    GROQ_API_KEY: "",
+    XAI_API_KEY: "",
+    MISTRAL_API_KEY: "",
+    TOGETHER_API_KEY: "",
+    CEREBRAS_API_KEY: "",
+    MINIMAX_API_KEY: "",
+    XIAOMI_API_KEY: "",
+    CUSTOM_LLM_API_KEY: "",
   });
   const [dailyReports, setDailyReports] = useState({ enabled: true, time: "09:00", window_hours: "24" });
   const [telemetry, setTelemetry] = useState({ collector_enabled: true, collector_port: "4318", collector_image: "", endpoint: "" });
@@ -477,11 +513,21 @@ export default function SettingsPage() {
       provider: payload.sections.llm.provider || "openai",
       model: payload.sections.llm.model || "",
       ollama_base_url: payload.sections.llm.ollama_base_url || "",
+      custom_base_url: payload.sections.llm.custom_base_url || "",
+      custom_api_format: payload.sections.llm.custom_api_format || "openai",
       OPENAI_API_KEY: "",
       ANTHROPIC_API_KEY: "",
       GEMINI_API_KEY: "",
       OPENROUTER_API_KEY: "",
       BEDROCK_API_KEY: "",
+      GROQ_API_KEY: "",
+      XAI_API_KEY: "",
+      MISTRAL_API_KEY: "",
+      TOGETHER_API_KEY: "",
+      CEREBRAS_API_KEY: "",
+      MINIMAX_API_KEY: "",
+      XIAOMI_API_KEY: "",
+      CUSTOM_LLM_API_KEY: "",
     });
     setSecretReveal({});
     setDailyReports({
@@ -782,7 +828,10 @@ export default function SettingsPage() {
     }
   };
 
-  const providerChoices = ["openai", "anthropic", "gemini", "openrouter", "bedrock", "ollama"];
+  const providerChoices = useMemo(() => {
+    const discovered = Object.keys(settings?.sections.llm.provider_model_choices || {});
+    return Array.from(new Set([...discovered, "ollama", "custom"].filter(Boolean))).sort();
+  }, [settings?.sections.llm.provider_model_choices]);
   const activeProviderChoices = settings?.sections.llm.provider_model_choices?.[llm.provider] || [];
   const activeProviderDefaultModel = settings?.sections.llm.provider_default_models?.[llm.provider] || "";
   const modelChoices = useMemo(
@@ -930,6 +979,7 @@ export default function SettingsPage() {
               <div className="grid gap-3 md:grid-cols-3 xl:grid-cols-6">
                 {providerChoices.map((provider) => {
                   const active = llm.provider === provider;
+                  const providerCredentialKey = PROVIDER_KEY_MAP[provider] ?? null;
                   return (
                     <button
                       key={provider}
@@ -953,7 +1003,11 @@ export default function SettingsPage() {
                     >
                       <div className="text-[15px] font-medium capitalize text-zinc-100">{provider}</div>
                       <div className="mt-2 text-sm text-zinc-500">
-                        {settings?.sections.llm.credentials[`${provider.toUpperCase()}_API_KEY`] ? "Credential stored" : provider === "ollama" ? "Local runtime" : "Needs credential"}
+                        {providerCredentialKey && settings?.sections.llm.credentials[providerCredentialKey]
+                          ? "Credential stored"
+                          : provider === "ollama"
+                            ? "Local runtime"
+                            : "Needs credential"}
                       </div>
                     </button>
                   );
@@ -997,6 +1051,27 @@ export default function SettingsPage() {
                       placeholder="http://127.0.0.1:11434"
                     />
                   </Field>
+                ) : llm.provider === "custom" ? (
+                  <div className="grid gap-4">
+                    <Field label="Custom Base URL" hint="Use an OpenAI- or Anthropic-compatible endpoint root, usually ending in /v1.">
+                      <input
+                        className={inputClass()}
+                        value={llm.custom_base_url}
+                        onChange={(e) => setLlm((prev) => ({ ...prev, custom_base_url: e.target.value }))}
+                        placeholder="https://api.example.com/v1"
+                      />
+                    </Field>
+                    <Field label="API Compatibility">
+                      <select
+                        className={inputClass()}
+                        value={llm.custom_api_format}
+                        onChange={(e) => setLlm((prev) => ({ ...prev, custom_api_format: e.target.value }))}
+                      >
+                        <option value="openai">OpenAI-compatible</option>
+                        <option value="anthropic">Anthropic-compatible</option>
+                      </select>
+                    </Field>
+                  </div>
                 ) : (
                   <div className="rounded-3xl border border-zinc-800/80 bg-zinc-950/55 p-5">
                     <div className="text-[15px] font-medium text-zinc-100">Active requirement</div>

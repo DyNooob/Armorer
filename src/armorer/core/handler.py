@@ -766,9 +766,10 @@ class ArmorerCoreHandler(FileSystemEventHandler):
             )
         except Exception as exc:
             logger.debug("Router agent failed, falling back to agent mode: %s", exc)
+            reason = str(exc).splitlines()[0][:160] if str(exc).strip() else exc.__class__.__name__
             return RouteDecision(
                 mode=ExecutionMode.AGENT,
-                reason=f"Router fallback due to classifier error: {exc}",
+                reason=f"Router fallback due to classifier error: {reason}",
                 confidence=0.0,
                 required_tool_groups=["runtime_state", "lifecycle", "debug"],
             )

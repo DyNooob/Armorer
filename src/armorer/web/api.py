@@ -34,12 +34,14 @@ from armorer.web.schemas import (
     StopActionRequest,
     SettingsUpdateRequest,
     UninstallActionRequest,
+    VerifyLlmRequest,
 )
 from armorer.web.services import (
     approve_openclaw_native_ui_browser,
     alerts_summary,
     apply_openclaw_setup,
     cancel_openclaw_provider_auth,
+    fetch_provider_models,
     installed_agents_summary,
     influencerpy_dashboard_upstream,
     apply_nanoclaw_setup,
@@ -65,6 +67,7 @@ from armorer.web.services import (
     update_settings,
     status_summary,
     supported_agents_summary,
+    verify_llm_connection,
 )
 
 
@@ -252,6 +255,22 @@ def post_settings(req: SettingsUpdateRequest) -> dict:
 @app.get("/api/settings/secret", dependencies=[Depends(require_ui_token)])
 def get_settings_secret(key: str = Query(min_length=1)) -> dict:
     return reveal_secret_value(key)
+
+
+@app.get("/api/settings/models")
+def get_settings_models(provider: str = Query(min_length=1)) -> dict:
+    return fetch_provider_models(provider)
+
+
+@app.post("/api/settings/verify-llm", dependencies=[Depends(require_ui_token)])
+def post_verify_llm(req: VerifyLlmRequest) -> dict:
+    return verify_llm_connection(
+        provider=req.provider,
+        model=req.model,
+        api_key=req.api_key,
+        base_url=req.base_url,
+        api_format=req.api_format,
+    )
 
 
 @app.post("/api/settings/telegram/sync", dependencies=[Depends(require_ui_token)])

@@ -30,9 +30,19 @@ from armorer.cli.common import armorer_config_dir, console, docker_daemon_unavai
 
 _CORE_PROVIDER_ENV_KEYS = {
     "openai": "OPENAI_API_KEY",
+    "openai-codex": "OPENAI_API_KEY",
     "anthropic": "ANTHROPIC_API_KEY",
     "gemini": "GEMINI_API_KEY",
+    "google": "GEMINI_API_KEY",
     "openrouter": "OPENROUTER_API_KEY",
+    "groq": "GROQ_API_KEY",
+    "xai": "XAI_API_KEY",
+    "mistral": "MISTRAL_API_KEY",
+    "together": "TOGETHER_API_KEY",
+    "cerebras": "CEREBRAS_API_KEY",
+    "minimax": "MINIMAX_API_KEY",
+    "xiaomi": "XIAOMI_API_KEY",
+    "custom": "CUSTOM_LLM_API_KEY",
 }
 
 _SELF_DOCKER_IMAGE = "armorer-cli"
@@ -795,6 +805,9 @@ def core_provider_env(config_manager: ConfigManager) -> Dict[str, str]:
         if base_url:
             env["OLLAMA_BASE_URL"] = base_url
         return env
+    if provider == "custom":
+        env["CUSTOM_LLM_BASE_URL"] = config_manager.get_key("CUSTOM_LLM_BASE_URL") or ""
+        env["CUSTOM_LLM_API_FORMAT"] = config_manager.get_key("CUSTOM_LLM_API_FORMAT") or "openai"
     key_name = _CORE_PROVIDER_ENV_KEYS.get(provider)
     if key_name:
         env[key_name] = config_manager.get_key(key_name) or ""
@@ -1319,7 +1332,23 @@ def ensure_armorer_core() -> None:
             "-e", f"ARMORER_CONFIRM_TTL_S={config_manager.get_key('ARMORER_CONFIRM_TTL_S') or '60'}",
             "-e", "BYPASS_TOOL_CONSENT=true",
         ]
-        for key_name in ("OPENAI_API_KEY", "OPENROUTER_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "OLLAMA_BASE_URL"):
+        for key_name in (
+            "OPENAI_API_KEY",
+            "OPENROUTER_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "GEMINI_API_KEY",
+            "OLLAMA_BASE_URL",
+            "GROQ_API_KEY",
+            "XAI_API_KEY",
+            "MISTRAL_API_KEY",
+            "TOGETHER_API_KEY",
+            "CEREBRAS_API_KEY",
+            "MINIMAX_API_KEY",
+            "XIAOMI_API_KEY",
+            "CUSTOM_LLM_API_KEY",
+            "CUSTOM_LLM_BASE_URL",
+            "CUSTOM_LLM_API_FORMAT",
+        ):
             if key_name in provider_env:
                 cmd.extend(["-e", f"{key_name}={provider_env[key_name]}"])
         if os.path.isabs(host_root):

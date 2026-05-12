@@ -47,6 +47,14 @@ class SettingsUpdateRequest(BaseModel):
     restartTelegramGateway: bool | None = None
 
 
+class VerifyLlmRequest(BaseModel):
+    provider: str = ""
+    model: str = ""
+    api_key: str = ""
+    base_url: str = ""
+    api_format: str = ""
+
+
 class OpenClawSetupApplyRequest(BaseModel):
     accessMode: str | None = None
     remoteHost: str | None = None

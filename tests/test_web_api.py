@@ -228,6 +228,33 @@ def test_settings_secret_accepts_valid_token(monkeypatch):
     assert payload["value"] == "sk-live-demo"
 
 
+def test_settings_models_endpoint_fetches_provider_models(monkeypatch):
+    monkeypatch.setattr(
+        "armorer.web.api.fetch_provider_models",
+        lambda provider: {"ok": True, "provider": provider, "models": ["gpt-5.4"]},
+    )
+    resp = client.get("/api/settings/models", params={"provider": "openai"})
+    assert resp.status_code == 200
+    payload = resp.json()
+    assert payload["provider"] == "openai"
+    assert payload["models"] == ["gpt-5.4"]
+
+
+def test_settings_verify_llm_accepts_valid_token(monkeypatch):
+    monkeypatch.setenv("ARMORER_UI_API_TOKEN", "secret-token")
+    monkeypatch.setattr(
+        "armorer.web.api.verify_llm_connection",
+        lambda **kwargs: {"ok": True, "message": f"{kwargs['provider']} verified"},
+    )
+    resp = client.post(
+        "/api/settings/verify-llm",
+        headers={"X-ARMORER-UI-TOKEN": "secret-token"},
+        json={"provider": "custom", "model": "demo", "api_key": "secret", "base_url": "https://example.test/v1"},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["message"] == "custom verified"
+
+
 def test_settings_telegram_sync_accepts_valid_token(monkeypatch):
     monkeypatch.setenv("ARMORER_UI_API_TOKEN", "secret-token")
     monkeypatch.setattr(

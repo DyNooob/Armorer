@@ -36,7 +36,7 @@ from armorer.cli.core_lifecycle import (
     list_running_telegram_gateway_pids,
     restart_telegram_gateway_process,
 )
-from armorer.cli.model_catalog import CURATED_MODELS, DEFAULT_MODELS
+from armorer.cli.model_catalog import CURATED_MODELS, DEFAULT_MODELS, get_latest_models, verify_provider_connection
 from armorer.cli.telegram_admin import load_recent_telegram_targets_cache
 from armorer.config import ConfigManager
 from armorer.core.telegram_setup import _discover_targets_from_updates, _recommended_ids_from_targets
@@ -769,10 +769,20 @@ def _structured_settings_payload(cm: ConfigManager, non_secret: list[dict[str, A
     model = str(cm.get_key("Armorer_MODEL") or "").strip()
     provider_key_map = {
         "openai": "OPENAI_API_KEY",
+        "openai-codex": "OPENAI_API_KEY",
         "anthropic": "ANTHROPIC_API_KEY",
         "gemini": "GEMINI_API_KEY",
+        "google": "GEMINI_API_KEY",
         "openrouter": "OPENROUTER_API_KEY",
         "bedrock": "BEDROCK_API_KEY",
+        "groq": "GROQ_API_KEY",
+        "xai": "XAI_API_KEY",
+        "mistral": "MISTRAL_API_KEY",
+        "together": "TOGETHER_API_KEY",
+        "cerebras": "CEREBRAS_API_KEY",
+        "minimax": "MINIMAX_API_KEY",
+        "xiaomi": "XIAOMI_API_KEY",
+        "custom": "CUSTOM_LLM_API_KEY",
     }
     required_key = provider_key_map.get(provider, "")
     model_choices = list(CURATED_MODELS.get(provider, []))
@@ -825,6 +835,8 @@ def _structured_settings_payload(cm: ConfigManager, non_secret: list[dict[str, A
             "provider": provider,
             "model": model,
             "ollama_base_url": cm.get_key("OLLAMA_BASE_URL") or "",
+            "custom_base_url": cm.get_key("CUSTOM_LLM_BASE_URL") or "",
+            "custom_api_format": cm.get_key("CUSTOM_LLM_API_FORMAT") or "openai",
             "required_key": required_key,
             "credential_present": bool(cm.get_key(required_key)) if required_key else True,
             "model_choices": model_choices,
@@ -836,6 +848,14 @@ def _structured_settings_payload(cm: ConfigManager, non_secret: list[dict[str, A
                 "GEMINI_API_KEY": bool(cm.get_key("GEMINI_API_KEY")),
                 "OPENROUTER_API_KEY": bool(cm.get_key("OPENROUTER_API_KEY")),
                 "BEDROCK_API_KEY": bool(cm.get_key("BEDROCK_API_KEY")),
+                "GROQ_API_KEY": bool(cm.get_key("GROQ_API_KEY")),
+                "XAI_API_KEY": bool(cm.get_key("XAI_API_KEY")),
+                "MISTRAL_API_KEY": bool(cm.get_key("MISTRAL_API_KEY")),
+                "TOGETHER_API_KEY": bool(cm.get_key("TOGETHER_API_KEY")),
+                "CEREBRAS_API_KEY": bool(cm.get_key("CEREBRAS_API_KEY")),
+                "MINIMAX_API_KEY": bool(cm.get_key("MINIMAX_API_KEY")),
+                "XIAOMI_API_KEY": bool(cm.get_key("XIAOMI_API_KEY")),
+                "CUSTOM_LLM_API_KEY": bool(cm.get_key("CUSTOM_LLM_API_KEY")),
             },
         },
         "daily_reports": {
@@ -896,7 +916,7 @@ def settings_summary() -> dict[str, Any]:
         and not cm.is_secret(key)
         and (
             key.startswith("ARMORER_")
-            or key in {"MODEL_PROVIDER", "Armorer_MODEL", "OLLAMA_BASE_URL"}
+            or key in {"MODEL_PROVIDER", "Armorer_MODEL", "OLLAMA_BASE_URL", "CUSTOM_LLM_BASE_URL", "CUSTOM_LLM_API_FORMAT"}
         )
     )
 
@@ -969,6 +989,31 @@ def reveal_secret_value(key: str) -> dict[str, Any]:
     }
 
 
+def verify_llm_connection(
+    provider: str,
+    model: str,
+    api_key: str = "",
+    base_url: str = "",
+    api_format: str = "",
+) -> dict[str, Any]:
+    cm = ConfigManager()
+    result = verify_provider_connection(
+        str(provider or "").strip(),
+        str(model or "").strip(),
+        cm,
+        api_key=str(api_key or "").strip(),
+        base_url=str(base_url or "").strip(),
+        api_format=str(api_format or "").strip(),
+    )
+    return {"ok": result["ok"] == "true", "message": result["message"]}
+
+
+def fetch_provider_models(provider: str) -> dict[str, Any]:
+    normalized = str(provider or "").strip().lower()
+    cm = ConfigManager()
+    return {"ok": True, "provider": normalized, "models": get_latest_models(normalized, cm)}
+
+
 def update_settings(payload: dict[str, Any]) -> dict[str, Any]:
     cm = ConfigManager()
     config_dir = Path(cm.CONFIG_DIR)
@@ -983,7 +1028,26 @@ def update_settings(payload: dict[str, Any]) -> dict[str, Any]:
             cm.set_key("Armorer_MODEL", str(llm.get("model") or "").strip())
         if "ollama_base_url" in llm:
             cm.set_key("OLLAMA_BASE_URL", str(llm.get("ollama_base_url") or "").strip())
-        for key_name in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY", "BEDROCK_API_KEY"):
+        if "custom_base_url" in llm:
+            cm.set_key("CUSTOM_LLM_BASE_URL", str(llm.get("custom_base_url") or "").strip())
+        if "custom_api_format" in llm:
+            api_format = str(llm.get("custom_api_format") or "openai").strip().lower()
+            cm.set_key("CUSTOM_LLM_API_FORMAT", api_format if api_format in {"openai", "anthropic"} else "openai")
+        for key_name in (
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "GEMINI_API_KEY",
+            "OPENROUTER_API_KEY",
+            "BEDROCK_API_KEY",
+            "GROQ_API_KEY",
+            "XAI_API_KEY",
+            "MISTRAL_API_KEY",
+            "TOGETHER_API_KEY",
+            "CEREBRAS_API_KEY",
+            "MINIMAX_API_KEY",
+            "XIAOMI_API_KEY",
+            "CUSTOM_LLM_API_KEY",
+        ):
             if key_name in llm:
                 cm.set_key(key_name, str(llm.get(key_name) or "").strip())
 
