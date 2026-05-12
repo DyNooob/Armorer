@@ -11,6 +11,7 @@ from armorer.installers.dynamic import DynamicInstaller
 from armorer.profiles import FilesystemPolicy, NetworkPolicy, RiskProfile
 from armorer.registry import AppMetadata, AppRegistry
 from armorer.tools import orchestrator
+from armorer.web.services import _nanoclaw_provider_install_python
 
 
 def _profile() -> RiskProfile:
@@ -91,6 +92,13 @@ def test_nanoclaw_command_jobs_run_from_host_process_install_dir(tmp_path, monke
     assert "armorer run" not in status["command"]
     assert status["cwd"] == str(install_dir.resolve())
     assert marker.read_text() == "ok"
+
+
+def test_nanoclaw_provider_addon_fetches_remote_tracking_ref():
+    script = _nanoclaw_provider_install_python("codex")
+
+    assert "+providers:refs/remotes/origin/providers" in script
+    assert "origin/providers:{file_path}" in script
 
 
 def test_host_process_runtime_state_reports_running_and_stops(tmp_path, monkeypatch):

@@ -2146,7 +2146,7 @@ def update_json_dependency(path, section, name, version):
     data.setdefault(section, {{}})[name] = version
     target.write_text(json.dumps(data, indent=2) + "\\n", encoding="utf-8")
 
-run(["git", "fetch", "origin", "providers"])
+run(["git", "fetch", "origin", "+providers:refs/remotes/origin/providers"])
 for file_path in files:
     content = subprocess.check_output(["git", "show", f"origin/providers:{{file_path}}"], text=True)
     target = root / file_path
