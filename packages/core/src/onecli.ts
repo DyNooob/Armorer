@@ -1,4 +1,5 @@
 import { execFile, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
@@ -39,6 +40,31 @@ export interface OneCliAgentToken {
   token: string;
   created: boolean;
   regenerated: boolean;
+}
+
+export interface OneCliProviderSecret {
+  key: string;
+  value: string;
+  type: "anthropic" | "generic" | string;
+  hostPattern: string;
+  headerName?: string;
+  valueFormat?: string;
+}
+
+export interface OneCliManagedAgentOptions extends OneCliVaultOptions {
+  identifier: string;
+  name: string;
+  providerSecrets: OneCliProviderSecret[];
+  project?: string;
+}
+
+export interface OneCliManagedAgentMetadata {
+  agent_id: string;
+  agent_identifier: string;
+  selective: boolean;
+  secret_ids: Record<string, string>;
+  api_host: string;
+  last_provisioned_at: string;
 }
 
 export class OneCliUnavailable extends Error {
@@ -243,14 +269,98 @@ export async function ensureOneCliAgentToken(options: OneCliAgentTokenOptions): 
   };
 }
 
+export async function ensureOneCliManagedAgent(options: OneCliManagedAgentOptions): Promise<OneCliManagedAgentMetadata> {
+  const command = options.command || process.env.ONECLI_BIN || "onecli";
+  const timeoutMs = options.timeoutMs ?? 10000;
+  const identifier = normalizeOneCliAgentIdentifier(options.identifier);
+  const name = String(options.name || identifier).trim() || identifier;
+  const projectArgs = options.project ? ["--project", options.project] : [];
+
+  await assertOneCliAuthenticated(command, timeoutMs);
+
+  let agent = await findOneCliAgent(command, identifier, projectArgs, timeoutMs);
+  if (!agent?.id) {
+    const createdPayload = await runOneCliJson(command, ["agents", "create", "--name", name, "--identifier", identifier, ...projectArgs], timeoutMs);
+    agent = extractOneCliAgent(createdPayload, identifier) || {
+      id: extractOneCliId(createdPayload),
+      identifier
+    };
+  }
+  if (!agent?.id) throw new OneCliUnavailable(`OneCLI created '${identifier}', but did not return an agent id.`);
+
+  const secretIds: Record<string, string> = {};
+  for (const secret of options.providerSecrets) {
+    const key = String(secret.key || "").trim();
+    const value = String(secret.value || "").trim();
+    if (!key || !value) continue;
+    secretIds[key] = await upsertOneCliSecret(command, `${identifier}/${key}`, secret, projectArgs, timeoutMs);
+  }
+
+  const ids = Object.values(secretIds).filter(Boolean);
+  await runOneCliJson(command, ["agents", "set-secrets", "--id", agent.id, "--secret-ids", ids.join(","), ...projectArgs], timeoutMs);
+  await runOneCliJson(command, ["agents", "set-secret-mode", "--id", agent.id, "selective", ...projectArgs], timeoutMs);
+
+  return {
+    agent_id: agent.id,
+    agent_identifier: agent.identifier || identifier,
+    selective: true,
+    secret_ids: secretIds,
+    api_host: await oneCliConfigGet("api-host", { command, timeoutMs }),
+    last_provisioned_at: new Date().toISOString()
+  };
+}
+
+export async function mintOneCliAgentToken(agentId: string, options: OneCliVaultOptions = {}): Promise<string> {
+  const command = options.command || process.env.ONECLI_BIN || "onecli";
+  const timeoutMs = options.timeoutMs ?? 10000;
+  await assertOneCliAuthenticated(command, timeoutMs);
+  const tokenPayload = await runOneCliJson(command, ["agents", "regenerate-token", "--id", agentId], timeoutMs);
+  const token = extractOneCliToken(tokenPayload);
+  if (!token) throw new OneCliUnavailable(`OneCLI regenerated '${agentId}', but did not return an agent token.`);
+  return token;
+}
+
+export async function oneCliConfigGet(key: string, options: OneCliVaultOptions = {}): Promise<string> {
+  const command = options.command || process.env.ONECLI_BIN || "onecli";
+  const result = await runOneCli(command, ["config", "get", key], undefined, options.timeoutMs ?? 5000);
+  if (!result.ok) throw new OneCliUnavailable(friendlyOneCliError(result.error));
+  return parseOneCliScalar(result.stdout);
+}
+
+export async function oneCliConfigSet(key: string, value: string, options: OneCliVaultOptions = {}): Promise<void> {
+  const command = options.command || process.env.ONECLI_BIN || "onecli";
+  const result = await runOneCli(command, ["config", "set", key, value], undefined, options.timeoutMs ?? 5000);
+  if (!result.ok) throw new OneCliUnavailable(friendlyOneCliError(result.error));
+}
+
+export async function deleteOneCliManagedAgent(metadata: OneCliManagedAgentMetadata, options: OneCliVaultOptions & { purgeSecrets?: boolean } = {}): Promise<string[]> {
+  const command = options.command || process.env.ONECLI_BIN || "onecli";
+  const timeoutMs = options.timeoutMs ?? 10000;
+  const errors: string[] = [];
+  const agentId = String(metadata.agent_id || "").trim();
+  if (agentId) {
+    const result = await runOneCli(command, ["agents", "delete", "--id", agentId], undefined, timeoutMs);
+    if (!result.ok) errors.push(friendlyOneCliError(result.error));
+  }
+  if (options.purgeSecrets) {
+    for (const secretId of Object.values(metadata.secret_ids || {})) {
+      const result = await runOneCli(command, ["secrets", "delete", "--id", secretId], undefined, timeoutMs);
+      if (!result.ok) errors.push(friendlyOneCliError(result.error));
+    }
+  }
+  return errors;
+}
+
 export function normalizeOneCliAgentIdentifier(value: string): string {
   const normalized = String(value || "")
     .trim()
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 64);
-  return normalized || "armorer-agent";
+    .replace(/^-+|-+$/g, "");
+  const fallback = normalized || "armorer-agent";
+  if (fallback.length <= 50) return fallback;
+  const hash = createHash("sha256").update(fallback).digest("hex").slice(0, 8);
+  return `${fallback.slice(0, 41).replace(/-+$/g, "")}-${hash}`;
 }
 
 async function assertOneCliAuthenticated(command: string, timeoutMs: number): Promise<void> {
@@ -265,7 +375,7 @@ async function findOneCliAgent(
   projectArgs: string[],
   timeoutMs: number
 ): Promise<{ id: string; identifier?: string } | null> {
-  const payload = await runOneCliJson(command, ["agents", "list", ...projectArgs, "--fields", "id,identifier,name", "--max", "100", "--json"], timeoutMs);
+  const payload = await runOneCliJson(command, ["agents", "list", ...projectArgs, "--fields", "id,identifier,name", "--max", "100"], timeoutMs);
   const agents = flattenObjects(payload);
   for (const candidate of agents) {
     const candidateIdentifier = String(candidate.identifier || candidate.slug || candidate.name || "").trim().toLowerCase();
@@ -274,6 +384,41 @@ async function findOneCliAgent(
     if (id) return { id, identifier: candidateIdentifier };
   }
   return null;
+}
+
+async function upsertOneCliSecret(
+  command: string,
+  name: string,
+  secret: OneCliProviderSecret,
+  projectArgs: string[],
+  timeoutMs: number
+): Promise<string> {
+  const existing = await findOneCliSecret(command, name, projectArgs, timeoutMs);
+  const routingArgs = oneCliSecretRoutingArgs(secret);
+  const args = existing
+    ? ["secrets", "update", "--id", existing.id, "--value", secret.value, ...routingArgs, ...projectArgs]
+    : ["secrets", "create", "--name", name, "--value", secret.value, ...routingArgs, ...projectArgs];
+  const payload = await runOneCliJson(command, args, timeoutMs);
+  const id = extractOneCliId(payload) || existing?.id || "";
+  if (!id) throw new OneCliUnavailable(`OneCLI did not return a secret id for '${name}'.`);
+  return id;
+}
+
+async function findOneCliSecret(command: string, name: string, projectArgs: string[], timeoutMs: number): Promise<{ id: string } | null> {
+  const payload = await runOneCliJson(command, ["secrets", "list", ...projectArgs, "--fields", "id,name", "--max", "200"], timeoutMs);
+  for (const candidate of flattenObjects(payload)) {
+    if (String(candidate.name || "").trim() !== name) continue;
+    const id = extractOneCliId(candidate);
+    if (id) return { id };
+  }
+  return null;
+}
+
+function oneCliSecretRoutingArgs(secret: OneCliProviderSecret): string[] {
+  const args = ["--type", secret.type, "--host-pattern", secret.hostPattern];
+  if (secret.headerName) args.push("--header-name", secret.headerName);
+  if (secret.valueFormat) args.push("--value-format", secret.valueFormat);
+  return args;
 }
 
 async function runOneCliJson(command: string, args: string[], timeoutMs: number): Promise<unknown> {
@@ -360,6 +505,19 @@ function extractOneCliToken(payload: unknown): string {
     if (nested) return nested;
   }
   return "";
+}
+
+function parseOneCliScalar(output: string): string {
+  const trimmed = output.trim();
+  const parsed = tryParseJson(trimmed);
+  const record = recordValue(parsed);
+  if (record) {
+    for (const key of ["value", "api_host", "apiHost", "api-host"]) {
+      const value = record[key];
+      if (typeof value === "string") return value.trim();
+    }
+  }
+  return trimmed.replace(/^"|"$/g, "");
 }
 
 function flattenObjects(value: unknown): Record<string, unknown>[] {

@@ -252,6 +252,7 @@ type NanoClawSetupForm = {
   agentName: string;
   provider: string;
   model: string;
+  providerApiKey: string;
   anthropicApiKey: string;
   anthropicBaseUrl: string;
   onecliApiHost: string;
@@ -550,6 +551,7 @@ function newNanoClawSetupForm(payload: NanoClawSetupPayload): NanoClawSetupForm 
     agentName: defaults.agent_name || "Terminal Agent",
     provider: defaults.provider || payload.model_config?.provider || "claude",
     model: defaults.model || payload.model_config?.model || "claude-sonnet-4-5-20250514",
+    providerApiKey: "",
     anthropicApiKey: "",
     anthropicBaseUrl: payload.environment?.onecli_api_host ? "" : "",
     onecliApiHost: payload.environment?.onecli_api_host || "https://app.onecli.sh",
@@ -1668,6 +1670,16 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
                               onChange={(event) => setNanoSetupForm((current) => current ? { ...current, anthropicBaseUrl: event.target.value } : current)}
                               className="w-full rounded-2xl border border-zinc-800 bg-zinc-950/80 px-4 py-3 text-sm text-zinc-100"
                               placeholder="Optional Anthropic-compatible base URL"
+                            />
+                          </div>
+                        ) : nanoSetupForm.provider !== "ollama" ? (
+                          <div className="mt-4">
+                            <input
+                              type="password"
+                              value={nanoSetupForm.providerApiKey}
+                              onChange={(event) => setNanoSetupForm((current) => current ? { ...current, providerApiKey: event.target.value } : current)}
+                              className="w-full rounded-2xl border border-zinc-800 bg-zinc-950/80 px-4 py-3 text-sm text-zinc-100"
+                              placeholder={nanoSetupPayload.model_config.provider_credential_present ? "Leave blank to keep existing provider credential" : "Provider API key"}
                             />
                           </div>
                         ) : null}

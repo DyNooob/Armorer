@@ -5,6 +5,7 @@ import type { AppRegistryEntry } from "@armorer/shared";
 
 import { resolveInstallRoot, resolvePlaybook, type ArmorerPlaybook, type PlaybookCommand } from "./catalog.js";
 import { ArmorerJobRunner, type CommandJobResult } from "./jobs.js";
+import { mintOneCliAgentToken, OneCliUnavailable } from "./onecli.js";
 import { readRegistry, removeRegistryEntry, upsertRegistryEntry } from "./registry.js";
 import { ArmorerCoreStorage } from "./storage.js";
 
@@ -166,7 +167,7 @@ async function startUninstallJob(options: LifecycleJobOptions): Promise<CommandJ
   return result;
 }
 
-function startHostProcessRunJob(app: AppRegistryEntry, options: LifecycleJobOptions, mode: string): Promise<CommandJobResult> {
+async function startHostProcessRunJob(app: AppRegistryEntry, options: LifecycleJobOptions, mode: string): Promise<CommandJobResult> {
   const command = options.command?.length ? options.command.join(" ") : hostRunCommand(app);
   if (!command) throw new Error(`No host-process run command is configured for '${app.name}'.`);
   const configDir = options.storage?.paths.configDir || "";
@@ -191,9 +192,41 @@ function startHostProcessRunJob(app: AppRegistryEntry, options: LifecycleJobOpti
     type: "run_agent",
     command: ["bash", "-lc", script],
     cwd: app.install_path,
+    env: await runtimeEnvForApp(app),
     description: `Starting ${app.name}...`,
     waitForCompletion: options.waitForCompletion
   });
+}
+
+async function runtimeEnvForApp(app: AppRegistryEntry): Promise<Record<string, string>> {
+  if (String(app.agent_id || "").toLowerCase() !== "nanoclaw") return {};
+  const onecli = recordValue(app.onecli);
+  const agentId = String(onecli?.agent_id || "").trim();
+  if (!agentId) return {};
+  try {
+    const token = await mintOneCliAgentToken(agentId);
+    const apiHost = String(onecli?.api_host || "").trim();
+    const env: Record<string, string> = {
+      NANOCLAW_ONECLI_API_TOKEN: token,
+      ONECLI_API_KEY: token,
+      ONECLI_API_TOKEN: token,
+      NODE_USE_ENV_PROXY: "1",
+      ONECLI_DISABLED: "0",
+      NANOCLAW_ONECLI_DISABLED: "0"
+    };
+    if (apiHost) {
+      env.NANOCLAW_ONECLI_API_HOST = apiHost;
+      env.HTTPS_PROXY = apiHost;
+      env.HTTP_PROXY = apiHost;
+    }
+    for (const key of ["NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE"]) {
+      if (process.env[key]) env[key] = String(process.env[key]);
+    }
+    return env;
+  } catch (error) {
+    if (error instanceof OneCliUnavailable) throw error;
+    throw new Error(`Could not mint NanoClaw OneCLI runtime token: ${error instanceof Error ? error.message : String(error)}`);
+  }
 }
 
 async function requireInstalled(alias: string, storage?: ArmorerCoreStorage): Promise<AppRegistryEntry> {
@@ -237,6 +270,10 @@ function hostRunCommand(app: AppRegistryEntry): string {
 
 function startupServices(_app: AppRegistryEntry): string[] {
   return [];
+}
+
+function recordValue(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
 }
 
 function commandScriptLine(command: PlaybookCommand, baseCwd: string): string {

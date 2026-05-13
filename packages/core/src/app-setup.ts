@@ -7,7 +7,13 @@ import type { AppRegistryEntry } from "@armorer/shared";
 
 import { ArmorerConfigStore } from "./config.js";
 import { runCommandJob } from "./jobs.js";
-import { ensureOneCliAgentToken, OneCliUnavailable, type OneCliVaultOptions } from "./onecli.js";
+import {
+  ensureOneCliManagedAgent,
+  oneCliConfigSet,
+  OneCliUnavailable,
+  type OneCliManagedAgentMetadata,
+  type OneCliVaultOptions
+} from "./onecli.js";
 import { readRegistry, writeRegistry } from "./registry.js";
 import { ArmorerCoreStorage } from "./storage.js";
 
@@ -29,6 +35,7 @@ const OPENCLAW_PROVIDER_KEYS: Record<string, string> = {
   xai: "XAI_API_KEY",
   mistral: "MISTRAL_API_KEY",
   together: "TOGETHER_API_KEY",
+  minimax: "MINIMAX_API_KEY",
   custom: "CUSTOM_LLM_API_KEY"
 };
 
@@ -38,6 +45,7 @@ const OPENCLAW_PROVIDER_MODELS: Record<string, string[]> = {
   gemini: ["gemini-3.1-pro-preview", "gemini-2.5-pro", "gemini-2.5-flash"],
   openrouter: ["openai/gpt-5.4", "anthropic/claude-sonnet-4-6", "google/gemini-2.5-pro"],
   groq: ["llama-3.3-70b-versatile", "openai/gpt-oss-120b"],
+  minimax: ["MiniMax-M2.7"],
   custom: []
 };
 
@@ -47,6 +55,7 @@ const OPENCLAW_DEFAULT_MODELS: Record<string, string> = {
   gemini: "gemini-2.5-flash",
   openrouter: "openai/gpt-5.4",
   groq: "llama-3.3-70b-versatile",
+  minimax: "MiniMax-M2.7",
   custom: ""
 };
 
@@ -54,6 +63,7 @@ const NANOCLAW_PROVIDER_MODELS: Record<string, string[]> = {
   claude: ["claude-sonnet-4-5-20250514", "claude-sonnet-4-6", "claude-opus-4-6"],
   codex: ["gpt-5.4", "gpt-5.4-mini", "gpt-5"],
   opencode: ["kimi-k2.5", "claude-sonnet-4-6"],
+  minimax: ["MiniMax-M2.7"],
   ollama: ["llama3.1", "qwen2.5-coder:32b", "mistral"]
 };
 
@@ -61,7 +71,48 @@ const NANOCLAW_DEFAULT_MODELS: Record<string, string> = {
   claude: "claude-sonnet-4-5-20250514",
   codex: "gpt-5.4",
   opencode: "kimi-k2.5",
+  minimax: "MiniMax-M2.7",
   ollama: "llama3.1"
+};
+
+const NANOCLAW_PROVIDER_SECRET_ROUTES: Record<string, {
+  key: string;
+  payloadKeys: string[];
+  type: string;
+  hostPattern: string;
+  headerName?: string;
+  valueFormat?: string;
+}> = {
+  claude: {
+    key: "ANTHROPIC_API_KEY",
+    payloadKeys: ["anthropicApiKey", "providerApiKey"],
+    type: "anthropic",
+    hostPattern: "api.anthropic.com"
+  },
+  codex: {
+    key: "OPENAI_API_KEY",
+    payloadKeys: ["openaiApiKey", "providerApiKey"],
+    type: "generic",
+    hostPattern: "api.openai.com",
+    headerName: "Authorization",
+    valueFormat: "Bearer {value}"
+  },
+  opencode: {
+    key: "OPENROUTER_API_KEY",
+    payloadKeys: ["openrouterApiKey", "providerApiKey"],
+    type: "generic",
+    hostPattern: "openrouter.ai",
+    headerName: "Authorization",
+    valueFormat: "Bearer {value}"
+  },
+  minimax: {
+    key: "MINIMAX_API_KEY",
+    payloadKeys: ["minimaxApiKey", "providerApiKey"],
+    type: "generic",
+    hostPattern: "api.minimax.io",
+    headerName: "Authorization",
+    valueFormat: "Bearer {value}"
+  }
 };
 
 export async function openclawSetupSummary(agent: string, options: SetupOptions = {}): Promise<JsonRecord> {
@@ -244,10 +295,14 @@ export async function openclawProviderAuthAction(agent: string, provider: string
 export async function nanoclawSetupSummary(agent: string, options: SetupOptions = {}): Promise<JsonRecord> {
   const resolved = await resolveInstalledApp(agent, "nanoclaw", options.configDir);
   if (!resolved.ok) return resolved;
+  const { entry } = resolved;
   const env = await loadEnvFile(join(resolved.installDir, ".env"));
+  const onecli = recordValue(entry.onecli) || {};
+  const secretIds = recordValue(onecli.secret_ids) || {};
   const provider = String(env.NANOCLAW_PROVIDER || env.PROVIDER || "claude").trim().toLowerCase();
   const model = String(env.NANOCLAW_MODEL || env.MODEL || NANOCLAW_DEFAULT_MODELS[provider] || "").trim();
   const credentialGateway = "onecli";
+  const providerRoute = NANOCLAW_PROVIDER_SECRET_ROUTES[provider];
   const telegramConfigured = Boolean(env.TELEGRAM_BOT_TOKEN);
   const enabledChannels = [telegramConfigured ? "telegram" : ""].filter(Boolean);
   return {
@@ -263,15 +318,16 @@ export async function nanoclawSetupSummary(agent: string, options: SetupOptions 
       provider,
       model,
       assistant_name: env.NANOCLAW_AGENT_NAME || "Terminal Agent",
-      provider_credential_present: Boolean(env.ANTHROPIC_API_KEY || env.ANTHROPIC_AUTH_TOKEN || env.ONECLI_API_KEY || env.NANOCLAW_ONECLI_API_TOKEN)
+      provider_credential_present: providerRoute ? Boolean(secretIds[providerRoute.key]) : provider === "ollama"
     },
     environment: {
       env_file_present: existsSync(join(resolved.installDir, ".env")),
       timezone: env.TZ || "",
-      onecli_api_host: env.NANOCLAW_ONECLI_API_HOST || env.ONECLI_URL || "",
-      onecli_token_present: Boolean(env.NANOCLAW_ONECLI_API_TOKEN || env.ONECLI_API_TOKEN || env.ONECLI_API_KEY),
+      onecli_api_host: String(onecli.api_host || env.NANOCLAW_ONECLI_API_HOST || env.ONECLI_URL || ""),
+      onecli_token_present: false,
       credential_gateway: credentialGateway,
-      anthropic_token_present: Boolean(env.ANTHROPIC_AUTH_TOKEN || env.ANTHROPIC_API_KEY)
+      anthropic_token_present: Boolean(secretIds.ANTHROPIC_API_KEY),
+      provider_secret_keys: Object.keys(secretIds)
     },
     channels: {
       enabled: enabledChannels,
@@ -286,10 +342,22 @@ export async function nanoclawSetupSummary(agent: string, options: SetupOptions 
       installed_providers: ["claude", "codex", "opencode", "ollama"],
       provider_default_models: NANOCLAW_DEFAULT_MODELS,
       provider_models: NANOCLAW_PROVIDER_MODELS,
-      provider_addons: []
+      provider_addons: [],
+      provider_secret_routes: Object.fromEntries(
+        Object.entries(NANOCLAW_PROVIDER_SECRET_ROUTES).map(([key, route]) => [
+          key,
+          {
+            key: route.key,
+            type: route.type,
+            hostPattern: route.hostPattern,
+            headerName: route.headerName,
+            valueFormat: route.valueFormat
+          }
+        ])
+      )
     },
     setup: {
-      requires_setup: !env.NANOCLAW_DISPLAY_NAME || !(env.NANOCLAW_ONECLI_API_TOKEN || env.ONECLI_API_TOKEN || env.ONECLI_API_KEY),
+      requires_setup: !env.NANOCLAW_DISPLAY_NAME || (providerRoute ? !secretIds[providerRoute.key] : false),
       cli_agent_ready: Boolean(env.NANOCLAW_DISPLAY_NAME),
       container_ready: false,
       container_images: [],
@@ -314,17 +382,27 @@ export async function nanoclawSetupSummary(agent: string, options: SetupOptions 
 export async function applyNanoclawSetup(agent: string, payload: JsonRecord, options: SetupOptions = {}): Promise<JsonRecord> {
   const resolved = await resolveInstalledApp(agent, "nanoclaw", options.configDir);
   if (!resolved.ok) return resolved;
+  const { entry } = resolved;
   const displayName = String(payload.displayName || "").trim();
   if (!displayName) return { ok: false, message: "Tell NanoClaw what to call you before applying setup." };
   const provider = String(payload.provider || "claude").trim().toLowerCase();
   const model = String(payload.model || NANOCLAW_DEFAULT_MODELS[provider] || "").trim();
-  let oneCliToken;
+  const currentOneCli = recordValue(entry.onecli) as unknown as OneCliManagedAgentMetadata | null;
+  const providerSecrets = nanoclawProviderSecretsFromPayload(provider, payload);
+  const providerRoute = NANOCLAW_PROVIDER_SECRET_ROUTES[provider];
+  let oneCliMetadata = currentOneCli;
   try {
-    oneCliToken = await ensureOneCliAgentToken({
-      ...(options.oneCli || {}),
-      identifier: `nanoclaw-${agent}`,
-      name: `NanoClaw ${agent}`
-    });
+    const requestedApiHost = String(payload.onecliApiHost || "").trim();
+    if (requestedApiHost) await oneCliConfigSet("api-host", requestedApiHost, options.oneCli || {});
+    if (providerSecrets.length || (providerRoute && !currentOneCli?.secret_ids?.[providerRoute.key])) {
+      if (!providerSecrets.length) return { ok: false, message: `${providerRoute?.key || "Provider API key"} is required to provision NanoClaw in OneCLI selective mode.` };
+      oneCliMetadata = await ensureOneCliManagedAgent({
+        ...(options.oneCli || {}),
+        identifier: `nanoclaw-${agent}`,
+        name: `NanoClaw ${agent}`,
+        providerSecrets
+      });
+    }
   } catch (error) {
     if (error instanceof OneCliUnavailable) {
       return {
@@ -346,18 +424,12 @@ export async function applyNanoclawSetup(agent: string, payload: JsonRecord, opt
     PROVIDER: provider,
     NANOCLAW_MODEL: model,
     MODEL: model,
-    TZ: String(payload.timezone || "UTC").trim(),
-    NANOCLAW_ONECLI_API_TOKEN: oneCliToken.token,
-    ONECLI_API_KEY: oneCliToken.token,
-    NANOCLAW_ONECLI_AGENT_ID: oneCliToken.agent_id,
-    NANOCLAW_ONECLI_AGENT_IDENTIFIER: oneCliToken.identifier
+    TZ: String(payload.timezone || "UTC").trim()
   };
   envWrites.ONECLI_DISABLED = "0";
   envWrites.NANOCLAW_ONECLI_DISABLED = "0";
   for (const [payloadKey, envKey] of Object.entries({
-    anthropicApiKey: "ANTHROPIC_API_KEY",
     anthropicBaseUrl: "ANTHROPIC_BASE_URL",
-    onecliApiHost: "NANOCLAW_ONECLI_API_HOST",
     telegramBotToken: "TELEGRAM_BOT_TOKEN",
     slackBotToken: "SLACK_BOT_TOKEN",
     slackSigningSecret: "SLACK_SIGNING_SECRET",
@@ -368,7 +440,28 @@ export async function applyNanoclawSetup(agent: string, payload: JsonRecord, opt
     const value = String(payload[payloadKey] || "").trim();
     if (value) envWrites[envKey] = value;
   }
-  await mergeEnvFile(join(resolved.installDir, ".env"), envWrites);
+  await mergeEnvFile(join(resolved.installDir, ".env"), envWrites, [
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "OPENAI_API_KEY",
+    "OPENROUTER_API_KEY",
+    "MINIMAX_API_KEY",
+    "NANOCLAW_ONECLI_API_TOKEN",
+    "ONECLI_API_TOKEN",
+    "ONECLI_API_KEY",
+    "NANOCLAW_ONECLI_AGENT_ID",
+    "NANOCLAW_ONECLI_AGENT_IDENTIFIER"
+  ]);
+  const store = new ArmorerConfigStore(options);
+  for (const channelKey of ["TELEGRAM_BOT_TOKEN", "SLACK_BOT_TOKEN", "SLACK_SIGNING_SECRET", "DISCORD_BOT_TOKEN", "DISCORD_APPLICATION_ID", "DISCORD_PUBLIC_KEY"]) {
+    if (envWrites[channelKey]) {
+      await store.saveToVault(scopedKey(agent, channelKey), envWrites[channelKey], {
+        description: `${agent} ${channelKey}`,
+        aliases: [channelKey]
+      });
+    }
+  }
+  await updateRegistryEntry(agent, { ...entry, onecli: oneCliMetadata as unknown as AppRegistryEntry["onecli"] }, options.configDir);
   const job = await runCommandJob({
     type: "nanoclaw_setup",
     command: ["bash", "-lc", "printf '%s\\n' '[armorer] NanoClaw setup saved by TypeScript Armorer.' '[armorer] Verify runtime by starting NanoClaw from Armorer when ready.'"],
@@ -379,17 +472,12 @@ export async function applyNanoclawSetup(agent: string, payload: JsonRecord, opt
   });
   return {
     ok: true,
-    message: oneCliToken.created
-      ? "NanoClaw setup started. Armorer created a OneCLI agent token and opened a tracked verification job."
-      : "NanoClaw setup started. Armorer refreshed the OneCLI agent token and opened a tracked verification job.",
+    message: "NanoClaw setup started. Armorer provisioned OneCLI metadata and opened a tracked verification job.",
     job_id: job.job_id,
     agent,
     onecli: {
       authenticated: true,
-      agent_id: oneCliToken.agent_id,
-      identifier: oneCliToken.identifier,
-      created: oneCliToken.created,
-      regenerated: oneCliToken.regenerated
+      metadata: oneCliMetadata
     },
     steps: ["environment", "model-config", "secrets", "verification"]
   };
@@ -458,9 +546,10 @@ async function loadEnvFile(path: string): Promise<Record<string, string>> {
   return out;
 }
 
-async function mergeEnvFile(path: string, writes: Record<string, string>): Promise<void> {
+async function mergeEnvFile(path: string, writes: Record<string, string>, deletes: string[] = []): Promise<void> {
   await mkdir(dirname(path), { recursive: true });
   const current = await loadEnvFile(path);
+  for (const key of deletes) delete current[key];
   for (const [key, value] of Object.entries(writes)) {
     if (String(value || "").trim()) current[key] = String(value).trim();
   }
@@ -507,4 +596,44 @@ async function readJsonIfExists(path: string): Promise<JsonRecord> {
 
 function splitList(value: unknown): string[] {
   return String(value || "").split(/[\n,]+/).map((item) => item.trim()).filter(Boolean);
+}
+
+function nanoclawProviderSecretsFromPayload(provider: string, payload: JsonRecord) {
+  const explicit = Array.isArray(payload.providerSecrets) ? payload.providerSecrets : [];
+  const out = explicit.flatMap((item) => {
+    const record = recordValue(item);
+    if (!record) return [];
+    const key = String(record.key || "").trim();
+    const value = String(record.value || "").trim();
+    const type = String(record.type || "generic").trim();
+    const hostPattern = String(record.hostPattern || "").trim();
+    if (!key || !value || !hostPattern) return [];
+    return [{
+      key,
+      value,
+      type,
+      hostPattern,
+      headerName: optionalString(record.headerName),
+      valueFormat: optionalString(record.valueFormat)
+    }];
+  });
+  if (out.length) return out;
+
+  const route = NANOCLAW_PROVIDER_SECRET_ROUTES[provider];
+  if (!route) return [];
+  const value = route.payloadKeys.map((key) => String(payload[key] || "").trim()).find(Boolean) || "";
+  if (!value) return [];
+  return [{
+    key: route.key,
+    value,
+    type: route.type,
+    hostPattern: route.hostPattern,
+    headerName: route.headerName,
+    valueFormat: route.valueFormat
+  }];
+}
+
+function optionalString(value: unknown): string | undefined {
+  const text = String(value || "").trim();
+  return text || undefined;
 }

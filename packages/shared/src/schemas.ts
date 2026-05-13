@@ -100,6 +100,7 @@ export interface AppRegistryEntry {
   schema_version?: number;
   vault_provider?: VaultProvider;
   credential_refs?: Record<string, string>;
+  onecli?: JsonObject;
 }
 
 export type AppRegistryFile = Record<string, AppRegistryEntry>;

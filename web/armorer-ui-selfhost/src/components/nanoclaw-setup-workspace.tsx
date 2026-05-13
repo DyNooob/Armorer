@@ -112,6 +112,7 @@ type NanoClawSetupForm = {
   agentName: string;
   provider: string;
   model: string;
+  providerApiKey: string;
   anthropicApiKey: string;
   anthropicBaseUrl: string;
   credentialGateway: string;
@@ -220,6 +221,7 @@ function newNanoClawSetupForm(payload: NanoClawSetupPayload): NanoClawSetupForm 
     agentName: defaults.agent_name || payload.model_config?.assistant_name || "Terminal Agent",
     provider,
     model,
+    providerApiKey: "",
     anthropicApiKey: "",
     anthropicBaseUrl: "",
     credentialGateway: "onecli",
@@ -879,13 +881,24 @@ export function NanoClawSetupWorkspace({ alias }: { alias: string }) {
                       />
                     </div>
                   </>
+                ) : form.provider !== "ollama" ? (
+                  <div className="space-y-2">
+                    <FieldLabel>Provider API key</FieldLabel>
+                    <input
+                      type="password"
+                      value={form.providerApiKey}
+                      onChange={(event) => setForm({ ...form, providerApiKey: event.target.value })}
+                      placeholder={payload.model_config.provider_credential_present ? "Already configured" : "Provider API key"}
+                      className="w-full rounded-2xl border border-zinc-800 bg-zinc-950 px-4 py-3 text-sm text-zinc-100 outline-none placeholder:text-zinc-600 focus:border-emerald-500/50"
+                    />
+                  </div>
                 ) : null}
                 <div className="rounded-[22px] border border-emerald-500/25 bg-emerald-500/10 p-4">
                   <div className="flex items-start justify-between gap-3">
                     <div>
                       <div className="text-sm font-semibold text-emerald-100">OneCLI credential gateway</div>
                       <p className="mt-2 text-sm leading-6 text-emerald-50/75">
-                        NanoClaw runs through OneCLI by default. During Apply setup, Armorer creates or refreshes the NanoClaw OneCLI agent token automatically and saves it into the managed environment.
+                        NanoClaw runs through OneCLI by default. During Apply setup, Armorer provisions provider secrets in OneCLI selective mode; runtime tokens are minted only when Armorer starts NanoClaw.
                       </p>
                     </div>
                     {tonePill(payload.environment.onecli_token_present ? "Token managed" : "Auto-provisioned", "good")}

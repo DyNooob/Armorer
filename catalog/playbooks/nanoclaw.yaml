@@ -8,6 +8,12 @@ monitor_targets:
   - data/**/*.db
   - logs/**/*.log
   - .nanoclaw/**/*.json
+onecli:
+  mode: selective
+  secrets:
+    ANTHROPIC_API_KEY:
+      type: anthropic
+      hostPattern: api.anthropic.com
 setup:
   commands:
     - label: Check Corepack pnpm

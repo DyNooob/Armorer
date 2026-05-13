@@ -8,7 +8,10 @@ import {
   listInstalledAgents,
   oneCliAuthLogin,
   oneCliAuthStatus,
+  deleteOneCliManagedAgent,
+  readRegistry,
   sanitizeJobForDisplay,
+  writeRegistry,
   startLifecycleJob
 } from "@armorer/core";
 import { ARMORER_CONTRACT_VERSION } from "@armorer/shared";
@@ -117,6 +120,44 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
     process.stdout.write(JSON.stringify({ ok: true, onecli: status }, null, 2) + "\n");
     return;
   }
+  if (command === "onecli" && argv[1] === "agent" && argv[2] === "show") {
+    const alias = stringArg(argv, "--alias") || "";
+    if (!alias) {
+      process.stderr.write("Usage: armorer onecli agent show --alias <alias>\n");
+      process.exitCode = 2;
+      return;
+    }
+    const registry = await readRegistry(storage.paths.configDir);
+    const entry = registry[alias];
+    if (!entry) {
+      process.stderr.write(`Agent '${alias}' is not installed.\n`);
+      process.exitCode = 1;
+      return;
+    }
+    process.stdout.write(JSON.stringify({ ok: true, alias, onecli: entry.onecli || null }, null, 2) + "\n");
+    return;
+  }
+  if (command === "onecli" && argv[1] === "agent" && argv[2] === "revoke") {
+    const alias = stringArg(argv, "--alias") || "";
+    if (!alias) {
+      process.stderr.write("Usage: armorer onecli agent revoke --alias <alias> [--purge-secrets]\n");
+      process.exitCode = 2;
+      return;
+    }
+    const registry = await readRegistry(storage.paths.configDir);
+    const entry = registry[alias];
+    if (!entry) {
+      process.stderr.write(`Agent '${alias}' is not installed.\n`);
+      process.exitCode = 1;
+      return;
+    }
+    const errors = entry.onecli ? await deleteOneCliManagedAgent(entry.onecli as unknown as Parameters<typeof deleteOneCliManagedAgent>[0], { purgeSecrets: argv.includes("--purge-secrets") }) : [];
+    delete entry.onecli;
+    registry[alias] = entry;
+    await writeRegistry(registry, storage.paths.configDir);
+    process.stdout.write(JSON.stringify({ ok: errors.length === 0, alias, errors }, null, 2) + "\n");
+    return;
+  }
   if (["install", "run", "stop", "uninstall"].includes(command || "")) {
     const agent = subcommand || "";
     if (!agent) {
@@ -193,6 +234,8 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
       "  agents get <alias>",
       "  onecli status",
       "  onecli login --api-key oc_...",
+      "  onecli agent show --alias <alias>",
+      "  onecli agent revoke --alias <alias> [--purge-secrets]",
       "  install/run/stop/uninstall <agent>"
     ].join("\n") + "\n"
   );
