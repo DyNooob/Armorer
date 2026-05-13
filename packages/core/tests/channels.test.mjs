@@ -37,7 +37,8 @@ test("Armorer channels persist enabled adapters and pairing records", async () =
     assert.equal(pairing.pairing.expires_at, "");
 
     const summary = await armorerChannelsSummary({ configDir, secretBackend: "local" });
-    assert.deepEqual(summary.enabled, ["telegram", "slack"]);
+    assert.deepEqual(summary.enabled, ["telegram"]);
+    assert.equal(summary.catalog.find((channel) => channel.key === "slack").implemented, false);
     assert.equal(summary.catalog.find((channel) => channel.key === "telegram").active_pairing.code, pairing.pairing.code);
   } finally {
     await rm(configDir, { recursive: true, force: true });

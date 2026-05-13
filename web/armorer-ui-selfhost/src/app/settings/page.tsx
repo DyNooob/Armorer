@@ -94,6 +94,7 @@ type SettingsPayload = {
         supportsThreads: boolean;
         setupMode: string;
         runtime?: string;
+        implemented?: boolean;
         pairingInstructions?: string;
         pairable: boolean;
         enabled: boolean;
@@ -1403,18 +1404,25 @@ export default function SettingsPage() {
             >
               <div className="grid gap-4 xl:grid-cols-2">
                 {(settings?.sections.channels?.catalog || []).map((channel) => {
+                  const implemented = channel.implemented !== false && channel.key === "telegram";
                   const selected = channels.enabled.includes(channel.key);
                   const pairState = saveFeedback(`pair-${channel.key}`);
                   return (
-                    <div key={channel.key} className="rounded-3xl border border-zinc-800/80 bg-zinc-950/55 p-5">
+                    <div key={channel.key} className={`rounded-3xl border p-5 ${implemented ? "border-zinc-800/80 bg-zinc-950/55" : "border-zinc-800/60 bg-zinc-950/35 opacity-75"}`}>
                       <div className="flex items-start justify-between gap-4">
                         <div>
                           <div className="flex flex-wrap items-center gap-2">
                             <div className="text-[15px] font-medium text-zinc-100">{channel.name}</div>
                             <span className="rounded-full bg-zinc-800 px-2.5 py-1 text-[11px] font-medium text-zinc-300">{channel.setupMode}</span>
+                            {!implemented ? <span className="rounded-full border border-amber-400/30 bg-amber-400/10 px-2.5 py-1 text-[11px] font-semibold text-amber-100">Coming soon</span> : null}
                             {channel.supportsThreads ? <span className="rounded-full bg-cyan-500/10 px-2.5 py-1 text-[11px] font-medium text-cyan-200">threads</span> : null}
                           </div>
                           <p className="mt-2 text-sm leading-6 text-zinc-400">{channel.description}</p>
+                          {!implemented ? (
+                            <p className="mt-2 text-sm leading-6 text-amber-100/80">
+                              This adapter is visible for NanoClaw parity, but it is locked until Armorer has an end-to-end runtime for it.
+                            </p>
+                          ) : null}
                         </div>
                         <input
                           type="checkbox"
@@ -1427,7 +1435,8 @@ export default function SettingsPage() {
                                 : prev.enabled.filter((item) => item !== channel.key),
                             }))
                           }
-                          className="mt-1 h-5 w-5 accent-emerald-500"
+                          disabled={!implemented}
+                          className="mt-1 h-5 w-5 accent-emerald-500 disabled:cursor-not-allowed disabled:opacity-40"
                           aria-label={`Enable ${channel.name}`}
                         />
                       </div>
@@ -1441,7 +1450,7 @@ export default function SettingsPage() {
                         </span>
                       </div>
 
-                      {selected && channel.credentials.length ? (
+                      {selected && implemented && channel.credentials.length ? (
                         <div className="mt-4 grid gap-3">
                           {channel.credentials.map((field) => (
                             <Field key={field.secretKey} label={`${field.label}${field.required ? "" : " (optional)"}`}>
@@ -1467,7 +1476,7 @@ export default function SettingsPage() {
                         </div>
                       ) : null}
 
-                      {selected && channel.pairable ? (
+                      {selected && implemented && channel.pairable ? (
                         <div className="mt-4 rounded-2xl border border-zinc-800/80 bg-zinc-900/60 p-4">
                           <div className="flex flex-wrap items-center justify-between gap-3">
                             <div>
