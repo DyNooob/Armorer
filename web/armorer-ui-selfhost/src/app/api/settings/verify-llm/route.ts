@@ -1,6 +1,8 @@
 import { NextRequest } from "next/server";
-import { proxyPost } from "@/lib/proxy";
+import { verifyLlmPayload } from "@/lib/armorer-core";
 
 export async function POST(req: NextRequest) {
-  return proxyPost(req, "/api/settings/verify-llm");
+  const body = await req.json().catch(() => ({}));
+  const payload = await verifyLlmPayload(body);
+  return Response.json(payload, { status: payload.ok === false ? 400 : 200 });
 }

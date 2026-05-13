@@ -1,86 +1,55 @@
 # Armorer Self-Hosted UI
 
-This document defines the implemented IA/components/API contract for the in-repo web UI at `web/armorer-ui-selfhost`.
+The self-hosted UI lives at `web/armorer-ui-selfhost`.
 
 ## Pages
 
-- `/` Operational dashboard
-  - runtime, LLM, core/gateway, alerts summary cards
-  - quick actions links
-  - active job progress card (resumes from `localStorage` key `armorer.activeJobId`)
+- `/` operational dashboard
 - `/agents/supported`
-  - known catalog entries
-  - one-click install button
-  - optional alias input
 - `/agents/installed`
-  - installed aliases list
-  - run/status/doctor/uninstall action buttons
+- `/agents/installed/[alias]`
+- `/agents/installed/[alias]/setup`
 - `/alerts`
-  - proactive/alerting settings summary
-  - recent alert cache counters
 - `/jobs`
-  - recent jobs list
 - `/jobs/[jobId]`
-  - live job detail card
+- `/runtime-events`
 - `/settings`
-  - auth header guidance and local preferences placeholders
+- `/chat`
 
-## Components
+## API Contract
 
-- `TopNav` navigation shell
-- `StatusCard` reusable metric card
-- `JobProgressCard`
-  - polls `/api/jobs/:jobId` every ~1.5s
-  - renders phase/message and output tail
-  - **Stop watching** cancels polling only
+Routes under `web/armorer-ui-selfhost/src/app/api` call TypeScript helpers in `web/armorer-ui-selfhost/src/lib/armorer-core.ts`, which call `@armorer/core` and `@armorer/agent-flue` directly.
 
-## CSS parity with ../armorer-ui
-
-The UI reuses the exact design primitives from `../armorer-ui`:
-
-- copied `globals.css` tokens (`--bg-primary`, `--accent`, etc.)
-- copied Tailwind config shape and mono font family extension
-- same dark layout conventions (`bg-zinc-950`, `border-zinc-800`, etc.)
-
-## Backend API contract
-
-Exposed by `src/armorer/web/api.py`:
+Important routes:
 
 - `GET /api/status`
 - `GET /api/alerts`
+- `GET /api/runtime-events`
 - `GET /api/agents/supported`
 - `GET /api/agents/installed`
 - `GET /api/jobs`
-- `GET /api/jobs/{job_id}`
+- `GET /api/jobs/{jobId}`
 - `POST /api/actions/install`
 - `POST /api/actions/run`
+- `POST /api/actions/stop`
 - `POST /api/actions/uninstall`
+- `GET/POST /api/settings`
+- `GET/POST /api/openclaw/setup`
+- `GET/POST /api/nanoclaw/setup`
+- `POST /api/chat`
 
-### Action auth (required always)
-
-- header: `X-ARMORER-UI-TOKEN`
-- server env: `ARMORER_UI_API_TOKEN`
-- UI bootstrap uses the same `ARMORER_UI_API_TOKEN` value; `ARMORER_UI_DEFAULT_TOKEN` is only a compatibility fallback for older launches.
-
-## Long-running UX behavior
-
-- action endpoints return `job_id`
-- UI polls `GET /api/jobs/{job_id}` for phase/status updates
-- stop-watching hides/stops polling only (job continues in backend)
-- resume supported by `localStorage` job id restore
-
-## Running locally
-
-1. Start API:
+## Running Locally
 
 ```bash
-armorer ui-api --host 127.0.0.1 --port 8788
+corepack enable
+pnpm install --frozen-lockfile
+pnpm build
+pnpm --filter armorer-ui-selfhost dev
 ```
 
-2. Start UI:
+Production build:
 
 ```bash
-cd web/armorer-ui-selfhost
-npm install
-ARMORER_API_BASE=http://127.0.0.1:8788 npm run dev
+pnpm --filter armorer-ui-selfhost build
+PORT=3000 pnpm start
 ```

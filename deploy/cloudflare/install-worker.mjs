@@ -10,7 +10,7 @@ function wantsShellScript(request) {
     return true;
   }
   const ua = request.headers.get("user-agent") || "";
-  if (/\b(curl|wget|httpie|powershell|python-requests)\b/i.test(ua)) {
+  if (/\b(curl|wget|httpie|powershell)\b/i.test(ua)) {
     return true;
   }
   const accept = request.headers.get("accept") || "";

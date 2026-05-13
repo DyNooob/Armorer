@@ -73,7 +73,7 @@ network:
       - "api.telegram.org"
       - "api.openai.com"
       - "api.anthropic.com"
-      - "pypi.org" # If pip install is allowed (risky)
+      - "registry.npmjs.org"
 
 # -----------------------------------------------------------------------------
 # 4. CAPABILITIES (TOOLS)

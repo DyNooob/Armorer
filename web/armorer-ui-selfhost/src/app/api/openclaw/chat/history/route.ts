@@ -1,7 +1,9 @@
-import { NextRequest } from "next/server";
-import { proxyGet } from "@/lib/proxy";
+import { type NextRequest } from "next/server";
 
 export async function GET(req: NextRequest) {
-  const query = req.nextUrl.search || "";
-  return proxyGet(req, `/api/openclaw/chat/history${query}`);
+  return Response.json({
+    ok: true,
+    session_id: req.nextUrl.searchParams.get("sessionId") || req.nextUrl.searchParams.get("session_id") || "openclaw-web",
+    messages: [],
+  });
 }

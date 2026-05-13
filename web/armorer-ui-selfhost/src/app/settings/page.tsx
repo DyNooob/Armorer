@@ -21,41 +21,44 @@ const SECRET_KEYS = [
   "ANTHROPIC_API_KEY",
   "GEMINI_API_KEY",
   "OPENROUTER_API_KEY",
-  "BEDROCK_API_KEY",
   "GROQ_API_KEY",
   "XAI_API_KEY",
   "MISTRAL_API_KEY",
-  "TOGETHER_API_KEY",
   "CEREBRAS_API_KEY",
   "MINIMAX_API_KEY",
   "XIAOMI_API_KEY",
-  "CUSTOM_LLM_API_KEY",
 ] as const;
 type SecretKey = (typeof SECRET_KEYS)[number];
 const PROVIDER_KEY_MAP: Record<string, SecretKey | null> = {
   openai: "OPENAI_API_KEY",
-  "openai-codex": "OPENAI_API_KEY",
   anthropic: "ANTHROPIC_API_KEY",
   gemini: "GEMINI_API_KEY",
   google: "GEMINI_API_KEY",
   openrouter: "OPENROUTER_API_KEY",
-  bedrock: "BEDROCK_API_KEY",
   groq: "GROQ_API_KEY",
   xai: "XAI_API_KEY",
   mistral: "MISTRAL_API_KEY",
-  together: "TOGETHER_API_KEY",
   cerebras: "CEREBRAS_API_KEY",
   minimax: "MINIMAX_API_KEY",
   xiaomi: "XIAOMI_API_KEY",
-  custom: "CUSTOM_LLM_API_KEY",
-  ollama: null,
 };
 
 type SettingsPayload = {
   ok: boolean;
+  sync?: { ok: boolean; message?: string; consumed?: Array<Record<string, unknown>> };
   config_dir: string;
   env_path: string;
   vault_path: string;
+  vault_provider: string;
+  onecli?: {
+    available: boolean;
+    authenticated: boolean;
+    command: string;
+    version?: string;
+    action?: string;
+    message: string;
+    error?: string;
+  };
   sections: {
     llm: {
       provider: string;
@@ -65,6 +68,7 @@ type SettingsPayload = {
       custom_api_format: string;
       required_key: string;
       credential_present: boolean;
+      codex_auth_present?: boolean;
       model_choices: string[];
       provider_model_choices: Record<string, string[]>;
       provider_default_models: Record<string, string>;
@@ -80,6 +84,28 @@ type SettingsPayload = {
       collector_port: string;
       collector_image: string;
       endpoint: string;
+    };
+    channels: {
+      enabled: string[];
+      catalog: Array<{
+        key: string;
+        name: string;
+        description: string;
+        supportsThreads: boolean;
+        setupMode: string;
+        runtime?: string;
+        pairingInstructions?: string;
+        pairable: boolean;
+        enabled: boolean;
+        configured: boolean;
+        paired: boolean;
+        credentials: Array<{ key: string; label: string; secretKey: string; required: boolean }>;
+        credential_status: Record<string, boolean>;
+        active_pairing?: { code?: string; status?: string; expires_at?: string } | null;
+      }>;
+      pairings: Array<{ channel: string; code?: string; status: string; expires_at: string }>;
+      destinations: Array<Record<string, unknown>>;
+      router: Record<string, unknown>;
     };
     telegram: {
       gateway_enabled: boolean;
@@ -338,6 +364,19 @@ function SaveBar({ state, label }: { state: SaveState; label: string }) {
   );
 }
 
+function SaveFeedback({ state }: { state: SaveState }) {
+  if (!state.success && !state.error) return null;
+  return (
+    <div className={`mt-4 rounded-2xl border px-4 py-3 text-sm ${
+      state.error
+        ? "border-rose-500/25 bg-rose-500/10 text-rose-200"
+        : "border-emerald-500/20 bg-emerald-500/10 text-emerald-200"
+    }`}>
+      {state.error || state.success}
+    </div>
+  );
+}
+
 function ToggleRow({
   title,
   description,
@@ -450,6 +489,7 @@ export default function SettingsPage() {
   const [bind, setBind] = useState("127.0.0.1");
   const [pollMs, setPollMs] = useState("1500");
   const [token, setToken] = useState("");
+  const [oneCliApiKey, setOneCliApiKey] = useState("");
   const [settings, setSettings] = useState<SettingsPayload | null>(null);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState<Record<string, SaveState>>({});
@@ -493,6 +533,10 @@ export default function SettingsPage() {
     admin_chat_ids: "",
     admin_user_ids: "",
     allow_unconfigured_admins: false,
+  });
+  const [channels, setChannels] = useState<{ enabled: string[]; credentials: Record<string, Record<string, string>> }>({
+    enabled: [],
+    credentials: {},
   });
   const [security, setSecurity] = useState({
     llm_guard_enabled: true,
@@ -551,6 +595,7 @@ export default function SettingsPage() {
     });
     setTelegramTokenEdited(false);
     setTelegramTokenEditing(false);
+    setChannels({ enabled: payload.sections.channels?.enabled || [], credentials: {} });
     setSecurity({
       llm_guard_enabled: payload.sections.security.llm_guard_enabled,
       alerting_enabled: payload.sections.security.alerting_enabled,
@@ -619,6 +664,47 @@ export default function SettingsPage() {
 
   const saveFeedback = (name: string) => saving[name] || { loading: false, error: "", success: "" };
 
+  const authenticateOneCli = async () => {
+    const apiKey = oneCliApiKey.trim();
+    if (!apiKey) {
+      setSaving((prev) => ({
+        ...prev,
+        onecli: { loading: false, error: "Paste your OneCLI API key first.", success: "" },
+      }));
+      return;
+    }
+    setSaving((prev) => ({ ...prev, onecli: { loading: true, error: "", success: "" } }));
+    try {
+      const res = await authorizedFetch(
+        "/api/settings/onecli",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ api_key: apiKey }),
+        },
+        {
+          token,
+          onTokenChange: (value) => setToken(value),
+        },
+      );
+      const payload = (await res.json()) as Partial<SettingsPayload> & { ok?: boolean; message?: string };
+      if (!res.ok || payload.ok === false) throw new Error(payload.message || "OneCLI authentication failed.");
+      setOneCliApiKey("");
+      await loadSettings();
+      setSaving((prev) => ({
+        ...prev,
+        onecli: {
+          loading: false,
+          error: "",
+          success: payload.message || "OneCLI authenticated.",
+        },
+      }));
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : "OneCLI authentication failed.";
+      setSaving((prev) => ({ ...prev, onecli: { loading: false, error: message, success: "" } }));
+    }
+  };
+
   const scannerStats = useMemo(() => {
     const summarize = (scannerMap: Record<string, { enabled: boolean; kwargs: string }>) => {
       const entries = Object.entries(scannerMap || {});
@@ -643,6 +729,7 @@ export default function SettingsPage() {
       ...(telegram.bot_token.trim() ? { bot_token: telegram.bot_token } : {}),
     },
   });
+  const channelsSavePayload = () => ({ channels });
 
   const saveSection = async (name: string, body: Record<string, unknown>) => {
     setSaving((prev) => ({ ...prev, [name]: { loading: true, error: "", success: "" } }));
@@ -794,6 +881,62 @@ export default function SettingsPage() {
     }
   };
 
+  const startChannelPairing = async (channel: string) => {
+    setSaving((prev) => ({ ...prev, [`pair-${channel}`]: { loading: true, error: "", success: "" } }));
+    try {
+      const res = await authorizedFetch(
+        "/api/settings/channels/pair",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ channel, channels }),
+        },
+        { token, onTokenChange: (value) => setToken(value) },
+      );
+      const payload = await res.json();
+      if (!res.ok || payload.ok === false) throw new Error(payload.message || "Could not start pairing.");
+      await loadSettings();
+      setSaving((prev) => ({
+        ...prev,
+        [`pair-${channel}`]: { loading: false, error: "", success: payload.message || "Pairing started." },
+      }));
+    } catch (err: unknown) {
+      setSaving((prev) => ({
+        ...prev,
+        [`pair-${channel}`]: { loading: false, error: err instanceof Error ? err.message : "Could not start pairing.", success: "" },
+      }));
+    }
+  };
+
+  const syncChannelPairings = async (quiet = false) => {
+    if (!quiet) setSaving((prev) => ({ ...prev, channelsSync: { loading: true, error: "", success: "" } }));
+    try {
+      const res = await authorizedFetch(
+        "/api/settings/channels/sync",
+        { method: "POST" },
+        { token, onTokenChange: (value) => setToken(value) },
+      );
+      const payload = (await res.json()) as SettingsPayload;
+      if (!res.ok || payload.ok === false || payload.sync?.ok === false) {
+        throw new Error(payload.sync?.message || payload.message || "Could not check channel messages.");
+      }
+      applySettings(payload);
+      if (!quiet || payload.sync?.consumed?.length) {
+        setSaving((prev) => ({
+          ...prev,
+          channelsSync: { loading: false, error: "", success: payload.sync?.message || "Channel messages checked." },
+        }));
+      }
+    } catch (err: unknown) {
+      if (!quiet) {
+        setSaving((prev) => ({
+          ...prev,
+          channelsSync: { loading: false, error: err instanceof Error ? err.message : "Could not check channel messages.", success: "" },
+        }));
+      }
+    }
+  };
+
   const revealSecret = async (key: string, setter: (value: string) => void) => {
     const state = secretReveal[key];
     if (state?.visible) {
@@ -830,7 +973,7 @@ export default function SettingsPage() {
 
   const providerChoices = useMemo(() => {
     const discovered = Object.keys(settings?.sections.llm.provider_model_choices || {});
-    return Array.from(new Set([...discovered, "ollama", "custom"].filter(Boolean))).sort();
+    return Array.from(new Set(discovered.filter(Boolean))).sort();
   }, [settings?.sections.llm.provider_model_choices]);
   const activeProviderChoices = settings?.sections.llm.provider_model_choices?.[llm.provider] || [];
   const activeProviderDefaultModel = settings?.sections.llm.provider_default_models?.[llm.provider] || "";
@@ -856,6 +999,7 @@ export default function SettingsPage() {
     (telegramTokenEdited && Boolean(telegram.bot_token.trim())) ||
     (settings ? telegram.gateway_enabled !== settings.sections.telegram.gateway_enabled : false);
   const tailscaleSection = settings?.sections.tailscale || null;
+  const oneCli = settings?.onecli;
 
   const serializeScannerConfig = (scanners: Record<string, { enabled: boolean; kwargs: string }>) => {
     const next: Record<string, { enabled: boolean; kwargs: Record<string, unknown> }> = {};
@@ -951,6 +1095,78 @@ export default function SettingsPage() {
 
       {activeTab === "general" ? (
         <div className="space-y-6">
+          <SectionShell icon={Lock} title="OneCLI credential backend" description="Authenticate OneCLI once for Armorer itself. Agents can then use managed tokens without asking users to copy credentials around.">
+            <div className="grid gap-5 lg:grid-cols-[0.9fr_1.1fr]">
+              <div className="rounded-3xl border border-zinc-800/80 bg-zinc-950/55 p-5">
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <div className="text-[15px] font-medium text-zinc-100">Armorer secret backend</div>
+                    <p className="mt-2 text-sm leading-6 text-zinc-400">
+                      The installer adds the OneCLI binary. This step signs OneCLI in locally so Armorer can store secrets and provision agent gateway tokens automatically.
+                    </p>
+                  </div>
+                  <StatusBadge configured={Boolean(oneCli?.authenticated)} />
+                </div>
+                <div className="mt-5 grid gap-3 sm:grid-cols-2">
+                  <div className="rounded-2xl border border-zinc-800 bg-black/20 p-4">
+                    <div className="text-xs uppercase tracking-[0.2em] text-zinc-500">CLI</div>
+                    <div className="mt-2 text-sm font-medium text-zinc-100">{oneCli?.available ? "Installed" : "Missing"}</div>
+                    <div className="mt-1 break-all text-xs text-zinc-500">{oneCli?.command || "onecli"}</div>
+                  </div>
+                  <div className="rounded-2xl border border-zinc-800 bg-black/20 p-4">
+                    <div className="text-xs uppercase tracking-[0.2em] text-zinc-500">Auth</div>
+                    <div className="mt-2 text-sm font-medium text-zinc-100">{oneCli?.authenticated ? "Authenticated" : "Needs login"}</div>
+                    <div className="mt-1 text-xs text-zinc-500">{settings?.vault_provider || "onecli"} vault provider</div>
+                  </div>
+                </div>
+                {oneCli?.message ? (
+                  <div className={`mt-4 rounded-2xl border p-4 text-sm leading-6 ${
+                    oneCli.authenticated
+                      ? "border-emerald-500/20 bg-emerald-500/10 text-emerald-100"
+                      : "border-amber-500/20 bg-amber-500/10 text-amber-100"
+                  }`}>
+                    {oneCli.message}
+                  </div>
+                ) : null}
+              </div>
+
+              <form
+                className="rounded-3xl border border-zinc-800/80 bg-zinc-950/55 p-5"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  void authenticateOneCli();
+                }}
+              >
+                <div className="text-[15px] font-medium text-zinc-100">Authenticate from Armorer</div>
+                <p className="mt-2 text-sm leading-6 text-zinc-400">
+                  Paste the OneCLI account API key once. Armorer runs <code>onecli auth login --api-key ...</code> on this machine and does not write the key into Armorer config.
+                </p>
+                <div className="mt-4 grid gap-3 md:grid-cols-[1fr_auto]">
+                  <input
+                    type="password"
+                    className={inputClass()}
+                    value={oneCliApiKey}
+                    onChange={(event) => setOneCliApiKey(event.target.value)}
+                    placeholder="oc_..."
+                    autoComplete="off"
+                    spellCheck={false}
+                  />
+                  <button
+                    type="submit"
+                    disabled={saveFeedback("onecli").loading}
+                    className="rounded-2xl bg-emerald-400 px-5 py-3 text-sm font-semibold text-zinc-950 shadow-[0_10px_24px_rgba(16,185,129,0.22)] transition hover:bg-emerald-300 disabled:cursor-not-allowed disabled:bg-zinc-700 disabled:text-zinc-400"
+                  >
+                    {saveFeedback("onecli").loading ? "Authenticating..." : oneCli?.authenticated ? "Refresh login" : "Authenticate OneCLI"}
+                  </button>
+                </div>
+                <p className="mt-3 text-xs leading-5 text-zinc-500">
+                  If you prefer terminal setup, run <code>onecli auth login --api-key oc_...</code>, then refresh Settings.
+                </p>
+                <SaveFeedback state={saveFeedback("onecli")} />
+              </form>
+            </div>
+          </SectionShell>
+
           <SectionShell icon={Radar} title="Model setup" description="Pick a provider, choose a model, and manage credentials without exposing them by default.">
             <form
               className="space-y-6"
@@ -976,116 +1192,72 @@ export default function SettingsPage() {
                 </div>
               ) : null}
 
-              <div className="grid gap-3 md:grid-cols-3 xl:grid-cols-6">
-                {providerChoices.map((provider) => {
-                  const active = llm.provider === provider;
-                  const providerCredentialKey = PROVIDER_KEY_MAP[provider] ?? null;
-                  return (
-                    <button
-                      key={provider}
-                      type="button"
-                      onClick={() =>
-                        setLlm((prev) => {
-                          const nextChoices = settings?.sections.llm.provider_model_choices?.[provider] || [];
-                          const nextDefault = settings?.sections.llm.provider_default_models?.[provider] || "";
-                          const nextModel =
-                            prev.model && nextChoices.includes(prev.model)
-                              ? prev.model
-                              : nextDefault || nextChoices[0] || prev.model;
-                          return { ...prev, provider, model: nextModel };
-                        })
-                      }
-                      className={`rounded-3xl border p-4 text-left transition ${
-                        active
-                          ? "border-emerald-500/40 bg-emerald-500/12 shadow-[0_10px_24px_rgba(16,185,129,0.08)]"
-                          : "border-zinc-800/80 bg-zinc-950/55 hover:border-zinc-700"
-                      }`}
-                    >
-                      <div className="text-[15px] font-medium capitalize text-zinc-100">{provider}</div>
-                      <div className="mt-2 text-sm text-zinc-500">
-                        {providerCredentialKey && settings?.sections.llm.credentials[providerCredentialKey]
-                          ? "Credential stored"
-                          : provider === "ollama"
-                            ? "Local runtime"
-                            : "Needs credential"}
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-
               <div className="grid gap-5 lg:grid-cols-[1.2fr_0.8fr]">
-                <Field label="Model">
-                  <div className="space-y-3">
-                    <div className="flex flex-wrap gap-2">
-                      {modelChoices.map((modelId) => (
-                        <button
-                          key={modelId}
-                          type="button"
-                          onClick={() => setLlm((prev) => ({ ...prev, model: modelId }))}
-                          className={`rounded-full px-3 py-1.5 text-xs font-medium transition ${
-                            llm.model === modelId
-                              ? "bg-zinc-100 text-zinc-950"
-                              : "border border-zinc-800/80 bg-zinc-950/55 text-zinc-300 hover:border-zinc-700"
-                          }`}
-                        >
-                          {modelId}
-                        </button>
-                      ))}
-                    </div>
-                    <input
-                      className={inputClass()}
-                      value={llm.model}
-                      onChange={(e) => setLlm((prev) => ({ ...prev, model: e.target.value }))}
-                      placeholder="Use one of the suggested models or type a custom model ID"
-                    />
-                  </div>
+                <Field label="Provider">
+                  <select
+                    className={inputClass()}
+                    value={llm.provider}
+                    onChange={(e) => {
+                      const provider = e.target.value;
+                      const nextChoices = settings?.sections.llm.provider_model_choices?.[provider] || [];
+                      const nextDefault = settings?.sections.llm.provider_default_models?.[provider] || "";
+                      setLlm((prev) => ({
+                        ...prev,
+                        provider,
+                        model: nextChoices.includes(prev.model) ? prev.model : nextDefault || nextChoices[0] || "",
+                      }));
+                    }}
+                  >
+                    {providerChoices.map((provider) => {
+                      const providerCredentialKey = PROVIDER_KEY_MAP[provider] ?? null;
+                      const credentialReady =
+                        provider === "openai-codex"
+                          ? settings?.sections.llm.codex_auth_present
+                          : providerCredentialKey && settings?.sections.llm.credentials[providerCredentialKey];
+                      return (
+                        <option key={provider} value={provider}>
+                          {credentialReady ? `${provider} - ${provider === "openai-codex" ? "codex auth ready" : "credential stored"}` : provider}
+                        </option>
+                      );
+                    })}
+                  </select>
                 </Field>
 
-                {llm.provider === "ollama" ? (
-                  <Field label="Ollama Base URL" hint="Only used when Ollama is selected.">
-                    <input
-                      className={inputClass()}
-                      value={llm.ollama_base_url}
-                      onChange={(e) => setLlm((prev) => ({ ...prev, ollama_base_url: e.target.value }))}
-                      placeholder="http://127.0.0.1:11434"
-                    />
-                  </Field>
-                ) : llm.provider === "custom" ? (
-                  <div className="grid gap-4">
-                    <Field label="Custom Base URL" hint="Use an OpenAI- or Anthropic-compatible endpoint root, usually ending in /v1.">
-                      <input
-                        className={inputClass()}
-                        value={llm.custom_base_url}
-                        onChange={(e) => setLlm((prev) => ({ ...prev, custom_base_url: e.target.value }))}
-                        placeholder="https://api.example.com/v1"
-                      />
-                    </Field>
-                    <Field label="API Compatibility">
-                      <select
-                        className={inputClass()}
-                        value={llm.custom_api_format}
-                        onChange={(e) => setLlm((prev) => ({ ...prev, custom_api_format: e.target.value }))}
-                      >
-                        <option value="openai">OpenAI-compatible</option>
-                        <option value="anthropic">Anthropic-compatible</option>
-                      </select>
-                    </Field>
-                  </div>
-                ) : (
-                  <div className="rounded-3xl border border-zinc-800/80 bg-zinc-950/55 p-5">
-                    <div className="text-[15px] font-medium text-zinc-100">Active requirement</div>
-                    <div className="mt-2 text-sm leading-6 text-zinc-400">
-                      {activeCredentialKey ? (
-                        <>
-                          This provider expects <code>{activeCredentialKey}</code>.
-                        </>
+                <Field label="Model">
+                  <select
+                    className={inputClass()}
+                    value={llm.model}
+                    onChange={(e) => setLlm((prev) => ({ ...prev, model: e.target.value }))}
+                  >
+                    <option value="" disabled>
+                      Choose a supported Flue model
+                    </option>
+                    {modelChoices.map((modelId) => (
+                      <option key={modelId} value={modelId}>
+                        {modelId}
+                      </option>
+                    ))}
+                  </select>
+                </Field>
+
+                <div className="rounded-3xl border border-zinc-800/80 bg-zinc-950/55 p-5">
+                  <div className="text-[15px] font-medium text-zinc-100">Active requirement</div>
+                  <div className="mt-2 text-sm leading-6 text-zinc-400">
+                    {llm.provider === "openai-codex" ? (
+                      settings?.sections.llm.codex_auth_present ? (
+                        "Codex is using your local Codex login from ~/.codex/auth.json."
                       ) : (
-                        "This provider does not require a stored API key."
-                      )}
-                    </div>
+                        "Codex uses your local Codex login. Run `codex login` so ~/.codex/auth.json is available."
+                      )
+                    ) : activeCredentialKey ? (
+                      <>
+                        This provider expects <code>{activeCredentialKey}</code>.
+                      </>
+                    ) : (
+                      "This provider does not require a stored API key."
+                    )}
                   </div>
-                )}
+                </div>
               </div>
 
               {activeCredentialKey ? (
@@ -1220,6 +1392,134 @@ export default function SettingsPage() {
               </div>
             </SectionShell>
           ) : null}
+
+          <SectionShell icon={ChevronRight} title="Channel adapters" description="Armorer-native channel registry with the same channel set NanoClaw exposes: Telegram, Slack, Discord, WhatsApp, Signal, iMessage, and Teams.">
+            <form
+              className="space-y-5"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void saveSection("channels", channelsSavePayload());
+              }}
+            >
+              <div className="grid gap-4 xl:grid-cols-2">
+                {(settings?.sections.channels?.catalog || []).map((channel) => {
+                  const selected = channels.enabled.includes(channel.key);
+                  const pairState = saveFeedback(`pair-${channel.key}`);
+                  return (
+                    <div key={channel.key} className="rounded-3xl border border-zinc-800/80 bg-zinc-950/55 p-5">
+                      <div className="flex items-start justify-between gap-4">
+                        <div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <div className="text-[15px] font-medium text-zinc-100">{channel.name}</div>
+                            <span className="rounded-full bg-zinc-800 px-2.5 py-1 text-[11px] font-medium text-zinc-300">{channel.setupMode}</span>
+                            {channel.supportsThreads ? <span className="rounded-full bg-cyan-500/10 px-2.5 py-1 text-[11px] font-medium text-cyan-200">threads</span> : null}
+                          </div>
+                          <p className="mt-2 text-sm leading-6 text-zinc-400">{channel.description}</p>
+                        </div>
+                        <input
+                          type="checkbox"
+                          checked={selected}
+                          onChange={(event) =>
+                            setChannels((prev) => ({
+                              ...prev,
+                              enabled: event.target.checked
+                                ? [...new Set([...prev.enabled, channel.key])]
+                                : prev.enabled.filter((item) => item !== channel.key),
+                            }))
+                          }
+                          className="mt-1 h-5 w-5 accent-emerald-500"
+                          aria-label={`Enable ${channel.name}`}
+                        />
+                      </div>
+
+                      <div className="mt-4 flex flex-wrap gap-2 text-xs">
+                        <span className={`rounded-full px-3 py-1 font-medium ${channel.configured ? "bg-emerald-500/15 text-emerald-200" : "bg-amber-500/10 text-amber-100"}`}>
+                          {channel.configured ? "Credentials ready" : channel.credentials.length ? "Needs credentials" : "Native adapter"}
+                        </span>
+                        <span className={`rounded-full px-3 py-1 font-medium ${channel.paired ? "bg-emerald-500/15 text-emerald-200" : "bg-zinc-800 text-zinc-300"}`}>
+                          {channel.paired ? "Destination paired" : "No destination"}
+                        </span>
+                      </div>
+
+                      {selected && channel.credentials.length ? (
+                        <div className="mt-4 grid gap-3">
+                          {channel.credentials.map((field) => (
+                            <Field key={field.secretKey} label={`${field.label}${field.required ? "" : " (optional)"}`}>
+                              <input
+                                className={inputClass()}
+                                value={channels.credentials[channel.key]?.[field.key] || ""}
+                                placeholder={channel.credential_status[field.secretKey] ? "Already configured" : field.label}
+                                onChange={(event) =>
+                                  setChannels((prev) => ({
+                                    ...prev,
+                                    credentials: {
+                                      ...prev.credentials,
+                                      [channel.key]: {
+                                        ...(prev.credentials[channel.key] || {}),
+                                        [field.key]: event.target.value,
+                                      },
+                                    },
+                                  }))
+                                }
+                              />
+                            </Field>
+                          ))}
+                        </div>
+                      ) : null}
+
+                      {selected && channel.pairable ? (
+                        <div className="mt-4 rounded-2xl border border-zinc-800/80 bg-zinc-900/60 p-4">
+                          <div className="flex flex-wrap items-center justify-between gap-3">
+                            <div>
+                              <div className="text-sm font-medium text-zinc-100">Pairing</div>
+                              {channel.active_pairing?.code ? (
+                                <div className="mt-3">
+                                  <div className="text-xs uppercase tracking-[0.2em] text-zinc-500">Send This Code</div>
+                                  <div className="mt-2 inline-flex rounded-lg border border-emerald-400/40 bg-emerald-400/10 px-4 py-2 font-mono text-2xl font-semibold tracking-[0.22em] text-emerald-100">
+                                    {channel.active_pairing.code}
+                                  </div>
+                                  <div className="mt-2 text-sm text-zinc-400">
+                                    {channel.pairingInstructions || "Send it to the channel adapter. Armorer listens for the message automatically."}
+                                  </div>
+                                </div>
+                              ) : (
+                                <div className="mt-1 text-sm text-zinc-400">
+                                  {channel.pairingInstructions || "Create a one-time pairing code for the channel runtime."}
+                                </div>
+                              )}
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => void startChannelPairing(channel.key)}
+                              disabled={pairState.loading}
+                              className="rounded-full border border-zinc-700 px-3 py-2 text-xs font-medium text-zinc-100 hover:border-emerald-500/50 disabled:opacity-50"
+                            >
+                              {pairState.loading ? "Starting..." : "Start pairing"}
+                            </button>
+                          </div>
+                          {pairState.success ? <div className="mt-3 text-sm text-emerald-200">{pairState.success}</div> : null}
+                          {pairState.error ? <div className="mt-3 text-sm text-rose-200">{pairState.error}</div> : null}
+                        </div>
+                      ) : null}
+                    </div>
+                  );
+                })}
+              </div>
+              <div className="flex flex-wrap items-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => void syncChannelPairings()}
+                  disabled={saveFeedback("channelsSync").loading}
+                  className="rounded-full border border-zinc-700 px-3 py-2 text-xs font-medium text-zinc-100 hover:border-emerald-500/50 disabled:opacity-50"
+                >
+                  {saveFeedback("channelsSync").loading ? "Checking messages..." : "Check channel messages"}
+                </button>
+                {saveFeedback("channelsSync").success ? <span className="text-sm text-emerald-200">{saveFeedback("channelsSync").success}</span> : null}
+                {saveFeedback("channelsSync").error ? <span className="text-sm text-rose-200">{saveFeedback("channelsSync").error}</span> : null}
+              </div>
+              <SaveBar state={saveFeedback("channels")} label="Save channel adapters" />
+            </form>
+          </SectionShell>
 
           <SectionShell icon={ChevronRight} title="Telegram access" description="Start with a simple personal bot setup, then open advanced routing only if you need it.">
             <form
@@ -2097,8 +2397,9 @@ export default function SettingsPage() {
                   <div className="mt-3 break-all text-sm text-zinc-200">{settings.env_path}</div>
                 </div>
                 <div className="rounded-3xl border border-zinc-800/80 bg-zinc-950/55 p-4">
-                  <div className="text-xs uppercase tracking-[0.2em] text-zinc-500">Vault File</div>
-                  <div className="mt-3 break-all text-sm text-zinc-200">{settings.vault_path}</div>
+                  <div className="text-xs uppercase tracking-[0.2em] text-zinc-500">Vault Backend</div>
+                  <div className="mt-3 break-all text-sm text-zinc-200">{settings.vault_provider || "onecli"}</div>
+                  <div className="mt-2 break-all text-xs text-zinc-500">{settings.vault_path}</div>
                 </div>
               </div>
             )}

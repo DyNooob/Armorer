@@ -116,7 +116,6 @@ type NanoClawSetupForm = {
   anthropicBaseUrl: string;
   credentialGateway: string;
   onecliApiHost: string;
-  onecliApiToken: string;
   enabledChannels: string[];
   telegramBotToken: string;
   slackBotToken: string;
@@ -223,9 +222,8 @@ function newNanoClawSetupForm(payload: NanoClawSetupPayload): NanoClawSetupForm 
     model,
     anthropicApiKey: "",
     anthropicBaseUrl: "",
-    credentialGateway: defaults.credential_gateway || payload.environment?.credential_gateway || "local",
+    credentialGateway: "onecli",
     onecliApiHost: payload.environment?.onecli_api_host || "https://app.onecli.sh",
-    onecliApiToken: "",
     enabledChannels: defaults.enabled_channels?.length
       ? defaults.enabled_channels
       : payload.channels?.enabled?.length
@@ -558,9 +556,6 @@ export function NanoClawSetupWorkspace({ alias }: { alias: string }) {
   const selectedProviderAddonInstalling = Boolean(
     selectedProviderAddon && (installingProvider === selectedProviderAddon.key || (providerAddonRunning && providerAddonJob?.provider === selectedProviderAddon.key)),
   );
-  const oneCliSelected = form.credentialGateway === "onecli";
-  const oneCliReady = Boolean(payload.environment.onecli_token_present || form.onecliApiToken.trim());
-  const credentialGatewayReady = !oneCliSelected || oneCliReady;
   const channelHasCredential = (key: string) => {
     if (key === "telegram") return channelConfigured(key) || Boolean(form.telegramBotToken.trim());
     if (key === "slack") return channelConfigured(key) || Boolean(form.slackBotToken.trim());
@@ -571,7 +566,7 @@ export function NanoClawSetupWorkspace({ alias }: { alias: string }) {
   const telegramSelected = form.enabledChannels.includes("telegram");
   const setupApplied = Boolean(!payload.setup.requires_setup || setupJobPayload?.status === "completed");
   const stepCompletion: Record<WizardStep, boolean> = {
-    1: Boolean(form.provider && form.model && selectedProviderInstalled && credentialGatewayReady),
+    1: Boolean(form.provider && form.model && selectedProviderInstalled),
     2: form.enabledChannels.length > 0 && selectedChannelsReady,
     3: Boolean(form.displayName.trim() && form.agentName.trim() && form.timezone.trim()),
     4: Boolean(payload.docker.running || !form.buildContainer),
@@ -885,73 +880,36 @@ export function NanoClawSetupWorkspace({ alias }: { alias: string }) {
                     </div>
                   </>
                 ) : null}
-                <div className="space-y-2">
-                  <FieldLabel>Credential gateway</FieldLabel>
-                  <div className="grid gap-3">
-                    {[
-                      {
-                        key: "local",
-                        title: "Local credentials",
-                        detail: "Works without OneCLI. Armorer saves explicit provider credentials locally and NanoClaw passes them to the agent container.",
-                      },
-                      {
-                        key: "onecli",
-                        title: "OneCLI gateway",
-                        detail: "Recommended for managed credential injection and stronger gateway controls. Requires a valid OneCLI token.",
-                      },
-                    ].map((option) => {
-                      const selected = form.credentialGateway === option.key;
-                      return (
-                        <button
-                          key={option.key}
-                          type="button"
-                          onClick={() => setForm({ ...form, credentialGateway: option.key })}
-                          className={`rounded-2xl border p-4 text-left ${
-                            selected
-                              ? "border-emerald-500/35 bg-emerald-500/10"
-                              : "border-zinc-800 bg-zinc-950/60 hover:border-zinc-700"
-                          }`}
-                        >
-                          <div className="flex items-center justify-between gap-3">
-                            <span className="text-sm font-medium text-zinc-100">{option.title}</span>
-                            {option.key === "onecli" ? tonePill("Recommended", "good") : tonePill("Default", "neutral")}
-                          </div>
-                          <p className="mt-2 text-xs leading-5 text-zinc-400">{option.detail}</p>
-                        </button>
-                      );
-                    })}
+                <div className="rounded-[22px] border border-emerald-500/25 bg-emerald-500/10 p-4">
+                  <div className="flex items-start justify-between gap-3">
+                    <div>
+                      <div className="text-sm font-semibold text-emerald-100">OneCLI credential gateway</div>
+                      <p className="mt-2 text-sm leading-6 text-emerald-50/75">
+                        NanoClaw runs through OneCLI by default. During Apply setup, Armorer creates or refreshes the NanoClaw OneCLI agent token automatically and saves it into the managed environment.
+                      </p>
+                    </div>
+                    {tonePill(payload.environment.onecli_token_present ? "Token managed" : "Auto-provisioned", "good")}
                   </div>
                 </div>
-                {oneCliSelected ? (
-                  <>
-                    <div className="space-y-2">
-                      <FieldLabel>OneCLI API host</FieldLabel>
-                      <input
-                        value={form.onecliApiHost}
-                        onChange={(event) => setForm({ ...form, onecliApiHost: event.target.value })}
-                        className="w-full rounded-2xl border border-zinc-800 bg-zinc-950 px-4 py-3 text-sm text-zinc-100 outline-none focus:border-emerald-500/50"
-                      />
-                    </div>
-                    <div className="space-y-2">
-                      <FieldLabel>OneCLI token</FieldLabel>
-                      <input
-                        type="password"
-                        value={form.onecliApiToken}
-                        onChange={(event) => setForm({ ...form, onecliApiToken: event.target.value })}
-                        placeholder={payload.environment.onecli_token_present ? "Already configured" : "Required for OneCLI gateway mode"}
-                        className="w-full rounded-2xl border border-zinc-800 bg-zinc-950 px-4 py-3 text-sm text-zinc-100 outline-none placeholder:text-zinc-600 focus:border-emerald-500/50"
-                      />
-                      <p className="text-xs leading-5 text-zinc-500">
-                        OneCLI is recommended, but optional. If enabled, NanoClaw will refuse to launch containers until the gateway token is valid.
+                <div className="space-y-2">
+                  <FieldLabel>OneCLI API host</FieldLabel>
+                  <input
+                    value={form.onecliApiHost}
+                    onChange={(event) => setForm({ ...form, onecliApiHost: event.target.value })}
+                    className="w-full rounded-2xl border border-zinc-800 bg-zinc-950 px-4 py-3 text-sm text-zinc-100 outline-none focus:border-emerald-500/50"
+                  />
+                </div>
+                <div className="rounded-[22px] border border-zinc-800 bg-zinc-950/55 p-4">
+                  <div className="flex items-start justify-between gap-3">
+                    <div>
+                      <div className="text-sm font-semibold text-zinc-100">No token copy/paste</div>
+                      <p className="mt-2 text-sm leading-6 text-zinc-400">
+                        If OneCLI is already signed in, Armorer handles token creation behind the scenes. If it is not signed in yet, Apply setup will show the one-time login command and keep you on this page.
                       </p>
-                      {!oneCliReady ? (
-                        <div className="rounded-2xl border border-amber-500/20 bg-amber-500/10 px-4 py-3 text-sm text-amber-100">
-                          Add a OneCLI token or switch back to local credentials.
-                        </div>
-                      ) : null}
                     </div>
-                  </>
-                ) : null}
+                    {tonePill("Automatic", "good")}
+                  </div>
+                </div>
               </div>
               {payload.options.provider_addons?.length ? (
                 <div className="mt-6 rounded-[22px] border border-zinc-800/80 bg-zinc-950/55 p-4">

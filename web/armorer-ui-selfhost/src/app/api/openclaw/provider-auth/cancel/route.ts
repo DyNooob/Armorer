@@ -1,7 +1,8 @@
 import { NextRequest } from "next/server";
-import { proxyPost } from "@/lib/proxy";
+import { openclawProviderAuthActionPayload } from "@/lib/armorer-core";
 
 export async function POST(req: NextRequest) {
-  const query = req.nextUrl.search || "";
-  return proxyPost(req, `/api/openclaw/provider-auth/cancel${query}`);
+  const body = await req.json().catch(() => ({}));
+  const payload = await openclawProviderAuthActionPayload(req.nextUrl.searchParams, body);
+  return Response.json(payload, { status: payload.ok === false ? 400 : 200 });
 }

@@ -1,5 +1,6 @@
-import { proxyGet } from "@/lib/proxy";
+import { NextResponse } from "next/server";
+import { statusPayload } from "@/lib/armorer-core";
 
 export async function GET() {
-  return proxyGet(null, "/api/status");
+  return NextResponse.json(await statusPayload());
 }

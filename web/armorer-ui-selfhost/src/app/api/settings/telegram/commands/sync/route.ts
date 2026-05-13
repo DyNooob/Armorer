@@ -1,6 +1,6 @@
-import { NextRequest } from "next/server";
-import { proxyPost } from "@/lib/proxy";
+import { telegramCommandSyncPayload } from "@/lib/armorer-core";
 
-export async function POST(req: NextRequest) {
-  return proxyPost(req, "/api/settings/telegram/commands/sync");
+export async function POST() {
+  const payload = await telegramCommandSyncPayload();
+  return Response.json(payload, { status: payload.ok === false ? 400 : 200 });
 }

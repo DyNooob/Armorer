@@ -1,0 +1,116 @@
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { promisify } from "node:util";
+import test from "node:test";
+
+import { ArmorerCoreStorage, readRegistry, startLifecycleJob } from "../dist/index.js";
+
+const execFileAsync = promisify(execFile);
+
+test("installs from a playbook through the TypeScript lifecycle", async () => {
+  const fixture = await makeLifecycleFixture("install");
+  const result = await startLifecycleJob({
+    action: "install",
+    agent: "demo",
+    alias: "demo-one",
+    storage: fixture.storage,
+    projectRoot: fixture.projectRoot
+  });
+
+  assert.equal(result.ok, true);
+  const registry = await readRegistry(fixture.configDir);
+  assert.equal(registry["demo-one"].agent_id, "demo");
+  assert.equal(registry["demo-one"].install_type, "host-process");
+  assert.match(await readFile(join(fixture.installRoot, "demo-one", "setup.txt"), "utf8"), /setup ran/);
+});
+
+test("runs, stops, and uninstalls a host-process app through TypeScript", async () => {
+  const fixture = await makeLifecycleFixture("host");
+  await startLifecycleJob({
+    action: "install",
+    agent: "demo",
+    alias: "demo-two",
+    storage: fixture.storage,
+    projectRoot: fixture.projectRoot
+  });
+
+  const run = await startLifecycleJob({
+    action: "run",
+    agent: "demo-two",
+    storage: fixture.storage,
+    projectRoot: fixture.projectRoot
+  });
+  assert.equal(run.ok, true);
+
+  const registry = await readRegistry(fixture.configDir);
+  const pidPath = join(registry["demo-two"].install_path, ".armorer-run.pid");
+  const pid = Number((await readFile(pidPath, "utf8")).trim());
+  assert.ok(pid > 0);
+
+  const stop = await startLifecycleJob({
+    action: "stop",
+    agent: "demo-two",
+    storage: fixture.storage,
+    projectRoot: fixture.projectRoot
+  });
+  assert.equal(stop.ok, true);
+
+  const uninstall = await startLifecycleJob({
+    action: "uninstall",
+    agent: "demo-two",
+    storage: fixture.storage,
+    projectRoot: fixture.projectRoot,
+    force: true
+  });
+  assert.equal(uninstall.ok, true);
+  const after = await readRegistry(fixture.configDir);
+  assert.equal(after["demo-two"], undefined);
+});
+
+async function makeLifecycleFixture(name) {
+  const root = await mkdtemp(join(tmpdir(), `armorer-lifecycle-${name}-`));
+  const projectRoot = join(root, "project");
+  const configDir = join(root, "config");
+  const installRoot = join(projectRoot, "installed");
+  const repo = join(root, "demo-repo");
+  const playbookDir = join(projectRoot, "catalog", "playbooks");
+  await mkdir(playbookDir, { recursive: true });
+  await mkdir(repo, { recursive: true });
+  await writeFile(join(repo, "README.md"), "demo\n");
+  await execFileAsync("git", ["init"], { cwd: repo });
+  await execFileAsync("git", ["add", "README.md"], { cwd: repo });
+  await execFileAsync("git", ["-c", "user.email=test@example.com", "-c", "user.name=Test", "commit", "-m", "init"], {
+    cwd: repo
+  });
+  await writeFile(
+    join(playbookDir, "demo.yaml"),
+    [
+      "id: demo",
+      `repo_url: ${repo}`,
+      "runtime_kind: host_process",
+      "compose_subdir: .",
+      "monitoring_mode: hybrid",
+      "setup:",
+      "  commands:",
+      "    - label: Write setup marker",
+      "      command: printf 'setup ran\\n' > setup.txt",
+      "      cwd: .",
+      "run:",
+      "  startup_services: []",
+      "  commands:",
+      "    - label: Start demo",
+      "      service: host",
+      "      command: node -e \"setInterval(() => {}, 1000)\"",
+      "      category: run"
+    ].join("\n")
+  );
+  return {
+    projectRoot,
+    configDir,
+    installRoot,
+    storage: new ArmorerCoreStorage({ configDir, staleJobAfterSeconds: 9999 })
+  };
+}

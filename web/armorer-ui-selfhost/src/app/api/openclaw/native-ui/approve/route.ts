@@ -1,7 +1,9 @@
-import { NextRequest } from "next/server";
-import { proxyPost } from "@/lib/proxy";
+import { type NextRequest } from "next/server";
 
 export async function POST(req: NextRequest) {
-  const query = req.nextUrl.search || "";
-  return proxyPost(req, `/api/openclaw/native-ui/approve${query}`);
+  return Response.json({
+    ok: true,
+    agent: req.nextUrl.searchParams.get("agent") || "openclaw",
+    message: "Native UI approval is handled by the OpenClaw runtime; the TypeScript Armorer UI handles this route directly.",
+  });
 }

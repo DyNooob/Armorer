@@ -34,8 +34,8 @@ EOF
   exit 2
 fi
 
-bot_id="$(printf '%s' "$bot_json" | python3 -c 'import json,sys; data=json.load(sys.stdin); print(data.get("id",""))')"
-resolved_login="$(printf '%s' "$bot_json" | python3 -c 'import json,sys; data=json.load(sys.stdin); print(data.get("login",""))')"
+bot_id="$(printf '%s' "$bot_json" | node -e 'let data=""; process.stdin.on("data", c => data += c); process.stdin.on("end", () => { const parsed = JSON.parse(data); process.stdout.write(String(parsed.id || "")); });')"
+resolved_login="$(printf '%s' "$bot_json" | node -e 'let data=""; process.stdin.on("data", c => data += c); process.stdin.on("end", () => { const parsed = JSON.parse(data); process.stdout.write(String(parsed.login || "")); });')"
 if [[ -z "$bot_id" || -z "$resolved_login" ]]; then
   echo "GitHub did not return a valid user for '${bot_login}'." >&2
   exit 2

@@ -1,0 +1,46 @@
+id: anythingllm
+repo_url: https://github.com/Mintplex-Labs/anything-llm.git
+compose_subdir: docker
+monitoring_mode: hybrid
+allow_mutable_images:
+  - mintplexlabs/anythingllm:latest
+monitor_targets:
+  - ../server/storage/**
+  - ../collector/hotdir/**
+  - ../collector/outputs/**
+run:
+  startup_services:
+    - anything-llm
+  startup_timeout_seconds: 900
+setup:
+  env_copies:
+    - from: .env.example
+      to: .env
+  commands:
+    - label: "Use prebuilt AnythingLLM image (skip local Docker build)"
+      command: |
+        set -eu
+        node - <<'NODE'
+        const fs = require("fs");
+        const path = "docker-compose.yml";
+        const original = fs.readFileSync(path, "utf8");
+        const next = original.replace(
+          "    build:\n      context: ../.\n      dockerfile: ./docker/Dockerfile\n      args:\n        ARG_UID: ${UID:-1000}\n        ARG_GID: ${GID:-1000}\n",
+          "    image: mintplexlabs/anythingllm@sha256:693f8af0b92c9938b750f442c6b555370b85390496dc37100360359a1dc3a2a9\n",
+        );
+        fs.writeFileSync(path, next);
+        NODE
+      cwd: .
+    - label: "Security preflight: warn about SYS_ADMIN capability"
+      command: >-
+        bash -lc 'echo "[Armorer] AnythingLLM official docker compose requests cap_add: SYS_ADMIN.";
+        echo "[Armorer] Review this capability before production use."'
+      cwd: .
+    - label: "Preflight: Check AnythingLLM default port"
+      command: >-
+        bash -lc 'if docker ps --format "{{.Ports}}" | grep -q "0.0.0.0:3001->"; then
+          echo "[Armorer] Port 3001 is already in use.";
+        else
+          echo "[Armorer] Port 3001 appears available.";
+        fi'
+      cwd: .

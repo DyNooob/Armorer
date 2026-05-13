@@ -4,20 +4,17 @@ Managing API keys for agents is notoriously difficult. Storing them in `.env` fi
 
 Armorer solves this with a **Sys-to-Container** secure pipeline.
 
-## Storage: System Keyring
+## Storage: One CLI Vault
 
-When you run `armorer configure`, your keys are stored in your operating system's native encrypted store:
--   **macOS**: Keychain
--   **Windows**: Credential Manager
--   **Linux**: Secret Service API / KWallet
+When you configure Armorer, secrets are written through the One CLI vault by default. Armorer keeps local metadata and `onecli://vault/...` references so installed agents can reuse credentials without copying raw values into repository files.
 
-**Benefit**: Keys are encrypted at rest and require OS-level authentication to access.
+For offline development and tests, `ARMORER_SECRET_BACKEND=local` or the equivalent programmatic option can use the legacy local vault backend explicitly.
 
 ## Transmission: Docker Secrets
 
 When you run `armorer run openclaw`, the key is handled as follows:
 
-1.  **Retrieval**: Armorer fetches the key from the System Keyring in memory.
+1.  **Retrieval**: Armorer fetches the key from One CLI in memory.
 2.  **Injection**: It creates a temporary secret file (with `600` permissions) strictly for the Docker daemon.
 3.  **Mounting**: The file is mounted into the container at `/run/secrets/<secret_name>`.
 4.  **Usage**: The agent reads the key from the file.
@@ -36,4 +33,4 @@ Armorer remembers your secrets so you don't have to look them up for every new a
 2.  **Auto-Fill**: If you've saved this key before, Armorer asks: *"Found existing credential. Use it?"*
 3.  **Auto-Save**: If you enter a *new* key manually, Armorer offers to save it to the secure Vault for future use.
 
-The Vault is stored in `~/.armorer/vault.json` with owner-only file permissions. Treat this file as sensitive local secret material and protect the host account accordingly.
+The default vault of record is One CLI. `~/.armorer/vault.json` stores secret metadata, One CLI refs, and legacy local fallback entries when local mode is explicitly enabled. Treat the file as sensitive because older installs may still contain local secrets.

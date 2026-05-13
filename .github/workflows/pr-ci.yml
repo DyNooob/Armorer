@@ -16,34 +16,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  python-integration:
-    name: Python Integration
-    runs-on: ubuntu-latest
-    env:
-      ARMORER_SANDBOX: "0"
-      CODEX_CI: "1"
-    steps:
-      - name: Checkout PR head
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
-
-      - name: Set up uv
-        uses: astral-sh/setup-uv@v5
-
-      - name: Install Python dependencies
-        run: uv sync --dev
-
-      - name: Run integration smoke checks
-        run: bash scripts/ci_integration_smoke.sh
-
-  web-build:
-    name: Web Build
+  typescript:
+    name: TypeScript Workspace
     runs-on: ubuntu-latest
     steps:
       - name: Checkout PR head
@@ -54,37 +28,23 @@ jobs:
       - name: Set up Node
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22"
+          cache: "pnpm"
 
-      - name: Build self-hosted web UI
-        run: bash scripts/ci_web_build.sh
+      - name: Enable pnpm
+        run: corepack enable
 
-  package-smoke:
-    name: Package Smoke
-    runs-on: ubuntu-latest
-    env:
-      ARMORER_SANDBOX: "0"
-    steps:
-      - name: Checkout PR head
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
+      - name: Build
+        run: pnpm build
 
-      - name: Set up uv
-        uses: astral-sh/setup-uv@v5
+      - name: Test
+        run: pnpm test
 
-      - name: Run packaging smoke checks
-        run: bash scripts/ci_package_smoke.sh
+      - name: Typecheck
+        run: pnpm typecheck
 
-      - name: Upload package artifacts
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: pr-package-dist-${{ github.run_id }}
-          path: dist/
-          if-no-files-found: error
+      - name: Build self-hosted UI
+        run: pnpm --filter armorer-ui-selfhost build

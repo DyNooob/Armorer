@@ -255,7 +255,6 @@ type NanoClawSetupForm = {
   anthropicApiKey: string;
   anthropicBaseUrl: string;
   onecliApiHost: string;
-  onecliApiToken: string;
   enabledChannels: string[];
   telegramBotToken: string;
   slackBotToken: string;
@@ -554,7 +553,6 @@ function newNanoClawSetupForm(payload: NanoClawSetupPayload): NanoClawSetupForm 
     anthropicApiKey: "",
     anthropicBaseUrl: payload.environment?.onecli_api_host ? "" : "",
     onecliApiHost: payload.environment?.onecli_api_host || "https://app.onecli.sh",
-    onecliApiToken: "",
     enabledChannels: defaults.enabled_channels || payload.channels?.enabled || ["telegram"],
     telegramBotToken: "",
     slackBotToken: "",

@@ -13,7 +13,7 @@ credential handling, guardrails, approvals, jobs, logs, and runtime health in
 one place.
 
 [![Install](https://img.shields.io/badge/install-curl%20%7C%20sh-10b981)](https://armorerlabs.com/install)
-[![Python](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![TypeScript](https://img.shields.io/badge/typescript-5.x-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 [![Sandbox](https://img.shields.io/badge/sandbox-Docker%20%2F%20Colima-2496ED?logo=docker&logoColor=white)](https://www.docker.com/)
 [![Agents](https://img.shields.io/badge/agents-OpenClaw%20%2B%20NanoClaw-111827)](https://github.com/ArmorerLabs/Armorer)
 [![Guardrails](https://img.shields.io/badge/guardrails-Armorer%20Guard-10b981)](https://github.com/ArmorerLabs/Armorer-Guard)
@@ -36,6 +36,25 @@ curl -fsSL https://armorerlabs.com/install | sh
 ```
 
 Then open the local UI and install agents like OpenClaw through Armorer.
+
+## Develop
+
+```bash
+corepack enable
+pnpm install --frozen-lockfile
+pnpm build
+pnpm test
+pnpm typecheck
+pnpm --filter armorer-ui-selfhost build
+```
+
+Use the CLI directly from the workspace:
+
+```bash
+pnpm armorer -- list
+pnpm armorer -- core status
+pnpm armorer -- install nanoclaw --yes --skip-scan
+```
 
 ## Use Your Agent
 

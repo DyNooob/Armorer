@@ -1,7 +1,8 @@
 import { type NextRequest } from "next/server";
-import { proxyPost } from "@/lib/proxy";
+import { nanoclawProviderAddonPayload } from "@/lib/armorer-core";
 
 export async function POST(req: NextRequest) {
-  const query = req.nextUrl.search || "";
-  return proxyPost(req, `/api/nanoclaw/provider-addon${query}`);
+  const body = await req.json().catch(() => ({}));
+  const payload = await nanoclawProviderAddonPayload(req.nextUrl.searchParams, body);
+  return Response.json(payload, { status: payload.ok === false ? 400 : 200 });
 }

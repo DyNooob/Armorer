@@ -14,79 +14,41 @@ permissions:
 jobs:
   release:
     runs-on: ubuntu-latest
-    environment: pypi
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
-          cache: "npm"
-          cache-dependency-path: web/armorer-ui-selfhost/package-lock.json
+          node-version: "22"
+          cache: "pnpm"
 
-      - name: Set up uv
-        uses: astral-sh/setup-uv@v5
+      - name: Enable pnpm
+        run: corepack enable
 
-      - name: Read release metadata
-        id: meta
-        run: |
-          python scripts/ci/release_metadata.py > /tmp/release.json
-          python - <<'PY' >> "$GITHUB_OUTPUT"
-          import json
-          with open("/tmp/release.json", encoding="utf-8") as fh:
-              payload = json.load(fh)
-          for key in ("version", "tag", "ghcr_image", "ghcr_latest"):
-              print(f"{key}={payload[key]}")
-          PY
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
 
-      - name: Verify tag matches project version
+      - name: Verify tag matches package version
         if: startsWith(github.ref, 'refs/tags/')
         run: |
-          test "${GITHUB_REF_NAME}" = "${{ steps.meta.outputs.tag }}"
+          version="$(node -p "require('./package.json').version")"
+          test "${GITHUB_REF_NAME}" = "v${version}"
 
-      - name: Install Python dependencies
-        run: uv sync --dev
-
-      - name: Run release verification tests
+      - name: Build and test
         run: |
-          uv run pytest \
-            tests/test_app_configure.py \
-            tests/test_openclaw_config.py \
-            tests/test_daily_report.py \
-            tests/test_web_api.py \
-            tests/test_web_services.py \
-            tests/test_tools_orchestrator.py \
-            -q
+          pnpm build
+          pnpm test
+          pnpm typecheck
+          pnpm --filter armorer-ui-selfhost build
 
-      - name: Build Python distributions
-        run: uv build --out-dir dist-python
-
-      - name: Validate Python distributions
-        run: uvx twine check dist-python/*
-
-      - name: Build self-hosted UI
-        working-directory: web/armorer-ui-selfhost
+      - name: Package artifacts
         run: |
-          npm ci
-          npm audit --omit=dev --audit-level=moderate
-          npm run build -- --webpack
-
-      - name: Package UI artifact
-        run: |
+          version="$(node -p "require('./package.json').version")"
           mkdir -p dist-artifacts
-          ui_files=(.next package.json package-lock.json next.config.ts)
-          if [ -d web/armorer-ui-selfhost/public ]; then
-            ui_files+=(public)
-          fi
-          tar -czf "dist-artifacts/armorer-ui-selfhost-${{ steps.meta.outputs.version }}.tar.gz" \
-            -C web/armorer-ui-selfhost "${ui_files[@]}"
+          tar -czf "dist-artifacts/armorer-typescript-${version}.tar.gz" \
+            package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json catalog packages web/armorer-ui-selfhost
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -106,26 +68,17 @@ jobs:
           push: true
           platforms: linux/amd64,linux/arm64
           tags: |
-            ${{ steps.meta.outputs.ghcr_image }}
-            ${{ steps.meta.outputs.ghcr_latest }}
-
-      - name: Publish package to PyPI
-        uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          packages-dir: dist-python
-          skip-existing: true
+            ghcr.io/${{ github.repository_owner }}/armorer:${{ github.ref_name }}
+            ghcr.io/${{ github.repository_owner }}/armorer:latest
 
       - name: Create GitHub release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.meta.outputs.tag }}
+          tag_name: ${{ github.ref_name }}
           generate_release_notes: true
           files: |
-            dist-python/armorer-*.tar.gz
-            dist-python/armorer-*.whl
-            dist-artifacts/armorer-ui-selfhost-*.tar.gz
+            dist-artifacts/armorer-typescript-*.tar.gz
           body: |
             Recommended install channels:
-            - Docker / GHCR: `${{ steps.meta.outputs.ghcr_image }}`
-            - Python CLI: `pipx install "armorer[guard]==${{ steps.meta.outputs.version }}"`
-            - Web UI bundle: attached as `armorer-ui-selfhost-${{ steps.meta.outputs.version }}.tar.gz`
+            - Installer: `curl -fsSL https://armorerlabs.com/install | sh`
+            - Docker / GHCR: `ghcr.io/${{ github.repository_owner }}/armorer:${{ github.ref_name }}`

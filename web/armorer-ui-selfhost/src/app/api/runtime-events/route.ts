@@ -1,6 +1,5 @@
-import { proxyGet } from "@/lib/proxy";
+import { runtimeEventsPayload } from "@/lib/armorer-core";
 
 export async function GET(req: Request) {
-  const query = new URL(req.url).search;
-  return proxyGet(req, `/api/runtime-events${query}`);
+  return Response.json(await runtimeEventsPayload(new URL(req.url).searchParams));
 }

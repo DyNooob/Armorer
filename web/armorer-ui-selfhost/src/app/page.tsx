@@ -158,11 +158,11 @@ export default function HomePage() {
   const [activeJobId, setActiveJobId] = useState<string>("");
 
   useEffect(() => {
-    fetch("/api/status")
+    fetch("/api/status", { cache: "no-store", signal: AbortSignal.timeout(5000) })
       .then((r) => r.json())
       .then((payload) => setStatus(payload))
       .catch(() => null);
-    fetch("/api/alerts").then((r) => r.json()).then(setAlerts).catch(() => null);
+    fetch("/api/alerts", { cache: "no-store", signal: AbortSignal.timeout(5000) }).then((r) => r.json()).then(setAlerts).catch(() => null);
     const remembered = localStorage.getItem("armorer.activeJobId") || "";
     if (remembered) setActiveJobId(remembered);
   }, []);
@@ -172,8 +172,9 @@ export default function HomePage() {
     return `${status.llm.provider}${status.llm.model ? ` / ${status.llm.model}` : ""}`;
   }, [status]);
 
-  const systemTone = useMemo<"good" | "warn">(() => {
-    if (!status?.core_running || !status?.llm?.credential_present) return "warn";
+  const systemTone = useMemo<"neutral" | "good" | "warn">(() => {
+    if (!status) return "neutral";
+    if (!status?.core_running) return "warn";
     return "good";
   }, [status]);
 
@@ -213,8 +214,8 @@ export default function HomePage() {
             <div className="mb-4 flex flex-wrap gap-2">
               <Pill label={status?.runtime_mode || "Loading runtime"} tone={status ? "good" : "neutral"} />
               <Pill
-                label={status?.llm?.credential_present ? "Credential ready" : "Credential missing"}
-                tone={status?.llm?.credential_present ? "good" : "warn"}
+                label={!status ? "Checking credentials" : status.llm?.credential_present ? "Credential ready" : "Credential missing"}
+                tone={!status ? "neutral" : status.llm?.credential_present ? "good" : "warn"}
               />
               <Pill
                 label={alerts?.proactive_security_enabled ? "Proactive security on" : "Proactive security off"}
@@ -238,9 +239,9 @@ export default function HomePage() {
           eyebrow="Runtime"
           title="Execution environment"
           value={status?.runtime_mode || "Loading..."}
-          detail={status?.core_running ? "Core service is active and ready to route jobs." : "Core is stopped or still starting."}
+          detail={!status ? "Checking Core service status." : status.core_running ? "Core service is active and ready to route jobs." : "Core is stopped or still starting."}
           tone={systemTone}
-          statusLabel={status?.core_running ? "Healthy" : "Core offline"}
+          statusLabel={!status ? "Checking" : status.core_running ? "Healthy" : "Core offline"}
         />
         <MetricCard
           href="/settings"

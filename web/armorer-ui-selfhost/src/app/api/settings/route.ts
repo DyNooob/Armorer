@@ -1,10 +1,12 @@
 import { NextRequest } from "next/server";
-import { proxyGet, proxyPost } from "@/lib/proxy";
+import { settingsPayload, updateSettingsPayload } from "@/lib/armorer-core";
 
 export async function GET() {
-  return proxyGet(null, "/api/settings");
+  return Response.json(await settingsPayload());
 }
 
 export async function POST(req: NextRequest) {
-  return proxyPost(req, "/api/settings");
+  const body = await req.json().catch(() => ({}));
+  const payload = await updateSettingsPayload(body);
+  return Response.json(payload, { status: payload.ok === false ? 400 : 200 });
 }

@@ -2,6 +2,7 @@ export const UI_TOKEN_KEY = "armorer.uiToken";
 export const UI_TOKEN_OVERRIDE_KEY = "armorer.uiToken.manualOverride";
 export const UI_TOKEN_EVENT = "armorer:ui-token-change";
 export const SERVER_SESSION_TOKEN = "__armorer_server_session__";
+export const ACCESS_NOT_REQUIRED_TOKEN = "__armorer_access_not_required__";
 
 type PersistUiTokenOptions = {
   manual?: boolean;
@@ -38,10 +39,13 @@ function readManualOverrideFlag(): boolean {
 
 async function fetchBootstrapUiToken(): Promise<string> {
   try {
-    const res = await fetch("/api/bootstrap", { cache: "no-store" });
+    const res = await fetch("/api/bootstrap", {
+      cache: "no-store",
+      signal: AbortSignal.timeout(3000),
+    });
     if (!res.ok) return "";
     const data = (await res.json()) as BootstrapPayload;
-    return data?.configured ? SERVER_SESSION_TOKEN : "";
+    return data?.configured ? SERVER_SESSION_TOKEN : ACCESS_NOT_REQUIRED_TOKEN;
   } catch {
     return "";
   }
@@ -98,4 +102,8 @@ export function clearPersistedUiToken(): void {
     // Ignore storage errors and keep the in-memory value.
   }
   emitUiTokenChange("");
+}
+
+export function isSyntheticUiToken(token: string): boolean {
+  return token === SERVER_SESSION_TOKEN || token === ACCESS_NOT_REQUIRED_TOKEN;
 }

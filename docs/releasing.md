@@ -1,73 +1,32 @@
-# Releasing Armorer
+# Releasing
 
-Armorer ships through three channels:
+Armorer releases are TypeScript workspace releases.
 
-- GitHub Releases for human-friendly release notes and downloadable artifacts
-- GHCR for the full application container image
-- PyPI for the Python CLI and developer workflows
+## Source Of Truth
 
-## Recommended Channels
+- Workspace version: `package.json`
+- Packages: `packages/*/package.json`
+- Container image: `Dockerfile`
+- UI artifact: `web/armorer-ui-selfhost`
 
-Use the release channel that matches the job:
-
-- Full application or self-hosted deployment:
-  - use the GHCR container image from the GitHub Release
-- Python CLI or automation:
-  - use `pipx install armorer==<version>` or `pip install armorer==<version>`
-- Advanced or air-gapped setups:
-  - use the release artifacts attached to the GitHub Release
-
-## Versioning
-
-- `pyproject.toml` is the source of truth for the package version
-- Git tags use the format `vX.Y.Z`
-- The release workflow verifies that the pushed tag matches `pyproject.toml`
-
-## What the Release Workflow Publishes
-
-On a version tag push such as `v0.1.2`, GitHub Actions will:
-
-1. run release verification tests
-2. build the Python wheel and source distribution
-3. validate the Python artifacts with `twine check`
-4. build the self-hosted UI bundle
-5. build and push a multi-arch GHCR image
-6. publish the Python package to PyPI
-7. create a GitHub Release with all release artifacts attached
-
-Artifacts:
-
-- `armorer-<version>.tar.gz`
-- `armorer-<version>-py3-none-any.whl`
-- `armorer-ui-selfhost-<version>.tar.gz`
-
-## Triggering a Release
-
-1. update `pyproject.toml` to the target version
-2. commit the change
-3. push the commit to `main`
-4. create and push a matching tag:
+## Local Verification
 
 ```bash
-git tag v0.1.2
-git push origin v0.1.2
+corepack enable
+pnpm install --frozen-lockfile
+pnpm build
+pnpm test
+pnpm typecheck
+pnpm --filter armorer-ui-selfhost build
 ```
 
-The GitHub Actions workflow at `.github/workflows/release.yml` handles the rest.
+## Tagging
 
-## Local Verification Before Tagging
-
-Use these commands before cutting a release:
+Update versions, then tag with the root package version:
 
 ```bash
-uv run pytest tests/test_app_configure.py tests/test_openclaw_config.py tests/test_daily_report.py -q
-uv build
-uvx twine check dist/*
+git tag v$(node -p "require('./package.json').version")
+git push origin --tags
 ```
 
-## Notes
-
-- PyPI publishing uses GitHub trusted publishing in CI, not local secrets
-- GHCR publishing uses the repository `GITHUB_TOKEN`
-- If you need Docker Hub later, add a second publish step with explicit Docker Hub credentials
-
+The release workflow builds, tests, packages a workspace archive, builds the container image, pushes GHCR tags, and creates the GitHub release.

@@ -128,17 +128,6 @@ ensure_homebrew() {
   have brew || fail "Homebrew install did not put brew on PATH"
 }
 
-ensure_uv() {
-  if have uv; then
-    return 0
-  fi
-  log "Installing uv..."
-  curl -LsSf https://astral.sh/uv/install.sh | sh
-  PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
-  export PATH
-  have uv || fail "uv install did not put uv on PATH"
-}
-
 docker_works() {
   docker version >/dev/null 2>&1 && docker compose version >/dev/null 2>&1
 }
@@ -169,17 +158,40 @@ ensure_macos_runtime() {
 }
 
 ensure_node() {
-  if have npm; then
+  if have node && have corepack; then
     return 0
   fi
   if [ "$OS" = "darwin" ]; then
     ensure_homebrew
     log "Installing Node.js for the local Armorer UI..."
     brew install node
-    have npm || fail "Node.js install did not put npm on PATH"
+    have node && have corepack || fail "Node.js install did not put node/corepack on PATH"
     return 0
   fi
-  log "npm is not installed; Armorer will fall back to its Docker UI runtime."
+  fail "Node.js 22+ with corepack is required. Install Node.js, then rerun this installer."
+}
+
+ensure_onecli() {
+  if have onecli && onecli --help >/dev/null 2>&1; then
+    return 0
+  fi
+
+  log "Installing OneCLI for Armorer credential storage..."
+  curl -fsSL https://onecli.sh/cli/install | sh
+  PATH="$HOME/.local/bin:$HOME/bin:/usr/local/bin:/opt/homebrew/bin:$PATH"
+  export PATH
+
+  if have onecli && onecli --help >/dev/null 2>&1; then
+    return 0
+  fi
+
+  cat >&2 <<'ONECLI_INSTALL_FAILED'
+OneCLI did not appear on PATH after installation.
+
+Armorer uses OneCLI as its default credential backend. Install OneCLI manually,
+make sure `onecli --help` works, then rerun the Armorer installer.
+ONECLI_INSTALL_FAILED
+  exit 1
 }
 
 ensure_linux_runtime() {
@@ -227,7 +239,6 @@ sync_source() {
 
 main() {
   log "Installing Armorer..."
-  ensure_uv
   ensure_git
   if [ "$OS" = "darwin" ]; then
     ensure_macos_runtime
@@ -235,15 +246,33 @@ main() {
     ensure_linux_runtime
   fi
   ensure_node
+  ensure_onecli
   sync_source
 
   cd "$INSTALL_DIR"
-  log "Bootstrapping Armorer and opening the UI..."
-  if [ "$OPEN_UI" = "1" ]; then
-    uv run --python 3.12 armorer setup --yes --open --port "$PORT"
-  else
-    uv run --python 3.12 armorer setup --yes --no-open --port "$PORT"
+  log "Installing TypeScript dependencies..."
+  corepack enable
+  corepack pnpm install --frozen-lockfile
+  corepack pnpm build
+  corepack pnpm --filter armorer-ui-selfhost build
+
+  log "Starting Armorer UI on http://127.0.0.1:$PORT ..."
+  mkdir -p "$HOME/.armorer"
+  if [ -f "$HOME/.armorer/ui.pid" ]; then
+    old_pid="$(cat "$HOME/.armorer/ui.pid" 2>/dev/null || true)"
+    if [ -n "$old_pid" ] && kill -0 "$old_pid" 2>/dev/null; then
+      kill "$old_pid" 2>/dev/null || true
+    fi
   fi
+  (PORT="$PORT" corepack pnpm start > "$HOME/.armorer/ui.log" 2>&1 & echo "$!" > "$HOME/.armorer/ui.pid")
+  if [ "$OPEN_UI" = "1" ]; then
+    if [ "$OS" = "darwin" ]; then
+      open "http://127.0.0.1:$PORT" >/dev/null 2>&1 || true
+    else
+      xdg-open "http://127.0.0.1:$PORT" >/dev/null 2>&1 || true
+    fi
+  fi
+  log "Armorer is ready at http://127.0.0.1:$PORT"
 }
 
 main "$@"

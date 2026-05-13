@@ -1,7 +1,7 @@
 import { type NextRequest } from "next/server";
-import { proxyPost } from "@/lib/proxy";
+import { nanoclawTelegramPairPayload } from "@/lib/armorer-core";
 
 export async function POST(req: NextRequest) {
-  const query = req.nextUrl.search || "";
-  return proxyPost(req, `/api/nanoclaw/telegram-pair${query}`);
+  const payload = await nanoclawTelegramPairPayload(req.nextUrl.searchParams);
+  return Response.json(payload, { status: payload.ok === false ? 400 : 200 });
 }

@@ -1,0 +1,19 @@
+{
+  "name": "armorer-workspace",
+  "version": "0.1.14",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@10.0.0",
+  "scripts": {
+    "build": "pnpm --filter @armorer/shared build && pnpm --filter @armorer/core build && pnpm --filter @armorer/agent-flue build && pnpm --filter @armorer/cli build",
+    "dev": "pnpm --filter armorer-ui-selfhost dev",
+    "start": "pnpm --filter armorer-ui-selfhost start",
+    "armorer": "pnpm --filter @armorer/cli exec armorer",
+    "test": "pnpm --filter @armorer/shared test && pnpm --filter @armorer/core test && pnpm --filter @armorer/agent-flue test",
+    "typecheck": "pnpm --filter @armorer/shared typecheck && pnpm --filter @armorer/core typecheck && pnpm --filter @armorer/agent-flue typecheck && pnpm --filter @armorer/cli typecheck"
+  },
+  "devDependencies": {
+    "@types/node": "^25.3.0",
+    "typescript": "^5.9.3"
+  }
+}

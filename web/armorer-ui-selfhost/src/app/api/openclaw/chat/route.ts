@@ -1,6 +1,16 @@
 import { NextRequest } from "next/server";
-import { proxyPost } from "@/lib/proxy";
+import { chatPayload } from "@/lib/armorer-core";
 
 export async function POST(req: NextRequest) {
-  return proxyPost(req, "/api/openclaw/chat");
+  const body = await req.json().catch(() => ({}));
+  const prompt = String(body.prompt || "").trim();
+  const sessionId = String(body.sessionId || body.session_id || "openclaw-web").trim();
+  const payload = await chatPayload({
+    prompt: prompt ? `[OpenClaw surface:${sessionId}] ${prompt}` : "",
+    sessionId,
+  });
+  return Response.json({
+    ...payload,
+    message: payload.message || "OpenClaw chat is served by the Armorer TypeScript harness until the native OpenClaw gateway is attached.",
+  }, { status: payload.ok === false ? 400 : 200 });
 }

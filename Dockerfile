@@ -1,72 +1,50 @@
-FROM python:3.12
+FROM node:22-bookworm-slim
 
 WORKDIR /app
 
-# Install system dependencies
+ENV PATH="/root/.local/bin:/root/bin:${PATH}"
+
 RUN set -eux; \
     apt-get update; \
-    apt-get install -y --no-install-recommends \
-        ca-certificates \
-        curl \
-        git; \
+    apt-get install -y --no-install-recommends ca-certificates curl git; \
     apt-get clean; \
     rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*
 
-# Install Docker CLI + Compose/Buildx plugins directly so the container can talk
-# to the host daemon over the mounted socket without depending on distro packaging.
+RUN set -eux; \
+    curl -fsSL https://onecli.sh/cli/install | sh; \
+    command -v onecli; \
+    onecli --help >/dev/null
+
 RUN set -eux; \
     arch="$(dpkg --print-architecture)"; \
     case "$arch" in \
-        amd64) docker_arch="x86_64"; buildx_arch="amd64" ;; \
-        arm64) docker_arch="aarch64"; buildx_arch="arm64" ;; \
-        *) echo "Unsupported architecture: $arch" >&2; exit 1 ;; \
+      amd64) docker_arch="x86_64"; buildx_arch="amd64" ;; \
+      arm64) docker_arch="aarch64"; buildx_arch="arm64" ;; \
+      *) echo "Unsupported architecture: $arch" >&2; exit 1 ;; \
     esac; \
-    curl -fsSL "https://download.docker.com/linux/static/stable/${docker_arch}/docker-29.3.0.tgz" \
-        -o /tmp/docker.tgz; \
+    curl -fsSL "https://download.docker.com/linux/static/stable/${docker_arch}/docker-29.3.0.tgz" -o /tmp/docker.tgz; \
     tar -xzf /tmp/docker.tgz -C /tmp; \
     install -m 0755 /tmp/docker/docker /usr/local/bin/docker; \
     mkdir -p /usr/local/libexec/docker/cli-plugins; \
-    curl -fsSL "https://github.com/docker/buildx/releases/download/v0.23.0/buildx-v0.23.0.linux-${buildx_arch}" \
-        -o /usr/local/libexec/docker/cli-plugins/docker-buildx; \
-    curl -fsSL "https://github.com/docker/compose/releases/download/v2.35.1/docker-compose-linux-${docker_arch}" \
-        -o /usr/local/libexec/docker/cli-plugins/docker-compose; \
-    chmod +x /usr/local/libexec/docker/cli-plugins/docker-buildx; \
-    chmod +x /usr/local/libexec/docker/cli-plugins/docker-compose; \
+    curl -fsSL "https://github.com/docker/buildx/releases/download/v0.23.0/buildx-v0.23.0.linux-${buildx_arch}" -o /usr/local/libexec/docker/cli-plugins/docker-buildx; \
+    curl -fsSL "https://github.com/docker/compose/releases/download/v2.35.1/docker-compose-linux-${docker_arch}" -o /usr/local/libexec/docker/cli-plugins/docker-compose; \
+    chmod +x /usr/local/libexec/docker/cli-plugins/docker-buildx /usr/local/libexec/docker/cli-plugins/docker-compose; \
     rm -rf /tmp/docker /tmp/docker.tgz
 
-# Install python dependencies
-RUN pip install --no-cache-dir \
-    openai-agents \
-    python-dotenv \
-    rich \
-    questionary \
-    InquirerPy \
-    pyyaml \
-    google-genai \
-    typer \
-    keyring \
-    keyrings.alt \
-    pycryptodome \
-    watchdog \
-    duckduckgo-search \
-    openai \
-    anthropic \
-    boto3
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json ./
+COPY packages ./packages
+COPY catalog ./catalog
+COPY web/armorer-ui-selfhost ./web/armorer-ui-selfhost
 
-# Copy source code
-COPY src/ /app/src
-COPY pyproject.toml /app/
-COPY README.md /app/
-ENV PYTHONPATH=/app/src
+RUN corepack enable && pnpm install --frozen-lockfile && pnpm build && pnpm --filter armorer-ui-selfhost build
 
-# Install the project itself to get the 'armorer' command. The Guard backend is
-# delivered as a binary package so the public image never needs private source.
-RUN pip install -e ".[guard]"
+ENV NODE_ENV=production
+ENV PORT=3000
 
-# Set up persistent config directory
-RUN mkdir -p /root/.armorer
+RUN mkdir -p /root/.armorer /app/installed
 VOLUME /root/.armorer
 VOLUME /app/installed
 
-# Entrypoint is the armorer CLI
-ENTRYPOINT ["python", "src/armorer/main.py"]
+EXPOSE 3000
+ENTRYPOINT ["pnpm"]
+CMD ["start"]

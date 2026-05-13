@@ -1,4 +1,4 @@
-import { clearPersistedUiToken, refreshUiTokenFromBootstrap } from "@/lib/ui-token";
+import { clearPersistedUiToken, isSyntheticUiToken, refreshUiTokenFromBootstrap } from "@/lib/ui-token";
 
 const UI_TOKEN_HEADER = "X-ARMORER-UI-TOKEN";
 
@@ -19,7 +19,7 @@ async function isInvalidTokenResponse(response: Response): Promise<boolean> {
 
 function buildHeaders(headers: HeadersInit | undefined, token: string): Headers {
   const nextHeaders = new Headers(headers || {});
-  if (token.trim()) {
+  if (token.trim() && !isSyntheticUiToken(token.trim())) {
     nextHeaders.set(UI_TOKEN_HEADER, token.trim());
   } else {
     nextHeaders.delete(UI_TOKEN_HEADER);

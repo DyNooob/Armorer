@@ -21,11 +21,11 @@ curl -fsSL https://armorerlabs.com/install | sh -s -- --yes
 
 The installer:
 
-- installs or finds `uv`
+- installs or finds Node.js/Corepack
 - checks for a working Docker-compatible runtime
 - on macOS, installs and starts Colima if no runtime is available
 - downloads Armorer into `~/.armorer/source`
-- starts Armorer Core and the local UI
+- builds the TypeScript workspace and starts the local UI
 - opens the browser
 
 ## Manual Install
@@ -33,7 +33,11 @@ The installer:
 ```bash
 git clone https://github.com/ArmorerLabs/Armorer.git
 cd Armorer
-uv run armorer setup --yes --open
+corepack enable
+pnpm install --frozen-lockfile
+pnpm build
+pnpm --filter armorer-ui-selfhost build
+pnpm start
 ```
 
 Open the local UI if the browser does not open automatically:
@@ -62,8 +66,11 @@ Or use the UI:
 ```bash
 git clone https://github.com/ArmorerLabs/Armorer.git
 cd Armorer
-uv run armorer --help
-uv run pytest
+corepack enable
+pnpm install --frozen-lockfile
+pnpm build
+pnpm test
+pnpm typecheck
 ```
 
 ## More Docs
@@ -72,5 +79,4 @@ uv run pytest
 - [Usage](docs/usage.md)
 - [Architecture](docs/architecture.md)
 - [Testing Strategy](docs/testing_strategy.md)
-- [Self-Hosted E2E](docs/e2e_self_hosted.md)
 - [Releasing](docs/releasing.md)

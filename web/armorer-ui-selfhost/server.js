@@ -2,7 +2,7 @@ const http = require("http");
 const next = require("next");
 const httpProxy = require("http-proxy");
 
-const dev = process.env.NODE_ENV !== "production";
+const dev = process.env.ARMORER_UI_DEV === "1" || process.env.NODE_ENV === "development";
 const hostname = process.env.HOSTNAME || "0.0.0.0";
 const port = Number(process.env.PORT || 3000);
 const apiBase = String(process.env.ARMORER_API_BASE || "http://host.docker.internal:8788").replace(/\/+$/, "");

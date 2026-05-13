@@ -1,6 +1,8 @@
 import { NextRequest } from "next/server";
-import { proxyPost } from "@/lib/proxy";
+import { NextResponse } from "next/server";
+import { chatPayload } from "@/lib/armorer-core";
 
 export async function POST(req: NextRequest) {
-  return proxyPost(req, "/api/chat");
+  const payload = await chatPayload(await req.json().catch(() => ({})));
+  return NextResponse.json(payload, { status: payload.ok === false ? 400 : 200 });
 }
