@@ -4,13 +4,24 @@
   <img src="assets/armorer-hero.png" alt="Armorer Labs: run any agent securely" width="100%" />
 </a>
 
-# Armorer Labs
+# Armorer
 
-**Run any agent. Securely.**
+### Local control plane for AI agents
+
+Run OpenClaw, NanoClaw, and future agents with local sandboxes, guided setup,
+credential handling, guardrails, approvals, jobs, logs, and runtime health in
+one place.
+
+[![Install](https://img.shields.io/badge/install-curl%20%7C%20sh-10b981)](https://armorerlabs.com/install)
+[![Python](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![Sandbox](https://img.shields.io/badge/sandbox-Docker%20%2F%20Colima-2496ED?logo=docker&logoColor=white)](https://www.docker.com/)
+[![Agents](https://img.shields.io/badge/agents-OpenClaw%20%2B%20NanoClaw-111827)](https://github.com/ArmorerLabs/Armorer)
+[![Guardrails](https://img.shields.io/badge/guardrails-Armorer%20Guard-10b981)](https://github.com/ArmorerLabs/Armorer-Guard)
+[![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+
+**Run any agent. Securely. Local-first by default.**
 
 [Website](https://armorerlabs.com) · [Install](https://armorerlabs.com/install) · [Docs for humans](HUMANS.md) · [Issues](https://github.com/ArmorerLabs/Armorer/issues)
-
-Armorer is the local control plane for running AI agents with sandboxes, approvals, guardrails, credentials, logs, and runtime health in one place.
 
 Star [ArmorerLabs/Armorer](https://github.com/ArmorerLabs/Armorer) if you want safer local agent runtimes to exist.
 
