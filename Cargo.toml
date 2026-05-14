@@ -1,0 +1,3 @@
+[workspace]
+members = ["crates/armorer-gateway", "crates/armorer-launcher"]
+resolver = "2"

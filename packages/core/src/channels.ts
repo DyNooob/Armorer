@@ -247,6 +247,29 @@ export async function startArmorerChannelPairing(channel: string, options: Armor
   };
 }
 
+export async function unpairArmorerChannel(channel: string, options: ArmorerConfigStoreOptions = {}): Promise<JsonRecord> {
+  const normalized = String(channel || "").trim().toLowerCase();
+  const entry = ARMORER_CHANNEL_CATALOG.find((item) => item.key === normalized);
+  if (!entry) return { ok: false, message: `Unknown channel '${normalized}'.` };
+  if (!IMPLEMENTED_CHANNELS.has(entry.key)) return { ok: false, message: `${entry.name} is coming soon.` };
+  const { ArmorerConfigStore } = await import("./config.js");
+  const store = new ArmorerConfigStore(options);
+  const state = await loadChannelState(store.configDir);
+  const destinationCount = state.destinations.filter((item) => item.channel === normalized).length;
+  state.destinations = state.destinations.filter((item) => item.channel !== normalized);
+  state.pairings = state.pairings.map((item) =>
+    item.channel === normalized && item.status === "pending" ? { ...item, status: "cancelled" as const } : item
+  );
+  await saveChannelState(store.configDir, state);
+  return {
+    ok: true,
+    channel: normalized,
+    message: destinationCount
+      ? `Removed ${destinationCount} ${entry.name} destination${destinationCount === 1 ? "" : "s"}.`
+      : `${entry.name} was already unpaired.`
+  };
+}
+
 export function syncArmorerChannelPairings(options: ArmorerConfigStoreOptions = {}): Promise<JsonRecord> {
   const next = channelSyncMutex.then(() => syncArmorerChannelPairingsUnlocked(options));
   channelSyncMutex = next.catch(() => undefined);

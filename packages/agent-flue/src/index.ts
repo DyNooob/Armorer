@@ -8,7 +8,7 @@ import {
 } from "@armorer/core";
 import type { CoreResponse, JsonObject } from "@armorer/shared";
 
-import { createModelBackedArmorerAgent } from "./model-agent.js";
+import { armorerAgentToolNames, createModelBackedArmorerAgent, flueBuiltinToolNames } from "./model-agent.js";
 
 export interface FlueHarnessSession {
   id: string;
@@ -59,6 +59,13 @@ export class ArmorerFlueHarness implements FlueHarness {
         data: { paths: JSON.parse(JSON.stringify(this.storage.paths)) }
       };
     }
+    if (["capabilities", "ops capabilities", "actions", "armorer actions"].includes(prompt)) {
+      const tools = armorerAgentToolNames();
+      return {
+        message: `Armorer Manager can call ${tools.length} Armorer Ops tool${tools.length === 1 ? "" : "s"} plus Flue local shell/filesystem tools.`,
+        data: { tools, flue_builtin_tools: flueBuiltinToolNames(), sandbox: "local" }
+      };
+    }
     if (["jobs", "jobs list", "list jobs"].includes(prompt)) {
       const jobs = (await this.storage.listJobs()).map(sanitizeJobForDisplay);
       return {
@@ -88,7 +95,7 @@ export function createArmorerFlueHarness(options: ArmorerFlueHarnessOptions = {}
   return new ArmorerFlueHarness(options);
 }
 
-export { createModelBackedArmorerAgent, ModelBackedArmorerAgent } from "./model-agent.js";
+export { armorerAgentToolNames, createModelBackedArmorerAgent, flueBuiltinToolNames, ModelBackedArmorerAgent } from "./model-agent.js";
 
 export interface ArmorerFlueCliTurn {
   prompt?: unknown;

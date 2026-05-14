@@ -7,7 +7,6 @@ import {
   Bot,
   CheckCircle2,
   ChevronRight,
-  Container,
   LoaderCircle,
   MessageSquareShare,
   RadioTower,
@@ -76,9 +75,7 @@ type NanoClawSetupPayload = {
     env_file_present: boolean;
     timezone: string;
     credential_gateway?: string;
-    onecli_api_host: string;
-    onecli_token_present: boolean;
-    anthropic_token_present: boolean;
+    vault_provider?: string;
   };
   setup: {
     requires_setup: boolean;
@@ -116,7 +113,6 @@ type NanoClawSetupForm = {
   anthropicApiKey: string;
   anthropicBaseUrl: string;
   credentialGateway: string;
-  onecliApiHost: string;
   enabledChannels: string[];
   telegramBotToken: string;
   slackBotToken: string;
@@ -130,7 +126,7 @@ type NanoClawSetupForm = {
   setupService: boolean;
 };
 
-type WizardStep = 1 | 2 | 3 | 4 | 5 | 6;
+type WizardStep = 1 | 2 | 3 | 4 | 5;
 type Tone = "good" | "warn" | "neutral" | "error";
 
 type JobPayload = {
@@ -138,7 +134,15 @@ type JobPayload = {
   status: string;
   phase: string;
   message: string;
+  type?: string;
+  cwd?: string;
+  started_at?: number;
+  updated_at?: number;
   recent_output?: string[];
+};
+
+type JobsPayload = {
+  jobs?: JobPayload[];
 };
 
 type ProviderAddonJob = {
@@ -154,9 +158,8 @@ const wizardSteps: Array<{ id: WizardStep; label: string }> = [
   { id: 1, label: "Model" },
   { id: 2, label: "Channels" },
   { id: 3, label: "Identity" },
-  { id: 4, label: "Runtime" },
-  { id: 5, label: "Review" },
-  { id: 6, label: "Pairing" },
+  { id: 4, label: "Review" },
+  { id: 5, label: "Pairing" },
 ];
 
 const setupLoadStages = [
@@ -208,6 +211,20 @@ function isTerminalJobStatus(status?: string) {
   return normalized === "completed" || normalized === "failed" || normalized === "cancelled";
 }
 
+function jobBelongsToNanoClawAlias(job: JobPayload, alias: string) {
+  if (String(job.type || "") !== "nanoclaw_setup") return false;
+  const normalizedAlias = alias.trim().toLowerCase();
+  const cwd = String(job.cwd || "").toLowerCase();
+  return cwd.endsWith(`/installed/${normalizedAlias}`) || cwd.endsWith(`/${normalizedAlias}`);
+}
+
+function latestNanoClawSetupJob(jobs: JobPayload[], alias: string) {
+  return jobs
+    .filter((job) => jobBelongsToNanoClawAlias(job, alias))
+    .filter((job) => !isTerminalJobStatus(job.status))
+    .sort((left, right) => Number(right.updated_at || right.started_at || 0) - Number(left.updated_at || left.started_at || 0))[0] || null;
+}
+
 function newNanoClawSetupForm(payload: NanoClawSetupPayload): NanoClawSetupForm {
   const defaults = payload.defaults || {};
   const provider = defaults.provider || payload.model_config?.provider || "claude";
@@ -224,8 +241,7 @@ function newNanoClawSetupForm(payload: NanoClawSetupPayload): NanoClawSetupForm 
     providerApiKey: "",
     anthropicApiKey: "",
     anthropicBaseUrl: "",
-    credentialGateway: "onecli",
-    onecliApiHost: payload.environment?.onecli_api_host || "https://app.onecli.sh",
+    credentialGateway: "armorer_vault",
     enabledChannels: defaults.enabled_channels?.length
       ? defaults.enabled_channels
       : payload.channels?.enabled?.length
@@ -238,9 +254,9 @@ function newNanoClawSetupForm(payload: NanoClawSetupPayload): NanoClawSetupForm 
     discordApplicationId: "",
     discordPublicKey: "",
     timezone: defaults.timezone || payload.environment?.timezone || "UTC",
-    buildContainer: defaults.build_container !== false,
-    initCliAgent: defaults.init_cli_agent !== false,
-    setupService: Boolean(defaults.setup_service),
+    buildContainer: true,
+    initCliAgent: true,
+    setupService: false,
   };
 }
 
@@ -326,6 +342,7 @@ export function NanoClawSetupWorkspace({ alias }: { alias: string }) {
   const [pairingJobPayload, setPairingJobPayload] = useState<JobPayload | null>(null);
   const [pairingMessage, setPairingMessage] = useState("");
   const [pairingMessageTone, setPairingMessageTone] = useState<Tone>("neutral");
+  const [replaceTelegramBotToken, setReplaceTelegramBotToken] = useState(false);
 
   const reloadSetup = async (activeToken: string) => {
     const res = await authorizedFetch(`/api/nanoclaw/setup?agent=${encodeURIComponent(alias)}`, { method: "GET" }, {
@@ -342,6 +359,29 @@ export function NanoClawSetupWorkspace({ alias }: { alias: string }) {
     return data;
   };
 
+  const recoverSetupJob = async () => {
+    const res = await fetch("/api/jobs", { cache: "no-store" });
+    if (!res.ok) return null;
+    const data = (await res.json().catch(() => null)) as JobsPayload | null;
+    const job = latestNanoClawSetupJob(data?.jobs || [], alias);
+    if (!job) return null;
+    setSetupJob({ jobId: job.job_id });
+    setSetupJobPayload(job);
+    setCurrentStep(4);
+    const status = String(job.status || "").toLowerCase();
+    if (status === "completed") {
+      setMessage("NanoClaw setup applied. If Telegram is enabled, pair the bot from the Telegram card on this page.");
+      setMessageTone("good");
+    } else if (status === "failed") {
+      setMessage(job.message || "NanoClaw setup failed. Open job details for the terminal output.");
+      setMessageTone("error");
+    } else {
+      setMessage(job.message || "NanoClaw setup is still running.");
+      setMessageTone("good");
+    }
+    return job;
+  };
+
   useEffect(() => {
     void loadInitialUiToken().then((value) => setToken(value));
   }, []);
@@ -353,9 +393,12 @@ export function NanoClawSetupWorkspace({ alias }: { alias: string }) {
       setLoading(true);
       try {
         await reloadSetup(token);
+        const recoveredJob = await recoverSetupJob();
         if (!cancelled) {
-          setMessage("");
-          setMessageTone("neutral");
+          if (!recoveredJob) {
+            setMessage("");
+            setMessageTone("neutral");
+          }
         }
       } catch (error) {
         if (!cancelled) {
@@ -436,18 +479,20 @@ export function NanoClawSetupWorkspace({ alias }: { alias: string }) {
         setSetupJobPayload(data);
         const status = String(data.status || "").toLowerCase();
         if (status === "completed") {
+          localStorage.removeItem("armorer.activeJobId");
           setMessage("NanoClaw setup applied. If Telegram is enabled, pair the bot from the Telegram card on this page.");
           setMessageTone("good");
           try {
             const nextPayload = await reloadSetup(token);
             if (!cancelled) setForm(newNanoClawSetupForm(nextPayload));
-            if (!cancelled && form?.enabledChannels.includes("telegram")) setCurrentStep(6);
+            if (!cancelled && form?.enabledChannels.includes("telegram")) setCurrentStep(5);
           } catch {
             // The visible job completion is still useful; the next manual refresh will reload setup state.
           }
           return;
         }
         if (status === "failed") {
+          localStorage.removeItem("armorer.activeJobId");
           setMessage(data.message || "NanoClaw setup failed. Open job details for the terminal output.");
           setMessageTone("error");
           return;
@@ -549,6 +594,7 @@ export function NanoClawSetupWorkspace({ alias }: { alias: string }) {
   const telegramTokenDrafted = Boolean(form.telegramBotToken.trim());
   const telegramConfigured = Boolean(telegramChannel?.configured);
   const telegramPaired = Boolean(telegramChannel?.paired);
+  const showTelegramTokenInput = !telegramConfigured || replaceTelegramBotToken || telegramTokenDrafted;
   const setupJobRunning = Boolean(setupJob && !isTerminalJobStatus(setupJobPayload?.status));
   const pairingJobRunning = Boolean(pairingJob && !isTerminalJobStatus(pairingJobPayload?.status));
   const selectedProviderInstalled = installedProviders.has(form.provider);
@@ -566,23 +612,21 @@ export function NanoClawSetupWorkspace({ alias }: { alias: string }) {
   };
   const selectedChannelsReady = form.enabledChannels.every(channelHasCredential);
   const telegramSelected = form.enabledChannels.includes("telegram");
-  const setupApplied = Boolean(!payload.setup.requires_setup || setupJobPayload?.status === "completed");
   const stepCompletion: Record<WizardStep, boolean> = {
     1: Boolean(form.provider && form.model && selectedProviderInstalled),
     2: form.enabledChannels.length > 0 && selectedChannelsReady,
     3: Boolean(form.displayName.trim() && form.agentName.trim() && form.timezone.trim()),
-    4: Boolean(payload.docker.running || !form.buildContainer),
-    5: false,
-    6: !telegramSelected || telegramPaired,
+    4: false,
+    5: !telegramSelected || telegramPaired,
   };
-  stepCompletion[5] = stepCompletion[1] && stepCompletion[2] && stepCompletion[3] && stepCompletion[4];
+  stepCompletion[4] = stepCompletion[1] && stepCompletion[2] && stepCompletion[3];
   const completedVisibleSteps = wizardSteps.filter((step) => stepCompletion[step.id]).length;
-  const firstIncompleteStep = wizardSteps.find((step) => !stepCompletion[step.id])?.id || 5;
+  const firstIncompleteStep = wizardSteps.find((step) => !stepCompletion[step.id])?.id || 4;
   const feedbackBoxClass =
     messageTone === "error"
       ? "border-amber-500/20 bg-amber-500/10 text-amber-200"
       : "border-emerald-500/20 bg-emerald-500/10 text-emerald-200";
-  const showContextAside = currentStep >= 3 && currentStep <= 5;
+  const showContextAside = currentStep >= 3 && currentStep <= 4;
 
   const applySetup = async () => {
     setBusy(true);
@@ -779,7 +823,7 @@ export function NanoClawSetupWorkspace({ alias }: { alias: string }) {
           <div className="mt-4 flex flex-wrap items-center gap-3 text-sm text-zinc-400">
             <div>Step {currentStep} of {wizardSteps.length}</div>
             {tonePill(`${completedVisibleSteps}/${wizardSteps.length} complete`, "neutral")}
-            {!stepCompletion[5] ? (
+            {!stepCompletion[4] ? (
               <button type="button" onClick={() => setCurrentStep(firstIncompleteStep)} className="text-xs text-emerald-300 hover:text-emerald-200">
                 Jump to next incomplete step
               </button>
@@ -867,7 +911,7 @@ export function NanoClawSetupWorkspace({ alias }: { alias: string }) {
                         type="password"
                         value={form.anthropicApiKey}
                         onChange={(event) => setForm({ ...form, anthropicApiKey: event.target.value })}
-                        placeholder={payload.environment.anthropic_token_present ? "Already configured" : "sk-ant-..."}
+                        placeholder={payload.model_config.provider_credential_present ? "Already configured" : "sk-ant-..."}
                         className="w-full rounded-2xl border border-zinc-800 bg-zinc-950 px-4 py-3 text-sm text-zinc-100 outline-none placeholder:text-zinc-600 focus:border-emerald-500/50"
                       />
                     </div>
@@ -881,6 +925,19 @@ export function NanoClawSetupWorkspace({ alias }: { alias: string }) {
                       />
                     </div>
                   </>
+                ) : form.provider === "codex" ? (
+                  <div className="rounded-[22px] border border-emerald-500/25 bg-emerald-500/10 p-4 md:col-span-2">
+                    <div className="flex items-start justify-between gap-3">
+                      <div>
+                        <div className="text-sm font-semibold text-emerald-100">Codex uses local auth</div>
+                        <p className="mt-2 text-sm leading-6 text-emerald-50/75">
+                          Codex does not need an OpenAI API key here. NanoClaw will use the Codex login already available on this machine.
+                          If Codex is not authenticated yet, run <span className="font-mono text-emerald-50">codex login</span> locally before starting NanoClaw.
+                        </p>
+                      </div>
+                      {tonePill("No key required", "good")}
+                    </div>
+                  </div>
                 ) : form.provider !== "ollama" ? (
                   <div className="space-y-2">
                     <FieldLabel>Provider API key</FieldLabel>
@@ -896,28 +953,20 @@ export function NanoClawSetupWorkspace({ alias }: { alias: string }) {
                 <div className="rounded-[22px] border border-emerald-500/25 bg-emerald-500/10 p-4">
                   <div className="flex items-start justify-between gap-3">
                     <div>
-                      <div className="text-sm font-semibold text-emerald-100">OneCLI credential gateway</div>
+                      <div className="text-sm font-semibold text-emerald-100">Armorer Vault credential gateway</div>
                       <p className="mt-2 text-sm leading-6 text-emerald-50/75">
-                        NanoClaw runs through OneCLI by default. During Apply setup, Armorer provisions provider secrets in OneCLI selective mode; runtime tokens are minted only when Armorer starts NanoClaw.
+                        Provider credentials are stored in Armorer Vault when the selected provider requires a raw key. Codex uses local CLI authentication instead.
                       </p>
                     </div>
-                    {tonePill(payload.environment.onecli_token_present ? "Token managed" : "Auto-provisioned", "good")}
+                    {tonePill("Vault managed", "good")}
                   </div>
-                </div>
-                <div className="space-y-2">
-                  <FieldLabel>OneCLI API host</FieldLabel>
-                  <input
-                    value={form.onecliApiHost}
-                    onChange={(event) => setForm({ ...form, onecliApiHost: event.target.value })}
-                    className="w-full rounded-2xl border border-zinc-800 bg-zinc-950 px-4 py-3 text-sm text-zinc-100 outline-none focus:border-emerald-500/50"
-                  />
                 </div>
                 <div className="rounded-[22px] border border-zinc-800 bg-zinc-950/55 p-4">
                   <div className="flex items-start justify-between gap-3">
                     <div>
                       <div className="text-sm font-semibold text-zinc-100">No token copy/paste</div>
                       <p className="mt-2 text-sm leading-6 text-zinc-400">
-                        If OneCLI is already signed in, Armorer handles token creation behind the scenes. If it is not signed in yet, Apply setup will show the one-time login command and keep you on this page.
+                        Armorer keeps raw keys out of NanoClaw's saved environment and supplies them from Armorer Vault only for providers that need them.
                       </p>
                     </div>
                     {tonePill("Automatic", "good")}
@@ -1068,14 +1117,31 @@ export function NanoClawSetupWorkspace({ alias }: { alias: string }) {
               <div className="mt-5 grid gap-4 md:grid-cols-2">
                 {form.enabledChannels.includes("telegram") ? (
                   <div className="space-y-2">
-                    <FieldLabel>Telegram bot token</FieldLabel>
-                    <input
-                      type="password"
-                      value={form.telegramBotToken}
-                      onChange={(event) => setForm({ ...form, telegramBotToken: event.target.value })}
-                      placeholder={channelConfigured("telegram") ? "Already configured" : "123456:ABC..."}
-                      className="w-full rounded-2xl border border-zinc-800 bg-zinc-950 px-4 py-3 text-sm text-zinc-100 outline-none placeholder:text-zinc-600 focus:border-emerald-500/50"
-                    />
+                    <div className="flex items-center justify-between gap-3">
+                      <FieldLabel>Telegram bot token</FieldLabel>
+                      {telegramConfigured ? (
+                        <button
+                          type="button"
+                          onClick={() => setReplaceTelegramBotToken((value) => !value)}
+                          className="text-xs font-medium text-emerald-200 hover:text-emerald-100"
+                        >
+                          {replaceTelegramBotToken ? "Keep saved token" : "Replace token"}
+                        </button>
+                      ) : null}
+                    </div>
+                    {telegramConfigured && !showTelegramTokenInput ? (
+                      <div className="rounded-2xl border border-emerald-500/20 bg-emerald-500/[0.07] px-4 py-3 text-sm leading-6 text-emerald-100/85">
+                        Armorer already has a Telegram bot token saved for this NanoClaw agent in Armorer Vault. You can continue, or replace it if you want this agent to use a different bot.
+                      </div>
+                    ) : (
+                      <input
+                        type="password"
+                        value={form.telegramBotToken}
+                        onChange={(event) => setForm({ ...form, telegramBotToken: event.target.value })}
+                        placeholder={telegramConfigured ? "Paste a replacement token" : "123456:ABC..."}
+                        className="w-full rounded-2xl border border-zinc-800 bg-zinc-950 px-4 py-3 text-sm text-zinc-100 outline-none placeholder:text-zinc-600 focus:border-emerald-500/50"
+                      />
+                    )}
                   </div>
                 ) : null}
                 {form.enabledChannels.includes("slack") ? (
@@ -1185,49 +1251,12 @@ export function NanoClawSetupWorkspace({ alias }: { alias: string }) {
           {currentStep === 4 ? (
             <div className={`${panelClass()} p-6`}>
               <div className="flex items-start gap-3">
-                <Container className="mt-0.5 h-5 w-5 text-emerald-300" />
-                <div>
-                  <div className="text-[11px] uppercase tracking-[0.24em] text-zinc-500">Step 4</div>
-                  <h2 className="mt-1 text-[1.2rem] font-semibold tracking-tight text-zinc-50">Prepare local runtime</h2>
-                  <p className="mt-2 text-sm leading-7 text-zinc-400">
-                    This step controls what Armorer should bootstrap after saving config. NanoClaw itself is a host Node process; it can also build a Docker image for the agents it launches.
-                  </p>
-                </div>
-              </div>
-              <div className="mt-5 grid gap-3 md:grid-cols-3">
-                {[
-                  ["buildContainer", "Build agent image", "Recommended. Builds the Docker image NanoClaw uses for child agent sessions."],
-                  ["initCliAgent", "Create default agent", "Recommended. Creates the first local NanoClaw agent/group so chat has somewhere to route."],
-                  ["setupService", "Install native service", "Advanced. Lets NanoClaw start outside Armorer; most users should leave this off."],
-                ].map(([key, title, detail]) => {
-                  const checked = Boolean(form[key as keyof NanoClawSetupForm]);
-                  return (
-                    <button
-                      key={key}
-                      type="button"
-                      onClick={() => setForm({ ...form, [key]: !checked })}
-                      className={`rounded-[22px] border p-4 text-left transition ${
-                        checked ? "border-emerald-500/35 bg-emerald-500/10" : "border-zinc-800 bg-zinc-950/60 hover:border-zinc-700"
-                      }`}
-                    >
-                      <div className="font-medium text-zinc-100">{title}</div>
-                      <p className="mt-2 text-sm leading-6 text-zinc-400">{detail}</p>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          ) : null}
-
-          {currentStep === 5 ? (
-            <div className={`${panelClass()} p-6`}>
-              <div className="flex items-start gap-3">
                 <ShieldCheck className="mt-0.5 h-5 w-5 text-emerald-300" />
                 <div>
-                  <div className="text-[11px] uppercase tracking-[0.24em] text-zinc-500">Step 5</div>
+                  <div className="text-[11px] uppercase tracking-[0.24em] text-zinc-500">Step 4</div>
                   <h2 className="mt-1 text-[1.2rem] font-semibold tracking-tight text-zinc-50">Review and apply</h2>
                   <p className="mt-2 text-sm leading-7 text-zinc-400">
-                    Applying setup writes NanoClaw config, persists supplied secrets, and starts a tracked job for any build/bootstrap steps.
+                    Applying setup writes NanoClaw config, persists supplied secrets, then automatically prepares the local runtime as a tracked Armorer job.
                   </p>
                 </div>
               </div>
@@ -1245,10 +1274,8 @@ export function NanoClawSetupWorkspace({ alias }: { alias: string }) {
                   <div className="mt-2 text-sm text-zinc-100">{form.displayName} / {form.agentName}</div>
                 </div>
                 <div className="rounded-[22px] border border-zinc-800 bg-black/20 p-4">
-                  <div className="text-[11px] uppercase tracking-[0.22em] text-zinc-500">Runtime actions</div>
-                  <div className="mt-2 text-sm text-zinc-100">
-                    {[form.buildContainer ? "build image" : "", form.initCliAgent ? "init CLI agent" : "", form.setupService ? "setup service" : ""].filter(Boolean).join(", ") || "none"}
-                  </div>
+                  <div className="text-[11px] uppercase tracking-[0.22em] text-zinc-500">Runtime prep</div>
+                  <div className="mt-2 text-sm text-zinc-100">automatic image build and default routing</div>
                 </div>
               </div>
               {setupJob ? (
@@ -1284,12 +1311,12 @@ export function NanoClawSetupWorkspace({ alias }: { alias: string }) {
             </div>
           ) : null}
 
-          {currentStep === 6 ? (
+          {currentStep === 5 ? (
             <div className={`${panelClass()} p-6`}>
               <div className="flex items-start gap-3">
                 <RadioTower className="mt-0.5 h-5 w-5 text-emerald-300" />
                 <div>
-                  <div className="text-[11px] uppercase tracking-[0.24em] text-zinc-500">Step 6</div>
+                  <div className="text-[11px] uppercase tracking-[0.24em] text-zinc-500">Step 5</div>
                   <h2 className="mt-1 text-[1.2rem] font-semibold tracking-tight text-zinc-50">Pair Telegram</h2>
                   <p className="mt-2 text-sm leading-7 text-zinc-400">
                     Pairing happens after setup. Armorer must first save the Telegram token and install the NanoClaw adapter; then NanoClaw can issue a one-time code and listen for your bot message.
@@ -1379,35 +1406,6 @@ export function NanoClawSetupWorkspace({ alias }: { alias: string }) {
         </section>
 
         {showContextAside ? <aside className="space-y-6">
-          {currentStep === 4 ? <div className={`${panelClass()} p-6`}>
-            <div className="flex items-center gap-3">
-              <RadioTower className="h-5 w-5 text-emerald-300" />
-              <div>
-                <div className="text-[11px] uppercase tracking-[0.24em] text-zinc-500">Runtime read</div>
-                <h2 className="mt-1 text-[1.1rem] font-semibold tracking-tight text-zinc-50">What Armorer sees</h2>
-              </div>
-            </div>
-            <div className="mt-5 space-y-3 text-sm">
-              <div className="flex items-center justify-between gap-3 rounded-2xl border border-zinc-800 bg-black/20 p-3">
-                <span className="text-zinc-400">Docker</span>
-                {tonePill(payload.docker.running ? "Running" : "Needs attention", payload.docker.running ? "good" : "warn")}
-              </div>
-              <div className="flex items-center justify-between gap-3 rounded-2xl border border-zinc-800 bg-black/20 p-3">
-                <span className="text-zinc-400">Database</span>
-                {tonePill(payload.database.present ? "Present" : "Missing", payload.database.present ? "good" : "warn")}
-              </div>
-              <div className="flex items-center justify-between gap-3 rounded-2xl border border-zinc-800 bg-black/20 p-3">
-                <span className="text-zinc-400">CLI agent</span>
-                {tonePill(payload.setup.cli_agent_ready ? "Ready" : "Needs setup", payload.setup.cli_agent_ready ? "good" : "warn")}
-              </div>
-              <div className="flex items-center justify-between gap-3 rounded-2xl border border-zinc-800 bg-black/20 p-3">
-                <span className="text-zinc-400">Child containers</span>
-                {tonePill(`${payload.setup.child_containers.length} observed`, payload.setup.child_containers.length ? "good" : "neutral")}
-              </div>
-            </div>
-            <p className="mt-4 text-xs leading-6 text-zinc-500">{payload.docker.message}</p>
-          </div> : null}
-
           {currentStep === 3 ? <div className={`${panelClass()} p-6`}>
             <div className="text-[11px] uppercase tracking-[0.24em] text-zinc-500">Recommended values</div>
             <div className="mt-4 space-y-3 text-sm leading-6 text-zinc-400">
@@ -1417,13 +1415,13 @@ export function NanoClawSetupWorkspace({ alias }: { alias: string }) {
             </div>
           </div> : null}
 
-          {currentStep === 5 ? <div className={`${panelClass()} p-6`}>
+          {currentStep === 4 ? <div className={`${panelClass()} p-6`}>
             <div className="text-[11px] uppercase tracking-[0.24em] text-zinc-500">What happens next</div>
             <ol className="mt-4 space-y-3 text-sm leading-6 text-zinc-400">
               <li>1. Armorer writes NanoClaw environment values and model config.</li>
               <li>2. Optional channel credentials are persisted only when provided.</li>
-              <li>3. Docker and CLI bootstrap steps run as a tracked Armorer job.</li>
-              <li>4. If Telegram is enabled, continue to Step 6 and pair the bot.</li>
+              <li>3. Runtime prep runs automatically as a tracked Armorer job.</li>
+              <li>4. If Telegram is enabled, continue to Step 5 and pair the bot.</li>
               <li>5. Return to Your Agents to run or stop NanoClaw.</li>
             </ol>
           </div> : null}
@@ -1435,9 +1433,9 @@ export function NanoClawSetupWorkspace({ alias }: { alias: string }) {
           <div>
             <div className="text-[11px] uppercase tracking-[0.22em] text-zinc-500">Step {currentStep} of {wizardSteps.length}</div>
             <div className="mt-1 text-sm text-zinc-400">
-              {currentStep === 6
+              {currentStep === 5
                 ? "Pair Telegram after setup has saved the token and installed the adapter."
-                : stepCompletion[5]
+                : stepCompletion[4]
                   ? "Ready to apply NanoClaw setup."
                   : "Finish the highlighted setup items before applying."}
             </div>
@@ -1451,19 +1449,19 @@ export function NanoClawSetupWorkspace({ alias }: { alias: string }) {
             >
               Back
             </button>
-            {currentStep < 5 ? (
+            {currentStep < 4 ? (
               <button
                 type="button"
-                onClick={() => setCurrentStep(Math.min(6, currentStep + 1) as WizardStep)}
+                onClick={() => setCurrentStep(Math.min(5, currentStep + 1) as WizardStep)}
                 className="inline-flex items-center gap-2 rounded-2xl bg-emerald-500 px-5 py-3 text-sm font-semibold text-zinc-950 hover:bg-emerald-400"
               >
                 Continue
                 <ChevronRight className="h-4 w-4" />
               </button>
-            ) : currentStep === 5 ? (
+            ) : currentStep === 4 ? (
               <button
                 type="button"
-                disabled={busy || setupJobRunning || !stepCompletion[5]}
+                disabled={busy || setupJobRunning || !stepCompletion[4]}
                 onClick={() => void applySetup()}
                 className="inline-flex items-center gap-2 rounded-2xl bg-emerald-500 px-5 py-3 text-sm font-semibold text-zinc-950 hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-60"
               >

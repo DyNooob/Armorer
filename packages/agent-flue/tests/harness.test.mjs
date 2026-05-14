@@ -6,7 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 
 import { ArmorerCoreStorage } from "@armorer/core";
-import { createArmorerFlueHarness } from "../dist/index.js";
+import { armorerAgentToolNames, createArmorerFlueHarness, flueBuiltinToolNames } from "../dist/index.js";
 
 const cliEntry = new URL("../dist/index.js", import.meta.url).pathname;
 
@@ -43,6 +43,42 @@ test("uses a fallback agent for non-deterministic turns", async () => {
     prompt: "do something creative"
   });
   assert.equal(response.message, "fallback handled it");
+});
+
+test("exposes Armorer Ops tools for lifecycle, setup, vault, channels, and telemetry", async () => {
+  const tools = armorerAgentToolNames();
+  for (const name of [
+    "armorer_install_agent",
+    "armorer_agent_setup_summary",
+    "armorer_apply_nanoclaw_setup",
+    "armorer_apply_openclaw_setup",
+    "armorer_vault_save_model_credential",
+    "armorer_channels_update",
+    "armorer_telegram_start_pairing",
+    "armorer_runtime_events"
+  ]) {
+    assert.equal(tools.includes(name), true, `${name} should be exposed`);
+  }
+});
+
+test("documents local Flue shell and filesystem tools for diagnostics", async () => {
+  assert.deepEqual(flueBuiltinToolNames(), ["read", "write", "edit", "bash", "grep", "glob", "task"]);
+});
+
+test("reports deterministic Armorer Ops capabilities", async () => {
+  const harness = createArmorerFlueHarness({
+    fallbackAgent: {
+      run: async () => ({ message: "fallback should not run" })
+    }
+  });
+  const response = await harness.runTurn({
+    session: { id: "s1", source: "cli", metadata: {} },
+    prompt: "armorer actions"
+  });
+  assert.match(response.message, /Armorer Manager can call/);
+  assert.equal(response.data.tools.includes("armorer_vault_save_model_credential"), true);
+  assert.equal(response.data.sandbox, "local");
+  assert.equal(response.data.flue_builtin_tools.includes("bash"), true);
 });
 
 test("exposes a JSON CLI boundary for the Flue harness", async () => {

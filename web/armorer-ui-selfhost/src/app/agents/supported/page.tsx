@@ -2,7 +2,7 @@
 
 import { useRouter } from "next/navigation";
 import { useEffect, useMemo, useState } from "react";
-import { ArrowRight, Bot, Lock, Search, ShieldCheck, Sparkles } from "lucide-react";
+import { Bot, Box, Lock, MessageSquareShare, Search, Settings2, ShieldCheck, Sparkles } from "lucide-react";
 import { authorizedFetch } from "@/lib/authed-fetch";
 import { loadInitialUiToken } from "@/lib/ui-token";
 
@@ -10,18 +10,28 @@ type SupportedAgent = {
   id: string;
   aliases: string[];
   repo_url: string;
+  availability?: "available" | "coming_soon";
 };
 
-const INSTALLABLE_AGENT_IDS = new Set(["openclaw", "nanoclaw"]);
+const INSTALLABLE_AGENT_IDS = new Set(["nanoclaw"]);
 
 function panelClass() {
-  return "rounded-[28px] border border-zinc-800/70 bg-[linear-gradient(180deg,rgba(24,24,27,0.82),rgba(9,9,11,0.9))] shadow-[0_18px_50px_rgba(0,0,0,0.22)]";
+  return "rounded-xl border border-zinc-800/80 bg-zinc-950/45 shadow-[0_12px_36px_rgba(0,0,0,0.18)]";
 }
 
 function pillClass(active = false) {
   return active
-    ? "rounded-full bg-zinc-100 px-3 py-1.5 text-xs font-medium text-zinc-950"
-    : "rounded-full border border-zinc-800/80 bg-zinc-950/55 px-3 py-1.5 text-xs font-medium text-zinc-300";
+    ? "rounded-lg bg-zinc-100 px-3 py-1.5 text-xs font-medium text-zinc-950"
+    : "rounded-lg border border-zinc-800/80 bg-zinc-950/55 px-3 py-1.5 text-xs font-medium text-zinc-300 transition hover:border-zinc-700 hover:text-zinc-100";
+}
+
+function repoLabel(url: string) {
+  try {
+    const parsed = new URL(url);
+    return `${parsed.hostname}${parsed.pathname}`.replace(/\.git$/, "");
+  } catch {
+    return url || "Armorer playbook";
+  }
 }
 
 export default function SupportedAgentsPage() {
@@ -59,8 +69,12 @@ export default function SupportedAgentsPage() {
   }, [agents, query]);
 
   const featuredAgents = filtered.slice(0, 5);
+  const readyAgents = filtered.filter((agent) => INSTALLABLE_AGENT_IDS.has(agent.id));
+  const lockedAgents = filtered.filter((agent) => !INSTALLABLE_AGENT_IDS.has(agent.id));
 
-  const install = async (id: string) => {
+  const resolvedAlias = (id: string) => (aliasMap[id] || id).trim() || id;
+
+  const manualInstall = async (id: string) => {
     setInstalling(id);
     setMessage("");
     try {
@@ -90,10 +104,12 @@ export default function SupportedAgentsPage() {
           JSON.stringify({
             jobId: data.job_id,
             agentId: id,
-            alias: (aliasMap[id] || id).trim() || id,
+            alias: resolvedAlias(id),
+            autoSetup: true,
+            stage: "install",
           }),
         );
-        router.push(`/agents/installed/${encodeURIComponent((aliasMap[id] || id).trim() || id)}?job=${encodeURIComponent(data.job_id)}&flow=install`);
+        router.push(`/agents/installed/${encodeURIComponent(resolvedAlias(id))}?job=${encodeURIComponent(data.job_id)}&flow=install`);
         return;
       }
       setMessage(data?.detail || data?.message || (data?.job_id ? `Install started. Tracking job ${String(data.job_id).slice(0, 8)}.` : "Install requested."));
@@ -104,56 +120,49 @@ export default function SupportedAgentsPage() {
     }
   };
 
+  const installWithArmorer = (id: string) => {
+    const alias = resolvedAlias(id);
+    const params = new URLSearchParams({
+      intent: "install-agent",
+      agent: id,
+      alias,
+      installSession: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+    });
+    router.push(`/?${params.toString()}`);
+  };
+
   return (
     <div className="space-y-6">
-      <section className="relative overflow-hidden rounded-[32px] border border-zinc-800 bg-[radial-gradient(circle_at_top_left,_rgba(16,185,129,0.2),_transparent_28%),linear-gradient(180deg,rgba(24,24,27,0.92),rgba(9,9,11,0.96))] p-8 shadow-[0_20px_80px_rgba(0,0,0,0.35)]">
-        <div className="absolute right-0 top-0 h-44 w-44 rounded-full bg-emerald-500/10 blur-3xl" />
-        <div className="relative flex flex-col gap-6 lg:flex-row lg:items-end lg:justify-between">
-          <div className="max-w-2xl">
-            <div className="inline-flex items-center gap-2 rounded-full border border-emerald-500/20 bg-emerald-500/10 px-3 py-1 text-xs font-medium text-emerald-200">
-              <Sparkles className="h-3.5 w-3.5" />
-              Agent discovery
-            </div>
-            <h1 className="mt-4 text-3xl font-semibold tracking-tight text-zinc-50 sm:text-4xl">Discover agents you can install in one step.</h1>
-            <p className="mt-3 max-w-2xl text-[15px] leading-8 text-zinc-300">
-              Browse the catalog, set an optional alias, and start a managed install. UI credentials stay handled in the background unless you explicitly override them in Advanced settings.
-            </p>
+      <header className="flex flex-col gap-5 border-b border-zinc-800 pb-5 lg:flex-row lg:items-end lg:justify-between">
+        <div className="min-w-0">
+          <div className="inline-flex items-center gap-2 text-sm font-medium text-emerald-300">
+            <Sparkles className="h-4 w-4" />
+            Agent discovery
           </div>
-          <div className="grid gap-3 sm:grid-cols-2 lg:min-w-[360px]">
-            <div className="rounded-[24px] border border-white/10 bg-white/5 p-4 backdrop-blur">
-              <div className="text-[11px] uppercase tracking-[0.24em] text-zinc-500">Discovery pool</div>
-              <div className="mt-3 text-lg font-semibold text-zinc-50">{availableCount}</div>
-              <div className="mt-1 text-sm text-zinc-400">Agents available to install now</div>
-            </div>
-            <div className="rounded-[24px] border border-white/10 bg-white/5 p-4 backdrop-blur">
-              <div className="text-[11px] uppercase tracking-[0.24em] text-zinc-500">Current view</div>
-              <div className="mt-3 text-lg font-semibold text-zinc-50">{filtered.length}</div>
-              <div className="mt-1 text-sm text-zinc-400">Matches for your current search</div>
-            </div>
-          </div>
+          <h1 className="mt-2 text-3xl font-semibold tracking-tight text-zinc-50 sm:text-4xl">Discover agents</h1>
+          <p className="mt-2 max-w-3xl text-sm leading-7 text-zinc-400">
+            Install launch-ready agents through Armorer-managed flows. Future integrations stay visible, but locked until their adapters ship.
+          </p>
         </div>
-      </section>
-
-      <section className={`${panelClass()} p-6`}>
-        <div className="flex flex-col gap-5 lg:flex-row lg:items-end lg:justify-between">
-          <div>
-            <div className="text-[11px] uppercase tracking-[0.24em] text-zinc-500">Catalog filter</div>
-              <h2 className="mt-2 text-[1.35rem] font-semibold tracking-tight text-zinc-50">Find the right agent</h2>
-            <p className="mt-2 text-sm leading-7 text-zinc-400">Search by agent name or alias. The install flow will keep tracking the background job for you.</p>
-          </div>
-          <div className="relative w-full max-w-xl">
-            <Search className="pointer-events-none absolute left-4 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-500" />
-            <input
-              className="w-full rounded-2xl border border-zinc-800 bg-zinc-950/80 py-3 pl-11 pr-4 text-sm text-zinc-100 outline-none transition placeholder:text-zinc-500 focus:border-emerald-500/50 focus:ring-2 focus:ring-emerald-500/20"
-              placeholder="Search supported agents..."
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-            />
-          </div>
+        <div className="grid gap-2 sm:grid-cols-3 lg:min-w-[30rem]">
+          <Metric label="Ready" value={availableCount} tone="good" />
+          <Metric label="Catalog" value={agents.length} />
+          <Metric label="Visible" value={filtered.length} />
         </div>
+      </header>
 
+      <section className="grid gap-3 lg:grid-cols-[minmax(0,1fr)_auto] lg:items-center">
+        <div className="relative min-w-0">
+          <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-500" />
+          <input
+            className="h-11 w-full rounded-xl border border-zinc-800 bg-zinc-950/80 pl-10 pr-4 text-sm text-zinc-100 outline-none transition placeholder:text-zinc-500 focus:border-emerald-500/50 focus:ring-2 focus:ring-emerald-500/15"
+            placeholder="Search agent name or alias..."
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+          />
+        </div>
         {featuredAgents.length ? (
-          <div className="mt-6 flex flex-wrap gap-2">
+          <div className="scrollbar-soft flex gap-2 overflow-x-auto pb-1 lg:max-w-[32rem]">
             {featuredAgents.map((agent) => (
               <button
                 key={agent.id}
@@ -166,89 +175,130 @@ export default function SupportedAgentsPage() {
             ))}
           </div>
         ) : null}
-
-        {message ? <div className="mt-5 rounded-2xl border border-emerald-500/20 bg-emerald-500/10 px-4 py-3 text-sm text-emerald-200">{message}</div> : null}
-        {error ? <div className="mt-5 rounded-2xl border border-rose-500/20 bg-rose-500/10 px-4 py-3 text-sm text-rose-200">{error}</div> : null}
       </section>
 
-      <section className="grid gap-5 xl:grid-cols-2">
-        {filtered.map((agent) => {
+      {message ? <div className="rounded-xl border border-emerald-500/20 bg-emerald-500/10 px-4 py-3 text-sm text-emerald-200">{message}</div> : null}
+      {error ? <div className="rounded-xl border border-rose-500/20 bg-rose-500/10 px-4 py-3 text-sm text-rose-200">{error}</div> : null}
+
+      <section className="space-y-3">
+        <div className="flex items-end justify-between gap-3">
+          <div>
+            <div className="text-[11px] uppercase tracking-[0.22em] text-zinc-500">Launch ready</div>
+            <h2 className="mt-1 text-xl font-semibold text-zinc-100">Installable agents</h2>
+          </div>
+          <span className="text-sm text-zinc-500">{readyAgents.length} visible</span>
+        </div>
+        <div className="grid gap-3 xl:grid-cols-2">
+          {readyAgents.map((agent) => {
           const alias = aliasMap[agent.id] || "";
           const busy = installing === agent.id;
-          const installable = INSTALLABLE_AGENT_IDS.has(agent.id);
           return (
-            <article key={agent.id} className={`${panelClass()} p-6`}>
+            <article key={agent.id} className="rounded-xl border border-emerald-500/20 bg-emerald-500/[0.045] p-4 shadow-[0_16px_44px_rgba(0,0,0,0.2)]">
               <div className="flex items-start justify-between gap-4">
-                <div>
-                  <div className="text-[11px] uppercase tracking-[0.24em] text-zinc-500">Supported agent</div>
-                  <h2 className="mt-2 text-[1.4rem] font-semibold tracking-tight text-zinc-50">{agent.id}</h2>
-                  <div className="mt-3 flex flex-wrap gap-2">
-                    {installable ? (
-                      <span className="inline-flex items-center gap-2 rounded-full bg-emerald-500/10 px-3 py-1 text-xs font-medium text-emerald-200">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-3">
+                    <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-emerald-500/20 bg-emerald-500/10">
+                      <Bot className="h-5 w-5 text-emerald-200" />
+                    </div>
+                    <div className="min-w-0">
+                      <h3 className="truncate text-xl font-semibold text-zinc-50">{agent.id}</h3>
+                      <div className="mt-1 flex items-center gap-2 text-xs font-medium text-emerald-200">
                         <ShieldCheck className="h-3.5 w-3.5" />
                         Available now
-                      </span>
-                    ) : (
-                      <span className="inline-flex items-center gap-2 rounded-full bg-amber-500/10 px-3 py-1 text-xs font-medium text-amber-200">
-                        <Lock className="h-3.5 w-3.5" />
-                        Coming soon
-                      </span>
-                    )}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="mt-4 truncate text-sm text-zinc-400" title={agent.repo_url || ""}>
+                    {repoLabel(agent.repo_url)}
+                  </div>
+                  <div className="mt-3 flex flex-wrap gap-2">
                     {(agent.aliases || []).slice(0, 3).map((entry) => (
-                      <span key={entry} className="rounded-full border border-zinc-800/80 bg-zinc-950/55 px-3 py-1 text-xs text-zinc-300">
+                      <span key={entry} className="rounded-lg border border-zinc-800/80 bg-black/20 px-2.5 py-1 text-xs text-zinc-300">
                         {entry}
                       </span>
                     ))}
                   </div>
                 </div>
-                <div className="rounded-2xl border border-white/10 bg-white/5 p-3">
-                  <Bot className="h-5 w-5 text-zinc-100" />
-                </div>
               </div>
-
-              <div className="mt-5 rounded-[24px] border border-zinc-800/80 bg-zinc-950/55 p-5">
-                <div className="text-[15px] font-medium text-zinc-100">Repository</div>
-                <div className="mt-2 break-all text-sm leading-7 text-zinc-400">{agent.repo_url || "This catalog entry is managed through Armorer playbooks."}</div>
-              </div>
-
-              {installable ? (
-                <div className="mt-5 grid gap-4 lg:grid-cols-[1fr_auto] lg:items-end">
-                  <label className="block space-y-2">
-                    <span className="text-sm font-medium text-zinc-100">Install alias</span>
-                    <input
-                      className="w-full rounded-2xl border border-zinc-800 bg-zinc-950/80 px-4 py-3 text-sm text-zinc-100 outline-none transition placeholder:text-zinc-500 focus:border-emerald-500/50 focus:ring-2 focus:ring-emerald-500/20"
-                      placeholder="Optional friendly name"
-                      value={alias}
-                      onChange={(e) => setAliasMap((prev) => ({ ...prev, [agent.id]: e.target.value }))}
-                    />
-                  </label>
+              <div className="mt-5 grid gap-3">
+                <label className="block space-y-2">
+                  <span className="text-sm font-medium text-zinc-100">Install alias</span>
+                  <input
+                    className="h-11 w-full rounded-xl border border-zinc-800 bg-zinc-950/80 px-3 text-sm text-zinc-100 outline-none transition placeholder:text-zinc-500 focus:border-emerald-500/50 focus:ring-2 focus:ring-emerald-500/15"
+                    placeholder="Optional friendly name"
+                    value={alias}
+                    onChange={(e) => setAliasMap((prev) => ({ ...prev, [agent.id]: e.target.value }))}
+                  />
+                </label>
+                <div className="grid gap-2 sm:grid-cols-2">
                   <button
-                    onClick={() => install(agent.id)}
-                    disabled={busy}
-                    className="inline-flex items-center justify-center gap-2 rounded-2xl bg-emerald-400 px-5 py-3 text-sm font-semibold text-zinc-950 shadow-[0_10px_24px_rgba(16,185,129,0.25)] transition hover:bg-emerald-300 disabled:cursor-not-allowed disabled:opacity-60"
+                    type="button"
+                    onClick={() => installWithArmorer(agent.id)}
+                    className="inline-flex h-11 items-center justify-center gap-2 rounded-xl bg-emerald-400 px-5 text-sm font-semibold text-zinc-950 shadow-[0_10px_24px_rgba(16,185,129,0.18)] transition hover:bg-emerald-300"
                   >
-                    {busy ? "Starting..." : "Install"}
-                    {!busy ? <ArrowRight className="h-4 w-4" /> : null}
+                    <MessageSquareShare className="h-4 w-4" />
+                    Install with Armorer
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => manualInstall(agent.id)}
+                    disabled={busy}
+                    className="inline-flex h-11 items-center justify-center gap-2 rounded-xl border border-zinc-700 bg-zinc-950/60 px-5 text-sm font-semibold text-zinc-100 transition hover:border-emerald-500/35 hover:bg-zinc-900 disabled:cursor-not-allowed disabled:opacity-60"
+                  >
+                    {busy ? "Starting..." : "Install and setup"}
+                    {!busy ? <Settings2 className="h-4 w-4" /> : null}
                   </button>
                 </div>
-              ) : (
-                <div className="mt-5 rounded-[24px] border border-zinc-800/80 bg-zinc-950/55 p-5">
-                  <div className="flex items-start gap-3">
-                    <div className="rounded-2xl border border-amber-500/20 bg-amber-500/10 p-2.5">
-                      <Lock className="h-4 w-4 text-amber-200" />
-                    </div>
-                    <div>
-                      <div className="text-[15px] font-medium text-zinc-100">Coming soon</div>
-                      <div className="mt-2 text-sm leading-7 text-zinc-400">
-                        This integration is visible in the catalog, but installs are not open yet. OpenClaw and NanoClaw are launch-ready today.
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              )}
+                <p className="text-xs leading-5 text-zinc-500">
+                  Armorer installs the agent, applies reusable setup defaults, and then brings you to any remaining pairing step.
+                </p>
+              </div>
             </article>
           );
-        })}
+          })}
+        </div>
+        {!readyAgents.length ? (
+          <div className={`${panelClass()} p-6 text-sm text-zinc-400`}>No launch-ready agents match this search.</div>
+        ) : null}
+      </section>
+
+      <section className="space-y-3">
+        <div className="flex items-end justify-between gap-3">
+          <div>
+            <div className="text-[11px] uppercase tracking-[0.22em] text-zinc-500">Roadmap catalog</div>
+            <h2 className="mt-1 text-xl font-semibold text-zinc-100">Coming soon</h2>
+          </div>
+          <span className="text-sm text-zinc-500">{lockedAgents.length} visible</span>
+        </div>
+        <div className={`${panelClass()} divide-y divide-zinc-900/90 overflow-hidden p-0`}>
+          {lockedAgents.map((agent) => (
+            <div key={agent.id} className="grid gap-3 p-4 transition hover:bg-zinc-900/35 lg:grid-cols-[auto_minmax(0,1fr)_auto] lg:items-center">
+              <div className="flex h-10 w-10 items-center justify-center rounded-lg border border-amber-500/20 bg-amber-500/10">
+                <Lock className="h-4 w-4 text-amber-200" />
+              </div>
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="text-base font-semibold text-zinc-200">{agent.id}</h3>
+                  {(agent.aliases || []).slice(0, 2).map((entry) => (
+                    <span key={entry} className="rounded-lg border border-zinc-800 bg-zinc-950/70 px-2 py-0.5 text-xs text-zinc-400">
+                      {entry}
+                    </span>
+                  ))}
+                </div>
+                <div className="mt-1 truncate text-sm text-zinc-500" title={agent.repo_url || ""}>
+                  {repoLabel(agent.repo_url)}
+                </div>
+              </div>
+              <span className="inline-flex w-fit items-center gap-1.5 rounded-lg border border-amber-500/20 bg-amber-500/10 px-2.5 py-1 text-xs font-medium text-amber-200">
+                <Box className="h-3.5 w-3.5" />
+                Adapter pending
+              </span>
+            </div>
+          ))}
+          {!lockedAgents.length ? (
+            <div className="p-6 text-sm text-zinc-500">No locked roadmap entries match this search.</div>
+          ) : null}
+        </div>
       </section>
 
       {!filtered.length ? (
@@ -257,6 +307,15 @@ export default function SupportedAgentsPage() {
           <div className="mt-2 text-sm leading-7 text-zinc-400">Try a broader term or clear the filter to see the full supported catalog.</div>
         </section>
       ) : null}
+    </div>
+  );
+}
+
+function Metric({ label, value, tone = "neutral" }: { label: string; value: number; tone?: "neutral" | "good" }) {
+  return (
+    <div className={`rounded-xl border px-3 py-2 ${tone === "good" ? "border-emerald-500/25 bg-emerald-500/10" : "border-zinc-800 bg-zinc-900/55"}`}>
+      <div className="text-[11px] uppercase tracking-[0.18em] text-zinc-500">{label}</div>
+      <div className={`mt-1 text-lg font-semibold ${tone === "good" ? "text-emerald-100" : "text-zinc-100"}`}>{value}</div>
     </div>
   );
 }

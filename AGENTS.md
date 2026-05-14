@@ -44,7 +44,7 @@ Important source files:
 - `packages/core/src/registry.ts`
   - installed app metadata
 - `packages/core/src/config.ts`
-  - `.env` config plus One CLI-backed secret refs
+  - `.env` config plus Armorer Vault-backed secrets
 - `packages/core/src/app-setup.ts`
   - OpenClaw/NanoClaw setup surfaces
 - `packages/core/src/training.ts`
@@ -93,8 +93,9 @@ Prefer Armorer-owned config flows over app-native interactive setup.
 Configuration is stored as:
 
 - non-secrets in `~/.armorer/.env`
-- secrets in One CLI vault by default
-- local secret metadata and legacy fallback refs in `~/.armorer/vault.json`
+- secrets in Armorer Vault by default
+- encrypted secret payloads in `~/.armorer/armorer-vault.json`
+- local secret metadata in `~/.armorer/vault.json`
 - app registry in `~/.armorer/registry.json`
 
 Do not invent placeholder credentials. Ask for missing credentials when needed.

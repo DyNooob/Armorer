@@ -37,7 +37,23 @@ curl -fsSL https://armorerlabs.com/install | sh
 
 Then open the local UI and install agents like OpenClaw through Armorer.
 
+The default installer uses the native `armorer` launcher and a pinned local
+appliance image. Users do not need Python, Node.js, pnpm, Rust, or a source
+checkout.
+
+```bash
+armorer status
+armorer doctor
+armorer logs --follow
+```
+
 ## Develop
+
+```bash
+curl -fsSL https://armorerlabs.com/install | sh -s -- --dev
+```
+
+Or run the workspace manually:
 
 ```bash
 corepack enable

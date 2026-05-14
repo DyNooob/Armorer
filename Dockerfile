@@ -1,3 +1,10 @@
+FROM rust:1-bookworm AS rust-builder
+
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+RUN cargo build --release --package armorer-gateway
+
 FROM node:22-bookworm-slim
 
 WORKDIR /app
@@ -9,11 +16,6 @@ RUN set -eux; \
     apt-get install -y --no-install-recommends ca-certificates curl git; \
     apt-get clean; \
     rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*
-
-RUN set -eux; \
-    curl -fsSL https://onecli.sh/cli/install | sh; \
-    command -v onecli; \
-    onecli --help >/dev/null
 
 RUN set -eux; \
     arch="$(dpkg --print-architecture)"; \
@@ -35,6 +37,7 @@ COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json ./
 COPY packages ./packages
 COPY catalog ./catalog
 COPY web/armorer-ui-selfhost ./web/armorer-ui-selfhost
+COPY --from=rust-builder /src/target/release/armorer-gateway /usr/local/bin/armorer-gateway
 
 RUN corepack enable && pnpm install --frozen-lockfile && pnpm build && pnpm --filter armorer-ui-selfhost build
 

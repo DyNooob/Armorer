@@ -50,6 +50,8 @@ export class ArmorerJobRunner {
 
     return new Promise((resolve) => {
       let resolved = false;
+      let closed = false;
+      let writeQueue = Promise.resolve();
       const finish = (result: CommandJobResult) => {
         if (resolved) return;
         resolved = true;
@@ -60,21 +62,26 @@ export class ArmorerJobRunner {
         env: { ...process.env, ...(options.env || {}) },
         stdio: ["ignore", "pipe", "pipe"]
       });
-      const writeRunning = async (message: string, phase = "running") => {
-        await this.storage.writeJob({
-          job_id: jobId,
-          type: options.type,
-          status: "running",
-          phase,
-          message: sanitizeTextForDisplay(message || options.description || "Running."),
-          command: sanitizeTextForDisplay(commandText),
-          cwd: options.cwd,
-          started_at: startedAt,
-          recent_output: [...recent],
-          worker_pid: child.pid,
-          returncode: null,
-          result: null
+      const writeRunning = (message: string, phase = "running") => {
+        if (closed) return writeQueue;
+        writeQueue = writeQueue.then(async () => {
+          if (closed) return;
+          await this.storage.writeJob({
+            job_id: jobId,
+            type: options.type,
+            status: "running",
+            phase,
+            message: sanitizeTextForDisplay(message || options.description || "Running."),
+            command: sanitizeTextForDisplay(commandText),
+            cwd: options.cwd,
+            started_at: startedAt,
+            recent_output: [...recent],
+            worker_pid: child.pid,
+            returncode: null,
+            result: null
+          });
         });
+        return writeQueue;
       };
       const append = (chunk: Buffer | string) => {
         for (const rawLine of String(chunk).split(/\r?\n/)) {
@@ -88,6 +95,8 @@ export class ArmorerJobRunner {
       child.stdout?.on("data", append);
       child.stderr?.on("data", append);
       child.on("error", async (error) => {
+        closed = true;
+        await writeQueue.catch(() => undefined);
         const result = { job_id: jobId, ok: false, returncode: 1 };
         await this.storage.writeJob({
           job_id: jobId,
@@ -107,6 +116,8 @@ export class ArmorerJobRunner {
         finish(result);
       });
       child.on("close", async (code) => {
+        closed = true;
+        await writeQueue.catch(() => undefined);
         const ok = code === 0;
         const result = { job_id: jobId, ok, returncode: code };
         await this.storage.writeJob({

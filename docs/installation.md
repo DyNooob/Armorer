@@ -1,14 +1,15 @@
 # Installation
 
-Armorer is installed from source as a TypeScript workspace.
+Armorer installs as a versioned local appliance. Normal users do not need Python, Node.js, pnpm, Rust, or a source checkout.
 
 ## Requirements
 
 - macOS or Linux
-- Node.js 22 or newer
-- Corepack
-- Git
 - Docker-compatible runtime for managed app containers
+- Network access to GitHub Releases and GHCR
+- Writable `~/.armorer`
+
+On macOS, the installer can set up Colima with Homebrew when Docker is not already available. On Linux, install Docker Engine and the Docker Compose plugin first.
 
 ## One Command
 
@@ -16,31 +17,34 @@ Armorer is installed from source as a TypeScript workspace.
 curl -fsSL https://armorerlabs.com/install | sh
 ```
 
-The installer downloads Armorer, enables pnpm through Corepack, builds the workspace, builds the self-hosted UI, and starts the local UI.
-
-## Manual Install
-
-```bash
-git clone https://github.com/ArmorerLabs/Armorer.git
-cd Armorer
-corepack enable
-pnpm install --frozen-lockfile
-pnpm build
-pnpm --filter armorer-ui-selfhost build
-pnpm start
-```
-
-Open:
-
-```text
-http://127.0.0.1:3000
-```
+The installer downloads the native `armorer` launcher, pulls `ghcr.io/armorerlabs/armorer:stable`, creates persistent local storage under `~/.armorer`, starts the appliance container, and opens the local UI.
 
 ## CLI
 
 ```bash
-pnpm armorer -- core status
-pnpm armorer -- list
-pnpm armorer -- install openclaw --yes --skip-scan
-pnpm armorer -- run openclaw
+armorer start
+armorer status
+armorer doctor
+armorer logs --follow
+armorer update
+armorer stop
+armorer open
 ```
+
+Useful install options:
+
+```bash
+curl -fsSL https://armorerlabs.com/install | sh -s -- --version v0.1.14
+curl -fsSL https://armorerlabs.com/install | sh -s -- --port 3018
+curl -fsSL https://armorerlabs.com/install | sh -s -- --no-start
+```
+
+## Development From Source
+
+Source installs are for contributors and local development only:
+
+```bash
+curl -fsSL https://armorerlabs.com/install | sh -s -- --dev
+```
+
+That path clones the repository, enables Corepack, installs pnpm dependencies, builds the TypeScript workspace, builds the self-hosted UI, and starts the dev-style local server.

@@ -67,12 +67,12 @@ test("preserves current registry fields and accepts migration fields", () => {
       monitoring_mode: "hybrid",
       monitor_targets: ["data/**/*.sqlite"],
       run_commands: [{ label: "Start NanoClaw", command: "corepack pnpm run start" }],
-      credential_refs: { OPENAI_API_KEY: "onecli://vault/openai" },
-      vault_provider: "onecli",
+      credential_refs: { OPENAI_API_KEY: "armorer-vault://OPENAI_API_KEY" },
+      vault_provider: "armorer",
       schema_version: 1
     }
   });
 
   assert.equal(registry.nanoclaw.install_type, "host-process");
-  assert.equal(registry.nanoclaw.credential_refs.OPENAI_API_KEY, "onecli://vault/openai");
+  assert.equal(registry.nanoclaw.credential_refs.OPENAI_API_KEY, "armorer-vault://OPENAI_API_KEY");
 });

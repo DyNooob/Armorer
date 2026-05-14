@@ -7,7 +7,9 @@ export async function POST(req: NextRequest) {
   const sessionId = String(body.sessionId || body.session_id || "openclaw-web").trim();
   const payload = await chatPayload({
     prompt: prompt ? `[OpenClaw surface:${sessionId}] ${prompt}` : "",
+    displayText: prompt,
     sessionId,
+    surface: "openclaw",
   });
   return Response.json({
     ...payload,

@@ -4,8 +4,13 @@ set -eu
 REPO_URL="${ARMORER_REPO_URL:-https://github.com/ArmorerLabs/Armorer.git}"
 BRANCH="${ARMORER_BRANCH:-main}"
 INSTALL_DIR="${ARMORER_INSTALL_DIR:-$HOME/.armorer/source}"
+VERSION="${ARMORER_VERSION:-stable}"
+IMAGE="${ARMORER_IMAGE:-}"
+BIN_DIR="${ARMORER_BIN_DIR:-$HOME/.local/bin}"
 YES="0"
 OPEN_UI="1"
+START_UI="1"
+DEV_SOURCE="0"
 PORT="${ARMORER_UI_PORT:-3000}"
 
 log() {
@@ -19,7 +24,7 @@ fail() {
 
 usage() {
   cat <<'USAGE'
-Install Armorer and open the local UI.
+Install Armorer as a versioned local appliance.
 
 Usage:
   curl -fsSL https://armorerlabs.com/install | sh
@@ -27,11 +32,16 @@ Usage:
 
 Options:
   --yes          Use safe defaults and avoid prompts.
-  --no-open      Do not open the browser after setup.
-  --repo URL     Git repository to install from.
-  --branch NAME  Git branch to install from.
-  --dir PATH     Managed source checkout directory.
+  --version V    Launcher/image version. Defaults to stable. Use vX.Y.Z for pinned releases.
+  --image IMAGE  Container image override. Defaults to ghcr.io/armorerlabs/armorer:<version>.
+  --bin-dir DIR  Install the native launcher here. Defaults to ~/.local/bin.
   --port PORT    Local UI port. Defaults to 3000.
+  --no-start     Install launcher only; do not start Armorer.
+  --no-open      Do not open the browser after setup.
+  --dev          Development install from source with Node/pnpm build.
+  --repo URL     Dev source repository.
+  --branch NAME  Dev source branch.
+  --dir PATH     Dev source checkout directory.
 USAGE
 }
 
@@ -40,8 +50,34 @@ while [ "$#" -gt 0 ]; do
     --yes|-y)
       YES="1"
       ;;
+    --version)
+      shift
+      [ "$#" -gt 0 ] || fail "--version needs a value"
+      VERSION="$1"
+      ;;
+    --image)
+      shift
+      [ "$#" -gt 0 ] || fail "--image needs a value"
+      IMAGE="$1"
+      ;;
+    --bin-dir)
+      shift
+      [ "$#" -gt 0 ] || fail "--bin-dir needs a path"
+      BIN_DIR="$1"
+      ;;
+    --port)
+      shift
+      [ "$#" -gt 0 ] || fail "--port needs a value"
+      PORT="$1"
+      ;;
+    --no-start)
+      START_UI="0"
+      ;;
     --no-open)
       OPEN_UI="0"
+      ;;
+    --dev)
+      DEV_SOURCE="1"
       ;;
     --repo)
       shift
@@ -57,11 +93,6 @@ while [ "$#" -gt 0 ]; do
       shift
       [ "$#" -gt 0 ] || fail "--dir needs a path"
       INSTALL_DIR="$1"
-      ;;
-    --port)
-      shift
-      [ "$#" -gt 0 ] || fail "--port needs a value"
-      PORT="$1"
       ;;
     --help|-h)
       usage
@@ -82,16 +113,26 @@ case "$(uname -s)" in
     OS="linux"
     ;;
   *)
-    fail "unsupported OS: $(uname -s). Use the DMG or Windows installer when available."
+    fail "unsupported OS: $(uname -s). Windows support is planned after macOS/Linux."
     ;;
 esac
 
-# Prefer Homebrew's modern Docker CLI on Apple Silicon. Older Docker Desktop
-# clients in /usr/local/bin can fail against current Colima engines.
+case "$(uname -m)" in
+  x86_64|amd64)
+    ARCH="amd64"
+    ;;
+  arm64|aarch64)
+    ARCH="arm64"
+    ;;
+  *)
+    fail "unsupported CPU architecture: $(uname -m)"
+    ;;
+esac
+
 if [ "$OS" = "darwin" ]; then
-  PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+  PATH="$BIN_DIR:/opt/homebrew/bin:/usr/local/bin:$PATH"
 else
-  PATH="$HOME/.local/bin:$PATH"
+  PATH="$BIN_DIR:$HOME/.local/bin:$PATH"
 fi
 export PATH
 
@@ -123,7 +164,7 @@ ensure_homebrew() {
   [ "$OS" = "darwin" ] || return 1
   confirm "Homebrew is required to install the open-source container runtime. Install Homebrew now?" || fail "Homebrew is required on macOS when dependencies are missing."
   /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
-  PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+  PATH="$BIN_DIR:/opt/homebrew/bin:/usr/local/bin:$PATH"
   export PATH
   have brew || fail "Homebrew install did not put brew on PATH"
 }
@@ -140,7 +181,7 @@ colima_docker_works() {
 }
 
 ensure_macos_runtime() {
-  if colima_docker_works; then
+  if docker_works || colima_docker_works; then
     return 0
   fi
 
@@ -157,57 +198,68 @@ ensure_macos_runtime() {
   colima_docker_works || fail "Docker is still unavailable after starting Colima"
 }
 
-ensure_node() {
-  if have node && have corepack; then
-    return 0
-  fi
-  if [ "$OS" = "darwin" ]; then
-    ensure_homebrew
-    log "Installing Node.js for the local Armorer UI..."
-    brew install node
-    have node && have corepack || fail "Node.js install did not put node/corepack on PATH"
-    return 0
-  fi
-  fail "Node.js 22+ with corepack is required. Install Node.js, then rerun this installer."
-}
-
-ensure_onecli() {
-  if have onecli && onecli --help >/dev/null 2>&1; then
-    return 0
-  fi
-
-  log "Installing OneCLI for Armorer credential storage..."
-  curl -fsSL https://onecli.sh/cli/install | sh
-  PATH="$HOME/.local/bin:$HOME/bin:/usr/local/bin:/opt/homebrew/bin:$PATH"
-  export PATH
-
-  if have onecli && onecli --help >/dev/null 2>&1; then
-    return 0
-  fi
-
-  cat >&2 <<'ONECLI_INSTALL_FAILED'
-OneCLI did not appear on PATH after installation.
-
-Armorer uses OneCLI as its default credential backend. Install OneCLI manually,
-make sure `onecli --help` works, then rerun the Armorer installer.
-ONECLI_INSTALL_FAILED
-  exit 1
-}
-
 ensure_linux_runtime() {
   if docker_works; then
     return 0
   fi
   cat >&2 <<'LINUX_DOCKER'
-Docker is not available.
+Docker Engine and the Docker Compose plugin are required.
 
-Install Docker Engine and Compose for your Linux distribution, then run:
+Install Docker for your Linux distribution, then run:
 
   docker run --rm hello-world
+  docker compose version
 
 After that, rerun the Armorer installer.
 LINUX_DOCKER
   exit 1
+}
+
+ensure_runtime() {
+  if [ "$OS" = "darwin" ]; then
+    ensure_macos_runtime
+  else
+    ensure_linux_runtime
+  fi
+}
+
+release_base_url() {
+  if [ "$VERSION" = "stable" ] || [ "$VERSION" = "latest" ]; then
+    printf '%s\n' "https://github.com/ArmorerLabs/Armorer/releases/latest/download"
+  else
+    printf '%s\n' "https://github.com/ArmorerLabs/Armorer/releases/download/$VERSION"
+  fi
+}
+
+default_image() {
+  if [ -n "$IMAGE" ]; then
+    printf '%s\n' "$IMAGE"
+  elif [ "$VERSION" = "latest" ]; then
+    printf '%s\n' "ghcr.io/armorerlabs/armorer:stable"
+  else
+    printf '%s\n' "ghcr.io/armorerlabs/armorer:$VERSION"
+  fi
+}
+
+install_launcher() {
+  target="$OS-$ARCH"
+  archive="armorer-$target.tar.gz"
+  url="$(release_base_url)/$archive"
+  tmp="$(mktemp -d)"
+  trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+
+  mkdir -p "$BIN_DIR"
+  log "Downloading Armorer launcher: $url"
+  curl -fsSL "$url" -o "$tmp/$archive"
+  tar -xzf "$tmp/$archive" -C "$tmp"
+  [ -f "$tmp/armorer" ] || fail "release archive did not contain armorer launcher"
+  chmod +x "$tmp/armorer"
+  mv "$tmp/armorer" "$BIN_DIR/armorer"
+
+  case ":$PATH:" in
+    *":$BIN_DIR:"*) ;;
+    *) log "Add $BIN_DIR to PATH to run 'armorer' from a new shell." ;;
+  esac
 }
 
 ensure_git() {
@@ -218,8 +270,22 @@ ensure_git() {
     ensure_homebrew
     brew install git
   else
-    fail "git is required. Install git with your package manager, then rerun this installer."
+    fail "git is required for --dev. Install git with your package manager, then rerun this installer."
   fi
+}
+
+ensure_node() {
+  if have node && have corepack; then
+    return 0
+  fi
+  if [ "$OS" = "darwin" ]; then
+    ensure_homebrew
+    log "Installing Node.js for the local Armorer development UI..."
+    brew install node
+    have node && have corepack || fail "Node.js install did not put node/corepack on PATH"
+    return 0
+  fi
+  fail "Node.js 22+ with corepack is required for --dev. Install Node.js, then rerun this installer."
 }
 
 sync_source() {
@@ -232,31 +298,24 @@ sync_source() {
   elif [ -e "$INSTALL_DIR" ]; then
     fail "$INSTALL_DIR exists but is not a git checkout"
   else
-    log "Downloading Armorer..."
+    log "Downloading Armorer source..."
     git clone --depth 1 --branch "$BRANCH" "$REPO_URL" "$INSTALL_DIR"
   fi
 }
 
-main() {
-  log "Installing Armorer..."
+dev_install() {
+  log "Installing Armorer from source for development..."
   ensure_git
-  if [ "$OS" = "darwin" ]; then
-    ensure_macos_runtime
-  else
-    ensure_linux_runtime
-  fi
+  ensure_runtime
   ensure_node
-  ensure_onecli
   sync_source
 
   cd "$INSTALL_DIR"
-  log "Installing TypeScript dependencies..."
   corepack enable
   corepack pnpm install --frozen-lockfile
   corepack pnpm build
   corepack pnpm --filter armorer-ui-selfhost build
 
-  log "Starting Armorer UI on http://127.0.0.1:$PORT ..."
   mkdir -p "$HOME/.armorer"
   if [ -f "$HOME/.armorer/ui.pid" ]; then
     old_pid="$(cat "$HOME/.armorer/ui.pid" 2>/dev/null || true)"
@@ -265,14 +324,29 @@ main() {
     fi
   fi
   (PORT="$PORT" corepack pnpm start > "$HOME/.armorer/ui.log" 2>&1 & echo "$!" > "$HOME/.armorer/ui.pid")
-  if [ "$OPEN_UI" = "1" ]; then
-    if [ "$OS" = "darwin" ]; then
-      open "http://127.0.0.1:$PORT" >/dev/null 2>&1 || true
-    else
-      xdg-open "http://127.0.0.1:$PORT" >/dev/null 2>&1 || true
+  log "Armorer development UI is ready at http://127.0.0.1:$PORT"
+}
+
+main() {
+  if [ "$DEV_SOURCE" = "1" ]; then
+    dev_install
+    exit 0
+  fi
+
+  log "Installing Armorer appliance launcher..."
+  ensure_runtime
+  install_launcher
+
+  if [ "$START_UI" = "1" ]; then
+    ARMORER_IMAGE_VALUE="$(default_image)"
+    log "Starting Armorer appliance with $ARMORER_IMAGE_VALUE..."
+    "$BIN_DIR/armorer" start --image "$ARMORER_IMAGE_VALUE" --port "$PORT"
+    if [ "$OPEN_UI" = "1" ]; then
+      "$BIN_DIR/armorer" open --port "$PORT" || true
     fi
   fi
-  log "Armorer is ready at http://127.0.0.1:$PORT"
+
+  log "Armorer install complete. Run: armorer status"
 }
 
 main "$@"

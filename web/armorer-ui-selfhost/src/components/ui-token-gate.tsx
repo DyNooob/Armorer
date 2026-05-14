@@ -2,6 +2,7 @@
 
 import { type FormEvent, type ReactNode, useEffect, useMemo, useState } from "react";
 import { KeyRound, Shield } from "lucide-react";
+import { usePathname } from "next/navigation";
 import { TopNav } from "@/components/top-nav";
 import { UI_TOKEN_EVENT, loadInitialUiToken, persistUiToken } from "@/lib/ui-token";
 
@@ -12,9 +13,20 @@ type UiTokenGateProps = {
 type GateState = "loading" | "ready" | "prompt";
 
 export function UiTokenGate({ children }: UiTokenGateProps) {
+  const pathname = usePathname();
   const [gateState, setGateState] = useState<GateState>("loading");
   const [tokenInput, setTokenInput] = useState("");
   const [error, setError] = useState("");
+  const isWorkspaceRoute =
+    pathname === "/" ||
+    pathname === "/chat" ||
+    pathname.startsWith("/chat/") ||
+    pathname === "/jobs" ||
+    pathname.startsWith("/jobs/") ||
+    pathname === "/runtime-events" ||
+    pathname.startsWith("/runtime-events/") ||
+    pathname === "/agents/installed" ||
+    pathname.startsWith("/agents/installed/");
 
   useEffect(() => {
     let active = true;
@@ -135,7 +147,15 @@ export function UiTokenGate({ children }: UiTokenGateProps) {
   return (
     <>
       <TopNav />
-      <main className="mx-auto min-h-[calc(100vh-4rem)] max-w-7xl px-4 py-8">{children}</main>
+      <main
+        className={
+          isWorkspaceRoute
+            ? "min-h-[calc(100vh-4rem)] overflow-hidden"
+            : "mx-auto min-h-[calc(100vh-4rem)] max-w-7xl px-4 py-8"
+        }
+      >
+        {children}
+      </main>
     </>
   );
 }

@@ -1,13 +1,17 @@
 # Releasing
 
-Armorer releases are TypeScript workspace releases.
+Armorer releases ship two artifacts:
+
+- Native `armorer` launchers for macOS and Linux.
+- A multi-arch OCI appliance image at `ghcr.io/armorerlabs/armorer:<version>`.
 
 ## Source Of Truth
 
 - Workspace version: `package.json`
-- Packages: `packages/*/package.json`
-- Container image: `Dockerfile`
-- UI artifact: `web/armorer-ui-selfhost`
+- TypeScript runtime: `packages/*` and `web/armorer-ui-selfhost`
+- Rust launcher: `crates/armorer-launcher`
+- Rust gateway: `crates/armorer-gateway`
+- Appliance image: root `Dockerfile`
 
 ## Local Verification
 
@@ -18,15 +22,25 @@ pnpm build
 pnpm test
 pnpm typecheck
 pnpm --filter armorer-ui-selfhost build
+cargo test --workspace
+docker build -t armorer:local .
 ```
 
-## Tagging
+## Release Flow
 
-Update versions, then tag with the root package version:
+Tag releases with the root package version:
 
 ```bash
 git tag v$(node -p "require('./package.json').version")
 git push origin --tags
 ```
 
-The release workflow builds, tests, packages a workspace archive, builds the container image, pushes GHCR tags, and creates the GitHub release.
+The release workflow:
+
+- tests the TypeScript and Rust workspaces
+- builds native launcher archives for macOS/Linux
+- builds and pushes `linux/amd64` and `linux/arm64` appliance images
+- tags GHCR with the immutable tag and `stable`
+- attaches launcher archives to the GitHub release
+
+Signing and notarization should be applied to macOS launcher/pkg artifacts when Apple Developer credentials are available in CI.

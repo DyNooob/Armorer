@@ -124,7 +124,7 @@ function trimPreview(value: string, max = 220) {
 }
 
 function panelClass(extra = "") {
-  return `rounded-[28px] border border-zinc-800/70 bg-[linear-gradient(180deg,rgba(24,24,27,0.84),rgba(10,10,12,0.96))] shadow-[0_18px_56px_rgba(0,0,0,0.28)] ${extra}`;
+  return `rounded-xl border border-zinc-800/80 bg-zinc-950/45 shadow-[0_12px_36px_rgba(0,0,0,0.18)] ${extra}`;
 }
 
 function StatCard({
@@ -191,12 +191,11 @@ export default function AlertsPage() {
   const heroAlert = items[0] || null;
 
   return (
-    <div className="space-y-8">
-      <section className="relative overflow-hidden rounded-[34px] border border-zinc-800 bg-[radial-gradient(circle_at_top_left,_rgba(239,68,68,0.18),_transparent_26%),radial-gradient(circle_at_75%_0%,_rgba(245,158,11,0.12),_transparent_20%),linear-gradient(180deg,rgba(24,24,27,0.94),rgba(8,8,10,0.98))] p-8 shadow-[0_28px_100px_rgba(0,0,0,0.42)]">
-        <div className="absolute right-0 top-0 h-56 w-56 rounded-full bg-red-500/10 blur-3xl" />
-        <div className="absolute bottom-0 left-1/3 h-40 w-40 rounded-full bg-amber-500/10 blur-3xl" />
+    <div className="space-y-6">
+      <section className="relative overflow-hidden rounded-xl border border-zinc-800 bg-zinc-950/55 p-6">
+        <div className="absolute inset-y-0 left-0 w-1 bg-rose-400/70" />
         <div className="relative grid gap-8 xl:grid-cols-[1.5fr_0.9fr]">
-          <div>
+          <div className="pl-2">
             <div className="mb-4 flex flex-wrap gap-2">
               <span className={`rounded-full border px-3 py-1 text-xs font-medium ${alerts?.alerting_enabled ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-200" : "border-zinc-700 bg-zinc-900/80 text-zinc-300"}`}>
                 {alerts?.alerting_enabled ? "Alerting enabled" : "Alerting muted"}
@@ -208,13 +207,11 @@ export default function AlertsPage() {
                 {metrics.critical} critical events
               </span>
             </div>
-            <h1 className="text-4xl font-semibold tracking-tight text-zinc-50 sm:text-5xl">
-              Security events, staged like a live command deck.
-            </h1>
+            <h1 className="text-3xl font-semibold tracking-tight text-zinc-50 sm:text-4xl">Security events</h1>
             <p className="mt-4 max-w-3xl text-[15px] leading-8 text-zinc-300">
-              Review the most important incidents first, see where Armorer intervened, and show how alerts move from suspicious traffic to containment decisions without leaving the dashboard.
+              Review the most important incidents first, see where Armorer intervened, and follow alerts from detection to disposition.
             </p>
-            <div className="mt-8 grid gap-4 md:grid-cols-2 xl:grid-cols-4">
+            <div className="mt-6 grid gap-3 md:grid-cols-2 xl:grid-cols-4">
               <StatCard
                 label="Open incidents"
                 value={String(alerts?.recent_alert_count ?? 0)}
@@ -246,7 +243,7 @@ export default function AlertsPage() {
             </div>
           </div>
 
-          <div className={`${panelClass("p-6")} relative`}>
+          <div className={`${panelClass("p-5")} relative`}>
             <div className="text-[11px] uppercase tracking-[0.24em] text-zinc-500">Featured incident</div>
             {heroAlert ? (
               <div className="mt-5 space-y-4">
@@ -281,10 +278,10 @@ export default function AlertsPage() {
                 </div>
               </div>
             ) : (
-              <div className="mt-6 rounded-[24px] border border-dashed border-zinc-800 bg-zinc-950/40 p-6">
+              <div className="mt-6 rounded-xl border border-dashed border-zinc-800 bg-zinc-950/40 p-6">
                 <div className="text-lg font-medium text-zinc-100">No incidents loaded yet</div>
                 <p className="mt-2 text-sm leading-7 text-zinc-400">
-                  Once alerts exist, this panel will spotlight the strongest detection so the operator can narrate what Armorer saw first.
+                  Once alerts exist, this panel will spotlight the strongest detection.
                 </p>
               </div>
             )}
@@ -441,13 +438,13 @@ export default function AlertsPage() {
         })}
 
         {alerts && !items.length ? (
-          <div className={`${panelClass("p-8")} text-center`}>
+            <div className={`${panelClass("p-8")} text-center`}>
             <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-full border border-zinc-800 bg-zinc-900/80">
               <Radar className="h-6 w-6 text-zinc-300" />
             </div>
             <h3 className="mt-5 text-2xl font-semibold text-zinc-50">No persisted alerts yet</h3>
             <p className="mx-auto mt-3 max-w-xl text-sm leading-7 text-zinc-400">
-              Once detections are recorded, this page will show a cinematic incident timeline instead of an empty table.
+              Once detections are recorded, this page will show an incident timeline instead of an empty table.
             </p>
           </div>
         ) : null}

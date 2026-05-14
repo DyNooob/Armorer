@@ -1,0 +1,12 @@
+[package]
+name = "armorer-launcher"
+version = "0.1.0"
+edition = "2021"
+description = "Native Armorer appliance launcher"
+license = "UNLICENSED"
+
+[[bin]]
+name = "armorer"
+path = "src/main.rs"
+
+[dependencies]

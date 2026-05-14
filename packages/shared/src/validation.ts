@@ -140,7 +140,7 @@ export function parseAppRegistryEntry(value: unknown, fallbackName = ""): AppReg
     schema_version: asOptionalNumber(value.schema_version, "registry.schema_version"),
     vault_provider: asOptionalString(value.vault_provider, "registry.vault_provider"),
     credential_refs: (value.credential_refs ?? {}) as Record<string, string>,
-    onecli: asJsonObject(value.onecli, "registry.onecli")
+    armorer_vault: asJsonObject(value.armorer_vault, "registry.armorer_vault")
   };
 }
 

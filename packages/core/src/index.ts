@@ -13,9 +13,9 @@ export * from "./app-setup.js";
 export * from "./catalog.js";
 export * from "./channel-runtime.js";
 export * from "./channels.js";
+export * from "./chat-store.js";
 export * from "./config.js";
 export * from "./lifecycle.js";
-export * from "./onecli.js";
 export * from "./processor.js";
 export * from "./registry.js";
 export * from "./redaction.js";
@@ -25,5 +25,6 @@ export * from "./security.js";
 export * from "./server.js";
 export * from "./storage.js";
 export * from "./training.js";
+export * from "./vault.js";
 
 export const CORE_MIGRATION_SLICE = "typescript-core-contracts";

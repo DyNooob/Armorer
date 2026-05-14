@@ -1,9 +1,8 @@
 import { type NextRequest } from "next/server";
+import { chatHistoryPayload } from "@/lib/armorer-core";
 
 export async function GET(req: NextRequest) {
-  return Response.json({
-    ok: true,
-    session_id: req.nextUrl.searchParams.get("sessionId") || req.nextUrl.searchParams.get("session_id") || "openclaw-web",
-    messages: [],
-  });
+  const params = new URLSearchParams(req.nextUrl.searchParams);
+  params.set("surface", "openclaw");
+  return Response.json(await chatHistoryPayload(params));
 }

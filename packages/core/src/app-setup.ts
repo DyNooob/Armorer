@@ -1,19 +1,12 @@
-import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { createServer } from "node:net";
 import { dirname, join, resolve } from "node:path";
 
 import type { AppRegistryEntry } from "@armorer/shared";
 
 import { ArmorerConfigStore } from "./config.js";
 import { runCommandJob } from "./jobs.js";
-import {
-  ensureOneCliManagedAgent,
-  oneCliConfigSet,
-  OneCliUnavailable,
-  type OneCliManagedAgentMetadata,
-  type OneCliVaultOptions
-} from "./onecli.js";
 import { readRegistry, writeRegistry } from "./registry.js";
 import { ArmorerCoreStorage } from "./storage.js";
 
@@ -22,7 +15,6 @@ type JsonRecord = Record<string, unknown>;
 interface SetupOptions {
   configDir?: string;
   storage?: ArmorerCoreStorage;
-  oneCli?: OneCliVaultOptions;
 }
 
 const OPENCLAW_PROVIDER_KEYS: Record<string, string> = {
@@ -40,20 +32,20 @@ const OPENCLAW_PROVIDER_KEYS: Record<string, string> = {
 };
 
 const OPENCLAW_PROVIDER_MODELS: Record<string, string[]> = {
-  openai: ["gpt-5.4", "gpt-5.4-mini", "gpt-5", "gpt-4.1"],
+  openai: ["gpt-5.5", "gpt-5.4", "gpt-5.4-mini", "gpt-5", "gpt-4.1"],
   anthropic: ["claude-opus-4-6", "claude-sonnet-4-6", "claude-haiku-4-5"],
   gemini: ["gemini-3.1-pro-preview", "gemini-2.5-pro", "gemini-2.5-flash"],
-  openrouter: ["openai/gpt-5.4", "anthropic/claude-sonnet-4-6", "google/gemini-2.5-pro"],
+  openrouter: ["openai/gpt-5.5", "openai/gpt-5.4", "anthropic/claude-sonnet-4-6", "google/gemini-2.5-pro"],
   groq: ["llama-3.3-70b-versatile", "openai/gpt-oss-120b"],
   minimax: ["MiniMax-M2.7"],
   custom: []
 };
 
 const OPENCLAW_DEFAULT_MODELS: Record<string, string> = {
-  openai: "gpt-5.4",
+  openai: "gpt-5.5",
   anthropic: "claude-sonnet-4-6",
   gemini: "gemini-2.5-flash",
-  openrouter: "openai/gpt-5.4",
+  openrouter: "openai/gpt-5.5",
   groq: "llama-3.3-70b-versatile",
   minimax: "MiniMax-M2.7",
   custom: ""
@@ -61,7 +53,7 @@ const OPENCLAW_DEFAULT_MODELS: Record<string, string> = {
 
 const NANOCLAW_PROVIDER_MODELS: Record<string, string[]> = {
   claude: ["claude-sonnet-4-5-20250514", "claude-sonnet-4-6", "claude-opus-4-6"],
-  codex: ["gpt-5.4", "gpt-5.4-mini", "gpt-5"],
+  codex: ["gpt-5.5", "gpt-5.4", "gpt-5.4-mini", "gpt-5"],
   opencode: ["kimi-k2.5", "claude-sonnet-4-6"],
   minimax: ["MiniMax-M2.7"],
   ollama: ["llama3.1", "qwen2.5-coder:32b", "mistral"]
@@ -69,7 +61,7 @@ const NANOCLAW_PROVIDER_MODELS: Record<string, string[]> = {
 
 const NANOCLAW_DEFAULT_MODELS: Record<string, string> = {
   claude: "claude-sonnet-4-5-20250514",
-  codex: "gpt-5.4",
+  codex: "gpt-5.5",
   opencode: "kimi-k2.5",
   minimax: "MiniMax-M2.7",
   ollama: "llama3.1"
@@ -88,14 +80,6 @@ const NANOCLAW_PROVIDER_SECRET_ROUTES: Record<string, {
     payloadKeys: ["anthropicApiKey", "providerApiKey"],
     type: "anthropic",
     hostPattern: "api.anthropic.com"
-  },
-  codex: {
-    key: "OPENAI_API_KEY",
-    payloadKeys: ["openaiApiKey", "providerApiKey"],
-    type: "generic",
-    hostPattern: "api.openai.com",
-    headerName: "Authorization",
-    valueFormat: "Bearer {value}"
   },
   opencode: {
     key: "OPENROUTER_API_KEY",
@@ -297,14 +281,29 @@ export async function nanoclawSetupSummary(agent: string, options: SetupOptions 
   if (!resolved.ok) return resolved;
   const { entry } = resolved;
   const env = await loadEnvFile(join(resolved.installDir, ".env"));
-  const onecli = recordValue(entry.onecli) || {};
-  const secretIds = recordValue(onecli.secret_ids) || {};
+  const armorerVault = recordValue(entry.armorer_vault) || {};
+  const secretKeys = recordValue(armorerVault.secret_keys) || {};
+  const store = new ArmorerConfigStore(options);
   const provider = String(env.NANOCLAW_PROVIDER || env.PROVIDER || "claude").trim().toLowerCase();
   const model = String(env.NANOCLAW_MODEL || env.MODEL || NANOCLAW_DEFAULT_MODELS[provider] || "").trim();
-  const credentialGateway = "onecli";
+  const credentialGateway = "armorer_vault";
   const providerRoute = NANOCLAW_PROVIDER_SECRET_ROUTES[provider];
-  const telegramConfigured = Boolean(env.TELEGRAM_BOT_TOKEN);
-  const enabledChannels = [telegramConfigured ? "telegram" : ""].filter(Boolean);
+  const reusableProviderKey = providerRoute && !secretKeys[providerRoute.key] ? await reusableVaultSecretKey(store, providerRoute.key, agent) : "";
+  const reusableTelegramKey = !secretKeys.TELEGRAM_BOT_TOKEN ? await reusableVaultSecretKey(store, "TELEGRAM_BOT_TOKEN", agent) : "";
+  const reusableSlackBotKey = !secretKeys.SLACK_BOT_TOKEN ? await reusableVaultSecretKey(store, "SLACK_BOT_TOKEN", agent) : "";
+  const reusableSlackSigningKey = !secretKeys.SLACK_SIGNING_SECRET ? await reusableVaultSecretKey(store, "SLACK_SIGNING_SECRET", agent) : "";
+  const reusableDiscordBotKey = !secretKeys.DISCORD_BOT_TOKEN ? await reusableVaultSecretKey(store, "DISCORD_BOT_TOKEN", agent) : "";
+  const reusableDiscordApplicationKey = !secretKeys.DISCORD_APPLICATION_ID ? await reusableVaultSecretKey(store, "DISCORD_APPLICATION_ID", agent) : "";
+  const reusableDiscordPublicKey = !secretKeys.DISCORD_PUBLIC_KEY ? await reusableVaultSecretKey(store, "DISCORD_PUBLIC_KEY", agent) : "";
+  const telegramConfigured = Boolean(env.TELEGRAM_BOT_TOKEN || secretKeys.TELEGRAM_BOT_TOKEN || reusableTelegramKey);
+  const slackConfigured = Boolean((env.SLACK_BOT_TOKEN || secretKeys.SLACK_BOT_TOKEN || reusableSlackBotKey) && (env.SLACK_SIGNING_SECRET || secretKeys.SLACK_SIGNING_SECRET || reusableSlackSigningKey));
+  const discordConfigured = Boolean(
+    (env.DISCORD_BOT_TOKEN || secretKeys.DISCORD_BOT_TOKEN || reusableDiscordBotKey) &&
+    (env.DISCORD_APPLICATION_ID || secretKeys.DISCORD_APPLICATION_ID || reusableDiscordApplicationKey) &&
+    (env.DISCORD_PUBLIC_KEY || secretKeys.DISCORD_PUBLIC_KEY || reusableDiscordPublicKey)
+  );
+  const telegramPairing = await nanoclawTelegramPairingStatus(resolved.installDir);
+  const enabledChannels = [telegramConfigured ? "telegram" : "", slackConfigured ? "slack" : "", discordConfigured ? "discord" : ""].filter(Boolean);
   return {
     ok: true,
     agent,
@@ -318,23 +317,28 @@ export async function nanoclawSetupSummary(agent: string, options: SetupOptions 
       provider,
       model,
       assistant_name: env.NANOCLAW_AGENT_NAME || "Terminal Agent",
-      provider_credential_present: providerRoute ? Boolean(secretIds[providerRoute.key]) : provider === "ollama"
+      provider_credential_present: providerRoute ? Boolean(secretKeys[providerRoute.key] || reusableProviderKey) : true
     },
     environment: {
       env_file_present: existsSync(join(resolved.installDir, ".env")),
       timezone: env.TZ || "",
-      onecli_api_host: String(onecli.api_host || env.NANOCLAW_ONECLI_API_HOST || env.ONECLI_URL || ""),
-      onecli_token_present: false,
       credential_gateway: credentialGateway,
-      anthropic_token_present: Boolean(secretIds.ANTHROPIC_API_KEY),
-      provider_secret_keys: Object.keys(secretIds)
+      vault_provider: "armorer",
+      provider_secret_keys: Object.keys(secretKeys),
+      credential_reuse: {
+        mode: "automatic",
+        provider_key: reusableProviderKey || "",
+        telegram_key: reusableTelegramKey || "",
+        slack_keys: [reusableSlackBotKey, reusableSlackSigningKey].filter(Boolean),
+        discord_keys: [reusableDiscordBotKey, reusableDiscordApplicationKey, reusableDiscordPublicKey].filter(Boolean)
+      }
     },
     channels: {
       enabled: enabledChannels,
       options: [
-        { key: "telegram", name: "Telegram", description: "BotFather token plus pairing code.", configured: telegramConfigured, paired: false, paired_groups: 0, setup_mode: "guided" },
-        { key: "slack", name: "Slack", description: "Slack bot token and signing secret.", configured: Boolean(env.SLACK_BOT_TOKEN && env.SLACK_SIGNING_SECRET), setup_mode: "credentials" },
-        { key: "discord", name: "Discord", description: "Discord bot token, application id, and public key.", configured: Boolean(env.DISCORD_BOT_TOKEN && env.DISCORD_APPLICATION_ID && env.DISCORD_PUBLIC_KEY), setup_mode: "credentials" }
+        { key: "telegram", name: "Telegram", description: "BotFather token plus pairing code.", configured: telegramConfigured, paired: telegramPairing.paired, paired_groups: telegramPairing.paired_groups, setup_mode: "guided" },
+        { key: "slack", name: "Slack", description: "Slack bot token and signing secret.", configured: slackConfigured, setup_mode: "credentials" },
+        { key: "discord", name: "Discord", description: "Discord bot token, application id, and public key.", configured: discordConfigured, setup_mode: "credentials" }
       ]
     },
     options: {
@@ -357,7 +361,7 @@ export async function nanoclawSetupSummary(agent: string, options: SetupOptions 
       )
     },
     setup: {
-      requires_setup: !env.NANOCLAW_DISPLAY_NAME || (providerRoute ? !secretIds[providerRoute.key] : false),
+      requires_setup: !env.NANOCLAW_DISPLAY_NAME || (providerRoute ? !Boolean(secretKeys[providerRoute.key] || reusableProviderKey) : false),
       cli_agent_ready: Boolean(env.NANOCLAW_DISPLAY_NAME),
       container_ready: false,
       container_images: [],
@@ -387,35 +391,26 @@ export async function applyNanoclawSetup(agent: string, payload: JsonRecord, opt
   if (!displayName) return { ok: false, message: "Tell NanoClaw what to call you before applying setup." };
   const provider = String(payload.provider || "claude").trim().toLowerCase();
   const model = String(payload.model || NANOCLAW_DEFAULT_MODELS[provider] || "").trim();
-  const currentOneCli = recordValue(entry.onecli) as unknown as OneCliManagedAgentMetadata | null;
   const providerSecrets = nanoclawProviderSecretsFromPayload(provider, payload);
   const providerRoute = NANOCLAW_PROVIDER_SECRET_ROUTES[provider];
-  let oneCliMetadata = currentOneCli;
-  try {
-    const requestedApiHost = String(payload.onecliApiHost || "").trim();
-    if (requestedApiHost) await oneCliConfigSet("api-host", requestedApiHost, options.oneCli || {});
-    if (providerSecrets.length || (providerRoute && !currentOneCli?.secret_ids?.[providerRoute.key])) {
-      if (!providerSecrets.length) return { ok: false, message: `${providerRoute?.key || "Provider API key"} is required to provision NanoClaw in OneCLI selective mode.` };
-      oneCliMetadata = await ensureOneCliManagedAgent({
-        ...(options.oneCli || {}),
-        identifier: `nanoclaw-${agent}`,
-        name: `NanoClaw ${agent}`,
-        providerSecrets
-      });
-    }
-  } catch (error) {
-    if (error instanceof OneCliUnavailable) {
-      return {
-        ok: false,
-        message: error.message,
-        onecli: {
-          authenticated: false,
-          required: true,
-          action: "onecli auth login"
-        }
-      };
-    }
-    throw error;
+  const currentVault = recordValue(entry.armorer_vault) || {};
+  const currentSecretKeys = recordValue(currentVault.secret_keys) || {};
+  const store = new ArmorerConfigStore(options);
+  const nextSecretKeys: Record<string, string> = Object.fromEntries(Object.entries(currentSecretKeys).map(([key, value]) => [key, String(value || "")]));
+  for (const secret of providerSecrets) {
+    const vaultKey = scopedKey(agent, secret.key);
+    await store.saveToVault(vaultKey, secret.value, {
+      description: `${agent} ${secret.key}`,
+      aliases: [secret.key]
+    });
+    nextSecretKeys[secret.key] = vaultKey;
+  }
+  if (providerRoute && !nextSecretKeys[providerRoute.key]) {
+    const reusedKey = await reusableVaultSecretKey(store, providerRoute.key, agent);
+    if (reusedKey) nextSecretKeys[providerRoute.key] = reusedKey;
+  }
+  if (providerRoute && !nextSecretKeys[providerRoute.key]) {
+    return { ok: false, message: `${providerRoute.key} is required and Armorer could not find a reusable Vault credential yet.` };
   }
   const envWrites: Record<string, string> = {
     NANOCLAW_DISPLAY_NAME: displayName,
@@ -424,21 +419,47 @@ export async function applyNanoclawSetup(agent: string, payload: JsonRecord, opt
     PROVIDER: provider,
     NANOCLAW_MODEL: model,
     MODEL: model,
-    TZ: String(payload.timezone || "UTC").trim()
+    ONECLI_URL: String(payload.onecliUrl || "http://127.0.0.1:10254").trim(),
+    TZ: String(payload.timezone || "UTC").trim(),
+    WEBHOOK_PORT: String(await resolveNanoclawWebhookPort(resolved.installDir, payload.webhookPort))
   };
-  envWrites.ONECLI_DISABLED = "0";
-  envWrites.NANOCLAW_ONECLI_DISABLED = "0";
-  for (const [payloadKey, envKey] of Object.entries({
-    anthropicBaseUrl: "ANTHROPIC_BASE_URL",
+  if (provider === "codex") envWrites.CODEX_MODEL = model;
+  const channelSecretPayloadKeys = {
     telegramBotToken: "TELEGRAM_BOT_TOKEN",
     slackBotToken: "SLACK_BOT_TOKEN",
     slackSigningSecret: "SLACK_SIGNING_SECRET",
     discordBotToken: "DISCORD_BOT_TOKEN",
     discordApplicationId: "DISCORD_APPLICATION_ID",
     discordPublicKey: "DISCORD_PUBLIC_KEY"
-  })) {
+  };
+  const enabledChannels = stringArray(payload.enabledChannels, ["telegram"]);
+  const channelEnvKeysForEnabled = new Set<string>();
+  if (enabledChannels.includes("telegram")) channelEnvKeysForEnabled.add("TELEGRAM_BOT_TOKEN");
+  if (enabledChannels.includes("slack")) {
+    channelEnvKeysForEnabled.add("SLACK_BOT_TOKEN");
+    channelEnvKeysForEnabled.add("SLACK_SIGNING_SECRET");
+  }
+  if (enabledChannels.includes("discord")) {
+    channelEnvKeysForEnabled.add("DISCORD_BOT_TOKEN");
+    channelEnvKeysForEnabled.add("DISCORD_APPLICATION_ID");
+    channelEnvKeysForEnabled.add("DISCORD_PUBLIC_KEY");
+  }
+  const anthropicBaseUrl = String(payload.anthropicBaseUrl || "").trim();
+  if (anthropicBaseUrl) envWrites.ANTHROPIC_BASE_URL = anthropicBaseUrl;
+  for (const [payloadKey, envKey] of Object.entries(channelSecretPayloadKeys)) {
     const value = String(payload[payloadKey] || "").trim();
-    if (value) envWrites[envKey] = value;
+    if (!value) continue;
+    const vaultKey = scopedKey(agent, envKey);
+    await store.saveToVault(vaultKey, value, {
+      description: `${agent} ${envKey}`,
+      aliases: [envKey]
+    });
+    nextSecretKeys[envKey] = vaultKey;
+  }
+  for (const envKey of channelEnvKeysForEnabled) {
+    if (nextSecretKeys[envKey]) continue;
+    const reusedKey = await reusableVaultSecretKey(store, envKey, agent);
+    if (reusedKey) nextSecretKeys[envKey] = reusedKey;
   }
   await mergeEnvFile(join(resolved.installDir, ".env"), envWrites, [
     "ANTHROPIC_API_KEY",
@@ -446,38 +467,42 @@ export async function applyNanoclawSetup(agent: string, payload: JsonRecord, opt
     "OPENAI_API_KEY",
     "OPENROUTER_API_KEY",
     "MINIMAX_API_KEY",
-    "NANOCLAW_ONECLI_API_TOKEN",
-    "ONECLI_API_TOKEN",
-    "ONECLI_API_KEY",
-    "NANOCLAW_ONECLI_AGENT_ID",
-    "NANOCLAW_ONECLI_AGENT_IDENTIFIER"
+    ...Object.values(channelSecretPayloadKeys)
   ]);
-  const store = new ArmorerConfigStore(options);
-  for (const channelKey of ["TELEGRAM_BOT_TOKEN", "SLACK_BOT_TOKEN", "SLACK_SIGNING_SECRET", "DISCORD_BOT_TOKEN", "DISCORD_APPLICATION_ID", "DISCORD_PUBLIC_KEY"]) {
-    if (envWrites[channelKey]) {
-      await store.saveToVault(scopedKey(agent, channelKey), envWrites[channelKey], {
-        description: `${agent} ${channelKey}`,
-        aliases: [channelKey]
-      });
+  await updateRegistryEntry(agent, {
+    ...entry,
+    vault_provider: "armorer",
+    armorer_vault: {
+      provider: "armorer",
+      secret_keys: nextSecretKeys,
+      last_provisioned_at: new Date().toISOString(),
+      reuse_mode: "automatic"
     }
-  }
-  await updateRegistryEntry(agent, { ...entry, onecli: oneCliMetadata as unknown as AppRegistryEntry["onecli"] }, options.configDir);
+  }, options.configDir);
   const job = await runCommandJob({
     type: "nanoclaw_setup",
-    command: ["bash", "-lc", "printf '%s\\n' '[armorer] NanoClaw setup saved by TypeScript Armorer.' '[armorer] Verify runtime by starting NanoClaw from Armorer when ready.'"],
+    command: ["bash", "-lc", [
+      "set -euo pipefail",
+      "printf '%s\\n' '[armorer] NanoClaw setup saved. Verifying provider/runtime pieces...'",
+      provider === "codex" ? nanoclawProviderAddonScript("codex") : "printf '%s\\n' '[armorer] Native provider does not require an add-on build.'",
+      nanoclawSyncProviderScript(provider, model, envWrites.NANOCLAW_AGENT_NAME),
+      "printf '%s\\n' '[armorer] NanoClaw setup verification complete.'"
+    ].join("\n")],
     cwd: resolved.installDir,
     description: "Applying NanoClaw TypeScript setup.",
+    env: dockerClientEnv(),
     storage: options.storage,
     waitForCompletion: false
   });
   return {
     ok: true,
-    message: "NanoClaw setup started. Armorer provisioned OneCLI metadata and opened a tracked verification job.",
+    message: "NanoClaw setup started. Armorer stored provider credentials in Armorer Vault and opened a tracked verification job.",
     job_id: job.job_id,
     agent,
-    onecli: {
-      authenticated: true,
-      metadata: oneCliMetadata
+    armorer_vault: {
+      provider: "armorer",
+      secret_keys: nextSecretKeys,
+      reuse_mode: "automatic"
     },
     steps: ["environment", "model-config", "secrets", "verification"]
   };
@@ -490,30 +515,98 @@ export async function installNanoclawProviderAddon(agent: string, provider: stri
   if (!["codex", "opencode", "ollama"].includes(normalized)) return { ok: false, message: `NanoClaw provider add-on '${normalized}' is not supported.` };
   const job = await runCommandJob({
     type: "nanoclaw_provider_addon",
-    command: ["bash", "-lc", `printf '%s\\n' '[armorer] ${normalized} provider is available through the TypeScript setup path.'`],
+    command: ["bash", "-lc", nanoclawProviderAddonScript(normalized)],
     cwd: resolved.installDir,
-    description: `Checking NanoClaw ${normalized} provider.`,
+    description: `Installing NanoClaw ${normalized} provider add-on.`,
+    env: dockerClientEnv(),
     storage: options.storage,
     waitForCompletion: false
   });
-  return { ok: true, message: `NanoClaw ${normalized} provider check started.`, job_id: job.job_id, agent, provider: normalized, refresh_required: true };
+  return { ok: true, message: `NanoClaw ${normalized} provider add-on installation started.`, job_id: job.job_id, agent, provider: normalized, refresh_required: true };
 }
 
 export async function startNanoclawTelegramPairing(agent: string, options: SetupOptions = {}): Promise<JsonRecord> {
   const resolved = await resolveInstalledApp(agent, "nanoclaw", options.configDir);
   if (!resolved.ok) return resolved;
   const env = await loadEnvFile(join(resolved.installDir, ".env"));
-  if (!env.TELEGRAM_BOT_TOKEN) return { ok: false, message: "Save a Telegram bot token in NanoClaw setup before starting pairing." };
-  const code = randomUUID().slice(0, 6).toUpperCase();
+  const runtimeEnv = await nanoclawRuntimeEnvForEntry(resolved.entry, options.storage);
+  if (!env.TELEGRAM_BOT_TOKEN && !runtimeEnv.TELEGRAM_BOT_TOKEN) return { ok: false, message: "Save a Telegram bot token in NanoClaw setup before starting pairing." };
+  if (!env.WEBHOOK_PORT || !(await isPortAvailable(Number(env.WEBHOOK_PORT)))) {
+    await mergeEnvFile(join(resolved.installDir, ".env"), {
+      WEBHOOK_PORT: String(await resolveNanoclawWebhookPort(resolved.installDir, env.WEBHOOK_PORT))
+    });
+  }
+  const configDir = options.configDir || options.storage?.paths.configDir || "";
+  const hostStateDir = configDir ? join(configDir, "host_processes") : join(resolved.installDir, ".armorer");
+  const hostStatePath = join(hostStateDir, `${agent}.json`);
+  const logPath = join(resolved.installDir, ".armorer-run.log");
+  const pidPath = join(resolved.installDir, ".armorer-run.pid");
+  const script = [
+    "set -euo pipefail",
+    "read_env(){ node -e \"const fs=require('fs'); const key=process.argv[1]; const raw=fs.existsSync('.env')?fs.readFileSync('.env','utf8'):''; const m=raw.match(new RegExp('^'+key+'=(.*)$','m')); if(m) console.log(m[1].trim())\" \"$1\"; }",
+    "export TELEGRAM_BOT_TOKEN=\"${TELEGRAM_BOT_TOKEN:-$(read_env TELEGRAM_BOT_TOKEN)}\"",
+    "[ -n \"$TELEGRAM_BOT_TOKEN\" ] || { printf '%s\\n' '[armorer] TELEGRAM_BOT_TOKEN is missing.' >&2; exit 2; }",
+    "export WEBHOOK_PORT=\"${WEBHOOK_PORT:-$(read_env WEBHOOK_PORT)}\"",
+    "export ONECLI_URL=\"${ONECLI_URL:-$(read_env ONECLI_URL)}\"",
+    "export NANOCLAW_PROVIDER=\"${NANOCLAW_PROVIDER:-$(read_env NANOCLAW_PROVIDER)}\"",
+    "export PROVIDER=\"${NANOCLAW_PROVIDER:-$(read_env PROVIDER)}\"",
+    "export NANOCLAW_MODEL=\"${NANOCLAW_MODEL:-$(read_env NANOCLAW_MODEL)}\"",
+    "export MODEL=\"${NANOCLAW_MODEL:-$(read_env MODEL)}\"",
+    "export CODEX_MODEL=\"${CODEX_MODEL:-$(read_env CODEX_MODEL)}\"",
+    "bash setup/add-telegram.sh",
+    nanoclawScrubLocalSecretsScript(),
+    `mkdir -p ${sh(hostStateDir)}`,
+    `pid_file=${sh(pidPath)}`,
+    "pid=''",
+    "[ -f \"$pid_file\" ] && pid=\"$(cat \"$pid_file\" || true)\"",
+    "if [ -z \"$pid\" ] || ! kill -0 \"$pid\" 2>/dev/null; then",
+    "  rm -f data/circuit-breaker.json data/cli.sock data/ncl.sock",
+    `  nohup env WEBHOOK_PORT="$WEBHOOK_PORT" ONECLI_URL="$ONECLI_URL" NANOCLAW_PROVIDER="$NANOCLAW_PROVIDER" PROVIDER="$PROVIDER" NANOCLAW_MODEL="$NANOCLAW_MODEL" MODEL="$MODEL" CODEX_MODEL="$CODEX_MODEL" node dist/index.js >> ${sh(logPath)} 2>&1 &`,
+    "  pid=$!",
+    "  printf '%s' \"$pid\" > \"$pid_file\"",
+    `  node -e ${sh("const fs=require('fs'); const p=process.argv[1]; const row={pid:Number(process.argv[2]),log_path:process.argv[3],started_at:Date.now()/1000}; fs.mkdirSync(require('path').dirname(p),{recursive:true}); fs.writeFileSync(p, JSON.stringify(row,null,2)+'\\n');")} ${sh(hostStatePath)} "$pid" ${sh(logPath)}`,
+    "  sleep 5",
+    "fi",
+    "pnpm exec tsx setup/index.ts --step pair-telegram --intent main",
+    nanoclawWireTelegramPairingScript(),
+    nanoclawSyncProviderScript(env.NANOCLAW_PROVIDER || env.PROVIDER || "claude", env.NANOCLAW_MODEL || env.MODEL || NANOCLAW_DEFAULT_MODELS[env.NANOCLAW_PROVIDER || env.PROVIDER || "claude"] || "", env.NANOCLAW_AGENT_NAME || "Terminal Agent")
+  ].join("\n");
   const job = await runCommandJob({
     type: "nanoclaw_telegram_pairing",
-    command: ["bash", "-lc", `printf '%s\\n' '=== NANOCLAW SETUP: PAIR_TELEGRAM_CODE ===' 'CODE: ${code}' '=== END ===' '[armorer] Send this code to your NanoClaw Telegram bot, then verify inside NanoClaw.'`],
+    command: ["bash", "-c", script],
     cwd: resolved.installDir,
-    description: "Starting NanoClaw Telegram pairing.",
+    description: "Starting NanoClaw Telegram pairing with the native NanoClaw adapter.",
+    env: runtimeEnv,
     storage: options.storage,
     waitForCompletion: false
   });
-  return { ok: true, message: "NanoClaw Telegram pairing started. Send the pairing code shown in setup to your bot.", job_id: job.job_id, agent, runtime_started: false };
+  return { ok: true, message: "NanoClaw Telegram pairing started. Send the pairing code shown in setup to your bot.", job_id: job.job_id, agent, runtime_started: true };
+}
+
+async function resolveNanoclawWebhookPort(installDir: string, preferred?: unknown): Promise<number> {
+  const preferredPort = Number(String(preferred || "").trim());
+  if (Number.isInteger(preferredPort) && preferredPort > 0 && await isPortAvailable(preferredPort)) return preferredPort;
+  const env = await loadEnvFile(join(installDir, ".env"));
+  const envPort = Number(String(env.WEBHOOK_PORT || "").trim());
+  if (Number.isInteger(envPort) && envPort > 0 && await isPortAvailable(envPort)) return envPort;
+  return findAvailablePort(3300);
+}
+
+async function findAvailablePort(start: number): Promise<number> {
+  for (let port = start; port < start + 200; port += 1) {
+    if (await isPortAvailable(port)) return port;
+  }
+  throw new Error(`No available NanoClaw webhook port found near ${start}.`);
+}
+
+async function isPortAvailable(port: number): Promise<boolean> {
+  if (!Number.isInteger(port) || port <= 0) return false;
+  return new Promise((resolve) => {
+    const server = createServer();
+    server.once("error", () => resolve(false));
+    server.once("listening", () => server.close(() => resolve(true)));
+    server.listen(port, "0.0.0.0");
+  });
 }
 
 async function resolveInstalledApp(agent: string, expectedAgentId: string, configDir?: string): Promise<{ ok: true; entry: AppRegistryEntry; installDir: string } | { ok: false; message: string }> {
@@ -594,8 +687,57 @@ async function readJsonIfExists(path: string): Promise<JsonRecord> {
   }
 }
 
+async function nanoclawTelegramPairingStatus(installDir: string): Promise<{ paired: boolean; paired_groups: number }> {
+  const store = await readJsonIfExists(join(installDir, "data", "telegram-pairings.json"));
+  const pairings = Array.isArray(store.pairings) ? store.pairings : [];
+  const consumed = pairings.filter((item) => {
+    const record = recordValue(item);
+    return String(record?.status || "").toLowerCase() === "consumed";
+  });
+  const platformIds = new Set(
+    consumed
+      .map((item) => {
+        const consumedDetails = recordValue(recordValue(item)?.consumed);
+        return String(consumedDetails?.platformId || "").trim();
+      })
+      .filter(Boolean)
+  );
+  return { paired: consumed.length > 0, paired_groups: platformIds.size || consumed.length };
+}
+
 function splitList(value: unknown): string[] {
   return String(value || "").split(/[\n,]+/).map((item) => item.trim()).filter(Boolean);
+}
+
+async function reusableVaultSecretKey(store: ArmorerConfigStore, envKey: string, scope: string): Promise<string> {
+  const normalizedEnvKey = String(envKey || "").trim().toUpperCase();
+  if (!normalizedEnvKey) return "";
+  const secrets = await store.armorerVault.listSecrets();
+  const configuredVaultKeys = new Set(secrets.map((secret) => String(secret.key || "").toUpperCase()).filter(Boolean));
+  const scoped = scopedKey(scope, normalizedEnvKey);
+  const candidates = [
+    scoped,
+    normalizedEnvKey,
+    `NANOCLAW__${normalizedEnvKey}`,
+    normalizedEnvKey === "TELEGRAM_BOT_TOKEN" ? "ARMORER_TELEGRAM_BOT_TOKEN" : ""
+  ].filter(Boolean);
+  for (const candidate of candidates) {
+    if (!configuredVaultKeys.has(candidate.toUpperCase())) continue;
+    if (await store.getKey(candidate)) return candidate;
+  }
+
+  const matching = secrets
+    .filter((secret) => {
+      const key = String(secret.key || "").toUpperCase();
+      const aliases = Array.isArray(secret.aliases) ? secret.aliases.map((alias) => String(alias || "").toUpperCase()) : [];
+      return key === normalizedEnvKey || key.endsWith(`__${normalizedEnvKey}`) || aliases.includes(normalizedEnvKey);
+    })
+    .sort((left, right) => String(right.updated_at || "").localeCompare(String(left.updated_at || "")));
+  for (const secret of matching) {
+    const key = String(secret.key || "").trim();
+    if (key && await store.getKey(key)) return key;
+  }
+  return "";
 }
 
 function nanoclawProviderSecretsFromPayload(provider: string, payload: JsonRecord) {
@@ -633,7 +775,165 @@ function nanoclawProviderSecretsFromPayload(provider: string, payload: JsonRecor
   }];
 }
 
+async function nanoclawRuntimeEnvForEntry(entry: AppRegistryEntry, storage?: ArmorerCoreStorage): Promise<Record<string, string>> {
+  const env: Record<string, string> = {};
+  const installDir = resolve(String(entry.install_path || ""));
+  const appEnv = await loadEnvFile(join(installDir, ".env"));
+  for (const key of ["WEBHOOK_PORT", "TZ", "NANOCLAW_PROVIDER", "NANOCLAW_MODEL", "PROVIDER", "MODEL", "ONECLI_URL", "CODEX_MODEL"]) {
+    if (appEnv[key]) env[key] = appEnv[key];
+  }
+  Object.assign(env, dockerClientEnv());
+  const secretKeys = recordValue(recordValue(entry.armorer_vault)?.secret_keys) || {};
+  const store = new ArmorerConfigStore({ configDir: storage?.paths.configDir });
+  for (const [envKey, vaultKey] of Object.entries(secretKeys)) {
+    const value = await store.getKey(String(vaultKey || ""));
+    if (value) env[String(envKey)] = value;
+  }
+  return env;
+}
+
+function dockerClientEnv(): Record<string, string> {
+  const out: Record<string, string> = {};
+  const nodeBin = dirname(process.execPath);
+  if (process.platform === "darwin") {
+    const socket = join(process.env.HOME || "", ".colima", "default", "docker.sock");
+    if (socket && existsSync(socket)) {
+      out.DOCKER_HOST = `unix://${socket}`;
+      out.DOCKER_CONTEXT = "";
+      out.PATH = `${nodeBin}:/opt/homebrew/bin:/opt/homebrew/sbin:${process.env.PATH || ""}`;
+    }
+  }
+  if (!out.PATH) out.PATH = `${nodeBin}:${process.env.PATH || ""}`;
+  if (!out.DOCKER_HOST && process.env.DOCKER_HOST) out.DOCKER_HOST = process.env.DOCKER_HOST;
+  if (!out.DOCKER_HOST && process.env.DOCKER_CONTEXT) out.DOCKER_CONTEXT = process.env.DOCKER_CONTEXT;
+  return out;
+}
+
 function optionalString(value: unknown): string | undefined {
   const text = String(value || "").trim();
   return text || undefined;
+}
+
+function nanoclawProviderAddonScript(provider: string): string {
+  if (provider !== "codex") {
+    return [
+      "set -euo pipefail",
+      `printf '%s\\n' '[armorer] ${provider} provider is handled by NanoClaw native setup; no add-on build is required.'`
+    ].join("\n");
+  }
+  return [
+    "set -euo pipefail",
+    nanoclawDockerShellExports(),
+    "printf '%s\\n' '[armorer] Installing NanoClaw Codex provider add-on...'",
+    "git fetch origin providers",
+    "git show origin/providers:src/providers/codex.ts > src/providers/codex.ts",
+    "git show origin/providers:container/agent-runner/src/providers/codex.ts > container/agent-runner/src/providers/codex.ts",
+    "git show origin/providers:container/agent-runner/src/providers/codex-app-server.ts > container/agent-runner/src/providers/codex-app-server.ts",
+    "git show origin/providers:container/agent-runner/src/providers/codex.factory.test.ts > container/agent-runner/src/providers/codex.factory.test.ts",
+    "node --input-type=module <<'NODE'",
+    "import fs from 'node:fs';",
+    "function ensureLine(path, line) {",
+    "  const text = fs.existsSync(path) ? fs.readFileSync(path, 'utf8') : '';",
+    "  if (text.includes(line)) return;",
+    "  fs.writeFileSync(path, `${text.trimEnd()}\\n${line}\\n`);",
+    "}",
+    "function ensureAfter(path, needle, insert) {",
+    "  const text = fs.readFileSync(path, 'utf8');",
+    "  if (text.includes(insert.trim())) return;",
+    "  if (!text.includes(needle)) throw new Error(`Could not find ${needle} in ${path}`);",
+    "  fs.writeFileSync(path, text.replace(needle, `${needle}\\n${insert}`));",
+    "}",
+    "function ensureDockerCliInstall(path, marker, insert) {",
+    "  let text = fs.readFileSync(path, 'utf8');",
+    "  text = text.replace(/RUN --mount=type=cache,target=\\/root\\/\\.cache\\/pnpm\\s+n\\s+pnpm install -g \"@openai\\/codex@\\$\\{CODEX_VERSION\\}\"/g, insert.trim());",
+    "  fs.writeFileSync(path, text);",
+    "  if (text.includes(insert.trim())) return;",
+    "  const markerIndex = text.indexOf(marker);",
+    "  if (markerIndex < 0) throw new Error(`Could not find ${marker} in ${path}`);",
+    "  const lineEnd = text.indexOf('\\n', markerIndex);",
+    "  const insertAt = lineEnd < 0 ? text.length : lineEnd + 1;",
+    "  fs.writeFileSync(path, `${text.slice(0, insertAt)}\\n${insert}\\n${text.slice(insertAt)}`);",
+    "}",
+    "ensureLine('src/providers/index.ts', \"import './codex.js';\");",
+    "ensureLine('container/agent-runner/src/providers/index.ts', \"import './codex.js';\");",
+    "ensureAfter('container/Dockerfile', 'ARG CLAUDE_CODE_VERSION=2.1.128', 'ARG CODEX_VERSION=0.124.0');",
+    "ensureDockerCliInstall('container/Dockerfile', 'pnpm install -g \"@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}\"', 'RUN --mount=type=cache,target=/root/.cache/pnpm pnpm install -g \"@openai/codex@${CODEX_VERSION}\"');",
+    "NODE",
+    "corepack pnpm add -D @types/bun",
+    "corepack pnpm run build",
+    "corepack pnpm exec tsx setup/index.ts --step container",
+    "printf '%s\\n' '[armorer] NanoClaw Codex provider add-on installed.'"
+  ].join("\n");
+}
+
+function nanoclawDockerShellExports(): string {
+  const nodeBin = dirname(process.execPath).replace(/"/g, "\\\"");
+  return [
+    `export PATH="${nodeBin}:/opt/homebrew/bin:/opt/homebrew/sbin:$PATH"`,
+    "if [ \"$(uname -s)\" = \"Darwin\" ] && [ -S \"$HOME/.colima/default/docker.sock\" ]; then",
+    "  export DOCKER_CONTEXT=\"\"",
+    "  export DOCKER_HOST=\"unix://$HOME/.colima/default/docker.sock\"",
+    "  printf '%s\\n' '[armorer] Using Colima Docker socket for NanoClaw.'",
+    "fi"
+  ].join("\n");
+}
+
+function nanoclawSyncProviderScript(provider: string, model: string, assistantName: string): string {
+  return [
+    "node --input-type=module <<'NODE'",
+    "import { initDb } from './dist/db/connection.js';",
+    "import { runMigrations } from './dist/db/migrations/index.js';",
+    `const provider = ${JSON.stringify(provider || "claude")};`,
+    `const model = ${JSON.stringify(model || "")};`,
+    `const assistantName = ${JSON.stringify(assistantName || "Terminal Agent")};`,
+    "const db = initDb('data/v2.db');",
+    "runMigrations(db);",
+    "db.prepare('update agent_groups set agent_provider = ?').run(provider);",
+    "db.prepare(\"update container_configs set provider = ?, model = ?, assistant_name = coalesce(nullif(assistant_name, ''), ?), updated_at = datetime('now')\").run(provider, model, assistantName);",
+    "console.log(`[armorer] Synced NanoClaw groups to provider=${provider} model=${model || 'default'}.`);",
+    "NODE"
+  ].join("\n");
+}
+
+function nanoclawScrubLocalSecretsScript(): string {
+  return [
+    "node --input-type=module <<'NODE'",
+    "import fs from 'node:fs';",
+    "const secretKeys = new Set(['TELEGRAM_BOT_TOKEN', 'SLACK_BOT_TOKEN', 'SLACK_SIGNING_SECRET', 'DISCORD_BOT_TOKEN', 'DISCORD_APPLICATION_ID', 'DISCORD_PUBLIC_KEY', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'OPENAI_API_KEY', 'OPENROUTER_API_KEY', 'MINIMAX_API_KEY']);",
+    "for (const file of ['.env', 'data/env/env']) {",
+    "  if (!fs.existsSync(file)) continue;",
+    "  const next = fs.readFileSync(file, 'utf8').split(/\\r?\\n/).filter((line) => {",
+    "    const key = line.split('=', 1)[0]?.trim();",
+    "    return !secretKeys.has(key);",
+    "  }).filter(Boolean).join('\\n');",
+    "  fs.writeFileSync(file, `${next}${next ? '\\n' : ''}`);",
+    "}",
+    "console.log('[armorer] Scrubbed local NanoClaw secret files; runtime secrets stay in Armorer Vault.');",
+    "NODE"
+  ].join("\n");
+}
+
+function nanoclawWireTelegramPairingScript(): string {
+  return [
+    "node --input-type=module <<'NODE'",
+    "import fs from 'node:fs';",
+    "import { spawnSync } from 'node:child_process';",
+    "const path = 'data/telegram-pairings.json';",
+    "const raw = fs.existsSync(path) ? JSON.parse(fs.readFileSync(path, 'utf8')) : { pairings: [] };",
+    "const consumed = [...(Array.isArray(raw.pairings) ? raw.pairings : [])].reverse().find((item) => item?.status === 'consumed' && item?.consumed?.platformId);",
+    "if (!consumed) throw new Error('Telegram pairing completed without a consumed platform id.');",
+    "const platformId = String(consumed.consumed.platformId);",
+    "const adminUserId = String(consumed.consumed.adminUserId || '').trim();",
+    "const userId = adminUserId ? `telegram:${adminUserId}` : platformId;",
+    "const displayName = process.env.NANOCLAW_DISPLAY_NAME || process.env.USER || 'Operator';",
+    "const agentName = process.env.NANOCLAW_AGENT_NAME || 'Terminal Agent';",
+    "const result = spawnSync('pnpm', ['exec', 'tsx', 'scripts/init-first-agent.ts', '--channel', 'telegram', '--user-id', userId, '--platform-id', platformId, '--display-name', displayName, '--agent-name', agentName, '--role', 'owner'], { stdio: 'inherit', env: process.env });",
+    "if (result.status) process.exit(result.status);",
+    "console.log(`[armorer] Wired Telegram ${platformId} to NanoClaw agent ${agentName}.`);",
+    "NODE"
+  ].join("\n");
+}
+
+function sh(value: string): string {
+  return `'${String(value).replace(/'/g, "'\\''")}'`;
 }

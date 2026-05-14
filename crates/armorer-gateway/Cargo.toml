@@ -1,0 +1,8 @@
+[package]
+name = "armorer-gateway"
+version = "0.1.0"
+edition = "2021"
+description = "Armorer Vault gateway health and credential-resolution runtime scaffold"
+license = "UNLICENSED"
+
+[dependencies]

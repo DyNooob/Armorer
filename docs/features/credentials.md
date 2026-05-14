@@ -4,9 +4,9 @@ Managing API keys for agents is notoriously difficult. Storing them in `.env` fi
 
 Armorer solves this with a **Sys-to-Container** secure pipeline.
 
-## Storage: One CLI Vault
+## Storage: Armorer Vault
 
-When you configure Armorer, secrets are written through the One CLI vault by default. Armorer keeps local metadata and `onecli://vault/...` references so installed agents can reuse credentials without copying raw values into repository files.
+When you configure Armorer, secrets are written through Armorer Vault by default. Armorer keeps encrypted credential material and local metadata under `~/.armorer` so installed agents can reuse credentials without copying raw values into repository files.
 
 For offline development and tests, `ARMORER_SECRET_BACKEND=local` or the equivalent programmatic option can use the legacy local vault backend explicitly.
 
@@ -14,7 +14,7 @@ For offline development and tests, `ARMORER_SECRET_BACKEND=local` or the equival
 
 When you run `armorer run openclaw`, the key is handled as follows:
 
-1.  **Retrieval**: Armorer fetches the key from One CLI in memory.
+1.  **Retrieval**: Armorer fetches the key from Armorer Vault in memory.
 2.  **Injection**: It creates a temporary secret file (with `600` permissions) strictly for the Docker daemon.
 3.  **Mounting**: The file is mounted into the container at `/run/secrets/<secret_name>`.
 4.  **Usage**: The agent reads the key from the file.
@@ -33,4 +33,4 @@ Armorer remembers your secrets so you don't have to look them up for every new a
 2.  **Auto-Fill**: If you've saved this key before, Armorer asks: *"Found existing credential. Use it?"*
 3.  **Auto-Save**: If you enter a *new* key manually, Armorer offers to save it to the secure Vault for future use.
 
-The default vault of record is One CLI. `~/.armorer/vault.json` stores secret metadata, One CLI refs, and legacy local fallback entries when local mode is explicitly enabled. Treat the file as sensitive because older installs may still contain local secrets.
+The default vault of record is Armorer Vault. `~/.armorer/armorer-vault.json` stores encrypted secrets and metadata, while `~/.armorer/armorer-vault.key` stores the local encryption material with restrictive permissions.

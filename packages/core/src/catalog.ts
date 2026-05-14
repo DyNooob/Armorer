@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 import YAML from "yaml";
@@ -23,6 +23,7 @@ export interface PlaybookEnvCopy {
 export interface ArmorerPlaybook {
   id: string;
   repo_url: string;
+  source_kind?: "playbook" | "skill";
   runtime_kind?: string;
   compose_subdir?: string;
   monitoring_mode?: string;
@@ -39,6 +40,93 @@ export interface ArmorerPlaybook {
   raw: JsonObject;
 }
 
+const NANOCLAW_APP_SKILL: ArmorerPlaybook = {
+  id: "nanoclaw",
+  repo_url: "https://github.com/nanocoai/nanoclaw.git",
+  source_kind: "skill",
+  runtime_kind: "host_process",
+  compose_subdir: ".",
+  monitoring_mode: "hybrid",
+  monitor_targets: [
+    "data/**/*.sqlite",
+    "data/**/*.db",
+    "logs/**/*.log",
+    ".nanoclaw/**/*.json"
+  ],
+  setup: {
+    env_copies: [],
+    commands: [
+      { label: "Check Corepack pnpm", command: "corepack --version && corepack pnpm --version", cwd: "." },
+      { label: "Install NanoClaw dependencies", command: "corepack pnpm install --frozen-lockfile", cwd: "." },
+      { label: "Rebuild NanoClaw native dependencies", command: "node -e \"require('better-sqlite3')\" || corepack pnpm rebuild better-sqlite3", cwd: "." },
+      { label: "Build NanoClaw", command: "corepack pnpm run build", cwd: "." }
+    ]
+  },
+  run: {
+    startup_services: [],
+    commands: [
+      {
+        label: "Setup NanoClaw",
+        service: "host",
+        command: "bash nanoclaw.sh",
+        category: "setup",
+        description: "Run NanoClaw's native interactive setup flow."
+      },
+      {
+        label: "Start NanoClaw",
+        service: "host",
+        command: "corepack pnpm run start",
+        category: "run",
+        description: "Start NanoClaw as a host process; NanoClaw manages its own agent containers."
+      },
+      {
+        label: "NanoClaw CLI",
+        service: "host",
+        command: "corepack pnpm run ncl",
+        category: "run",
+        description: "Run the NanoClaw CLI."
+      },
+      {
+        label: "Typecheck",
+        service: "host",
+        command: "corepack pnpm run typecheck",
+        category: "run",
+        description: "Run NanoClaw's type checks."
+      }
+    ]
+  },
+  raw: {
+    id: "nanoclaw",
+    repo_url: "https://github.com/nanocoai/nanoclaw.git",
+    source_kind: "skill",
+    runtime_kind: "host_process"
+  }
+};
+
+const APP_SKILL_ALIASES: Record<string, ArmorerPlaybook> = {
+  nanoclaw: NANOCLAW_APP_SKILL,
+  "nanocoai/nanoclaw": NANOCLAW_APP_SKILL,
+  "qwibitai/nanoclaw": NANOCLAW_APP_SKILL
+};
+
+export function resolveArmorerAppSpec(agent: string, projectRoot = process.cwd()): ArmorerPlaybook | null {
+  const skill = resolveAppSkill(agent);
+  if (skill) return skill;
+  return resolvePlaybook(agent, projectRoot);
+}
+
+export function listArmorerAppSpecs(projectRoot = process.cwd()): ArmorerPlaybook[] {
+  const playbookDir = join(projectRoot, "catalog", "playbooks");
+  const specs = [NANOCLAW_APP_SKILL];
+  if (existsSync(playbookDir)) {
+    for (const name of readDirSafe(playbookDir).filter((item) => item.endsWith(".yaml")).sort()) {
+      const playbook = resolvePlaybook(name.replace(/\.yaml$/, ""), projectRoot);
+      if (playbook && !specs.some((spec) => spec.id === playbook.id)) specs.push(playbook);
+    }
+  }
+  return specs;
+}
+
 export function resolvePlaybook(agent: string, projectRoot = process.cwd()): ArmorerPlaybook | null {
   const normalized = normalizeAgentId(agent);
   const candidates = [
@@ -49,6 +137,11 @@ export function resolvePlaybook(agent: string, projectRoot = process.cwd()): Arm
     if (existsSync(path)) return parsePlaybook(readFileSync(path, "utf8"), path);
   }
   return null;
+}
+
+function resolveAppSkill(agent: string): ArmorerPlaybook | null {
+  const normalized = normalizeAgentId(agent);
+  return APP_SKILL_ALIASES[normalized] || APP_SKILL_ALIASES[String(agent || "").trim().toLowerCase()] || null;
 }
 
 export function normalizeAgentId(value: string): string {
@@ -69,6 +162,7 @@ export function parsePlaybook(text: string, source = "playbook"): ArmorerPlayboo
   return {
     id,
     repo_url: repoUrl,
+    source_kind: "playbook",
     runtime_kind: stringAt(raw.runtime_kind),
     compose_subdir: stringAt(raw.compose_subdir) || ".",
     monitoring_mode: stringAt(raw.monitoring_mode) || "hybrid",
@@ -84,6 +178,14 @@ export function parsePlaybook(text: string, source = "playbook"): ArmorerPlayboo
     },
     raw: JSON.parse(JSON.stringify(raw)) as JsonObject
   };
+}
+
+function readDirSafe(path: string): string[] {
+  try {
+    return readdirSync(path);
+  } catch {
+    return [];
+  }
 }
 
 export function resolveInstallRoot(projectRoot = process.cwd(), explicit?: string): string {

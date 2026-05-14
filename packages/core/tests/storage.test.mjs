@@ -12,9 +12,6 @@ import {
   buildLifecycleCommand,
   computeCanonicalTaskSignature,
   inspectWithExternalArmorerGuard,
-  makeOneCliVaultRef,
-  parseOneCliVaultRef,
-  applyCredentialRefs,
   sanitizeJobForDisplay
 } from "../dist/index.js";
 
@@ -394,14 +391,4 @@ test("builds lifecycle commands for the TypeScript lifecycle CLI", () => {
     "--",
     "status"
   ]);
-});
-
-test("models OneCLI vault refs without resolving secret values", () => {
-  const ref = makeOneCliVaultRef("openai/default");
-  assert.equal(ref.ref, "onecli://vault/openai/default");
-  assert.equal(parseOneCliVaultRef(ref.ref).name, "openai/default");
-  const config = applyCredentialRefs({ name: "demo" }, { OPENAI_API_KEY: ref });
-  assert.equal(config.vault_provider, "onecli");
-  assert.equal(config.credential_refs.OPENAI_API_KEY, "onecli://vault/openai/default");
-  assert.equal("OPENAI_API_KEY" in config, false);
 });

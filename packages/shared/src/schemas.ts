@@ -33,6 +33,27 @@ export interface TextInputAction {
   sensitive?: boolean;
 }
 
+export interface ConfirmAction {
+  type: "confirm";
+  prompt?: string;
+  message?: string;
+}
+
+export interface SecretInputAction {
+  type: "secret_input";
+  prompt?: string;
+  message?: string;
+  sensitive: true;
+}
+
+export interface SetupReviewAction {
+  type: "setup_review";
+  prompt?: string;
+  message?: string;
+  summary?: string;
+  items?: Array<{ label?: string; value?: string; status?: string }>;
+}
+
 export interface InteractiveCommandAction {
   type: "interactive_command";
   command: string;
@@ -40,7 +61,15 @@ export interface InteractiveCommandAction {
   sensitive?: boolean;
 }
 
-export type UiAction = TrackJobAction | SelectAction | TextInputAction | InteractiveCommandAction | JsonObject;
+export type UiAction =
+  | TrackJobAction
+  | SelectAction
+  | TextInputAction
+  | ConfirmAction
+  | SecretInputAction
+  | SetupReviewAction
+  | InteractiveCommandAction
+  | JsonObject;
 
 export interface CoreResponse {
   message: string;
@@ -74,7 +103,7 @@ export interface JobRecord {
   result?: JsonValue;
 }
 
-export type VaultProvider = "legacy" | "onecli" | string;
+export type VaultProvider = "legacy" | "armorer" | string;
 
 export interface AppRegistryEntry {
   name: string;
@@ -100,7 +129,7 @@ export interface AppRegistryEntry {
   schema_version?: number;
   vault_provider?: VaultProvider;
   credential_refs?: Record<string, string>;
-  onecli?: JsonObject;
+  armorer_vault?: JsonObject;
 }
 
 export type AppRegistryFile = Record<string, AppRegistryEntry>;

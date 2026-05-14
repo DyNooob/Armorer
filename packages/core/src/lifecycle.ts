@@ -1,11 +1,11 @@
-import { existsSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 
 import type { AppRegistryEntry } from "@armorer/shared";
 
-import { resolveInstallRoot, resolvePlaybook, type ArmorerPlaybook, type PlaybookCommand } from "./catalog.js";
+import { resolveArmorerAppSpec, resolveInstallRoot, type ArmorerPlaybook, type PlaybookCommand } from "./catalog.js";
+import { ArmorerConfigStore } from "./config.js";
 import { ArmorerJobRunner, type CommandJobResult } from "./jobs.js";
-import { mintOneCliAgentToken, OneCliUnavailable } from "./onecli.js";
 import { readRegistry, removeRegistryEntry, upsertRegistryEntry } from "./registry.js";
 import { ArmorerCoreStorage } from "./storage.js";
 
@@ -62,8 +62,8 @@ export async function startLifecycleJob(options: LifecycleJobOptions): Promise<C
 
 async function startInstallJob(options: LifecycleJobOptions): Promise<CommandJobResult> {
   const projectRoot = resolve(options.projectRoot || process.cwd());
-  const playbook = resolvePlaybook(options.agent, projectRoot);
-  if (!playbook) throw new Error(`No Armorer playbook found for '${options.agent}'.`);
+  const playbook = resolveArmorerAppSpec(options.agent, projectRoot);
+  if (!playbook) throw new Error(`No Armorer app skill or playbook found for '${options.agent}'.`);
   const alias = validateAlias(options.alias || playbook.id);
   const installRoot = resolveInstallRoot(projectRoot);
   const installDir = join(installRoot, alias);
@@ -82,7 +82,7 @@ async function startInstallJob(options: LifecycleJobOptions): Promise<CommandJob
 
   const result = await new ArmorerJobRunner(options.storage).runCommandJob({
     type: "install_agent",
-    command: ["bash", "-lc", script],
+    command: ["bash", "-c", script],
     cwd: projectRoot,
     description: `Installing ${alias}...`,
     waitForCompletion: options.waitForCompletion,
@@ -130,7 +130,7 @@ async function startStopJob(options: LifecycleJobOptions): Promise<CommandJobRes
     ].join("\n");
     return new ArmorerJobRunner(options.storage).runCommandJob({
       type: "stop_agent",
-      command: ["bash", "-lc", script],
+      command: ["bash", "-c", script],
       cwd: app.install_path,
       description: `Stopping ${app.name}...`,
       waitForCompletion: options.waitForCompletion
@@ -155,7 +155,7 @@ async function startUninstallJob(options: LifecycleJobOptions): Promise<CommandJ
   ].join("\n");
   const result = await new ArmorerJobRunner(options.storage).runCommandJob({
     type: "uninstall_agent",
-    command: ["bash", "-lc", script],
+    command: ["bash", "-c", script],
     cwd: resolve(options.projectRoot || process.cwd()),
     description: `Uninstalling ${app.name}...`,
     waitForCompletion: options.waitForCompletion,
@@ -181,7 +181,7 @@ async function startHostProcessRunJob(app: AppRegistryEntry, options: LifecycleJ
         "set -euo pipefail",
         `mkdir -p ${sh(hostStateDir)}`,
         `cd ${sh(app.install_path)}`,
-        `nohup bash -lc ${sh(command)} >> ${sh(logPath)} 2>&1 &`,
+        `nohup bash -c ${sh(command)} >> ${sh(logPath)} 2>&1 &`,
         "pid=$!",
         `printf '%s' "$pid" > ${sh(pidPath)}`,
         `node -e ${sh("const fs=require('fs'); const p=process.argv[1]; const row={pid:Number(process.argv[2]),log_path:process.argv[3],started_at:Date.now()/1000}; fs.writeFileSync(p, JSON.stringify(row,null,2)+'\\n');")} ${sh(statePath)} "$pid" ${sh(logPath)}`,
@@ -190,43 +190,61 @@ async function startHostProcessRunJob(app: AppRegistryEntry, options: LifecycleJ
     : ["set -euo pipefail", `cd ${sh(app.install_path)}`, command].join("\n");
   return new ArmorerJobRunner(options.storage).runCommandJob({
     type: "run_agent",
-    command: ["bash", "-lc", script],
+    command: ["bash", "-c", script],
     cwd: app.install_path,
-    env: await runtimeEnvForApp(app),
+    env: await runtimeEnvForApp(app, options.storage),
     description: `Starting ${app.name}...`,
     waitForCompletion: options.waitForCompletion
   });
 }
 
-async function runtimeEnvForApp(app: AppRegistryEntry): Promise<Record<string, string>> {
+async function runtimeEnvForApp(app: AppRegistryEntry, storage?: ArmorerCoreStorage): Promise<Record<string, string>> {
   if (String(app.agent_id || "").toLowerCase() !== "nanoclaw") return {};
-  const onecli = recordValue(app.onecli);
-  const agentId = String(onecli?.agent_id || "").trim();
-  if (!agentId) return {};
-  try {
-    const token = await mintOneCliAgentToken(agentId);
-    const apiHost = String(onecli?.api_host || "").trim();
-    const env: Record<string, string> = {
-      NANOCLAW_ONECLI_API_TOKEN: token,
-      ONECLI_API_KEY: token,
-      ONECLI_API_TOKEN: token,
-      NODE_USE_ENV_PROXY: "1",
-      ONECLI_DISABLED: "0",
-      NANOCLAW_ONECLI_DISABLED: "0"
-    };
-    if (apiHost) {
-      env.NANOCLAW_ONECLI_API_HOST = apiHost;
-      env.HTTPS_PROXY = apiHost;
-      env.HTTP_PROXY = apiHost;
-    }
-    for (const key of ["NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE"]) {
-      if (process.env[key]) env[key] = String(process.env[key]);
-    }
-    return env;
-  } catch (error) {
-    if (error instanceof OneCliUnavailable) throw error;
-    throw new Error(`Could not mint NanoClaw OneCLI runtime token: ${error instanceof Error ? error.message : String(error)}`);
+  const vault = recordValue(app.armorer_vault);
+  const secretKeys = recordValue(vault?.secret_keys);
+  if (!secretKeys) return {};
+  const store = new ArmorerConfigStore({ configDir: storage?.paths.configDir });
+  const env: Record<string, string> = {};
+  const appEnv = loadAppEnv(app.install_path);
+  for (const key of ["WEBHOOK_PORT", "TZ", "NANOCLAW_PROVIDER", "NANOCLAW_MODEL", "PROVIDER", "MODEL", "ONECLI_URL", "CODEX_MODEL"]) {
+    if (appEnv[key]) env[key] = appEnv[key];
   }
+  Object.assign(env, dockerClientEnv());
+  for (const [envKey, vaultKey] of Object.entries(secretKeys)) {
+    const value = await store.getKey(String(vaultKey || ""));
+    if (value) env[String(envKey)] = value;
+  }
+  return env;
+}
+
+function dockerClientEnv(): Record<string, string> {
+  const out: Record<string, string> = {};
+  const nodeBin = dirname(process.execPath);
+  if (process.platform === "darwin") {
+    const socket = join(process.env.HOME || "", ".colima", "default", "docker.sock");
+    if (socket && existsSync(socket)) {
+      out.DOCKER_HOST = `unix://${socket}`;
+      out.DOCKER_CONTEXT = "";
+      out.PATH = `${nodeBin}:/opt/homebrew/bin:/opt/homebrew/sbin:${process.env.PATH || ""}`;
+    }
+  }
+  if (!out.PATH) out.PATH = `${nodeBin}:${process.env.PATH || ""}`;
+  if (!out.DOCKER_HOST && process.env.DOCKER_HOST) out.DOCKER_HOST = process.env.DOCKER_HOST;
+  if (!out.DOCKER_HOST && process.env.DOCKER_CONTEXT) out.DOCKER_CONTEXT = process.env.DOCKER_CONTEXT;
+  return out;
+}
+
+function loadAppEnv(installPath: string): Record<string, string> {
+  const path = join(installPath, ".env");
+  if (!existsSync(path)) return {};
+  const out: Record<string, string> = {};
+  for (const raw of readFileSync(path, "utf8").split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith("#") || !line.includes("=")) continue;
+    const index = line.indexOf("=");
+    out[line.slice(0, index).trim()] = line.slice(index + 1).trim().replace(/^['"]|['"]$/g, "");
+  }
+  return out;
 }
 
 async function requireInstalled(alias: string, storage?: ArmorerCoreStorage): Promise<AppRegistryEntry> {
@@ -246,7 +264,7 @@ function registryEntryForInstall(alias: string, installDir: string, playbook: Ar
     installed_at: Date.now() / 1000,
     install_type: hostProcess ? "host-process" : "docker-compose",
     version: "latest",
-    description: `${playbook.id} installed by Armorer TypeScript lifecycle`,
+    description: `${playbook.id} installed by Armorer ${playbook.source_kind === "skill" ? "app skill" : "TypeScript lifecycle"}`,
     run_commands: playbook.run.commands as unknown as AppRegistryEntry["run_commands"],
     monitor_targets: playbook.monitor_targets,
     monitoring_mode: playbook.monitoring_mode || "hybrid",

@@ -48,3 +48,16 @@ jobs:
 
       - name: Build self-hosted UI
         run: pnpm --filter armorer-ui-selfhost build
+
+  rust:
+    name: Rust Launcher And Gateway
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout PR head
+        uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Test Rust crates
+        run: cargo test --workspace

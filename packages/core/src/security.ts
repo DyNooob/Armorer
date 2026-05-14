@@ -1,5 +1,4 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
-import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -56,7 +55,7 @@ export function loadTaskSecurityConfig(configDir?: string): TaskSecurityConfig {
   const root = resolveArmorerConfigDir(configDir);
   const env = loadDotEnv(join(root, ".env"));
   const vault = loadVault(join(root, "vault.json"));
-  const get = (key: string): string => process.env[key] || readOneCliRef(vault.refs[key]) || vault.secrets[key] || env[key] || "";
+  const get = (key: string): string => process.env[key] || vault.secrets[key] || env[key] || "";
   return {
     signingKey: get("ARMORER_TASK_SIGNING_KEY"),
     requireAll: truthy(get("ARMORER_REQUIRE_TASK_SIGNATURES") || "false"),
@@ -89,36 +88,15 @@ function loadDotEnv(path: string): Record<string, string> {
   return out;
 }
 
-function loadVault(path: string): { secrets: Record<string, string>; refs: Record<string, string> } {
-  if (!existsSync(path)) return { secrets: {}, refs: {} };
+function loadVault(path: string): { secrets: Record<string, string> } {
+  if (!existsSync(path)) return { secrets: {} };
   try {
     const raw = JSON.parse(readFileSync(path, "utf8"));
     const secrets = raw && typeof raw === "object" ? raw.secrets : {};
-    const refs = raw && typeof raw === "object" ? raw.secret_refs : {};
     return {
-      secrets: secrets && typeof secrets === "object" ? secrets : {},
-      refs: refs && typeof refs === "object" ? refs : {}
+      secrets: secrets && typeof secrets === "object" ? secrets : {}
     };
   } catch {
-    return { secrets: {}, refs: {} };
+    return { secrets: {} };
   }
-}
-
-function readOneCliRef(ref: string | undefined): string {
-  const prefix = "onecli://vault/";
-  if (!ref || !String(ref).startsWith(prefix)) return "";
-  const name = String(ref).slice(prefix.length);
-  const command = process.env.ONECLI_BIN || "onecli";
-  for (const args of [
-    ["vault", "get", name, "--plain"],
-    ["vault", "get", name],
-    ["secrets", "get", name, "--plain"]
-  ]) {
-    try {
-      return String(execFileSync(command, args, { encoding: "utf8", timeout: 3000 })).trim();
-    } catch {
-      continue;
-    }
-  }
-  return "";
 }

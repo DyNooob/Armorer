@@ -1,27 +1,22 @@
+import { execFile } from "node:child_process";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { promisify } from "node:util";
+import { fileURLToPath } from "node:url";
 
-import { armorerChannelsSummary, updateArmorerChannels } from "./channels.js";
-import {
-  makeOneCliVaultRef,
-  OneCliUnavailable,
-  oneCliAuthLogin,
-  oneCliAuthStatus,
-  oneCliVaultDelete,
-  oneCliVaultGet,
-  oneCliVaultSet,
-  type OneCliVaultOptions
-} from "./onecli.js";
+import { armorerChannelsSummary, startArmorerChannelPairing, unpairArmorerChannel, updateArmorerChannels } from "./channels.js";
 import { resolveArmorerConfigDir, writeJsonAtomic } from "./storage.js";
+import { ArmorerVaultStore, armorerVaultCustomSecretKey } from "./vault.js";
 
 type JsonRecord = Record<string, unknown>;
 
+const execFileAsync = promisify(execFile);
+
 export interface ArmorerConfigStoreOptions {
   configDir?: string;
-  secretBackend?: "onecli" | "local";
-  oneCli?: OneCliVaultOptions;
+  secretBackend?: "armorer" | "local";
 }
 
 export interface SecretMetadata {
@@ -55,12 +50,12 @@ const PROVIDER_KEY_MAP: Record<string, string> = {
 };
 
 export const DEFAULT_MODELS: Record<string, string> = {
-  openai: "gpt-5.4",
-  "openai-codex": "gpt-5.4",
+  openai: "gpt-5.5",
+  "openai-codex": "gpt-5.5",
   anthropic: "claude-sonnet-4-6",
   gemini: "gemini-2.5-flash",
   google: "gemini-3.1-pro-preview",
-  openrouter: "openai/gpt-5.4",
+  openrouter: "openai/gpt-5.5",
   groq: "llama-3.3-70b-versatile",
   xai: "grok-4",
   mistral: "mistral-large-latest",
@@ -70,12 +65,12 @@ export const DEFAULT_MODELS: Record<string, string> = {
 };
 
 export const CURATED_MODELS: Record<string, string[]> = {
-  openai: ["gpt-5.4", "gpt-5.4-mini", "gpt-5", "gpt-4.1"],
-  "openai-codex": ["gpt-5.4", "gpt-5.4-mini"],
+  openai: ["gpt-5.5", "gpt-5.4", "gpt-5.4-mini", "gpt-5", "gpt-4.1"],
+  "openai-codex": ["gpt-5.5", "gpt-5.4", "gpt-5.4-mini"],
   anthropic: ["claude-opus-4-6", "claude-sonnet-4-6", "claude-haiku-4-5"],
   gemini: ["gemini-3.1-pro-preview", "gemini-3-flash-preview", "gemini-2.5-pro", "gemini-2.5-flash"],
   google: ["gemini-3.1-pro-preview", "gemini-3-flash-preview", "gemini-2.5-pro", "gemini-2.5-flash"],
-  openrouter: ["openai/gpt-5.4", "openai/gpt-5.4-mini", "google/gemini-2.5-pro"],
+  openrouter: ["openai/gpt-5.5", "openai/gpt-5.4", "openai/gpt-5.4-mini", "google/gemini-2.5-pro"],
   groq: ["llama-3.3-70b-versatile", "openai/gpt-oss-120b", "qwen/qwen3-32b"],
   xai: ["grok-4", "grok-3", "grok-3-fast", "grok-3-mini"],
   mistral: ["mistral-large-latest", "mistral-medium-latest", "codestral-latest", "ministral-8b-latest"],
@@ -101,26 +96,43 @@ function codexAuthPresent(): boolean {
   return existsSync(join(homedir(), ".codex", "auth.json"));
 }
 
+function repoRoot(): string {
+  return resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
+}
+
+function armorerGatewayBinaryPath(): string {
+  const configured = String(process.env.ARMORER_GATEWAY_BIN || "").trim();
+  if (configured) return configured;
+  const binaryName = process.platform === "win32" ? "armorer-gateway.exe" : "armorer-gateway";
+  const candidates = [
+    join("/usr/local/bin", binaryName),
+    join(repoRoot(), "target", "debug", binaryName),
+    join(repoRoot(), "target", "release", binaryName)
+  ];
+  return candidates.find((candidate) => existsSync(candidate)) || candidates[0];
+}
+
 export class ArmorerConfigStore {
   readonly configDir: string;
   readonly envPath: string;
   readonly vaultPath: string;
-  private readonly secretBackend: "onecli" | "local";
-  private readonly oneCli: OneCliVaultOptions;
+  readonly armorerVault: ArmorerVaultStore;
+  private readonly secretBackend: "armorer" | "local";
 
   constructor(options: ArmorerConfigStoreOptions = {}) {
     this.configDir = resolveArmorerConfigDir(options.configDir);
     this.envPath = join(this.configDir, ".env");
     this.vaultPath = join(this.configDir, "vault.json");
-    const configuredBackend = String(process.env.ARMORER_SECRET_BACKEND || "onecli").trim().toLowerCase();
-    this.secretBackend = options.secretBackend || (configuredBackend === "local" ? "local" : "onecli");
-    this.oneCli = options.oneCli || {};
+    this.armorerVault = new ArmorerVaultStore({ configDir: this.configDir });
+    const configuredBackend = String(process.env.ARMORER_SECRET_BACKEND || "armorer").trim().toLowerCase();
+    this.secretBackend = options.secretBackend || (configuredBackend === "local" ? "local" : "armorer");
   }
 
   async ensureFiles(): Promise<void> {
     await mkdir(this.configDir, { recursive: true, mode: 0o700 });
     if (!existsSync(this.envPath)) await writeFile(this.envPath, "# Armorer Configuration\n", "utf8");
     if (!existsSync(this.vaultPath)) await writeJsonAtomic(this.vaultPath, emptyVault());
+    await this.armorerVault.ensureFiles();
   }
 
   async loadEnv(): Promise<Record<string, string>> {
@@ -155,14 +167,10 @@ export class ArmorerConfigStore {
       const vault = await this.loadVault();
       const envValue = String(process.env[normalized] || "").trim();
       if (envValue) return envValue;
-      if (this.secretBackend === "onecli") {
-        const ref = vault.secret_refs[normalized] || makeOneCliVaultRef(secretVaultName(normalized)).ref;
-        const name = ref.startsWith("onecli://vault/") ? ref.slice("onecli://vault/".length) : secretVaultName(normalized);
-        try {
-          return (await oneCliVaultGet(name, this.oneCli)).trim();
-        } catch {
-          return String(vault.secrets[normalized] || "").trim();
-        }
+      if (this.secretBackend === "armorer") {
+        const armorerValue = await this.armorerVault.getSecret(normalized);
+        if (armorerValue) return armorerValue;
+        return String(vault.secrets[normalized] || "").trim();
       }
       return String(vault.secrets[normalized] || "").trim();
     }
@@ -177,35 +185,26 @@ export class ArmorerConfigStore {
     if (isSecretKey(normalized)) {
       const vault = await this.loadVault();
       if (nextValue) {
-        if (this.secretBackend === "onecli") {
-          const ref = makeOneCliVaultRef(secretVaultName(normalized));
-          try {
-            await oneCliVaultSet(ref.name, nextValue, this.oneCli);
-            delete vault.secrets[normalized];
-            vault.secret_refs[normalized] = ref.ref;
-            vault.secret_sources[normalized] = "onecli";
-          } catch (error) {
-            if (!(error instanceof OneCliUnavailable)) throw error;
-            vault.secrets[normalized] = nextValue;
-            vault.secret_sources[normalized] = "local_fallback_onecli_unavailable";
-            delete vault.secret_refs[normalized];
-          }
+        if (this.secretBackend === "armorer") {
+          await this.armorerVault.setSecret({
+            key: normalized,
+            value: nextValue,
+            type: normalized.startsWith("ARMORER_TELEGRAM_") || normalized === ARMORER_TELEGRAM_BOT_TOKEN_KEY ? "channel_credential" : "secret",
+            label: normalized
+          });
+          delete vault.secrets[normalized];
+          delete vault.secret_refs[normalized];
+          vault.secret_sources[normalized] = "armorer_vault";
         } else {
           vault.secrets[normalized] = nextValue;
           delete vault.secret_refs[normalized];
           vault.secret_sources[normalized] = "local";
         }
       } else {
+        if (this.secretBackend === "armorer") await this.armorerVault.deleteSecret(normalized);
         delete vault.secrets[normalized];
         delete vault.secret_refs[normalized];
         delete vault.secret_sources[normalized];
-        if (this.secretBackend === "onecli") {
-          try {
-            await oneCliVaultDelete(secretVaultName(normalized), this.oneCli);
-          } catch {
-            // Clearing local metadata should still succeed if the external secret is already absent.
-          }
-        }
       }
       await this.saveVault(vault);
       const env = await this.loadEnv();
@@ -232,6 +231,16 @@ export class ArmorerConfigStore {
       last_updated: Date.now() / 1000
     };
     await this.saveVault(vault);
+    if (this.secretBackend === "armorer" && value) {
+      await this.armorerVault.setSecret({
+        key,
+        value,
+        label: metadata.description || key,
+        description: metadata.description || "",
+        aliases: metadata.aliases || [],
+        type: key === ARMORER_TELEGRAM_BOT_TOKEN_KEY ? "channel_credential" : "secret"
+      });
+    }
   }
 
   async getArmorerTelegramBotToken(): Promise<string> {
@@ -268,7 +277,7 @@ export class ArmorerConfigStore {
     }
   }
 
-  vaultProvider(): "onecli" | "local" {
+  vaultProvider(): "armorer" | "local" {
     return this.secretBackend;
   }
 }
@@ -294,7 +303,12 @@ export async function settingsSummary(options: ArmorerConfigStoreOptions = {}): 
     });
   }
 
-  const secretKeys = new Set<string>([...Object.keys(vault.secrets), ...Object.keys(vault.secret_refs)]);
+  const armorerSecrets = await store.armorerVault.listSecrets();
+  const secretKeys = new Set<string>([
+    ...Object.keys(vault.secrets),
+    ...Object.keys(vault.secret_refs),
+    ...armorerSecrets.map((secret) => String(secret.key || "")).filter(Boolean)
+  ]);
   for (const [key, value] of Object.entries(process.env)) {
     if (!value || !isSecretKey(key)) continue;
     if (key.startsWith("ARMORER_") || key.endsWith("_API_KEY") || key === LEGACY_TELEGRAM_BOT_TOKEN_KEY) secretKeys.add(key);
@@ -305,7 +319,7 @@ export async function settingsSummary(options: ArmorerConfigStoreOptions = {}): 
     secretSettings.push({
       key,
       configured: Boolean(await store.getKey(key)),
-      source: vault.secret_sources[key] || (key in vault.secret_refs ? "onecli" : key in vault.secrets ? "local_vault" : "environment"),
+      source: vault.secret_sources[key] || (armorerSecrets.some((secret) => secret.key === key) ? "armorer_vault" : key in vault.secrets ? "local_vault" : "environment"),
       ref: vault.secret_refs[key] || "",
       description: String(meta.description || "").trim(),
       aliases: (meta.aliases || []).map((alias) => String(alias || "").trim()).filter(Boolean)
@@ -313,13 +327,14 @@ export async function settingsSummary(options: ArmorerConfigStoreOptions = {}): 
   }
 
   const guardSettings = await loadGuardSettings(store.configDir);
+  const armorerVault = await store.armorerVault.summary();
   return {
     ok: true,
     config_dir: store.configDir,
     env_path: store.envPath,
-    vault_path: store.vaultPath,
+    vault_path: store.armorerVault.vaultPath,
     vault_provider: store.vaultProvider(),
-    onecli: await oneCliAuthStatus(options.oneCli),
+    vault: armorerVault,
     non_secret_settings: nonSecretSettings,
     secret_settings: secretSettings,
     guard_settings: guardSettings,
@@ -334,33 +349,6 @@ export async function revealSecretValue(key: string, options: ArmorerConfigStore
   const store = new ArmorerConfigStore(options);
   const value = await store.getKey(normalized);
   return { ok: true, key: normalized, configured: Boolean(value), value };
-}
-
-export async function oneCliSettingsStatus(options: ArmorerConfigStoreOptions = {}): Promise<JsonRecord> {
-  return {
-    ok: true,
-    vault_provider: new ArmorerConfigStore(options).vaultProvider(),
-    onecli: await oneCliAuthStatus(options.oneCli)
-  };
-}
-
-export async function loginOneCliForArmorer(apiKey: string, options: ArmorerConfigStoreOptions = {}): Promise<JsonRecord> {
-  try {
-    const onecli = await oneCliAuthLogin(apiKey, options.oneCli);
-    return {
-      ok: true,
-      message: "OneCLI is authenticated. Armorer can now store secrets and provision agent tokens through OneCLI.",
-      vault_provider: new ArmorerConfigStore(options).vaultProvider(),
-      onecli
-    };
-  } catch (error) {
-    return {
-      ok: false,
-      message: error instanceof Error ? error.message : "OneCLI authentication failed.",
-      vault_provider: new ArmorerConfigStore(options).vaultProvider(),
-      onecli: await oneCliAuthStatus(options.oneCli)
-    };
-  }
 }
 
 export async function fetchProviderModels(provider: string): Promise<JsonRecord> {
@@ -392,6 +380,151 @@ export async function verifyLlmConnection(payload: JsonRecord, options: ArmorerC
   return { ok: true, message: "Configuration has the required provider, model, and credential fields." };
 }
 
+export async function armorerGatewayHealth(configDir?: string): Promise<JsonRecord> {
+  const binaryPath = armorerGatewayBinaryPath();
+  if (!existsSync(binaryPath)) {
+    return {
+      ready: false,
+      status: "missing",
+      mode: "armorer-gateway",
+      path: binaryPath,
+      message: "Rust Armorer gateway binary is missing. Run `cargo build -p armorer-gateway`."
+    };
+  }
+  try {
+    const { stdout } = await execFileAsync(binaryPath, ["health"], {
+      env: {
+        ...process.env,
+        ARMORER_CONFIG_DIR: configDir || resolveArmorerConfigDir()
+      },
+      timeout: 5000
+    });
+    const payload = recordValue(JSON.parse(stdout.trim())) || {};
+    const ok = Boolean(payload.ok && payload.service === "armorer-gateway");
+    return {
+      ready: ok,
+      status: ok ? "healthy" : "unhealthy",
+      mode: "armorer-gateway",
+      path: binaryPath,
+      health: payload,
+      message: ok ? "Rust Armorer gateway health check passed." : "Rust Armorer gateway health check failed."
+    };
+  } catch (error) {
+    return {
+      ready: false,
+      status: "error",
+      mode: "armorer-gateway",
+      path: binaryPath,
+      message: error instanceof Error ? error.message : "Rust Armorer gateway health check failed."
+    };
+  }
+}
+
+export async function armorerVaultSummary(options: ArmorerConfigStoreOptions = {}): Promise<JsonRecord> {
+  const summary = await settingsSummary(options);
+  const sections = recordValue(summary.sections) || {};
+  return {
+    ok: true,
+    brand: "Armorer Vault",
+    config_dir: summary.config_dir,
+    vault_path: summary.vault_path,
+    vault_provider: summary.vault_provider,
+    vault: summary.vault,
+    llm: sections.llm || {},
+    channels: sections.channels || {},
+    telegram: sections.telegram || {},
+    runtime: await armorerVaultRuntimeSummary(options)
+  };
+}
+
+export async function armorerVaultRuntimeSummary(options: ArmorerConfigStoreOptions = {}): Promise<JsonRecord> {
+  const store = new ArmorerConfigStore(options);
+  const provider = (await store.getKey("MODEL_PROVIDER")).toLowerCase();
+  const requiredKey = PROVIDER_KEY_MAP[provider] || "";
+  const modelReady = provider === "openai-codex"
+    ? codexAuthPresent()
+    : Boolean(provider && (!requiredKey || await store.getKey(requiredKey)));
+  const channels = await armorerChannelsSummary(options);
+  const catalog = Array.isArray(channels.catalog) ? channels.catalog as JsonRecord[] : [];
+  const telegram = catalog.find((entry) => entry.key === "telegram");
+  const gateway = await armorerGatewayHealth(store.configDir);
+  return store.armorerVault.runtimeSummary({
+    modelReady,
+    telegramReady: Boolean(telegram?.configured && telegram?.paired),
+    gateway
+  });
+}
+
+export async function updateArmorerVaultModelCredential(payload: JsonRecord, options: ArmorerConfigStoreOptions = {}): Promise<JsonRecord> {
+  const provider = String(payload.provider || "").trim().toLowerCase();
+  const model = String(payload.model || "").trim();
+  if (!provider) return { ok: false, message: "Model provider is required." };
+  if (!(provider in CURATED_MODELS)) return { ok: false, message: `${provider} is not currently supported by the Armorer agent.` };
+  if (!model) return { ok: false, message: "Model id is required." };
+  const requiredKey = PROVIDER_KEY_MAP[provider] || "";
+  const apiKey = String(payload.api_key || payload.apiKey || payload.value || "").trim();
+  if (requiredKey && !apiKey && !(await new ArmorerConfigStore(options).getKey(requiredKey))) {
+    return { ok: false, message: `${requiredKey} is required for ${provider}.` };
+  }
+  const llm: JsonRecord = { provider, model };
+  if (requiredKey && apiKey) llm[requiredKey] = apiKey;
+  if ("ollama_base_url" in payload) llm.ollama_base_url = String(payload.ollama_base_url || "").trim();
+  if ("custom_base_url" in payload) llm.custom_base_url = String(payload.custom_base_url || "").trim();
+  if ("custom_api_format" in payload) llm.custom_api_format = String(payload.custom_api_format || "").trim();
+  await updateSettings({ llm }, options);
+  return armorerVaultSummary(options);
+}
+
+export async function deleteArmorerVaultModelCredential(provider: string, options: ArmorerConfigStoreOptions = {}): Promise<JsonRecord> {
+  const normalized = String(provider || "").trim().toLowerCase();
+  const requiredKey = PROVIDER_KEY_MAP[normalized] || "";
+  if (!normalized || !requiredKey) return { ok: false, message: "Model provider with a stored credential is required." };
+  const store = new ArmorerConfigStore(options);
+  await store.setKey(requiredKey, "");
+  await store.armorerVault.deleteModelCredential(normalized);
+  return armorerVaultSummary(options);
+}
+
+export async function upsertArmorerVaultCustomSecret(payload: JsonRecord, options: ArmorerConfigStoreOptions = {}): Promise<JsonRecord> {
+  const name = String(payload.name || payload.label || payload.key || "").trim();
+  const key = String(payload.key || "").trim() || armorerVaultCustomSecretKey(name);
+  const value = String(payload.value || "").trim();
+  if (!value) return { ok: false, message: "Secret value is required." };
+  const store = new ArmorerConfigStore(options);
+  await store.armorerVault.setSecret({
+    key,
+    value,
+    label: name || key,
+    type: "custom_secret",
+    description: String(payload.description || "").trim()
+  });
+  return armorerVaultSummary(options);
+}
+
+export async function deleteArmorerVaultCustomSecret(key: string, options: ArmorerConfigStoreOptions = {}): Promise<JsonRecord> {
+  const normalized = String(key || "").trim();
+  if (!normalized) return { ok: false, message: "Secret key is required." };
+  const store = new ArmorerConfigStore(options);
+  await store.armorerVault.deleteSecret(normalized);
+  return armorerVaultSummary(options);
+}
+
+export async function updateArmorerVaultChannels(payload: JsonRecord, options: ArmorerConfigStoreOptions = {}): Promise<JsonRecord> {
+  const channels = recordValue(payload.channels) || payload;
+  const telegram = recordValue(payload.telegram);
+  if (telegram) await updateSettings({ telegram }, options);
+  await updateArmorerChannels(channels, options);
+  return armorerVaultSummary(options);
+}
+
+export async function startArmorerVaultTelegramPairing(options: ArmorerConfigStoreOptions = {}): Promise<JsonRecord> {
+  return startArmorerChannelPairing("telegram", options);
+}
+
+export async function unpairArmorerVaultTelegram(options: ArmorerConfigStoreOptions = {}): Promise<JsonRecord> {
+  return unpairArmorerChannel("telegram", options);
+}
+
 export async function updateSettings(payload: JsonRecord, options: ArmorerConfigStoreOptions = {}): Promise<JsonRecord> {
   const store = new ArmorerConfigStore(options);
   const guardSettings = await loadGuardSettings(store.configDir);
@@ -411,6 +544,17 @@ export async function updateSettings(payload: JsonRecord, options: ArmorerConfig
     }
     for (const key of LLM_SECRET_KEYS) {
       if (key in llm) await store.setKey(key, String(llm[key] || "").trim());
+    }
+    const provider = String(("provider" in llm ? llm.provider : await store.getKey("MODEL_PROVIDER")) || "").trim().toLowerCase();
+    const model = String(("model" in llm ? llm.model : (await store.getKey("Armorer_MODEL")) || (await store.getKey("ARMORER_MODEL"))) || "").trim();
+    const requiredKey = PROVIDER_KEY_MAP[provider] || "";
+    if (provider && model && requiredKey) {
+      await store.armorerVault.setModelCredential({
+        provider,
+        model,
+        secretKey: requiredKey,
+        value: keyValueFromRecord(llm, requiredKey)
+      });
     }
   }
 
@@ -545,8 +689,10 @@ async function structuredSettingsPayload(
       custom_base_url: (await store.getKey("CUSTOM_LLM_BASE_URL")) || "",
       custom_api_format: (await store.getKey("CUSTOM_LLM_API_FORMAT")) || "openai",
       required_key: requiredKey,
-      credential_present: provider === "openai-codex" ? codexAuthenticated : requiredKey ? Boolean(await store.getKey(requiredKey)) : true,
+      credential_present: Boolean(provider && model && (provider === "openai-codex" ? codexAuthenticated : requiredKey ? await store.getKey(requiredKey) : true)),
       codex_auth_present: codexAuthenticated,
+      codex_login_home: String(process.env.ARMORER_HOST_CODEX_LOGIN_HOME || "").trim(),
+      codex_auth_dir: String(process.env.ARMORER_HOST_CODEX_DIR || "").trim(),
       model_choices: modelChoices,
       provider_model_choices: providerModelChoices,
       provider_default_models: providerDefaultModels,
@@ -636,10 +782,6 @@ function emptyVault(): VaultPayload {
   return { keys: {}, secrets: {}, secret_refs: {}, secret_sources: {} };
 }
 
-function secretVaultName(key: string): string {
-  return `armorer/${String(key || "").trim()}`;
-}
-
 async function loadGuardSettings(configDir: string): Promise<JsonRecord> {
   const path = join(configDir, "guard_settings.json");
   if (!existsSync(path)) return {};
@@ -667,6 +809,10 @@ function latestModels(provider: string, current = ""): string[] {
 
 function recordValue(value: unknown): JsonRecord | null {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as JsonRecord) : null;
+}
+
+function keyValueFromRecord(record: JsonRecord, key: string): string | undefined {
+  return key in record ? String(record[key] || "").trim() : undefined;
 }
 
 function boolString(value: unknown): string {

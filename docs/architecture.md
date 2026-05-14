@@ -23,7 +23,8 @@ Armorer stores operator state under `~/.armorer`:
 
 - `registry.json`
 - `.env`
-- `vault.json` for One CLI secret refs, metadata, and legacy local fallback
+- `armorer-vault.json` and `armorer-vault.key` for encrypted Armorer Vault secrets
+- `vault.json` for legacy local metadata
 - `jobs/*.json`
 - `inbox/*.json`
 - `outbox/*.json`

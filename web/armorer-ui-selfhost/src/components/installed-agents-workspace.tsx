@@ -35,6 +35,10 @@ type OpenClawSetupState = {
   tailscale?: TailscaleState;
 };
 
+type InstalledAgentSetupState = Partial<OpenClawSetupState> & {
+  requires_setup: boolean;
+};
+
 type TailscaleState = {
   configured: boolean;
   local_available: boolean;
@@ -81,7 +85,7 @@ type InstalledAgent = {
   remote_host?: string;
   remote_magicdns_name?: string;
   tailscale?: TailscaleState | null;
-  setup?: OpenClawSetupState;
+  setup?: InstalledAgentSetupState;
 };
 
 type InstalledAgentsPayload = {
@@ -104,6 +108,9 @@ type PendingInstall = {
   jobId: string;
   agentId: string;
   alias: string;
+  autoSetup?: boolean;
+  setupJobId?: string;
+  stage?: "install" | "setup";
 };
 
 type PendingUninstall = {
@@ -217,9 +224,8 @@ type NanoClawSetupPayload = {
   environment: {
     env_file_present: boolean;
     timezone: string;
-    onecli_api_host: string;
-    onecli_token_present: boolean;
-    anthropic_token_present: boolean;
+    credential_gateway?: string;
+    vault_provider?: string;
   };
   setup: {
     requires_setup: boolean;
@@ -255,7 +261,6 @@ type NanoClawSetupForm = {
   providerApiKey: string;
   anthropicApiKey: string;
   anthropicBaseUrl: string;
-  onecliApiHost: string;
   enabledChannels: string[];
   telegramBotToken: string;
   slackBotToken: string;
@@ -274,7 +279,7 @@ type InstalledAgentsWorkspaceProps = {
 };
 
 function panelClass() {
-  return "rounded-[28px] border border-zinc-800/70 bg-[linear-gradient(180deg,rgba(24,24,27,0.82),rgba(9,9,11,0.9))] shadow-[0_18px_50px_rgba(0,0,0,0.22)]";
+  return "rounded-xl border border-zinc-800/80 bg-zinc-950/45 shadow-[0_12px_36px_rgba(0,0,0,0.18)]";
 }
 
 const setupLoadStages = [
@@ -553,8 +558,7 @@ function newNanoClawSetupForm(payload: NanoClawSetupPayload): NanoClawSetupForm 
     model: defaults.model || payload.model_config?.model || "claude-sonnet-4-5-20250514",
     providerApiKey: "",
     anthropicApiKey: "",
-    anthropicBaseUrl: payload.environment?.onecli_api_host ? "" : "",
-    onecliApiHost: payload.environment?.onecli_api_host || "https://app.onecli.sh",
+    anthropicBaseUrl: "",
     enabledChannels: defaults.enabled_channels || payload.channels?.enabled || ["telegram"],
     telegramBotToken: "",
     slackBotToken: "",
@@ -563,9 +567,45 @@ function newNanoClawSetupForm(payload: NanoClawSetupPayload): NanoClawSetupForm 
     discordApplicationId: "",
     discordPublicKey: "",
     timezone: defaults.timezone || "UTC",
-    buildContainer: defaults.build_container !== false,
-    initCliAgent: defaults.init_cli_agent !== false,
-    setupService: Boolean(defaults.setup_service),
+    buildContainer: true,
+    initCliAgent: true,
+    setupService: false,
+  };
+}
+
+function automaticNanoClawSetupForm(payload: NanoClawSetupPayload): NanoClawSetupForm {
+  const form = newNanoClawSetupForm(payload);
+  const providerOptions = payload.options?.providers || [];
+  const configuredProvider = form.provider || payload.model_config?.provider || "claude";
+  const providerCredentialPresent = Boolean(payload.model_config?.provider_credential_present);
+  const provider =
+    providerCredentialPresent || configuredProvider === "codex"
+      ? configuredProvider
+      : providerOptions.includes("codex")
+        ? "codex"
+        : configuredProvider;
+  const model =
+    payload.options?.provider_default_models?.[provider] ||
+    payload.options?.provider_models?.[provider]?.[0] ||
+    form.model;
+
+  return {
+    ...form,
+    provider,
+    model,
+    timezone:
+      form.timezone ||
+      (() => {
+        try {
+          return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+        } catch {
+          return "UTC";
+        }
+      })(),
+    enabledChannels: form.enabledChannels?.length ? form.enabledChannels : ["telegram"],
+    buildContainer: true,
+    initCliAgent: true,
+    setupService: false,
   };
 }
 
@@ -656,6 +696,8 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
           jobId,
           agentId: detailAlias,
           alias: detailAlias,
+          autoSetup: true,
+          stage: "install" as const,
         };
         localStorage.setItem(PENDING_INSTALL_KEY, JSON.stringify(pending));
         setPendingInstall(pending);
@@ -682,7 +724,8 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
     let cancelled = false;
     const poll = async () => {
       try {
-        const res = await fetch(`/api/jobs/${encodeURIComponent(pendingInstall.jobId)}`, { cache: "no-store" });
+        const activeJobId = pendingInstall.setupJobId || pendingInstall.jobId;
+        const res = await fetch(`/api/jobs/${encodeURIComponent(activeJobId)}`, { cache: "no-store" });
         if (!res.ok) return;
         const job = (await res.json()) as JobPayload;
         if (cancelled) return;
@@ -690,14 +733,109 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
         const latest = await fetchInstalled();
         const installedAgent = (latest.agents || []).find((agent) => agent.alias === pendingInstall.alias);
         const status = String(job.status || "").toLowerCase();
-        if (installedAgent && status === "completed") {
+        const setupStage = Boolean(pendingInstall.setupJobId || pendingInstall.stage === "setup");
+        if (setupStage && status === "completed") {
           try {
             localStorage.removeItem(PENDING_INSTALL_KEY);
           } catch {
             // Ignore storage errors.
           }
           setPendingInstall(null);
-          if (["openclaw", "nanoclaw"].includes((installedAgent.agent_id || "").toLowerCase())) {
+          setMessage(`${pendingInstall.alias} is installed and initial setup is complete. Finish pairing if a channel needs it.`);
+          if (installedAgent && ["openclaw", "nanoclaw"].includes((installedAgent.agent_id || "").toLowerCase())) {
+            router.replace(`/agents/installed/${encodeURIComponent(installedAgent.alias)}/setup?flow=auto-setup&setupJob=${encodeURIComponent(activeJobId)}`);
+          }
+          return;
+        }
+        if (setupStage && status === "failed") {
+          try {
+            localStorage.removeItem(PENDING_INSTALL_KEY);
+          } catch {
+            // Ignore storage errors.
+          }
+          setMessage(job.message || `${pendingInstall.alias} installed, but automatic setup failed. Open setup to finish it manually.`);
+          setPendingInstall(null);
+          if (installedAgent && ["openclaw", "nanoclaw"].includes((installedAgent.agent_id || "").toLowerCase())) {
+            router.replace(`/agents/installed/${encodeURIComponent(installedAgent.alias)}/setup`);
+          }
+          return;
+        }
+        if (installedAgent && status === "completed") {
+          const agentId = String(installedAgent.agent_id || pendingInstall.agentId || "").toLowerCase();
+          if (pendingInstall.autoSetup !== false && agentId === "nanoclaw") {
+            if (cancelled) return;
+            setPendingInstallJob({
+              ...job,
+              phase: "setup",
+              message: "Install complete. Armorer is loading NanoClaw defaults and starting setup.",
+            });
+            const setupRes = await authorizedFetch(`/api/nanoclaw/setup?agent=${encodeURIComponent(installedAgent.alias)}`, {
+              method: "GET",
+            }, {
+              token,
+              onTokenChange: setToken,
+            });
+            const setupPayload = await setupRes.json().catch(() => null) as NanoClawSetupPayload | null;
+            if (!setupRes.ok || !setupPayload) {
+              try {
+                localStorage.removeItem(PENDING_INSTALL_KEY);
+              } catch {
+                // Ignore storage errors.
+              }
+              setPendingInstall(null);
+              setMessage(setupPayload?.ok === false ? "NanoClaw installed, but Armorer could not load setup defaults." : "NanoClaw installed. Open setup to finish configuration.");
+              router.replace(`/agents/installed/${encodeURIComponent(installedAgent.alias)}/setup`);
+              return;
+            }
+            const applyRes = await authorizedFetch(`/api/nanoclaw/setup?agent=${encodeURIComponent(installedAgent.alias)}`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(automaticNanoClawSetupForm(setupPayload)),
+            }, {
+              token,
+              onTokenChange: setToken,
+            });
+            const applyPayload = await applyRes.json().catch(() => null) as { job_id?: string; message?: string; detail?: string } | null;
+            if (!applyRes.ok || !applyPayload?.job_id) {
+              try {
+                localStorage.removeItem(PENDING_INSTALL_KEY);
+              } catch {
+                // Ignore storage errors.
+              }
+              setPendingInstall(null);
+              setMessage(applyPayload?.detail || applyPayload?.message || "NanoClaw installed, but automatic setup could not start.");
+              router.replace(`/agents/installed/${encodeURIComponent(installedAgent.alias)}/setup`);
+              return;
+            }
+            const nextPending: PendingInstall = {
+              ...pendingInstall,
+              alias: installedAgent.alias,
+              agentId,
+              setupJobId: applyPayload.job_id,
+              stage: "setup",
+            };
+            try {
+              localStorage.setItem(PENDING_INSTALL_KEY, JSON.stringify(nextPending));
+              localStorage.setItem("armorer.activeJobId", applyPayload.job_id);
+            } catch {
+              // Ignore storage errors.
+            }
+            setPendingInstall(nextPending);
+            setPendingInstallJob({
+              job_id: applyPayload.job_id,
+              status: "running",
+              phase: "setup",
+              message: applyPayload.message || "NanoClaw setup started. Armorer is configuring the agent now.",
+            });
+            return;
+          }
+          try {
+            localStorage.removeItem(PENDING_INSTALL_KEY);
+          } catch {
+            // Ignore storage errors.
+          }
+          setPendingInstall(null);
+          if (["openclaw", "nanoclaw"].includes(agentId)) {
             router.replace(`/agents/installed/${encodeURIComponent(installedAgent.alias)}/setup`);
           }
           return;
@@ -1131,8 +1269,10 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
 
   const pendingInstallCardVisible = Boolean(
     pendingInstall &&
-    (!agents.some((agent) => agent.alias === pendingInstall.alias) ||
-      !["completed", "failed"].includes(String(pendingInstallJob?.status || "").toLowerCase())),
+    !["completed", "failed", "cancelled"].includes(String(pendingInstallJob?.status || "").toLowerCase()) &&
+    (pendingInstall.stage === "setup" ||
+      Boolean(pendingInstall.setupJobId) ||
+      !agents.some((agent) => agent.alias === pendingInstall.alias)),
   );
   const detailPendingInstallVisible = Boolean(
     detailAlias &&
@@ -1142,7 +1282,8 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
   );
 
   return (
-    <div className="space-y-6">
+    <main className="min-h-[calc(100vh-4rem)] bg-[#070708] px-4 py-6 text-zinc-100 sm:px-6 lg:px-8">
+    <div className="mx-auto flex w-full max-w-[1680px] flex-col gap-5">
       <section className="space-y-2">
         <h1 className="text-3xl font-semibold tracking-tight text-zinc-50">Your Agents</h1>
         <p className="max-w-3xl text-sm leading-7 text-zinc-400">
@@ -1150,7 +1291,7 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
         </p>
       </section>
 
-      <section className={`${panelClass()} p-5`}>
+      <section className={`${panelClass()} p-4`}>
         <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
           <div className="text-sm leading-7 text-zinc-400">
             Authentication is handled automatically. Use{" "}
@@ -1178,14 +1319,22 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
             const activePhase = installPhaseKey(pendingInstallJob);
             const failureDetails = installFailureDetails(pendingInstallJob);
             const failed = String(pendingInstallJob?.status || "").toLowerCase() === "failed";
+            const setupStage = pendingInstall.stage === "setup" || Boolean(pendingInstall.setupJobId);
+            const liveLines = (pendingInstallJob?.recent_output || [])
+              .flatMap((entry) => String(entry || "").split("\n"))
+              .map((line) => line.trim())
+              .filter(Boolean)
+              .slice(-8);
             return (
               <>
           <div className="flex items-start justify-between gap-4">
             <div>
-              <div className="text-[11px] uppercase tracking-[0.24em] text-zinc-500">{failed ? "Install failed" : "Installing now"}</div>
+              <div className="text-[11px] uppercase tracking-[0.24em] text-zinc-500">{failed ? "Setup failed" : setupStage ? "Setting up now" : "Installing now"}</div>
               <h2 className="mt-2 text-[1.35rem] font-semibold tracking-tight text-zinc-50">{pendingInstall.alias}</h2>
               <p className="mt-2 text-sm leading-7 text-zinc-400">
-                {installSummary(pendingInstallJob, pendingInstall.alias)}
+                {setupStage
+                  ? "Armorer finished installation and is now applying the first working setup for this agent. If Telegram is enabled, pairing comes next."
+                  : installSummary(pendingInstallJob, pendingInstall.alias)}
               </p>
             </div>
             <div className={`rounded-2xl border p-3 ${failed ? "border-amber-500/20 bg-amber-500/10" : "border-emerald-500/20 bg-emerald-500/10"}`}>
@@ -1194,7 +1343,7 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
           </div>
           <div className={`mt-5 rounded-[24px] border p-5 ${failed ? "border-amber-500/20 bg-amber-500/5" : "border-zinc-800/80 bg-zinc-950/55"}`}>
             <div className="text-sm font-medium text-zinc-100">
-              {installHeadline(pendingInstallJob, pendingInstall.agentId)}
+              {setupStage ? "Applying agent setup and reusable credentials" : installHeadline(pendingInstallJob, pendingInstall.agentId)}
             </div>
             <div className="mt-2 text-sm text-zinc-400">
               {pendingInstallJob?.message || "Queued"}
@@ -1205,6 +1354,16 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
               {installStepPill("Verify", installStepState(activePhase, "verify"))}
               {installStepPill("Setup", installStepState(activePhase, "setup"))}
             </div>
+            {liveLines.length ? (
+              <div className="mt-4 overflow-hidden rounded-2xl border border-zinc-800 bg-black/35">
+                <div className="border-b border-zinc-800 px-4 py-2 text-[11px] uppercase tracking-[0.24em] text-zinc-500">
+                  Live activity
+                </div>
+                <pre className="max-h-44 overflow-auto whitespace-pre-wrap px-4 py-3 text-xs leading-5 text-zinc-300">
+                  {liveLines.join("\n")}
+                </pre>
+              </div>
+            ) : null}
             {failureDetails.length ? (
               <div className="mt-4 rounded-2xl border border-amber-500/20 bg-black/20 p-4">
                 <div className="text-[11px] uppercase tracking-[0.24em] text-amber-200/80">Why it failed</div>
@@ -1215,13 +1374,13 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
                 </div>
               </div>
             ) : null}
-            {pendingInstall.jobId ? (
+            {(pendingInstall.setupJobId || pendingInstall.jobId) ? (
               <div className="mt-4">
                 <Link
-                  href={`/jobs/${encodeURIComponent(pendingInstall.jobId)}`}
+                  href={`/jobs/${encodeURIComponent(pendingInstall.setupJobId || pendingInstall.jobId)}`}
                   className="inline-flex items-center gap-2 rounded-2xl border border-zinc-700 px-4 py-2 text-sm text-zinc-200 hover:bg-zinc-800"
                 >
-                  View terminal output
+                  View full job log
                 </Link>
               </div>
             ) : null}
@@ -1232,7 +1391,7 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
         </section>
       ) : null}
 
-      <section className="grid gap-4 xl:grid-cols-2">
+      <section className="grid gap-3">
         {visibleAgents.map((agent) => {
           const runCommands = (agent.run_commands || [])
             .map((entry) => String(entry?.label || entry?.command || "").trim())
@@ -1259,7 +1418,7 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
               pendingUninstall.alias === agent.alias &&
               !["completed", "failed"].includes(String(pendingUninstallJob?.status || "").toLowerCase()),
           );
-          const runBlockedBySetup = isOpenClaw && setupRequired;
+          const runBlockedBySetup = Boolean(setupRequired);
           const isExpanded = setupAgentAlias === agent.alias && isOpenClaw;
           const isNanoExpanded = nanoSetupAgentAlias === agent.alias && isNanoClaw;
           const accessLabel = dashboardAccessLabel(agent);
@@ -1311,7 +1470,7 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
                 ]
               : [];
           return (
-            <article key={agent.alias} className={`${panelClass()} p-5`}>
+            <article key={agent.alias} className={`${panelClass()} p-4`}>
               <div className="flex items-start justify-between gap-3">
                 <div>
                   <div className="text-[11px] uppercase tracking-[0.24em] text-zinc-500">Managed agent</div>
@@ -1320,7 +1479,7 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
                 </div>
                 <div className="flex flex-wrap justify-end gap-2">
                   {statusPill(statusLabel, statusTone)}
-                  {isOpenClaw
+                  {isOpenClaw || isNanoClaw
                     ? statusPill(
                         isUninstalling ? "Removing" : isInstalling ? "Install in progress" : setupRequired ? "Setup required" : "Configured",
                         isUninstalling ? "warn" : isInstalling ? "warn" : setupRequired ? "warn" : "good",
@@ -1331,7 +1490,7 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
 
               <p className="mt-4 text-sm leading-7 text-zinc-300">{agent.description || "No description available."}</p>
 
-              <dl className="mt-5 grid gap-3 text-sm text-zinc-300 sm:grid-cols-2">
+              <dl className="mt-4 grid gap-3 text-sm text-zinc-300 sm:grid-cols-2 xl:grid-cols-4">
                 <div>
                   <dt className="text-[11px] uppercase tracking-[0.24em] text-zinc-500">Runtime</dt>
                   <dd className="mt-1">{statusSummary}</dd>
@@ -1403,7 +1562,7 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
                   </>
                 ) : null}
                 {remoteTailscale ? (
-                  <div className="sm:col-span-2">
+                  <div className="sm:col-span-2 xl:col-span-4">
                     <dt className="text-[11px] uppercase tracking-[0.24em] text-zinc-500">Remote access</dt>
                     <dd className="mt-1 text-zinc-300">
                       Accessible from any of your tailnet devices. Private access, not public internet exposure.
@@ -1422,10 +1581,10 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
                     ) : null}
                   </div>
                 ) : null}
-                {isOpenClaw && setupRequired && !isInstalling && !isUninstalling ? (
-                  <div className="sm:col-span-2">
+                {(isOpenClaw || isNanoClaw) && setupRequired && !isInstalling && !isUninstalling ? (
+                  <div className="sm:col-span-2 xl:col-span-4">
                     <dt className="text-[11px] uppercase tracking-[0.24em] text-zinc-500">Next step</dt>
-                    <dd className="mt-1 text-amber-200">Finish OpenClaw setup before starting the agent.</dd>
+                    <dd className="mt-1 text-amber-200">Finish {isNanoClaw ? "NanoClaw" : "OpenClaw"} setup before starting the agent.</dd>
                   </div>
                 ) : null}
               </dl>
@@ -1672,6 +1831,10 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
                               placeholder="Optional Anthropic-compatible base URL"
                             />
                           </div>
+                        ) : nanoSetupForm.provider === "codex" ? (
+                          <div className="mt-4 rounded-2xl border border-emerald-500/25 bg-emerald-500/10 px-4 py-3 text-sm leading-6 text-emerald-100">
+                            Codex uses local Codex authentication on this machine, not an OpenAI API key. Run <span className="font-mono">codex login</span> locally if Codex is not authenticated yet.
+                          </div>
                         ) : nanoSetupForm.provider !== "ollama" ? (
                           <div className="mt-4">
                             <input
@@ -1781,45 +1944,10 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
                     </div>
 
                     <div className="rounded-[22px] border border-zinc-800/80 bg-zinc-900/70 p-4">
-                      <div className="text-sm font-medium text-zinc-100">Runtime setup actions</div>
+                      <div className="text-sm font-medium text-zinc-100">Runtime prep</div>
                       <p className="mt-1 text-sm leading-7 text-zinc-400">
-                        Infrastructure steps stay last. Native OS service install is off because Armorer already owns runtime start/stop.
+                        Armorer automatically builds/verifies the NanoClaw container image and creates default local routing during apply. Native service install stays off so Armorer remains the runtime manager.
                       </p>
-                      <div className="mt-4 space-y-3">
-                        <label className="flex items-start gap-3 rounded-2xl border border-zinc-800/70 bg-zinc-950/60 p-3 text-sm text-zinc-200">
-                          <input
-                            type="checkbox"
-                            checked={nanoSetupForm.buildContainer}
-                            onChange={(event) => setNanoSetupForm((current) => current ? { ...current, buildContainer: event.target.checked } : current)}
-                          />
-                          <span>
-                            Build or verify NanoClaw container image
-                            <span className="mt-1 block text-xs leading-5 text-zinc-500">Required before NanoClaw can create isolated per-agent containers.</span>
-                          </span>
-                        </label>
-                        <label className="flex items-start gap-3 rounded-2xl border border-zinc-800/70 bg-zinc-950/60 p-3 text-sm text-zinc-200">
-                          <input
-                            type="checkbox"
-                            checked={nanoSetupForm.initCliAgent}
-                            onChange={(event) => setNanoSetupForm((current) => current ? { ...current, initCliAgent: event.target.checked } : current)}
-                          />
-                          <span>
-                            Create local CLI agent wiring
-                            <span className="mt-1 block text-xs leading-5 text-zinc-500">Creates NanoClaw’s scratch CLI identity and message routing.</span>
-                          </span>
-                        </label>
-                        <label className="flex items-start gap-3 rounded-2xl border border-amber-500/20 bg-amber-500/10 p-3 text-sm text-amber-100">
-                          <input
-                            type="checkbox"
-                            checked={nanoSetupForm.setupService}
-                            onChange={(event) => setNanoSetupForm((current) => current ? { ...current, setupService: event.target.checked } : current)}
-                          />
-                          <span>
-                            Install NanoClaw native OS service
-                            <span className="mt-1 block text-xs leading-5 text-amber-100/70">Optional. Usually leave this off so Armorer remains the single runtime manager.</span>
-                          </span>
-                        </label>
-                      </div>
                     </div>
                     </div>
                   </div>
@@ -1828,7 +1956,7 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
                     <div className="flex items-start gap-3">
                       <ShieldCheck className="mt-0.5 h-4 w-4 text-emerald-300" />
                       <div className="text-sm leading-7 text-zinc-300">
-                        Review: Armorer will configure provider <span className="font-medium text-zinc-100">{nanoSetupForm.provider}</span>, model <span className="font-medium text-zinc-100">{nanoSetupForm.model}</span>, {nanoSetupForm.enabledChannels.length} channel{nanoSetupForm.enabledChannels.length === 1 ? "" : "s"}, then run NanoClaw environment checks, {nanoSetupForm.buildContainer ? "build/verify the container image, " : ""}write timezone <span className="font-medium text-zinc-100">{nanoSetupForm.timezone}</span>, and {nanoSetupForm.initCliAgent ? "create local CLI routing" : "skip CLI routing"}.
+                        Review: Armorer will configure provider <span className="font-medium text-zinc-100">{nanoSetupForm.provider}</span>, model <span className="font-medium text-zinc-100">{nanoSetupForm.model}</span>, {nanoSetupForm.enabledChannels.length} channel{nanoSetupForm.enabledChannels.length === 1 ? "" : "s"}, write timezone <span className="font-medium text-zinc-100">{nanoSetupForm.timezone}</span>, then automatically prepare NanoClaw runtime and local routing.
                       </div>
                     </div>
                   </div>
@@ -2115,5 +2243,6 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
         </section>
       ) : null}
     </div>
+    </main>
   );
 }
