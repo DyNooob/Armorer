@@ -5,7 +5,8 @@ import type { AppRegistryEntry } from "@armorer/shared";
 
 import { resolveArmorerAppSpec, resolveInstallRoot, type ArmorerPlaybook, type PlaybookCommand } from "./catalog.js";
 import { ArmorerConfigStore } from "./config.js";
-import { ArmorerJobRunner, type CommandJobResult } from "./jobs.js";
+import { ArmorerJobRunner, type CommandJobResult, type JobObservabilityParent } from "./jobs.js";
+import { emitObservabilityEvent, ensureObservabilityGatewayRuntime, observabilityEnvForAgent } from "./observability.js";
 import { readRegistry, removeRegistryEntry, upsertRegistryEntry } from "./registry.js";
 import { ArmorerCoreStorage } from "./storage.js";
 
@@ -23,6 +24,7 @@ export interface LifecycleJobOptions {
   waitForCompletion?: boolean;
   storage?: ArmorerCoreStorage;
   projectRoot?: string;
+  observabilityParent?: JobObservabilityParent;
 }
 
 export function lifecycleEnabled(): boolean {
@@ -86,7 +88,16 @@ async function startInstallJob(options: LifecycleJobOptions): Promise<CommandJob
     cwd: projectRoot,
     description: `Installing ${alias}...`,
     waitForCompletion: options.waitForCompletion,
+    observability: {
+      traceType: "managed_app_install",
+      agentId: playbook.id,
+      agentAlias: alias,
+      source: "armorer-lifecycle",
+      name: `Install ${alias}`,
+      parent: options.observabilityParent
+    },
     onComplete: async (completed) => {
+      await recordLifecycleObservability("install", alias, playbook.id, completed, options.storage);
       if (completed.ok) {
         await upsertRegistryEntry(registryEntryForInstall(alias, installDir, playbook), options.storage?.paths.configDir);
       }
@@ -100,6 +111,7 @@ async function startInstallJob(options: LifecycleJobOptions): Promise<CommandJob
 
 async function startRunJob(options: LifecycleJobOptions): Promise<CommandJobResult> {
   const app = await requireInstalled(options.agent, options.storage);
+  await ensureObservabilityGatewayRuntime({ configDir: options.storage?.paths.configDir }).catch(() => undefined);
   const mode = String(options.mode || "background").toLowerCase();
   if (String(app.install_type || "").toLowerCase() === "host-process") {
     return startHostProcessRunJob(app, options, mode);
@@ -109,7 +121,21 @@ async function startRunJob(options: LifecycleJobOptions): Promise<CommandJobResu
     command: ["docker", "compose", "up", "-d", ...startupServices(app)],
     cwd: app.install_path,
     description: `Starting ${app.name}...`,
-    waitForCompletion: options.waitForCompletion
+    env: observabilityEnvForAgent({
+      agentId: String(app.agent_id || app.name),
+      agentAlias: app.name,
+      source: `${app.agent_id || app.name}:lifecycle`
+    }),
+    waitForCompletion: options.waitForCompletion,
+    observability: {
+      traceType: "managed_app_setup",
+      agentId: String(app.agent_id || app.name),
+      agentAlias: app.name,
+      source: "armorer-lifecycle",
+      name: `Run ${app.name}`,
+      parent: options.observabilityParent
+    },
+    onComplete: async (completed) => recordLifecycleObservability("run", app.name, String(app.agent_id || app.name), completed, options.storage)
   });
 }
 
@@ -133,7 +159,16 @@ async function startStopJob(options: LifecycleJobOptions): Promise<CommandJobRes
       command: ["bash", "-c", script],
       cwd: app.install_path,
       description: `Stopping ${app.name}...`,
-      waitForCompletion: options.waitForCompletion
+      waitForCompletion: options.waitForCompletion,
+      observability: {
+        traceType: "managed_app_setup",
+        agentId: String(app.agent_id || app.name),
+        agentAlias: app.name,
+        source: "armorer-lifecycle",
+        name: `Stop ${app.name}`,
+        parent: options.observabilityParent
+      },
+      onComplete: async (completed) => recordLifecycleObservability("stop", app.name, String(app.agent_id || app.name), completed, options.storage)
     });
   }
   return new ArmorerJobRunner(options.storage).runCommandJob({
@@ -141,7 +176,16 @@ async function startStopJob(options: LifecycleJobOptions): Promise<CommandJobRes
     command: ["docker", "compose", "down"],
     cwd: app.install_path,
     description: `Stopping ${app.name}...`,
-    waitForCompletion: options.waitForCompletion
+    waitForCompletion: options.waitForCompletion,
+    observability: {
+      traceType: "managed_app_setup",
+      agentId: String(app.agent_id || app.name),
+      agentAlias: app.name,
+      source: "armorer-lifecycle",
+      name: `Stop ${app.name}`,
+      parent: options.observabilityParent
+    },
+    onComplete: async (completed) => recordLifecycleObservability("stop", app.name, String(app.agent_id || app.name), completed, options.storage)
   });
 }
 
@@ -159,7 +203,16 @@ async function startUninstallJob(options: LifecycleJobOptions): Promise<CommandJ
     cwd: resolve(options.projectRoot || process.cwd()),
     description: `Uninstalling ${app.name}...`,
     waitForCompletion: options.waitForCompletion,
+    observability: {
+      traceType: "managed_app_setup",
+      agentId: String(app.agent_id || app.name),
+      agentAlias: app.name,
+      source: "armorer-lifecycle",
+      name: `Uninstall ${app.name}`,
+      parent: options.observabilityParent
+    },
     onComplete: async (completed) => {
+      await recordLifecycleObservability("uninstall", app.name, String(app.agent_id || app.name), completed, options.storage);
       if (completed.ok) await removeRegistryEntry(app.name, options.storage?.paths.configDir);
     }
   });
@@ -181,7 +234,7 @@ async function startHostProcessRunJob(app: AppRegistryEntry, options: LifecycleJ
         "set -euo pipefail",
         `mkdir -p ${sh(hostStateDir)}`,
         `cd ${sh(app.install_path)}`,
-        `nohup bash -c ${sh(command)} >> ${sh(logPath)} 2>&1 &`,
+        `nohup bash -c ${sh(`exec ${command}`)} >> ${sh(logPath)} 2>&1 &`,
         "pid=$!",
         `printf '%s' "$pid" > ${sh(pidPath)}`,
         `node -e ${sh("const fs=require('fs'); const p=process.argv[1]; const row={pid:Number(process.argv[2]),log_path:process.argv[3],started_at:Date.now()/1000}; fs.writeFileSync(p, JSON.stringify(row,null,2)+'\\n');")} ${sh(statePath)} "$pid" ${sh(logPath)}`,
@@ -194,7 +247,16 @@ async function startHostProcessRunJob(app: AppRegistryEntry, options: LifecycleJ
     cwd: app.install_path,
     env: await runtimeEnvForApp(app, options.storage),
     description: `Starting ${app.name}...`,
-    waitForCompletion: options.waitForCompletion
+    waitForCompletion: options.waitForCompletion,
+    observability: {
+      traceType: "managed_app_setup",
+      agentId: String(app.agent_id || app.name),
+      agentAlias: app.name,
+      source: "armorer-lifecycle",
+      name: `Run ${app.name}`,
+      parent: options.observabilityParent
+    },
+    onComplete: async (completed) => recordLifecycleObservability("run", app.name, String(app.agent_id || app.name), completed, options.storage)
   });
 }
 
@@ -202,19 +264,62 @@ async function runtimeEnvForApp(app: AppRegistryEntry, storage?: ArmorerCoreStor
   if (String(app.agent_id || "").toLowerCase() !== "nanoclaw") return {};
   const vault = recordValue(app.armorer_vault);
   const secretKeys = recordValue(vault?.secret_keys);
-  if (!secretKeys) return {};
   const store = new ArmorerConfigStore({ configDir: storage?.paths.configDir });
   const env: Record<string, string> = {};
   const appEnv = loadAppEnv(app.install_path);
-  for (const key of ["WEBHOOK_PORT", "TZ", "NANOCLAW_PROVIDER", "NANOCLAW_MODEL", "PROVIDER", "MODEL", "ONECLI_URL", "CODEX_MODEL"]) {
+  for (const key of [
+    "WEBHOOK_PORT",
+    "TZ",
+    "NANOCLAW_PROVIDER",
+    "NANOCLAW_MODEL",
+    "PROVIDER",
+    "MODEL",
+    "ONECLI_URL",
+    "CODEX_MODEL",
+    "ARMORER_OBSERVABILITY_ENDPOINT",
+    "ARMORER_AGENT_ID",
+    "ARMORER_AGENT_ALIAS",
+    "ARMORER_SESSION_ID",
+    "ARMORER_TRACE_SOURCE"
+  ]) {
     if (appEnv[key]) env[key] = appEnv[key];
   }
+  Object.assign(env, observabilityEnvForAgent({
+    agentId: String(app.agent_id || app.name),
+    agentAlias: app.name,
+    source: `${app.agent_id || app.name}:runtime`
+  }));
   Object.assign(env, dockerClientEnv());
-  for (const [envKey, vaultKey] of Object.entries(secretKeys)) {
+  for (const [envKey, vaultKey] of Object.entries(secretKeys || {})) {
     const value = await store.getKey(String(vaultKey || ""));
     if (value) env[String(envKey)] = value;
   }
   return env;
+}
+
+async function recordLifecycleObservability(
+  action: LifecycleAction,
+  alias: string,
+  agentId: string,
+  completed: CommandJobResult,
+  storage?: ArmorerCoreStorage
+): Promise<void> {
+  await emitObservabilityEvent({
+    configDir: storage?.paths.configDir,
+    agent_alias: alias,
+    agent_id: agentId,
+    source: "armorer-lifecycle",
+    event_type: "lifecycle",
+    subtype: action,
+    severity: completed.ok ? "info" : "error",
+    message: `${action} ${completed.ok ? "completed" : "failed"} for ${alias}`,
+    payload: {
+      action,
+      ok: completed.ok,
+      returncode: completed.returncode,
+      job_id: completed.job_id
+    }
+  }).catch(() => undefined);
 }
 
 function dockerClientEnv(): Record<string, string> {

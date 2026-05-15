@@ -16,6 +16,7 @@ const links = [
   { href: "/agents/installed", label: "Your Agents" },
   { href: "/alerts", label: "Alerts" },
   { href: "/runtime-events", label: "Operations", activePrefixes: ["/runtime-events", "/jobs"] },
+  { href: "/observability", label: "Traces" },
   { href: "/connections", label: "Vault" },
   { href: "/settings", label: "Settings" },
 ];

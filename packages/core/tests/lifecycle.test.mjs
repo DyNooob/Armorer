@@ -9,6 +9,7 @@ import test from "node:test";
 import { ArmorerCoreStorage, readRegistry, startLifecycleJob } from "../dist/index.js";
 
 const execFileAsync = promisify(execFile);
+process.env.ARMORER_OBSERVABILITY_AUTOSTART = "0";
 
 test("installs from a playbook through the TypeScript lifecycle", async () => {
   const fixture = await makeLifecycleFixture("install");
@@ -25,6 +26,32 @@ test("installs from a playbook through the TypeScript lifecycle", async () => {
   assert.equal(registry["demo-one"].agent_id, "demo");
   assert.equal(registry["demo-one"].install_type, "host-process");
   assert.match(await readFile(join(fixture.installRoot, "demo-one", "setup.txt"), "utf8"), /setup ran/);
+});
+
+test("lifecycle jobs persist observability parent context", async () => {
+  const fixture = await makeLifecycleFixture("parent");
+  const result = await startLifecycleJob({
+    action: "install",
+    agent: "demo",
+    alias: "demo-parent",
+    storage: fixture.storage,
+    projectRoot: fixture.projectRoot,
+    observabilityParent: {
+      parentTraceId: "trace-parent-1",
+      parentSpanId: "span-parent-1",
+      initiator: "armorer-agent",
+      initiatorSessionId: "session-parent-1"
+    }
+  });
+
+  assert.equal(result.ok, true);
+  const job = JSON.parse(await readFile(join(fixture.configDir, "jobs", `${result.job_id}.json`), "utf8"));
+  assert.deepEqual(job.observability_parent, {
+    parent_trace_id: "trace-parent-1",
+    parent_span_id: "span-parent-1",
+    initiator: "armorer-agent",
+    initiator_session_id: "session-parent-1"
+  });
 });
 
 test("runs, stops, and uninstalls a host-process app through TypeScript", async () => {

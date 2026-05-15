@@ -101,6 +101,12 @@ export interface JobRecord {
   worker_pid?: number | null;
   returncode?: number | null;
   result?: JsonValue;
+  observability_parent?: {
+    parent_trace_id?: string;
+    parent_span_id?: string;
+    initiator?: string;
+    initiator_session_id?: string;
+  };
 }
 
 export type VaultProvider = "legacy" | "armorer" | string;

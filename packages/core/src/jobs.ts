@@ -1,10 +1,19 @@
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 
 import type { JobRecord } from "@armorer/shared";
 
+import { emitObservabilityEvent, emitObservabilitySpan, emitObservabilityTrace } from "./observability.js";
 import { sanitizeTextForDisplay } from "./redaction.js";
 import { ArmorerCoreStorage } from "./storage.js";
+
+export interface JobObservabilityParent {
+  parentTraceId?: string;
+  parentSpanId?: string;
+  initiator?: string;
+  initiatorSessionId?: string;
+  emitLinkSpan?: boolean;
+}
 
 export interface CommandJobOptions {
   type: string;
@@ -15,6 +24,14 @@ export interface CommandJobOptions {
   storage?: ArmorerCoreStorage;
   recentOutputLimit?: number;
   waitForCompletion?: boolean;
+  observability?: {
+    traceType: "managed_app_install" | "managed_app_setup" | string;
+    agentId?: string;
+    agentAlias?: string;
+    source?: string;
+    name?: string;
+    parent?: JobObservabilityParent;
+  };
   onComplete?: (result: CommandJobResult) => Promise<void> | void;
 }
 
@@ -34,6 +51,7 @@ export class ArmorerJobRunner {
     const recent: string[] = [];
     const recentLimit = options.recentOutputLimit ?? 60;
     const commandText = options.command.map((part) => quoteCommandPart(part)).join(" ");
+    const parent = normalizeJobObservabilityParent(options.observability?.parent);
     await this.storage.writeJob({
       job_id: jobId,
       type: options.type,
@@ -45,7 +63,8 @@ export class ArmorerJobRunner {
       started_at: startedAt,
       recent_output: [],
       returncode: null,
-      result: null
+      result: null,
+      observability_parent: jobParentRecord(parent)
     });
 
     return new Promise((resolve) => {
@@ -78,7 +97,8 @@ export class ArmorerJobRunner {
             recent_output: [...recent],
             worker_pid: child.pid,
             returncode: null,
-            result: null
+            result: null,
+            observability_parent: jobParentRecord(parent)
           });
         });
         return writeQueue;
@@ -110,7 +130,8 @@ export class ArmorerJobRunner {
           recent_output: [...recent],
           worker_pid: child.pid,
           returncode: 1,
-          result: { ok: false, error: sanitizeTextForDisplay(error.message) }
+          result: { ok: false, error: sanitizeTextForDisplay(error.message) },
+          observability_parent: jobParentRecord(parent)
         });
         await options.onComplete?.(result);
         finish(result);
@@ -136,8 +157,41 @@ export class ArmorerJobRunner {
             ok,
             returncode: code,
             stdout_tail: sanitizeTextForDisplay(recent.join("\n").slice(-12000))
-          }
+          },
+          observability_parent: jobParentRecord(parent)
         });
+        await emitObservabilityEvent({
+          configDir: this.storage.paths.configDir,
+          source: "armorer-jobs",
+          event_type: "job",
+          subtype: options.type,
+          severity: ok ? "info" : "error",
+          message: ok ? "Job completed successfully." : summarizeFailedOutput(recent),
+          payload: {
+            job_id: jobId,
+            type: options.type,
+            phase: ok ? "done" : "failed",
+            returncode: code,
+            cwd: options.cwd,
+            recent_output: recent
+          }
+        }).catch(() => undefined);
+        if (options.observability) {
+          await recordJobTrace({
+            storage: this.storage,
+            jobId,
+            type: options.type,
+            commandText,
+            cwd: options.cwd,
+            startedAt,
+            endedAt: Date.now() / 1000,
+            ok,
+            returncode: code,
+            recent,
+            observability: options.observability,
+            parent
+          }).catch(() => undefined);
+        }
         await options.onComplete?.(result);
         finish(result);
       });
@@ -147,6 +201,160 @@ export class ArmorerJobRunner {
       }
     });
   }
+}
+
+async function recordJobTrace(options: {
+  storage: ArmorerCoreStorage;
+  jobId: string;
+  type: string;
+  commandText: string;
+  cwd?: string;
+  startedAt: number;
+  endedAt: number;
+  ok: boolean;
+  returncode: number | null;
+  recent: string[];
+  observability: NonNullable<CommandJobOptions["observability"]>;
+  parent?: JobObservabilityParent;
+}): Promise<void> {
+  const traceId = `job:${options.jobId}`;
+  const source = options.observability.source || "armorer-jobs";
+  const agentId = options.observability.agentId;
+  const agentAlias = options.observability.agentAlias;
+  await emitObservabilityTrace({
+    configDir: options.storage.paths.configDir,
+    trace_id: traceId,
+    trace_type: options.observability.traceType,
+    session_id: options.jobId,
+    agent_id: agentId,
+    agent_alias: agentAlias,
+    source,
+    kind: options.observability.traceType,
+    name: options.observability.name || `${options.type} job`,
+    status: options.ok ? "success" : "error",
+    started_at: options.startedAt,
+    ended_at: options.endedAt,
+    latency_ms: Math.max(0, Math.round((options.endedAt - options.startedAt) * 1000)),
+    attributes: {
+      job_id: options.jobId,
+      job_type: options.type,
+      command: options.commandText,
+      cwd: options.cwd,
+      returncode: options.returncode,
+      parent_trace_id: options.parent?.parentTraceId,
+      parent_span_id: options.parent?.parentSpanId,
+      initiator: options.parent?.initiator,
+      initiator_session_id: options.parent?.initiatorSessionId
+    }
+  });
+  if (options.parent?.parentTraceId && options.parent.emitLinkSpan !== false) {
+    await emitLinkedJobSpan({
+      storage: options.storage,
+      parent: options.parent,
+      jobId: options.jobId,
+      type: options.type,
+      commandText: options.commandText,
+      cwd: options.cwd,
+      startedAt: options.startedAt,
+      endedAt: options.endedAt,
+      ok: options.ok,
+      returncode: options.returncode,
+      recent: options.recent,
+      source,
+      agentId,
+      agentAlias,
+      name: options.observability.name || `${options.type} job`
+    });
+  }
+  const rootSpanId = stableSpanId(traceId, "job-root");
+  await emitObservabilitySpan({
+    configDir: options.storage.paths.configDir,
+    trace_id: traceId,
+    span_id: rootSpanId,
+    session_id: options.jobId,
+    agent_id: agentId,
+    agent_alias: agentAlias,
+    source,
+    span_type: "job",
+    name: options.observability.name || `${options.type} job`,
+    status: options.ok ? "success" : "error",
+    started_at: options.startedAt,
+    ended_at: options.endedAt,
+    latency_ms: Math.max(0, Math.round((options.endedAt - options.startedAt) * 1000)),
+    payload: { job_id: options.jobId, job_type: options.type, returncode: options.returncode }
+  });
+  const lines = options.recent.slice(-50);
+  for (const [index, line] of lines.entries()) {
+    const lineStarted = options.startedAt + Math.min(Math.max(index * 0.05, 0.001), Math.max(options.endedAt - options.startedAt, 0.001));
+    await emitObservabilitySpan({
+      configDir: options.storage.paths.configDir,
+      trace_id: traceId,
+      span_id: stableSpanId(traceId, `line:${index}:${line}`),
+      parent_span_id: rootSpanId,
+      session_id: options.jobId,
+      agent_id: agentId,
+      agent_alias: agentAlias,
+      source,
+      span_type: setupSpanTypeForLine(line),
+      name: shortLineName(line),
+      status: /error|failed|exception|denied/i.test(line) ? "error" : "observed",
+      started_at: lineStarted,
+      ended_at: lineStarted + 0.01,
+      latency_ms: 10,
+      payload: { line, index }
+    });
+  }
+}
+
+async function emitLinkedJobSpan(options: {
+  storage: ArmorerCoreStorage;
+  parent: JobObservabilityParent;
+  jobId: string;
+  type: string;
+  commandText: string;
+  cwd?: string;
+  startedAt: number;
+  endedAt: number;
+  ok: boolean;
+  returncode: number | null;
+  recent: string[];
+  source: string;
+  agentId?: string;
+  agentAlias?: string;
+  name: string;
+}): Promise<void> {
+  await emitObservabilitySpan({
+    configDir: options.storage.paths.configDir,
+    trace_id: options.parent.parentTraceId || "",
+    span_id: stableSpanId(options.parent.parentTraceId || "", `linked-job:${options.jobId}`),
+    parent_span_id: options.parent.parentSpanId,
+    session_id: options.parent.initiatorSessionId,
+    agent_id: options.agentId,
+    agent_alias: options.agentAlias,
+    source: options.source,
+    span_type: "linked_job",
+    name: `Job: ${options.name}`,
+    status: options.ok ? "success" : "error",
+    started_at: options.startedAt,
+    ended_at: options.endedAt,
+    latency_ms: Math.max(0, Math.round((options.endedAt - options.startedAt) * 1000)),
+    input: {
+      command: options.commandText,
+      cwd: options.cwd
+    },
+    output: {
+      job_id: options.jobId,
+      status: options.ok ? "completed" : "failed",
+      returncode: options.returncode,
+      recent_output: options.recent.slice(-12)
+    },
+    payload: {
+      job_id: options.jobId,
+      job_trace_id: `job:${options.jobId}`,
+      job_type: options.type,
+      initiator: options.parent.initiator || "unknown"
+    }
+  });
 }
 
 export async function runCommandJob(options: CommandJobOptions): Promise<CommandJobResult> {
@@ -159,6 +367,50 @@ function phaseForLine(line: string): string {
   if (/config|setup|saving/.test(lowered)) return "configuring";
   if (/success|complete|ready|health/.test(lowered)) return "verifying";
   return "running";
+}
+
+function setupSpanTypeForLine(line: string): string {
+  const lowered = line.toLowerCase();
+  if (/clone|fetching repo|checking out/.test(lowered)) return "clone";
+  if (/pnpm|npm|corepack|installing.*dependenc|dependency/.test(lowered)) return "dependency_install";
+  if (/docker|image|compose|buildx|container/.test(lowered)) return "docker_build";
+  if (/validat|check|health|typecheck/.test(lowered)) return "setup_validation";
+  if (/credential|vault|secret|token|api key/.test(lowered)) return "credential_save";
+  if (/provider|auth|codex|gemini|openai|ollama|opencode/.test(lowered)) return "provider_auth_check";
+  if (/telegram|pair|bot/.test(lowered)) return "telegram_pairing";
+  if (/setup|config|saving|appl/.test(lowered)) return "apply_setup";
+  if (/start|run|ready|reachable/.test(lowered)) return "run_start_verification";
+  if (/error|failed|exception|denied/i.test(line)) return "error";
+  return "job_log";
+}
+
+function shortLineName(line: string): string {
+  return line.length > 96 ? `${line.slice(0, 93)}...` : line;
+}
+
+function normalizeJobObservabilityParent(parent?: JobObservabilityParent): JobObservabilityParent | undefined {
+  if (!parent?.parentTraceId) return undefined;
+  return {
+    parentTraceId: String(parent.parentTraceId || "").trim(),
+    parentSpanId: String(parent.parentSpanId || "").trim() || undefined,
+    initiator: String(parent.initiator || "").trim() || undefined,
+    initiatorSessionId: String(parent.initiatorSessionId || "").trim() || undefined,
+    emitLinkSpan: parent.emitLinkSpan
+  };
+}
+
+function jobParentRecord(parent?: JobObservabilityParent): JobRecord["observability_parent"] {
+  if (!parent?.parentTraceId) return undefined;
+  return {
+    parent_trace_id: parent.parentTraceId,
+    parent_span_id: parent.parentSpanId,
+    initiator: parent.initiator,
+    initiator_session_id: parent.initiatorSessionId
+  };
+}
+
+function stableSpanId(traceId: string, key: string): string {
+  return createHash("sha256").update(`${traceId}:${key}`).digest("hex").slice(0, 24);
 }
 
 function summarizeFailedOutput(recent: string[]): string {
