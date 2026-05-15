@@ -340,7 +340,13 @@ dev_install() {
       kill "$old_pid" 2>/dev/null || true
     fi
   fi
-  (PORT="$PORT" corepack pnpm start > "$HOME/.armorer/ui.log" 2>&1 & echo "$!" > "$HOME/.armorer/ui.pid")
+  (nohup env PORT="$PORT" corepack pnpm start > "$HOME/.armorer/ui.log" 2>&1 & echo "$!" > "$HOME/.armorer/ui.pid")
+  sleep 2
+  new_pid="$(cat "$HOME/.armorer/ui.pid" 2>/dev/null || true)"
+  if [ -z "$new_pid" ] || ! kill -0 "$new_pid" 2>/dev/null; then
+    tail -n 80 "$HOME/.armorer/ui.log" 2>/dev/null || true
+    fail "Armorer UI exited during startup"
+  fi
   log "Armorer development UI is ready at http://127.0.0.1:$PORT"
 }
 

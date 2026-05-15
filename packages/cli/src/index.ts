@@ -21,6 +21,7 @@ declare const process: {
 };
 
 export async function main(argv = process.argv.slice(2)): Promise<void> {
+  if (argv[0] === "--") argv = argv.slice(1);
   if (argv.includes("--contract-version")) {
     process.stdout.write(`${ARMORER_CONTRACT_VERSION}\n`);
     return;
