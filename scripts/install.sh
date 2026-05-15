@@ -326,7 +326,9 @@ dev_install() {
   sync_source
 
   cd "$INSTALL_DIR"
-  corepack enable
+  if ! corepack enable >/dev/null 2>&1; then
+    log "Skipping global Corepack shim setup; using 'corepack pnpm' directly."
+  fi
   corepack pnpm install --frozen-lockfile
   corepack pnpm build
   corepack pnpm --filter armorer-ui-selfhost build
