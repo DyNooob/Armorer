@@ -53,6 +53,10 @@ test("exposes Armorer Ops tools for lifecycle, setup, vault, channels, and telem
     "armorer_apply_nanoclaw_setup",
     "armorer_apply_openclaw_setup",
     "armorer_vault_save_model_credential",
+    "armorer_vault_connections",
+    "armorer_vault_connection_grant",
+    "armorer_gmail_search",
+    "armorer_notion_search",
     "armorer_channels_update",
     "armorer_telegram_start_pairing",
     "armorer_runtime_events"

@@ -64,6 +64,10 @@ pnpm typecheck
 pnpm --filter armorer-ui-selfhost build
 ```
 
+Source/development runs also need Rust/Cargo for the native Armorer gateway.
+`pnpm dev`, `pnpm start`, and `pnpm build` run a gateway preflight that uses
+the packaged gateway when available or builds `crates/armorer-gateway` locally.
+
 Use the CLI directly from the workspace:
 
 ```bash

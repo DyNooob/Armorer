@@ -288,6 +288,20 @@ ensure_node() {
   fail "Node.js 22+ with corepack is required for --dev. Install Node.js, then rerun this installer."
 }
 
+ensure_rust() {
+  if have cargo; then
+    return 0
+  fi
+  if [ "$OS" = "darwin" ]; then
+    ensure_homebrew
+    log "Installing Rust for the local Armorer development gateway..."
+    brew install rust
+    have cargo || fail "Rust install did not put cargo on PATH"
+    return 0
+  fi
+  fail "Rust/Cargo is required for --dev because the Armorer gateway is native. Install Rust, then rerun this installer."
+}
+
 sync_source() {
   mkdir -p "$(dirname "$INSTALL_DIR")"
   if [ -d "$INSTALL_DIR/.git" ]; then
@@ -308,6 +322,7 @@ dev_install() {
   ensure_git
   ensure_runtime
   ensure_node
+  ensure_rust
   sync_source
 
   cd "$INSTALL_DIR"
