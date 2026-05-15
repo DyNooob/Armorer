@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 
 import { armorerChannelsSummary, startArmorerChannelPairing, unpairArmorerChannel, updateArmorerChannels } from "./channels.js";
+import { ensureObservabilityGatewayRuntime } from "./observability.js";
 import { resolveArmorerConfigDir, writeJsonAtomic } from "./storage.js";
 import { ArmorerVaultStore, armorerVaultCustomSecretKey } from "./vault.js";
 
@@ -456,6 +457,7 @@ export async function armorerVaultRuntimeSummary(options: ArmorerConfigStoreOpti
 }
 
 export async function updateArmorerVaultModelCredential(payload: JsonRecord, options: ArmorerConfigStoreOptions = {}): Promise<JsonRecord> {
+  const store = new ArmorerConfigStore(options);
   const provider = String(payload.provider || "").trim().toLowerCase();
   const model = String(payload.model || "").trim();
   if (!provider) return { ok: false, message: "Model provider is required." };
@@ -463,7 +465,7 @@ export async function updateArmorerVaultModelCredential(payload: JsonRecord, opt
   if (!model) return { ok: false, message: "Model id is required." };
   const requiredKey = PROVIDER_KEY_MAP[provider] || "";
   const apiKey = String(payload.api_key || payload.apiKey || payload.value || "").trim();
-  if (requiredKey && !apiKey && !(await new ArmorerConfigStore(options).getKey(requiredKey))) {
+  if (requiredKey && !apiKey && !(await store.getKey(requiredKey))) {
     return { ok: false, message: `${requiredKey} is required for ${provider}.` };
   }
   const llm: JsonRecord = { provider, model };
@@ -472,7 +474,11 @@ export async function updateArmorerVaultModelCredential(payload: JsonRecord, opt
   if ("custom_base_url" in payload) llm.custom_base_url = String(payload.custom_base_url || "").trim();
   if ("custom_api_format" in payload) llm.custom_api_format = String(payload.custom_api_format || "").trim();
   await updateSettings({ llm }, options);
-  return armorerVaultSummary(options);
+  const [summary, collector] = await Promise.all([
+    armorerVaultSummary(options),
+    ensureSetupObservabilityCollector(store)
+  ]);
+  return { ...summary, collector };
 }
 
 export async function deleteArmorerVaultModelCredential(provider: string, options: ArmorerConfigStoreOptions = {}): Promise<JsonRecord> {
@@ -483,6 +489,51 @@ export async function deleteArmorerVaultModelCredential(provider: string, option
   await store.setKey(requiredKey, "");
   await store.armorerVault.deleteModelCredential(normalized);
   return armorerVaultSummary(options);
+}
+
+async function ensureSetupObservabilityCollector(store: ArmorerConfigStore): Promise<JsonRecord> {
+  const enabled = boolSetting(await store.getKey("ARMORER_OTEL_COLLECTOR_ENABLED"), true);
+  if (!enabled) {
+    return {
+      ok: false,
+      status: "disabled",
+      message: "Observability collector autostart is disabled in telemetry settings."
+    };
+  }
+  const runtime = await ensureObservabilityGatewayRuntime({ configDir: store.configDir });
+  const endpoint = String(runtime.endpoint || "").trim();
+  if (!endpoint || runtime.ok === false) {
+    return {
+      ok: false,
+      status: String(runtime.status || "unavailable"),
+      runtime,
+      message: String(runtime.message || "Observability collector could not be started.")
+    };
+  }
+  try {
+    const response = await fetch(`${endpoint.replace(/\/+$/, "")}/status`, {
+      cache: "no-store",
+      signal: AbortSignal.timeout(1500)
+    });
+    const payload = recordValue(await response.json().catch(() => ({}))) || {};
+    const online = Boolean(response.ok && payload.service === "armorer-gateway");
+    return {
+      ok: online,
+      status: online ? "online" : "unhealthy",
+      endpoint,
+      runtime,
+      health: payload,
+      message: online ? "Observability collector is online." : "Observability collector started but failed its status check."
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      status: "unreachable",
+      endpoint,
+      runtime,
+      message: error instanceof Error ? error.message : "Observability collector status check failed."
+    };
+  }
 }
 
 export async function upsertArmorerVaultCustomSecret(payload: JsonRecord, options: ArmorerConfigStoreOptions = {}): Promise<JsonRecord> {

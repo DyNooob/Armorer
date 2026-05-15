@@ -6,6 +6,7 @@ dist/
 packages/*/dist/
 web/armorer-ui-selfhost/.next/
 web/armorer-ui-selfhost/out/
+target/
 
 # Test and coverage output
 coverage/

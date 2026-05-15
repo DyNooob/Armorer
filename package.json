@@ -5,7 +5,8 @@
   "type": "module",
   "packageManager": "pnpm@10.0.0",
   "scripts": {
-    "build": "pnpm --filter @armorer/shared build && pnpm --filter @armorer/core build && pnpm --filter @armorer/agent-flue build && pnpm --filter @armorer/cli build",
+    "build": "pnpm build:gateway && pnpm --filter @armorer/shared build && pnpm --filter @armorer/core build && pnpm --filter @armorer/agent-flue build && pnpm --filter @armorer/cli build",
+    "build:gateway": "cargo build -p armorer-gateway",
     "dev": "pnpm --filter armorer-ui-selfhost dev",
     "start": "pnpm --filter armorer-ui-selfhost start",
     "armorer": "pnpm --filter @armorer/cli exec armorer",
