@@ -115,6 +115,70 @@ test("NanoClaw run injects Armorer Vault secrets without changing .env", async (
     const env = await readFile(join(installDir, ".env"), "utf8");
     assert.doesNotMatch(env, /sk-ant-runtime/);
   } finally {
+    await sleep(100);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("NanoClaw MiniMax run injects MINIMAX_API_KEY without OPENAI_API_KEY fallback", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-nanoclaw-run-minimax-vault-"));
+  const previousOpenAiKey = process.env.OPENAI_API_KEY;
+  try {
+    delete process.env.OPENAI_API_KEY;
+    const configDir = join(root, "config");
+    const installDir = join(root, "nanoclaw");
+    await mkdir(configDir, { recursive: true });
+    await mkdir(installDir, { recursive: true });
+    await writeFile(join(installDir, ".env"), "NANOCLAW_DISPLAY_NAME=Operator\n");
+    const runCommand = [
+      "node -e",
+      JSON.stringify(
+        "require('fs').writeFileSync('runtime-env.json', JSON.stringify({ minimax: process.env.MINIMAX_API_KEY || '', openai: process.env.OPENAI_API_KEY || '' }))"
+      )
+    ].join(" ");
+    await writeFile(
+      join(configDir, "registry.json"),
+      JSON.stringify({
+        nanoclaw: {
+          name: "nanoclaw",
+          install_path: installDir,
+          agent_id: "nanoclaw",
+          install_type: "host-process",
+          run_commands: [{ category: "run", service: "host", command: runCommand }],
+          app_config_state: {},
+          vault_provider: "armorer",
+          armorer_vault: {
+            secret_keys: { MINIMAX_API_KEY: "NANOCLAW__MINIMAX_API_KEY" }
+          }
+        }
+      })
+    );
+
+    const storage = new ArmorerCoreStorage({ configDir });
+    await applyNanoclawSetup(
+      "nanoclaw",
+      {
+        displayName: "Operator",
+        agentName: "Terminal Agent",
+        provider: "minimax",
+        model: "MiniMax-M2.7",
+        providerApiKey: "sk-minimax-runtime"
+      },
+      { configDir, storage }
+    );
+
+    const run = await startLifecycleJob({ action: "run", agent: "nanoclaw", storage, mode: "foreground", waitForCompletion: true });
+    assert.equal(run.ok, true);
+    const runtime = JSON.parse(await readFile(join(installDir, "runtime-env.json"), "utf8"));
+    assert.equal(runtime.minimax, "sk-minimax-runtime");
+    assert.equal(runtime.openai, "");
+    const env = await readFile(join(installDir, ".env"), "utf8");
+    assert.doesNotMatch(env, /MINIMAX_API_KEY=/);
+    assert.doesNotMatch(env, /sk-minimax-runtime/);
+  } finally {
+    if (previousOpenAiKey === undefined) delete process.env.OPENAI_API_KEY;
+    else process.env.OPENAI_API_KEY = previousOpenAiKey;
+    await sleep(100);
     await rm(root, { recursive: true, force: true });
   }
 });
@@ -208,6 +272,14 @@ test("OpenClaw and NanoClaw setup support Minimax provider secrets", async () =>
       })
     );
     const storage = new ArmorerCoreStorage({ configDir });
+    const beforeNanoClaw = await nanoclawSetupSummary("nanoclaw", { configDir, storage });
+    assert.equal(beforeNanoClaw.options.providers.includes("minimax"), true);
+    assert.equal(beforeNanoClaw.options.installed_providers.includes("minimax"), true);
+    assert.deepEqual(beforeNanoClaw.options.provider_models.minimax, ["MiniMax-M2.7"]);
+    assert.equal(beforeNanoClaw.options.provider_default_models.minimax, "MiniMax-M2.7");
+    assert.equal(beforeNanoClaw.options.provider_secret_routes.minimax.key, "MINIMAX_API_KEY");
+    assert.deepEqual(beforeNanoClaw.defaults.enabled_channels, []);
+
     const openclaw = await applyOpenclawSetup(
       "openclaw",
       { provider: "minimax", model: "MiniMax-M2.7", providerApiKey: "mm-openclaw", telegramEnabled: false },
@@ -228,6 +300,58 @@ test("OpenClaw and NanoClaw setup support Minimax provider secrets", async () =>
     );
     assert.equal(nanoclaw.ok, true);
     assert.equal(nanoclaw.armorer_vault.secret_keys.MINIMAX_API_KEY, "NANOCLAW__MINIMAX_API_KEY");
+  } finally {
+    await sleep(100);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("NanoClaw setup persists explicit no-channel intent", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-nanoclaw-no-channels-"));
+  try {
+    const configDir = join(root, "config");
+    const installDir = join(root, "nanoclaw");
+    await mkdir(configDir, { recursive: true });
+    await mkdir(installDir, { recursive: true });
+    await writeFile(
+      join(configDir, "registry.json"),
+      JSON.stringify({
+        nanoclaw: {
+          name: "nanoclaw",
+          install_path: installDir,
+          agent_id: "nanoclaw",
+          install_type: "host-process",
+          app_config_state: {}
+        }
+      })
+    );
+
+    const storage = new ArmorerCoreStorage({ configDir });
+    const before = await nanoclawSetupSummary("nanoclaw", { configDir, storage });
+    assert.deepEqual(before.channels.enabled, []);
+    assert.deepEqual(before.defaults.enabled_channels, []);
+
+    const applied = await applyNanoclawSetup(
+      "nanoclaw",
+      {
+        displayName: "Operator",
+        agentName: "Terminal Agent",
+        provider: "claude",
+        model: "claude-sonnet-4-6",
+        anthropicApiKey: "sk-ant-no-channel",
+        enabledChannels: []
+      },
+      { configDir, storage }
+    );
+    assert.equal(applied.ok, true);
+
+    const registry = await readRegistry(configDir);
+    assert.deepEqual(registry.nanoclaw.channels_enabled, []);
+    assert.deepEqual(registry.nanoclaw.app_config_state.enabled_channels, []);
+
+    const after = await nanoclawSetupSummary("nanoclaw", { configDir, storage });
+    assert.deepEqual(after.channels.enabled, []);
+    assert.deepEqual(after.defaults.enabled_channels, []);
   } finally {
     await sleep(100);
     await rm(root, { recursive: true, force: true });

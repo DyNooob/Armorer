@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -11,12 +12,36 @@ import { resolveArmorerConfigDir, writeJsonAtomic } from "./storage.js";
 import { ArmorerVaultStore, armorerVaultCustomSecretKey } from "./vault.js";
 
 type JsonRecord = Record<string, unknown>;
+type FetchLike = (
+  url: string,
+  init?: {
+    method?: string;
+    headers?: Record<string, string>;
+    body?: string;
+    signal?: AbortSignal;
+  }
+) => Promise<{
+  ok: boolean;
+  status: number;
+  statusText?: string;
+  text: () => Promise<string>;
+}>;
 
 const execFileAsync = promisify(execFile);
 
 export interface ArmorerConfigStoreOptions {
   configDir?: string;
   secretBackend?: "armorer" | "local";
+}
+
+interface VerifyLlmConnectionOptions extends ArmorerConfigStoreOptions {
+  fetch?: FetchLike;
+  live?: boolean;
+  timeoutMs?: number;
+}
+
+interface UpdateSettingsOptions extends VerifyLlmConnectionOptions {
+  skipLlmValidation?: boolean;
 }
 
 export interface SecretMetadata {
@@ -54,7 +79,6 @@ export const DEFAULT_MODELS: Record<string, string> = {
   "openai-codex": "gpt-5.5",
   anthropic: "claude-sonnet-4-6",
   gemini: "gemini-2.5-flash",
-  google: "gemini-3.1-pro-preview",
   openrouter: "openai/gpt-5.5",
   groq: "llama-3.3-70b-versatile",
   xai: "grok-4",
@@ -69,7 +93,6 @@ export const CURATED_MODELS: Record<string, string[]> = {
   "openai-codex": ["gpt-5.5", "gpt-5.4", "gpt-5.4-mini"],
   anthropic: ["claude-opus-4-6", "claude-sonnet-4-6", "claude-haiku-4-5"],
   gemini: ["gemini-3.1-pro-preview", "gemini-3-flash-preview", "gemini-2.5-pro", "gemini-2.5-flash"],
-  google: ["gemini-3.1-pro-preview", "gemini-3-flash-preview", "gemini-2.5-pro", "gemini-2.5-flash"],
   openrouter: ["openai/gpt-5.5", "openai/gpt-5.4", "openai/gpt-5.4-mini", "google/gemini-2.5-pro"],
   groq: ["llama-3.3-70b-versatile", "openai/gpt-oss-120b", "qwen/qwen3-32b"],
   xai: ["grok-4", "grok-3", "grok-3-fast", "grok-3-mini"],
@@ -91,6 +114,18 @@ const LLM_SECRET_KEYS = [
   "MINIMAX_API_KEY",
   "XIAOMI_API_KEY"
 ];
+
+const OPENAI_COMPATIBLE_VALIDATION_BASE_URLS: Record<string, string> = {
+  openai: "https://api.openai.com/v1",
+  openrouter: "https://openrouter.ai/api/v1",
+  groq: "https://api.groq.com/openai/v1",
+  xai: "https://api.x.ai/v1",
+  mistral: "https://api.mistral.ai/v1",
+  cerebras: "https://api.cerebras.ai/v1",
+  xiaomi: "https://api.mini-max.chat/v1"
+};
+
+const envWriteLocks = new Map<string, Promise<void>>();
 
 function codexAuthPresent(): boolean {
   return existsSync(join(homedir(), ".codex", "auth.json"));
@@ -143,7 +178,16 @@ export class ArmorerConfigStore {
   async writeEnv(values: Record<string, string>): Promise<void> {
     await this.ensureFiles();
     const lines = Object.entries(values).map(([key, value]) => `${key}=${value}`);
-    await writeFile(this.envPath, `${lines.join("\n")}${lines.length ? "\n" : ""}`, "utf8");
+    await writeTextAtomic(this.envPath, `${lines.join("\n")}${lines.length ? "\n" : ""}`);
+  }
+
+  async updateEnv(mutator: (env: Record<string, string>) => void | Promise<void>): Promise<Record<string, string>> {
+    return withEnvWriteLock(this.envPath, async () => {
+      const env = await this.loadEnv();
+      await mutator(env);
+      await this.writeEnv(env);
+      return env;
+    });
   }
 
   async loadVault(): Promise<VaultPayload> {
@@ -207,18 +251,16 @@ export class ArmorerConfigStore {
         delete vault.secret_sources[normalized];
       }
       await this.saveVault(vault);
-      const env = await this.loadEnv();
-      if (normalized in env) {
-        delete env[normalized];
-        await this.writeEnv(env);
-      }
+      await this.updateEnv((env) => {
+        if (normalized in env) delete env[normalized];
+      });
       if (nextValue) process.env[normalized] = nextValue;
       else delete process.env[normalized];
       return;
     }
-    const env = await this.loadEnv();
-    env[normalized] = nextValue;
-    await this.writeEnv(env);
+    await this.updateEnv((env) => {
+      env[normalized] = nextValue;
+    });
     process.env[normalized] = nextValue;
   }
 
@@ -352,12 +394,12 @@ export async function revealSecretValue(key: string, options: ArmorerConfigStore
 }
 
 export async function fetchProviderModels(provider: string): Promise<JsonRecord> {
-  const normalized = String(provider || "").trim().toLowerCase();
+  const normalized = canonicalProvider(provider);
   return { ok: true, provider: normalized, models: latestModels(normalized) };
 }
 
-export async function verifyLlmConnection(payload: JsonRecord, options: ArmorerConfigStoreOptions = {}): Promise<JsonRecord> {
-  const provider = String(payload.provider || "").trim().toLowerCase();
+export async function verifyLlmConnection(payload: JsonRecord, options: VerifyLlmConnectionOptions = {}): Promise<JsonRecord> {
+  const provider = canonicalProvider(payload.provider);
   const model = String(payload.model || "").trim();
   if (!provider) return { ok: false, message: "Choose a provider first." };
   if (!(provider in CURATED_MODELS)) {
@@ -368,16 +410,44 @@ export async function verifyLlmConnection(payload: JsonRecord, options: ArmorerC
   const requiredKey = PROVIDER_KEY_MAP[provider] || "";
   const providedKey = String(payload.api_key || "").trim();
   const configuredKey = requiredKey ? await new ArmorerConfigStore(options).getKey(requiredKey) : "";
+  const apiKey = providedKey || configuredKey;
   if (provider === "openai-codex" && !codexAuthPresent()) {
     return {
       ok: false,
       message: "Codex uses local Codex auth. Run `codex login` so ~/.codex/auth.json exists, then retry."
     };
   }
-  if (requiredKey && !providedKey && !configuredKey) {
+  if (requiredKey && !apiKey) {
     return { ok: false, message: `${requiredKey} is required for ${provider}.` };
   }
-  return { ok: true, message: "Configuration has the required provider, model, and credential fields." };
+  if (shouldLiveValidateProvider(provider, options.live)) {
+    const live = await liveValidateLlmProvider({
+      provider,
+      model,
+      apiKey,
+      fetch: options.fetch,
+      timeoutMs: options.timeoutMs,
+      customBaseUrl: String(payload.custom_base_url || "").trim(),
+      customApiFormat: String(payload.custom_api_format || "").trim()
+    });
+    if (!live.ok) return live;
+    return {
+      ok: true,
+      provider,
+      model,
+      validated: true,
+      live: true,
+      message: live.message || `${provider}/${model} validated successfully.`
+    };
+  }
+  return {
+    ok: true,
+    provider,
+    model,
+    validated: provider === "openai-codex",
+    live: false,
+    message: "Configuration has the required provider, model, and credential fields."
+  };
 }
 
 export async function armorerGatewayHealth(configDir?: string): Promise<JsonRecord> {
@@ -439,7 +509,7 @@ export async function armorerVaultSummary(options: ArmorerConfigStoreOptions = {
 
 export async function armorerVaultRuntimeSummary(options: ArmorerConfigStoreOptions = {}): Promise<JsonRecord> {
   const store = new ArmorerConfigStore(options);
-  const provider = (await store.getKey("MODEL_PROVIDER")).toLowerCase();
+  const provider = canonicalProvider(await store.getKey("MODEL_PROVIDER"));
   const requiredKey = PROVIDER_KEY_MAP[provider] || "";
   const modelReady = provider === "openai-codex"
     ? codexAuthPresent()
@@ -455,8 +525,8 @@ export async function armorerVaultRuntimeSummary(options: ArmorerConfigStoreOpti
   });
 }
 
-export async function updateArmorerVaultModelCredential(payload: JsonRecord, options: ArmorerConfigStoreOptions = {}): Promise<JsonRecord> {
-  const provider = String(payload.provider || "").trim().toLowerCase();
+export async function updateArmorerVaultModelCredential(payload: JsonRecord, options: VerifyLlmConnectionOptions = {}): Promise<JsonRecord> {
+  const provider = canonicalProvider(payload.provider);
   const model = String(payload.model || "").trim();
   if (!provider) return { ok: false, message: "Model provider is required." };
   if (!(provider in CURATED_MODELS)) return { ok: false, message: `${provider} is not currently supported by the Armorer agent.` };
@@ -466,17 +536,19 @@ export async function updateArmorerVaultModelCredential(payload: JsonRecord, opt
   if (requiredKey && !apiKey && !(await new ArmorerConfigStore(options).getKey(requiredKey))) {
     return { ok: false, message: `${requiredKey} is required for ${provider}.` };
   }
+  const validation = await verifyLlmConnection({ ...payload, provider, model, api_key: apiKey }, options);
+  if (validation.ok === false) return validation;
   const llm: JsonRecord = { provider, model };
   if (requiredKey && apiKey) llm[requiredKey] = apiKey;
   if ("ollama_base_url" in payload) llm.ollama_base_url = String(payload.ollama_base_url || "").trim();
   if ("custom_base_url" in payload) llm.custom_base_url = String(payload.custom_base_url || "").trim();
   if ("custom_api_format" in payload) llm.custom_api_format = String(payload.custom_api_format || "").trim();
-  await updateSettings({ llm }, options);
+  await updateSettings({ llm }, { ...options, skipLlmValidation: true });
   return armorerVaultSummary(options);
 }
 
 export async function deleteArmorerVaultModelCredential(provider: string, options: ArmorerConfigStoreOptions = {}): Promise<JsonRecord> {
-  const normalized = String(provider || "").trim().toLowerCase();
+  const normalized = canonicalProvider(provider);
   const requiredKey = PROVIDER_KEY_MAP[normalized] || "";
   if (!normalized || !requiredKey) return { ok: false, message: "Model provider with a stored credential is required." };
   const store = new ArmorerConfigStore(options);
@@ -525,12 +597,16 @@ export async function unpairArmorerVaultTelegram(options: ArmorerConfigStoreOpti
   return unpairArmorerChannel("telegram", options);
 }
 
-export async function updateSettings(payload: JsonRecord, options: ArmorerConfigStoreOptions = {}): Promise<JsonRecord> {
+export async function updateSettings(payload: JsonRecord, options: UpdateSettingsOptions = {}): Promise<JsonRecord> {
   const store = new ArmorerConfigStore(options);
   const guardSettings = await loadGuardSettings(store.configDir);
   const llm = recordValue(payload.llm);
   if (llm) {
-    if ("provider" in llm) await store.setKey("MODEL_PROVIDER", String(llm.provider || "").trim().toLowerCase());
+    if (!options.skipLlmValidation) {
+      const validation = await validateLlmSettingsMutation(store, llm, options);
+      if (validation.ok === false) return validation;
+    }
+    if ("provider" in llm) await store.setKey("MODEL_PROVIDER", canonicalProvider(llm.provider));
     if ("model" in llm) {
       const model = String(llm.model || "").trim();
       await store.setKey("Armorer_MODEL", model);
@@ -545,7 +621,7 @@ export async function updateSettings(payload: JsonRecord, options: ArmorerConfig
     for (const key of LLM_SECRET_KEYS) {
       if (key in llm) await store.setKey(key, String(llm[key] || "").trim());
     }
-    const provider = String(("provider" in llm ? llm.provider : await store.getKey("MODEL_PROVIDER")) || "").trim().toLowerCase();
+    const provider = canonicalProvider(("provider" in llm ? llm.provider : await store.getKey("MODEL_PROVIDER")) || "");
     const model = String(("model" in llm ? llm.model : (await store.getKey("Armorer_MODEL")) || (await store.getKey("ARMORER_MODEL"))) || "").trim();
     const requiredKey = PROVIDER_KEY_MAP[provider] || "";
     if (provider && model && requiredKey) {
@@ -668,8 +744,12 @@ async function structuredSettingsPayload(
   secretSettings: JsonRecord[],
   guardSettings: JsonRecord
 ): Promise<JsonRecord> {
-  const provider = (await store.getKey("MODEL_PROVIDER")).toLowerCase();
+  const env = await store.loadEnv();
+  const rawProvider = await store.getKey("MODEL_PROVIDER");
+  const provider = canonicalProvider(rawProvider);
   const model = (await store.getKey("Armorer_MODEL")) || (await store.getKey("ARMORER_MODEL"));
+  const providerSource = "MODEL_PROVIDER" in env ? "env_file" : rawProvider ? "environment" : "";
+  const modelSource = "Armorer_MODEL" in env || "ARMORER_MODEL" in env ? "env_file" : model ? "environment" : "";
   const requiredKey = PROVIDER_KEY_MAP[provider] || "";
   const modelChoices = latestModels(provider, model);
   const providerModelChoices = Object.fromEntries(
@@ -684,7 +764,11 @@ async function structuredSettingsPayload(
   return {
     llm: {
       provider,
+      provider_source: providerSource,
+      provider_persisted: providerSource === "env_file",
       model,
+      model_source: modelSource,
+      model_persisted: modelSource === "env_file",
       ollama_base_url: (await store.getKey("OLLAMA_BASE_URL")) || "",
       custom_base_url: (await store.getKey("CUSTOM_LLM_BASE_URL")) || "",
       custom_api_format: (await store.getKey("CUSTOM_LLM_API_FORMAT")) || "openai",
@@ -796,8 +880,40 @@ async function saveGuardSettings(configDir: string, settings: JsonRecord): Promi
   await writeJsonAtomic(join(configDir, "guard_settings.json"), settings);
 }
 
+async function validateLlmSettingsMutation(
+  store: ArmorerConfigStore,
+  llm: JsonRecord,
+  options: VerifyLlmConnectionOptions
+): Promise<JsonRecord> {
+  const provider = canonicalProvider("provider" in llm ? llm.provider : await store.getKey("MODEL_PROVIDER"));
+  const model = String(
+    ("model" in llm ? llm.model : (await store.getKey("Armorer_MODEL")) || (await store.getKey("ARMORER_MODEL"))) || ""
+  ).trim();
+  const requiredKey = PROVIDER_KEY_MAP[provider] || "";
+  const apiKey = requiredKey
+    ? keyValueFromRecord(llm, requiredKey) || String(llm.api_key || llm.apiKey || llm.value || "").trim()
+    : "";
+  return verifyLlmConnection(
+    {
+      ...llm,
+      provider,
+      model,
+      api_key: apiKey,
+      custom_base_url: "custom_base_url" in llm ? llm.custom_base_url : await store.getKey("CUSTOM_LLM_BASE_URL"),
+      ollama_base_url: "ollama_base_url" in llm ? llm.ollama_base_url : await store.getKey("OLLAMA_BASE_URL"),
+      custom_api_format: "custom_api_format" in llm ? llm.custom_api_format : await store.getKey("CUSTOM_LLM_API_FORMAT")
+    },
+    options
+  );
+}
+
+function canonicalProvider(value: unknown): string {
+  const normalized = String(value || "").trim().toLowerCase();
+  return normalized === "google" ? "gemini" : normalized;
+}
+
 function latestModels(provider: string, current = ""): string[] {
-  const normalized = String(provider || "").trim().toLowerCase();
+  const normalized = canonicalProvider(provider);
   const out = [...(CURATED_MODELS[normalized] || [])];
   const defaultModel = DEFAULT_MODELS[normalized] || "";
   for (const value of [current, defaultModel]) {
@@ -805,6 +921,176 @@ function latestModels(provider: string, current = ""): string[] {
     if (model && !out.includes(model)) out.push(model);
   }
   return out;
+}
+
+function shouldLiveValidateProvider(provider: string, requested?: boolean): boolean {
+  if (requested === false) return false;
+  if (requested === true) return provider !== "openai-codex";
+  return provider === "gemini" || provider === "minimax";
+}
+
+async function liveValidateLlmProvider(input: {
+  provider: string;
+  model: string;
+  apiKey: string;
+  fetch?: FetchLike;
+  timeoutMs?: number;
+  customBaseUrl?: string;
+  customApiFormat?: string;
+}): Promise<JsonRecord> {
+  const fetchImpl = input.fetch || (globalThis as typeof globalThis & { fetch?: FetchLike }).fetch;
+  if (!fetchImpl) return { ok: false, provider: input.provider, model: input.model, message: "No fetch implementation is available for live validation." };
+  if (input.provider === "gemini") return validateGeminiProvider(input, fetchImpl);
+  if (input.provider === "minimax") return validateMinimaxProvider(input, fetchImpl);
+  if (input.provider === "anthropic") return validateAnthropicProvider(input, fetchImpl);
+  if (input.provider in OPENAI_COMPATIBLE_VALIDATION_BASE_URLS) return validateOpenAiCompatibleProvider(input, fetchImpl);
+  return { ok: true, provider: input.provider, model: input.model, live: false, message: "Provider fields are valid." };
+}
+
+async function validateGeminiProvider(input: { provider: string; model: string; apiKey: string; timeoutMs?: number }, fetchImpl: FetchLike): Promise<JsonRecord> {
+  const model = input.model.replace(/^models\//, "");
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(input.apiKey)}`;
+  const response = await fetchWithTimeout(fetchImpl, url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      contents: [{ role: "user", parts: [{ text: "ping" }] }],
+      generationConfig: { maxOutputTokens: 1, temperature: 0 }
+    })
+  }, input.timeoutMs);
+  if (!response.ok) return validationHttpError(input.provider, input.model, response);
+  return { ok: true, provider: input.provider, model: input.model, message: "Gemini key and model validated." };
+}
+
+async function validateMinimaxProvider(input: { provider: string; model: string; apiKey: string; timeoutMs?: number }, fetchImpl: FetchLike): Promise<JsonRecord> {
+  const response = await fetchWithTimeout(fetchImpl, "https://api.minimax.io/anthropic/v1/messages", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "Authorization": `Bearer ${input.apiKey}`,
+      "anthropic-version": "2023-06-01"
+    },
+    body: JSON.stringify({
+      model: input.model,
+      max_tokens: 1,
+      messages: [{ role: "user", content: "ping" }]
+    })
+  }, input.timeoutMs);
+  if (!response.ok) return validationHttpError(input.provider, input.model, response);
+  return { ok: true, provider: input.provider, model: input.model, message: "Minimax key and model validated." };
+}
+
+async function validateAnthropicProvider(
+  input: { provider: string; model: string; apiKey: string; timeoutMs?: number; customBaseUrl?: string },
+  fetchImpl: FetchLike
+): Promise<JsonRecord> {
+  const baseUrl = String(input.customBaseUrl || "https://api.anthropic.com").replace(/\/+$/, "");
+  const response = await fetchWithTimeout(fetchImpl, `${baseUrl}/v1/messages`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-api-key": input.apiKey,
+      "anthropic-version": "2023-06-01"
+    },
+    body: JSON.stringify({
+      model: input.model,
+      max_tokens: 1,
+      messages: [{ role: "user", content: "ping" }]
+    })
+  }, input.timeoutMs);
+  if (!response.ok) return validationHttpError(input.provider, input.model, response);
+  return { ok: true, provider: input.provider, model: input.model, message: `${input.provider}/${input.model} validated.` };
+}
+
+async function validateOpenAiCompatibleProvider(
+  input: { provider: string; model: string; apiKey: string; timeoutMs?: number; customBaseUrl?: string },
+  fetchImpl: FetchLike
+): Promise<JsonRecord> {
+  const configuredBaseUrl = OPENAI_COMPATIBLE_VALIDATION_BASE_URLS[input.provider] || "";
+  const baseUrl = String(input.customBaseUrl || configuredBaseUrl).replace(/\/+$/, "");
+  const response = await fetchWithTimeout(fetchImpl, `${baseUrl}/chat/completions`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "Authorization": `Bearer ${input.apiKey}`
+    },
+    body: JSON.stringify({
+      model: input.model,
+      messages: [{ role: "user", content: "ping" }],
+      max_tokens: 1,
+      temperature: 0
+    })
+  }, input.timeoutMs);
+  if (!response.ok) return validationHttpError(input.provider, input.model, response);
+  return { ok: true, provider: input.provider, model: input.model, message: `${input.provider}/${input.model} validated.` };
+}
+
+async function fetchWithTimeout(
+  fetchImpl: FetchLike,
+  url: string,
+  init: NonNullable<Parameters<FetchLike>[1]>,
+  timeoutMs = 8000
+): Promise<Awaited<ReturnType<FetchLike>>> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetchImpl(url, { ...init, signal: controller.signal });
+  } catch (error) {
+    if (error instanceof Error && error.name === "AbortError") {
+      return { ok: false, status: 408, statusText: "timeout", text: async () => "" };
+    }
+    const message = error instanceof Error ? error.message : "Request failed";
+    return { ok: false, status: 0, statusText: sanitizeValidationMessage(message), text: async () => "" };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function validationHttpError(provider: string, model: string, response: Awaited<ReturnType<FetchLike>>): Promise<JsonRecord> {
+  const status = response.status || 0;
+  const statusText = sanitizeValidationMessage(response.statusText || "");
+  return {
+    ok: false,
+    provider,
+    model,
+    status,
+    validated: false,
+    live: true,
+    message: status === 408
+      ? `${provider}/${model} validation timed out.`
+      : `${provider}/${model} validation failed with HTTP ${status}${statusText ? ` ${statusText}` : ""}.`
+  };
+}
+
+function sanitizeValidationMessage(value: string): string {
+  return String(value || "")
+    .replace(/AIza[0-9A-Za-z_-]+/g, "[redacted]")
+    .replace(/sk-[0-9A-Za-z_-]+/g, "[redacted]")
+    .slice(0, 180);
+}
+
+async function withEnvWriteLock<T>(envPath: string, fn: () => Promise<T>): Promise<T> {
+  const previous = envWriteLocks.get(envPath) || Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolveRelease) => {
+    release = resolveRelease;
+  });
+  const chained = previous.then(() => current, () => current);
+  envWriteLocks.set(envPath, chained);
+  await previous.catch(() => undefined);
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (envWriteLocks.get(envPath) === chained) envWriteLocks.delete(envPath);
+  }
+}
+
+async function writeTextAtomic(path: string, contents: string): Promise<void> {
+  await mkdir(dirname(path), { recursive: true });
+  const tmp = `${path}.${process.pid}.${Date.now()}.${randomUUID()}.tmp`;
+  await writeFile(tmp, contents, "utf8");
+  await rename(tmp, path);
 }
 
 function recordValue(value: unknown): JsonRecord | null {

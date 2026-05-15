@@ -35,6 +35,7 @@ const OPENCLAW_PROVIDER_MODELS: Record<string, string[]> = {
   openai: ["gpt-5.5", "gpt-5.4", "gpt-5.4-mini", "gpt-5", "gpt-4.1"],
   anthropic: ["claude-opus-4-6", "claude-sonnet-4-6", "claude-haiku-4-5"],
   gemini: ["gemini-3.1-pro-preview", "gemini-2.5-pro", "gemini-2.5-flash"],
+  google: ["gemini-3.1-pro-preview", "gemini-2.5-pro", "gemini-2.5-flash"],
   openrouter: ["openai/gpt-5.5", "openai/gpt-5.4", "anthropic/claude-sonnet-4-6", "google/gemini-2.5-pro"],
   groq: ["llama-3.3-70b-versatile", "openai/gpt-oss-120b"],
   minimax: ["MiniMax-M2.7"],
@@ -45,6 +46,7 @@ const OPENCLAW_DEFAULT_MODELS: Record<string, string> = {
   openai: "gpt-5.5",
   anthropic: "claude-sonnet-4-6",
   gemini: "gemini-2.5-flash",
+  google: "gemini-2.5-flash",
   openrouter: "openai/gpt-5.5",
   groq: "llama-3.3-70b-versatile",
   minimax: "MiniMax-M2.7",
@@ -106,7 +108,7 @@ export async function openclawSetupSummary(agent: string, options: SetupOptions 
   const state = recordValue(entry.app_config_state) || {};
   const appEnv = await loadEnvFile(join(installDir, ".env"));
   const store = new ArmorerConfigStore(options);
-  const provider = String(state.primary_provider || state.provider || appEnv.MODEL_PROVIDER || "openai").trim().toLowerCase();
+  const provider = canonicalSetupProvider(state.primary_provider || state.provider || appEnv.MODEL_PROVIDER || "openai");
   const model = String(state.default_model || state.model || appEnv.ARMORER_MODEL || OPENCLAW_DEFAULT_MODELS[provider] || "").trim();
   const enabledChannels = stringArray(state.enabled_channels, appEnv.TELEGRAM_BOT_TOKEN ? ["telegram"] : []);
   const enabledSkills = stringArray(state.enabled_skills, []);
@@ -193,7 +195,7 @@ export async function applyOpenclawSetup(agent: string, payload: JsonRecord, opt
   const resolved = await resolveInstalledApp(agent, "openclaw", options.configDir);
   if (!resolved.ok) return resolved;
   const { entry, installDir } = resolved;
-  const provider = String(payload.provider || "openai").trim().toLowerCase();
+  const provider = canonicalSetupProvider(payload.provider || "openai");
   const model = String(payload.model || OPENCLAW_DEFAULT_MODELS[provider] || "").trim();
   const telegramEnabled = Boolean(payload.telegramEnabled ?? true);
   const enabledChannels = telegramEnabled ? ["telegram"] : [];
@@ -280,6 +282,7 @@ export async function nanoclawSetupSummary(agent: string, options: SetupOptions 
   const resolved = await resolveInstalledApp(agent, "nanoclaw", options.configDir);
   if (!resolved.ok) return resolved;
   const { entry } = resolved;
+  const state = recordValue(entry.app_config_state) || {};
   const env = await loadEnvFile(join(resolved.installDir, ".env"));
   const armorerVault = recordValue(entry.armorer_vault) || {};
   const secretKeys = recordValue(armorerVault.secret_keys) || {};
@@ -303,7 +306,10 @@ export async function nanoclawSetupSummary(agent: string, options: SetupOptions 
     (env.DISCORD_PUBLIC_KEY || secretKeys.DISCORD_PUBLIC_KEY || reusableDiscordPublicKey)
   );
   const telegramPairing = await nanoclawTelegramPairingStatus(resolved.installDir);
-  const enabledChannels = [telegramConfigured ? "telegram" : "", slackConfigured ? "slack" : "", discordConfigured ? "discord" : ""].filter(Boolean);
+  const configuredChannels = [telegramConfigured ? "telegram" : "", slackConfigured ? "slack" : "", discordConfigured ? "discord" : ""].filter(Boolean);
+  const stateEnabledChannels = Array.isArray(state.enabled_channels) ? stringArray(state.enabled_channels, []) : null;
+  const topLevelEnabledChannels = entry.channels_enabled?.length ? stringArray(entry.channels_enabled, []) : null;
+  const enabledChannels = stateEnabledChannels ?? topLevelEnabledChannels ?? configuredChannels;
   return {
     ok: true,
     agent,
@@ -342,8 +348,8 @@ export async function nanoclawSetupSummary(agent: string, options: SetupOptions 
       ]
     },
     options: {
-      providers: ["claude", "codex", "opencode", "ollama"],
-      installed_providers: ["claude", "codex", "opencode", "ollama"],
+      providers: ["claude", "codex", "opencode", "minimax", "ollama"],
+      installed_providers: ["claude", "codex", "opencode", "minimax", "ollama"],
       provider_default_models: NANOCLAW_DEFAULT_MODELS,
       provider_models: NANOCLAW_PROVIDER_MODELS,
       provider_addons: [],
@@ -374,7 +380,7 @@ export async function nanoclawSetupSummary(agent: string, options: SetupOptions 
       provider,
       model: model || NANOCLAW_DEFAULT_MODELS[provider] || "claude-sonnet-4-5-20250514",
       credential_gateway: credentialGateway,
-      enabled_channels: enabledChannels.length ? enabledChannels : ["telegram"],
+      enabled_channels: enabledChannels,
       timezone: env.TZ || process.env.TZ || "UTC",
       build_container: true,
       init_cli_agent: !env.NANOCLAW_DISPLAY_NAME,
@@ -432,7 +438,7 @@ export async function applyNanoclawSetup(agent: string, payload: JsonRecord, opt
     discordApplicationId: "DISCORD_APPLICATION_ID",
     discordPublicKey: "DISCORD_PUBLIC_KEY"
   };
-  const enabledChannels = stringArray(payload.enabledChannels, ["telegram"]);
+  const enabledChannels = stringArray(payload.enabledChannels, []);
   const channelEnvKeysForEnabled = new Set<string>();
   if (enabledChannels.includes("telegram")) channelEnvKeysForEnabled.add("TELEGRAM_BOT_TOKEN");
   if (enabledChannels.includes("slack")) {
@@ -471,6 +477,13 @@ export async function applyNanoclawSetup(agent: string, payload: JsonRecord, opt
   ]);
   await updateRegistryEntry(agent, {
     ...entry,
+    channels_enabled: enabledChannels,
+    app_config_state: {
+      ...(recordValue(entry.app_config_state) || {}),
+      primary_provider: provider,
+      default_model: model,
+      enabled_channels: enabledChannels
+    },
     vault_provider: "armorer",
     armorer_vault: {
       provider: "armorer",
@@ -911,6 +924,11 @@ function nanoclawScrubLocalSecretsScript(): string {
     "console.log('[armorer] Scrubbed local NanoClaw secret files; runtime secrets stay in Armorer Vault.');",
     "NODE"
   ].join("\n");
+}
+
+function canonicalSetupProvider(value: unknown): string {
+  const provider = String(value || "").trim().toLowerCase();
+  return provider === "google" ? "gemini" : provider;
 }
 
 function nanoclawWireTelegramPairingScript(): string {

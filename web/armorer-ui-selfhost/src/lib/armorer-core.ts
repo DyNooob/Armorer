@@ -74,6 +74,8 @@ const STATUS_PROVIDER_KEYS: Record<string, string> = {
 
 export const runtime = "nodejs";
 
+const MANAGER_CHAT_TIMEOUT_MS = Number(process.env.ARMORER_MANAGER_CHAT_TIMEOUT_MS || 120000);
+
 export function coreStorage(): ArmorerCoreStorage {
   return new ArmorerCoreStorage();
 }
@@ -458,14 +460,21 @@ export async function chatPayload(body: Record<string, unknown>) {
   const redactedEffectivePrompt = redactLikelySecrets(effectivePrompt, secret?.value || "");
   const { armorerAgentToolNames, createArmorerFlueHarness } = await import("@armorer/agent-flue");
   const harness = createArmorerFlueHarness({ storage });
-  const response = await harness.runTurn({
-    session: {
-      id: sessionId,
-      source: "web",
-      metadata: JSON.parse(JSON.stringify(recordValue(body.intent) || {})),
-    },
-    prompt: effectivePrompt,
-  });
+  const response = await withTimeout(
+    harness.runTurn({
+      session: {
+        id: sessionId,
+        source: "web",
+        metadata: JSON.parse(JSON.stringify(recordValue(body.intent) || {})),
+      },
+      prompt: effectivePrompt,
+    }),
+    MANAGER_CHAT_TIMEOUT_MS,
+    {
+      status: "timeout",
+      message: "Manager chat timed out while waiting for the configured provider. Check the selected provider/model credential in Settings, then retry."
+    }
+  );
   const message = redactLikelySecrets(String(response.message || "").trim(), secret?.value || "");
   const safeResponse = redactUnknown({
     ...response,
@@ -503,6 +512,19 @@ export async function chatPayload(body: Record<string, unknown>) {
     task_id: `ts-chat:${sessionId}`,
     ...safeResponse,
   };
+}
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, fallback: T): Promise<T> {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return promise;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  return Promise.race([
+    promise,
+    new Promise<T>((resolve) => {
+      timer = setTimeout(() => resolve(fallback), timeoutMs);
+    })
+  ]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
 }
 
 function storedChatMessagePayload(message: { role: string; text: string; ts?: number }) {

@@ -61,7 +61,8 @@ type VaultPayload = {
   message?: string;
 };
 
-type SaveState = { loading: boolean; error: string; success: string };
+type SaveState = { loading: boolean; error: string; success: string; status?: string };
+type LlmValidationResult = { ok: boolean; status: string; message: string };
 
 const emptySave: SaveState = { loading: false, error: "", success: "" };
 const tabs: Array<{ id: "models" | "channels" | "secrets" | "connected" | "runtime"; label: string; icon: ComponentType<{ className?: string }> }> = [
@@ -80,6 +81,71 @@ function sectionClass() {
   return "rounded-xl border border-zinc-800/80 bg-zinc-950/55 p-5";
 }
 
+function recordValue(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
+}
+
+function providerUsesLocalAuth(provider: string): boolean {
+  const normalized = String(provider || "").trim().toLowerCase();
+  return !normalized
+    || normalized === "openai-codex"
+    || normalized === "codex"
+    || normalized === "ollama"
+    || normalized === "local"
+    || normalized === "mock"
+    || normalized === "flue"
+    || normalized.startsWith("local-");
+}
+
+function requiresHostedProviderValidation(provider: string): boolean {
+  return Boolean(String(provider || "").trim()) && !providerUsesLocalAuth(provider);
+}
+
+function normalizeLlmValidationResult(responseOk: boolean, payload: unknown): LlmValidationResult {
+  const body = recordValue(payload) || {};
+  const validation = recordValue(body.validation);
+  const validationText = typeof body.validation === "string" ? body.validation : "";
+  const rawStatus = String(validation?.status || body.status || validationText || "").trim().toLowerCase();
+  const payloadOk = typeof body.ok === "boolean" ? body.ok : undefined;
+  const validationOk = typeof validation?.ok === "boolean" ? validation.ok : undefined;
+  const statusFailed = ["fail", "error", "invalid", "reject", "missing", "required", "unauthorized", "forbidden"]
+    .some((term) => rawStatus.includes(term));
+  const ok = responseOk && payloadOk !== false && validationOk !== false && !statusFailed;
+  const message = String(validation?.message || body.message || body.detail || body.error || "").trim()
+    || (ok ? "Model credential validated." : "Model credential validation failed.");
+  return { ok, status: rawStatus || (ok ? "valid" : "invalid"), message };
+}
+
+async function verifyLlmCredential(body: Record<string, unknown>, token: string, onTokenChange: (token: string) => void): Promise<LlmValidationResult> {
+  const res = await authorizedFetch(
+    "/api/settings/verify-llm",
+    {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ ...body, live: true }),
+    },
+    { token, onTokenChange },
+  );
+  const payload = await res.json().catch(() => ({}));
+  return normalizeLlmValidationResult(res.ok, payload);
+}
+
+function isVaultPayload(value: unknown): value is VaultPayload {
+  const body = recordValue(value);
+  return Boolean(body && (recordValue(body.vault) || recordValue(body.llm) || recordValue(body.runtime)));
+}
+
+function syncResultFromPayload(payload: unknown): { ok?: boolean; message?: string } {
+  const body = recordValue(payload) || {};
+  const sync = recordValue(body.sync);
+  const warnings = Array.isArray(sync?.warnings) ? sync.warnings.map(String).filter(Boolean) : [];
+  const message = String(sync?.message || body.message || "").trim();
+  return {
+    ok: typeof sync?.ok === "boolean" ? sync.ok : typeof body.ok === "boolean" ? body.ok : undefined,
+    message: [message, warnings.length ? `Warning: ${warnings[0]}` : ""].filter(Boolean).join(" ") || undefined,
+  };
+}
+
 export default function ConnectionsPage() {
   const [payload, setPayload] = useState<VaultPayload | null>(null);
   const [token, setToken] = useState("");
@@ -90,6 +156,9 @@ export default function ConnectionsPage() {
   const [secretForm, setSecretForm] = useState({ name: "", value: "", description: "" });
 
   const feedback = (key: string) => save[key] || emptySave;
+  const clearFeedback = (key: string) => {
+    setSave((current) => current[key] ? { ...current, [key]: emptySave } : current);
+  };
 
   const load = async () => {
     const currentToken = token || (await loadInitialUiToken());
@@ -114,16 +183,23 @@ export default function ConnectionsPage() {
   const modelChoices = payload?.llm?.provider_model_choices?.[modelForm.provider] || [];
   const telegram = payload?.channels?.catalog?.find((channel) => channel.key === "telegram");
   const lockedChannels = (payload?.channels?.catalog || []).filter((channel) => channel.key !== "telegram");
+  const selectedProviderRequiresHostedValidation = requiresHostedProviderValidation(modelForm.provider);
 
   const submitModel = async (event: FormEvent) => {
     event.preventDefault();
     await runAction("model", async () => {
+      const body = { provider: modelForm.provider, model: modelForm.model, api_key: modelForm.apiKey };
+      const requiresValidation = requiresHostedProviderValidation(modelForm.provider);
+      if (requiresValidation) {
+        const validation = await verifyLlmCredential(body, token, setToken);
+        if (!validation.ok) throw new Error(`Validation failed: ${validation.message}`);
+      }
       const res = await authorizedFetch(
         "/api/vault/model-credentials",
         {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ provider: modelForm.provider, model: modelForm.model, api_key: modelForm.apiKey }),
+          body: JSON.stringify(body),
         },
         { token, onTokenChange: setToken },
       );
@@ -131,8 +207,8 @@ export default function ConnectionsPage() {
       if (!res.ok || next.ok === false) throw new Error(next.message || "Could not save model credential.");
       setPayload(next);
       setModelForm((current) => ({ ...current, apiKey: "" }));
-      return "Model credential saved in Armorer Vault.";
-    });
+      return requiresValidation ? "Model credential validated and saved in Armorer Vault." : "Model credential saved in Armorer Vault.";
+    }, requiresHostedProviderValidation(modelForm.provider) ? "Validating model credential..." : "Saving model setup...");
   };
 
   const saveTelegram = async () => {
@@ -172,9 +248,14 @@ export default function ConnectionsPage() {
     await runAction("sync", async () => {
       const res = await authorizedFetch("/api/vault/channels/telegram/sync", { method: "POST" }, { token, onTokenChange: setToken });
       const next = await res.json();
-      if (!res.ok || next.sync?.ok === false) throw new Error(next.sync?.message || "Could not check Telegram messages.");
-      setPayload(next);
-      return next.sync?.message || "Telegram messages checked.";
+      const sync = syncResultFromPayload(next);
+      if (!res.ok || sync.ok === false) throw new Error(sync.message || "Could not check Telegram messages.");
+      if (isVaultPayload(next)) {
+        setPayload(next);
+      } else {
+        await load();
+      }
+      return sync.message || "Telegram messages checked.";
     });
   };
 
@@ -218,8 +299,8 @@ export default function ConnectionsPage() {
     });
   };
 
-  async function runAction(key: string, action: () => Promise<string>) {
-    setSave((current) => ({ ...current, [key]: { loading: true, error: "", success: "" } }));
+  async function runAction(key: string, action: () => Promise<string>, status = "Working...") {
+    setSave((current) => ({ ...current, [key]: { loading: true, error: "", success: "", status } }));
     try {
       const success = await action();
       setSave((current) => ({ ...current, [key]: { loading: false, error: "", success } }));
@@ -287,6 +368,7 @@ export default function ConnectionsPage() {
                   value={modelForm.provider}
                   onChange={(event) => {
                     const provider = event.target.value;
+                    clearFeedback("model");
                     setModelForm((current) => ({
                       ...current,
                       provider,
@@ -302,7 +384,10 @@ export default function ConnectionsPage() {
                 </select>
               </Field>
               <Field label="Model">
-                <select className={inputClass()} value={modelForm.model} onChange={(event) => setModelForm((current) => ({ ...current, model: event.target.value }))}>
+                <select className={inputClass()} value={modelForm.model} onChange={(event) => {
+                  clearFeedback("model");
+                  setModelForm((current) => ({ ...current, model: event.target.value }));
+                }}>
                   {modelChoices.map((model) => (
                     <option key={model} value={model}>
                       {model}
@@ -310,19 +395,22 @@ export default function ConnectionsPage() {
                   ))}
                 </select>
               </Field>
-              <Field label={modelForm.provider === "openai-codex" ? "Credential" : payload?.llm?.required_key || "API key"}>
+              <Field label={modelForm.provider === "openai-codex" ? "Codex auth" : selectedProviderRequiresHostedValidation ? payload?.llm?.required_key || "API key" : "Local auth"}>
                 <input
                   className={inputClass()}
                   type="password"
                   value={modelForm.apiKey}
-                  onChange={(event) => setModelForm((current) => ({ ...current, apiKey: event.target.value }))}
-                  placeholder={payload?.llm?.credential_present ? "Already saved" : "Paste credential"}
-                  disabled={modelForm.provider === "openai-codex"}
+                  onChange={(event) => {
+                    clearFeedback("model");
+                    setModelForm((current) => ({ ...current, apiKey: event.target.value }));
+                  }}
+                  placeholder={modelForm.provider === "openai-codex" ? "Codex uses local auth" : selectedProviderRequiresHostedValidation ? payload?.llm?.credential_present ? "Already saved" : "Paste credential" : "No hosted key required"}
+                  disabled={!selectedProviderRequiresHostedValidation}
                 />
               </Field>
-              <button type="submit" className="inline-flex h-10 items-center justify-center gap-2 rounded-lg bg-emerald-500 px-4 text-sm font-semibold text-zinc-950 transition hover:bg-emerald-400">
+              <button type="submit" disabled={feedback("model").loading} className="inline-flex h-10 items-center justify-center gap-2 rounded-lg bg-emerald-500 px-4 text-sm font-semibold text-zinc-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:bg-zinc-800 disabled:text-zinc-500">
                 <Save className="h-4 w-4" />
-                Save
+                {feedback("model").loading ? "Saving..." : "Save"}
               </button>
             </form>
             <Feedback state={feedback("model")} />
@@ -502,7 +590,8 @@ function StatusBadge({ ok, good, bad }: { ok?: boolean; good: string; bad: strin
 }
 
 function Feedback({ state }: { state: SaveState }) {
-  if (!state.error && !state.success) return null;
+  if (!state.loading && !state.error && !state.success) return null;
+  if (state.loading) return <div className="mt-3 text-sm text-amber-100">{state.status || "Working..."}</div>;
   return <div className={`mt-3 text-sm ${state.error ? "text-rose-200" : "text-emerald-200"}`}>{state.error || state.success}</div>;
 }
 

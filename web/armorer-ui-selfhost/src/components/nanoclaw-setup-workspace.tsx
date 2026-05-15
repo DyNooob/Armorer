@@ -242,11 +242,11 @@ function newNanoClawSetupForm(payload: NanoClawSetupPayload): NanoClawSetupForm 
     anthropicApiKey: "",
     anthropicBaseUrl: "",
     credentialGateway: "armorer_vault",
-    enabledChannels: defaults.enabled_channels?.length
+    enabledChannels: Array.isArray(defaults.enabled_channels)
       ? defaults.enabled_channels
       : payload.channels?.enabled?.length
         ? payload.channels.enabled
-        : ["telegram"],
+        : [],
     telegramBotToken: "",
     slackBotToken: "",
     slackSigningSecret: "",
@@ -485,7 +485,7 @@ export function NanoClawSetupWorkspace({ alias }: { alias: string }) {
           try {
             const nextPayload = await reloadSetup(token);
             if (!cancelled) setForm(newNanoClawSetupForm(nextPayload));
-            if (!cancelled && form?.enabledChannels.includes("telegram")) setCurrentStep(5);
+            if (!cancelled) setCurrentStep(5);
           } catch {
             // The visible job completion is still useful; the next manual refresh will reload setup state.
           }
@@ -612,9 +612,10 @@ export function NanoClawSetupWorkspace({ alias }: { alias: string }) {
   };
   const selectedChannelsReady = form.enabledChannels.every(channelHasCredential);
   const telegramSelected = form.enabledChannels.includes("telegram");
+  const noChannelsSelected = form.enabledChannels.length === 0;
   const stepCompletion: Record<WizardStep, boolean> = {
     1: Boolean(form.provider && form.model && selectedProviderInstalled),
-    2: form.enabledChannels.length > 0 && selectedChannelsReady,
+    2: selectedChannelsReady,
     3: Boolean(form.displayName.trim() && form.agentName.trim() && form.timezone.trim()),
     4: false,
     5: !telegramSelected || telegramPaired,
@@ -1080,11 +1081,28 @@ export function NanoClawSetupWorkspace({ alias }: { alias: string }) {
                   <div className="text-[11px] uppercase tracking-[0.24em] text-zinc-500">Step 2</div>
                   <h2 className="mt-1 text-[1.2rem] font-semibold tracking-tight text-zinc-50">Choose messaging channels</h2>
                   <p className="mt-2 text-sm leading-7 text-zinc-400">
-                    Armorer asks for only the credentials needed by the channels you enable. Channels with native pairing stay visible, but will not block setup if upstream pairing must finish later.
+                    Armorer asks for only the credentials needed by the channels you enable. You can also start NanoClaw without messaging channels and add one later.
                   </p>
                 </div>
               </div>
               <div className="mt-5 grid gap-3 md:grid-cols-2">
+                <button
+                  type="button"
+                  onClick={() => setForm({ ...form, enabledChannels: [] })}
+                  className={`rounded-[22px] border p-4 text-left transition ${
+                    noChannelsSelected
+                      ? "border-emerald-500/35 bg-emerald-500/10"
+                      : "border-zinc-800 bg-zinc-950/60 hover:border-zinc-700"
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="font-medium text-zinc-100">No channels for now</div>
+                    {tonePill(noChannelsSelected ? "Selected" : "Optional", noChannelsSelected ? "good" : "neutral")}
+                  </div>
+                  <p className="mt-2 text-sm leading-6 text-zinc-400">
+                    Complete local NanoClaw setup without Telegram, Slack, or Discord pairing.
+                  </p>
+                </button>
                 {payload.channels.options.map((channel) => {
                   const selected = form.enabledChannels.includes(channel.key);
                   return (
@@ -1114,6 +1132,11 @@ export function NanoClawSetupWorkspace({ alias }: { alias: string }) {
                   );
                 })}
               </div>
+              {noChannelsSelected ? (
+                <div className="mt-5 rounded-2xl border border-emerald-500/20 bg-emerald-500/[0.07] px-4 py-3 text-sm leading-6 text-emerald-100/85">
+                  No channel credentials are needed for this setup. NanoClaw will be configured for local use, and messaging can be added from setup later.
+                </div>
+              ) : null}
               <div className="mt-5 grid gap-4 md:grid-cols-2">
                 {form.enabledChannels.includes("telegram") ? (
                   <div className="space-y-2">
@@ -1317,25 +1340,29 @@ export function NanoClawSetupWorkspace({ alias }: { alias: string }) {
                 <RadioTower className="mt-0.5 h-5 w-5 text-emerald-300" />
                 <div>
                   <div className="text-[11px] uppercase tracking-[0.24em] text-zinc-500">Step 5</div>
-                  <h2 className="mt-1 text-[1.2rem] font-semibold tracking-tight text-zinc-50">Pair Telegram</h2>
+                  <h2 className="mt-1 text-[1.2rem] font-semibold tracking-tight text-zinc-50">
+                    {telegramSelected ? "Pair Telegram" : "No pairing needed"}
+                  </h2>
                   <p className="mt-2 text-sm leading-7 text-zinc-400">
-                    Pairing happens after setup. Armorer must first save the Telegram token and install the NanoClaw adapter; then NanoClaw can issue a one-time code and listen for your bot message.
+                    {telegramSelected
+                      ? "Pairing happens after setup. Armorer must first save the Telegram token and install the NanoClaw adapter; then NanoClaw can issue a one-time code and listen for your bot message."
+                      : "This setup does not enable Telegram, so there is no channel pairing step to complete."}
                   </p>
                 </div>
               </div>
               <div className="mt-5 rounded-[22px] border border-zinc-800 bg-black/20 p-4">
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div>
-                    <div className="text-sm font-medium text-zinc-100">Telegram status</div>
+                    <div className="text-sm font-medium text-zinc-100">{telegramSelected ? "Telegram status" : "Channel status"}</div>
                     <p className="mt-2 text-sm leading-6 text-zinc-400">
                       {telegramSelected
                         ? "Start pairing, send the displayed code to your Telegram bot, then keep this page open until NanoClaw confirms the chat."
-                        : "Telegram is not selected for this setup. You can skip this step."}
+                        : "No messaging channels are selected. NanoClaw setup can finish without Telegram, Slack, or Discord credentials."}
                     </p>
                   </div>
                   {tonePill(
-                    telegramPaired ? "Paired" : telegramConfigured ? "Ready to pair" : telegramTokenDrafted ? "Apply setup first" : "Not configured",
-                    telegramPaired ? "good" : telegramConfigured ? "warn" : "neutral",
+                    !telegramSelected ? "Skipped" : telegramPaired ? "Paired" : telegramConfigured ? "Ready to pair" : telegramTokenDrafted ? "Apply setup first" : "Not configured",
+                    !telegramSelected || telegramPaired ? "good" : telegramConfigured ? "warn" : "neutral",
                   )}
                 </div>
               </div>
@@ -1366,22 +1393,24 @@ export function NanoClawSetupWorkspace({ alias }: { alias: string }) {
                   )}
                 </div>
               ) : null}
-              <button
-                type="button"
-                disabled={busy || telegramPaired || setupJobRunning || pairingJobRunning || !telegramSelected}
-                onClick={() => void startTelegramPairing()}
-                className="mt-5 inline-flex w-full items-center justify-center gap-2 rounded-2xl border border-emerald-500/25 bg-emerald-500/10 px-4 py-3 text-sm font-semibold text-emerald-100 hover:bg-emerald-500/15 disabled:cursor-not-allowed disabled:border-zinc-800 disabled:bg-zinc-900/60 disabled:text-zinc-500"
-              >
-                {(busy && !pairingJob) || pairingJobRunning ? <LoaderCircle className="h-4 w-4 animate-spin" /> : null}
-                {telegramPaired
-                  ? "Telegram paired"
-                  : pairingJobRunning
-                    ? "Pairing in progress"
-                    : telegramConfigured
-                      ? "Start Telegram pairing"
-                      : "Apply setup before pairing"}
-              </button>
-              {telegramPaired ? (
+              {telegramSelected ? (
+                <button
+                  type="button"
+                  disabled={busy || telegramPaired || setupJobRunning || pairingJobRunning}
+                  onClick={() => void startTelegramPairing()}
+                  className="mt-5 inline-flex w-full items-center justify-center gap-2 rounded-2xl border border-emerald-500/25 bg-emerald-500/10 px-4 py-3 text-sm font-semibold text-emerald-100 hover:bg-emerald-500/15 disabled:cursor-not-allowed disabled:border-zinc-800 disabled:bg-zinc-900/60 disabled:text-zinc-500"
+                >
+                  {(busy && !pairingJob) || pairingJobRunning ? <LoaderCircle className="h-4 w-4 animate-spin" /> : null}
+                  {telegramPaired
+                    ? "Telegram paired"
+                    : pairingJobRunning
+                      ? "Pairing in progress"
+                      : telegramConfigured
+                        ? "Start Telegram pairing"
+                        : "Apply setup before pairing"}
+                </button>
+              ) : null}
+              {!telegramSelected || telegramPaired ? (
                 <Link
                   href={`/agents/installed/${encodeURIComponent(alias)}`}
                   className="mt-3 inline-flex w-full items-center justify-center gap-2 rounded-2xl bg-emerald-500 px-4 py-3 text-sm font-semibold text-zinc-950 hover:bg-emerald-400"
@@ -1421,7 +1450,7 @@ export function NanoClawSetupWorkspace({ alias }: { alias: string }) {
               <li>1. Armorer writes NanoClaw environment values and model config.</li>
               <li>2. Optional channel credentials are persisted only when provided.</li>
               <li>3. Runtime prep runs automatically as a tracked Armorer job.</li>
-              <li>4. If Telegram is enabled, continue to Step 5 and pair the bot.</li>
+              <li>4. {telegramSelected ? "If Telegram is enabled, continue to Step 5 and pair the bot." : "No channel pairing is required for this setup."}</li>
               <li>5. Return to Your Agents to run or stop NanoClaw.</li>
             </ol>
           </div> : null}
@@ -1434,7 +1463,9 @@ export function NanoClawSetupWorkspace({ alias }: { alias: string }) {
             <div className="text-[11px] uppercase tracking-[0.22em] text-zinc-500">Step {currentStep} of {wizardSteps.length}</div>
             <div className="mt-1 text-sm text-zinc-400">
               {currentStep === 5
-                ? "Pair Telegram after setup has saved the token and installed the adapter."
+                ? telegramSelected
+                  ? "Pair Telegram after setup has saved the token and installed the adapter."
+                  : "No channel pairing is needed for this setup."
                 : stepCompletion[4]
                   ? "Ready to apply NanoClaw setup."
                   : "Finish the highlighted setup items before applying."}
@@ -1469,7 +1500,7 @@ export function NanoClawSetupWorkspace({ alias }: { alias: string }) {
                 Apply NanoClaw setup
               </button>
             ) : (
-              telegramPaired ? (
+              !telegramSelected || telegramPaired ? (
                 <Link
                   href={`/agents/installed/${encodeURIComponent(alias)}`}
                   className="inline-flex items-center gap-2 rounded-2xl bg-emerald-500 px-5 py-3 text-sm font-semibold text-zinc-950 hover:bg-emerald-400"
@@ -1480,7 +1511,7 @@ export function NanoClawSetupWorkspace({ alias }: { alias: string }) {
               ) : (
                 <button
                   type="button"
-                  disabled={busy || setupJobRunning || !telegramSelected}
+                  disabled={busy || setupJobRunning}
                   onClick={() => void startTelegramPairing()}
                   className="inline-flex items-center gap-2 rounded-2xl bg-emerald-500 px-5 py-3 text-sm font-semibold text-zinc-950 hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-60"
                 >

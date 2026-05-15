@@ -1,12 +1,19 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { ArmorerCoreStorage } from "@armorer/core";
-import { armorerAgentToolNames, createArmorerFlueHarness, flueBuiltinToolNames } from "../dist/index.js";
+import { ArmorerConfigStore, ArmorerCoreStorage } from "@armorer/core";
+import {
+  armorerAgentToolNames,
+  armorerDefaultBaseUrlFor,
+  armorerFlueProviderFor,
+  createArmorerFlueHarness,
+  flueBuiltinToolNames,
+  resolveArmorerModelProviderConfig
+} from "../dist/index.js";
 
 const cliEntry = new URL("../dist/index.js", import.meta.url).pathname;
 
@@ -63,6 +70,40 @@ test("exposes Armorer Ops tools for lifecycle, setup, vault, channels, and telem
 
 test("documents local Flue shell and filesystem tools for diagnostics", async () => {
   assert.deepEqual(flueBuiltinToolNames(), ["read", "write", "edit", "bash", "grep", "glob", "task"]);
+});
+
+test("maps Armorer Gemini to Flue Google without overriding Minimax catalog URLs", async () => {
+  assert.equal(armorerFlueProviderFor("gemini"), "google");
+  assert.equal(armorerFlueProviderFor("google"), "google");
+  assert.equal(armorerDefaultBaseUrlFor("minimax"), "");
+  assert.notEqual(armorerDefaultBaseUrlFor("minimax"), "https://api.minimax.io/v1");
+});
+
+test("uses custom base URLs only for OpenAI-compatible providers", async () => {
+  assert.equal(armorerDefaultBaseUrlFor("openrouter", "https://gateway.example/v1"), "https://gateway.example/v1");
+  assert.equal(armorerDefaultBaseUrlFor("gemini", "https://gateway.example/v1"), "");
+});
+
+test("resolves Manager chat MiniMax settings from Armorer config without OpenAI fallback", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-flue-minimax-config-"));
+  try {
+    const storage = new ArmorerCoreStorage({ configDir: root });
+    const store = new ArmorerConfigStore({ configDir: root, secretBackend: "local" });
+    await store.setKey("MODEL_PROVIDER", "minimax");
+    await store.setKey("Armorer_MODEL", "MiniMax-M2.7");
+    await store.setKey("MINIMAX_API_KEY", "sk-minimax-test");
+
+    const config = await resolveArmorerModelProviderConfig({ storage, configStore: store });
+
+    assert.equal(config.provider, "minimax");
+    assert.equal(config.flueProvider, "minimax");
+    assert.equal(config.model, "MiniMax-M2.7");
+    assert.equal(config.requiredKey, "MINIMAX_API_KEY");
+    assert.equal(config.apiKeyPresent, true);
+    assert.equal(config.baseUrl, "");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 test("reports deterministic Armorer Ops capabilities", async () => {

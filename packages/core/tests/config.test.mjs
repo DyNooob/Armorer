@@ -8,6 +8,7 @@ import {
   ArmorerConfigStore,
   revealSecretValue,
   settingsSummary,
+  updateArmorerVaultModelCredential,
   updateSettings,
   verifyLlmConnection
 } from "../dist/index.js";
@@ -95,6 +96,103 @@ test("verification rejects hosted providers without configured credential", asyn
     assert.equal(result.ok, false);
     assert.match(result.message, /ANTHROPIC_API_KEY/);
   } finally {
+    await rm(configDir, { recursive: true, force: true });
+  }
+});
+
+test("Gemini validation performs a live redacted provider probe", async () => {
+  const calls = [];
+  const result = await verifyLlmConnection(
+    { provider: "google", model: "gemini-2.5-flash", api_key: "AIza-test-secret" },
+    {
+      live: true,
+      fetch: async (url, init) => {
+        calls.push({ url, init });
+        return { ok: true, status: 200, statusText: "OK", text: async () => "{}" };
+      }
+    }
+  );
+  assert.equal(result.ok, true);
+  assert.equal(result.provider, "gemini");
+  assert.equal(result.validated, true);
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].url, /generativelanguage\.googleapis\.com\/v1beta\/models\/gemini-2\.5-flash:generateContent/);
+});
+
+test("Minimax validation uses the Anthropic-compatible endpoint", async () => {
+  const calls = [];
+  const result = await verifyLlmConnection(
+    { provider: "minimax", model: "MiniMax-M2.7", api_key: "sk-test-secret" },
+    {
+      fetch: async (url, init) => {
+        calls.push({ url, init });
+        return { ok: true, status: 200, statusText: "OK", text: async () => "{}" };
+      }
+    }
+  );
+  assert.equal(result.ok, true);
+  assert.equal(result.validated, true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, "https://api.minimax.io/anthropic/v1/messages");
+  assert.equal(calls[0].init.headers.Authorization, "Bearer sk-test-secret");
+});
+
+test("invalid live validation does not overwrite the saved provider", async () => {
+  const configDir = await mkdtemp(join(tmpdir(), "armorer-config-invalid-save-"));
+  try {
+    const saved = await updateArmorerVaultModelCredential(
+      { provider: "openai", model: "gpt-5.4-mini", api_key: "sk-openai-good" },
+      { configDir, secretBackend: "local" }
+    );
+    assert.equal(saved.ok, true);
+
+    const failed = await updateArmorerVaultModelCredential(
+      { provider: "minimax", model: "MiniMax-M2.7", api_key: "sk-minimax-bad" },
+      {
+        configDir,
+        secretBackend: "local",
+        fetch: async () => ({ ok: false, status: 401, statusText: "Unauthorized sk-minimax-bad", text: async () => "" })
+      }
+    );
+    assert.equal(failed.ok, false);
+    assert.doesNotMatch(failed.message, /sk-minimax-bad/);
+
+    const summary = await settingsSummary({ configDir, secretBackend: "local" });
+    assert.equal(summary.sections.llm.provider, "openai");
+    assert.equal(summary.sections.llm.model, "gpt-5.4-mini");
+  } finally {
+    delete process.env.OPENAI_API_KEY;
+    delete process.env.MINIMAX_API_KEY;
+    await rm(configDir, { recursive: true, force: true });
+  }
+});
+
+test("generic settings LLM updates validate before mutating provider state", async () => {
+  const configDir = await mkdtemp(join(tmpdir(), "armorer-config-settings-preflight-"));
+  try {
+    const saved = await updateSettings(
+      { llm: { provider: "openai", model: "gpt-5.4-mini", OPENAI_API_KEY: "sk-openai-good" } },
+      { configDir, secretBackend: "local" }
+    );
+    assert.equal(saved.ok, true);
+
+    const failed = await updateSettings(
+      { llm: { provider: "minimax", model: "MiniMax-M2.7", MINIMAX_API_KEY: "sk-minimax-bad" } },
+      {
+        configDir,
+        secretBackend: "local",
+        fetch: async () => ({ ok: false, status: 401, statusText: "Unauthorized sk-minimax-bad", text: async () => "" })
+      }
+    );
+    assert.equal(failed.ok, false);
+    assert.doesNotMatch(failed.message, /sk-minimax-bad/);
+
+    const summary = await settingsSummary({ configDir, secretBackend: "local" });
+    assert.equal(summary.sections.llm.provider, "openai");
+    assert.equal(summary.sections.llm.model, "gpt-5.4-mini");
+  } finally {
+    delete process.env.OPENAI_API_KEY;
+    delete process.env.MINIMAX_API_KEY;
     await rm(configDir, { recursive: true, force: true });
   }
 });

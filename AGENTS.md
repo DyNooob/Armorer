@@ -68,6 +68,32 @@ For an app lifecycle task:
 4. Verify the outcome.
 5. Only then report success.
 
+## E2E Testing
+
+For any request to test, validate, regress, smoke test, E2E test, UAT test, or
+PR/branch-check Armorer, use the `armorer-e2e-uat` Codex skill and the
+`armorer-testing` harness as the default validation path. This includes
+changes involving the self-hosted UI, setup flows, providers, Telegram,
+NanoClaw, OpenClaw, and Armorer-managed agent interactions.
+
+Use black-box Playwright UAT from `armorer-testing` for user-facing behavior.
+Unit tests can supplement that evidence, but do not treat them as a substitute
+when the user asks to test Armorer behavior end to end.
+
+For live provider or Telegram scenarios, prefer Bitwarden-backed secret
+injection:
+
+```bash
+uv run --no-editable armorer-uat bitwarden doctor
+uv run --no-editable armorer-uat bitwarden run -- \
+  uv run --extra dev --extra telegram-user --no-editable armorer-uat run --suite smoke --dry-run
+```
+
+When testing this local Armorer checkout from the harness, pass this repository
+with `--repository /Users/daniel/Projects/Armorer` and record the current
+commit. If the checkout is dirty, state whether uncommitted changes are covered
+by the run or whether the harness may only clone committed state.
+
 ## Long-Running Operations
 
 Long-running operations use Armorer job tracking.

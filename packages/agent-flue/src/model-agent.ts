@@ -56,6 +56,11 @@ type ProviderConfig = {
   baseUrl: string;
 };
 
+export type ResolvedArmorerModelProviderConfig = Omit<ProviderConfig, "apiKey"> & {
+  requiredKey: string;
+  apiKeyPresent: boolean;
+};
+
 export interface ModelBackedArmorerAgentOptions {
   storage?: ArmorerCoreStorage;
   configStore?: ArmorerConfigStore;
@@ -103,7 +108,6 @@ const OPENAI_COMPATIBLE_BASE_URLS: Record<string, string> = {
   xai: "https://api.x.ai/v1",
   mistral: "https://api.mistral.ai/v1",
   cerebras: "https://api.cerebras.ai/v1",
-  minimax: "https://api.minimax.io/v1",
   xiaomi: "https://api.mini-max.chat/v1"
 };
 
@@ -111,6 +115,32 @@ const FLUE_PROVIDER_MAP: Record<string, string> = {
   gemini: "google",
   google: "google"
 };
+
+export function armorerFlueProviderFor(provider: string): string {
+  const normalized = String(provider || "").trim().toLowerCase();
+  return FLUE_PROVIDER_MAP[normalized] || normalized;
+}
+
+export function armorerDefaultBaseUrlFor(provider: string, customBaseUrl = "", ollamaBaseUrl = ""): string {
+  const normalized = String(provider || "").trim().toLowerCase();
+  if (normalized === "ollama") return String(ollamaBaseUrl || "").trim();
+  const custom = String(customBaseUrl || "").trim();
+  if (custom && normalized in OPENAI_COMPATIBLE_BASE_URLS) return custom;
+  return OPENAI_COMPATIBLE_BASE_URLS[normalized] || "";
+}
+
+export async function resolveArmorerModelProviderConfig(options: ModelBackedArmorerAgentOptions = {}): Promise<ResolvedArmorerModelProviderConfig> {
+  const storage = options.storage ?? new ArmorerCoreStorage();
+  const config = await resolveProviderConfig(options, storage);
+  return {
+    provider: config.provider,
+    flueProvider: config.flueProvider,
+    model: config.model,
+    baseUrl: config.baseUrl,
+    requiredKey: PROVIDER_KEY_MAP[config.provider] || "",
+    apiKeyPresent: Boolean(config.apiKey)
+  };
+}
 
 export const FLUE_BUILTIN_TOOL_NAMES = ["read", "write", "edit", "bash", "grep", "glob", "task"] as const;
 const TOOL_NAMES = [
@@ -410,8 +440,9 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
         description: "Sync Telegram pairing/messages with the live channel adapter and report what was consumed or handled.",
         parameters: Type.Object({}),
         execute: async () => {
-          ensureArmorerChannelRuntime();
-          return toolJson(await syncArmorerChannelPairings(this.configOptions()));
+          const options = this.configOptions();
+          ensureArmorerChannelRuntime(options);
+          return toolJson(await syncArmorerChannelPairings(options));
         }
       },
       {
@@ -533,28 +564,7 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
   }
 
   private async providerConfig(): Promise<ProviderConfig> {
-    const store = this.options.configStore ?? new ArmorerConfigStore({ configDir: this.storage.paths.configDir });
-    const provider = String(this.options.provider || (await store.getKey("MODEL_PROVIDER")) || "").trim().toLowerCase();
-    const model = String(
-      this.options.model ||
-        (await store.getKey("Armorer_MODEL")) ||
-        (await store.getKey("ARMORER_MODEL")) ||
-        DEFAULT_MODELS[provider] ||
-        ""
-    ).trim();
-    const keyName = PROVIDER_KEY_MAP[provider] || "";
-    const apiKey = String(
-      this.options.apiKey ||
-        (provider === "openai-codex" ? await readCodexAccessToken() : "") ||
-        (keyName ? await store.getKey(keyName) : "") ||
-        ""
-    ).trim();
-    const baseUrl = String(
-      this.options.baseUrl ||
-        OPENAI_COMPATIBLE_BASE_URLS[provider] ||
-        ""
-    ).trim();
-    return { provider, flueProvider: FLUE_PROVIDER_MAP[provider] || provider, model, apiKey, baseUrl };
+    return resolveProviderConfig(this.options, this.storage);
   }
 
   private validateProviderConfig(config: ProviderConfig): CoreResponse | null {
@@ -600,6 +610,33 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
 
 export function createModelBackedArmorerAgent(options: ModelBackedArmorerAgentOptions = {}): ModelBackedArmorerAgent {
   return new ModelBackedArmorerAgent(options);
+}
+
+async function resolveProviderConfig(options: ModelBackedArmorerAgentOptions, storage: ArmorerCoreStorage): Promise<ProviderConfig> {
+  const store = options.configStore ?? new ArmorerConfigStore({ configDir: storage.paths.configDir });
+  const provider = String(options.provider || (await store.getKey("MODEL_PROVIDER")) || "").trim().toLowerCase();
+  const model = String(
+    options.model ||
+      (await store.getKey("Armorer_MODEL")) ||
+      (await store.getKey("ARMORER_MODEL")) ||
+      DEFAULT_MODELS[provider] ||
+      ""
+  ).trim();
+  const keyName = PROVIDER_KEY_MAP[provider] || "";
+  const apiKey = String(
+    options.apiKey ||
+      (provider === "openai-codex" ? await readCodexAccessToken() : "") ||
+      (keyName ? await store.getKey(keyName) : "") ||
+      ""
+  ).trim();
+  const customBaseUrl = await store.getKey("CUSTOM_LLM_BASE_URL");
+  const ollamaBaseUrl = await store.getKey("OLLAMA_BASE_URL");
+  const baseUrl = String(
+    options.baseUrl ||
+      armorerDefaultBaseUrlFor(provider, customBaseUrl, ollamaBaseUrl) ||
+      ""
+  ).trim();
+  return { provider, flueProvider: armorerFlueProviderFor(provider), model, apiKey, baseUrl };
 }
 
 function lifecycleTool(

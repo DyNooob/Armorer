@@ -96,7 +96,11 @@ type FirstRunSettingsPayload = {
   sections?: {
     llm?: {
       provider?: string;
+      provider_persisted?: boolean;
+      provider_source?: string;
       model?: string;
+      model_persisted?: boolean;
+      model_source?: string;
       required_key?: string;
       credential_present?: boolean;
       codex_auth_present?: boolean;
@@ -106,6 +110,20 @@ type FirstRunSettingsPayload = {
       provider_default_models?: Record<string, string>;
     };
   };
+};
+
+type LlmValidationStatus = "idle" | "validating" | "valid" | "invalid";
+
+type LlmValidationState = {
+  status: LlmValidationStatus;
+  signature: string;
+  message: string;
+};
+
+type LlmValidationResult = {
+  ok: boolean;
+  status: string;
+  message: string;
 };
 
 type StatusPayload = {
@@ -216,6 +234,68 @@ const IDLE_PROMPTS = [
   "Review current alerts and jobs",
   "Help me finish setup",
 ];
+
+const emptyLlmValidation: LlmValidationState = { status: "idle", signature: "", message: "" };
+
+function recordValue(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
+}
+
+function providerUsesLocalAuth(provider: string): boolean {
+  const normalized = String(provider || "").trim().toLowerCase();
+  return !normalized
+    || normalized === "openai-codex"
+    || normalized === "codex"
+    || normalized === "ollama"
+    || normalized === "local"
+    || normalized === "mock"
+    || normalized === "flue"
+    || normalized.startsWith("local-");
+}
+
+function requiresHostedProviderValidation(provider: string): boolean {
+  return Boolean(String(provider || "").trim()) && !providerUsesLocalAuth(provider);
+}
+
+function llmValidationSignature(llm: { provider: string; model: string; custom_base_url?: string; ollama_base_url?: string; custom_api_format?: string }, apiKey: string): string {
+  return JSON.stringify([
+    String(llm.provider || "").trim().toLowerCase(),
+    String(llm.model || "").trim(),
+    String(apiKey || "").trim(),
+    String(llm.custom_base_url || "").trim(),
+    String(llm.ollama_base_url || "").trim(),
+    String(llm.custom_api_format || "").trim().toLowerCase(),
+  ]);
+}
+
+function normalizeLlmValidationResult(responseOk: boolean, payload: unknown): LlmValidationResult {
+  const body = recordValue(payload) || {};
+  const validation = recordValue(body.validation);
+  const validationText = typeof body.validation === "string" ? body.validation : "";
+  const rawStatus = String(validation?.status || body.status || validationText || "").trim().toLowerCase();
+  const payloadOk = typeof body.ok === "boolean" ? body.ok : undefined;
+  const validationOk = typeof validation?.ok === "boolean" ? validation.ok : undefined;
+  const statusFailed = ["fail", "error", "invalid", "reject", "missing", "required", "unauthorized", "forbidden"]
+    .some((term) => rawStatus.includes(term));
+  const ok = responseOk && payloadOk !== false && validationOk !== false && !statusFailed;
+  const message = String(validation?.message || body.message || body.detail || body.error || "").trim()
+    || (ok ? "Model credential validated." : "Model credential validation failed.");
+  return { ok, status: rawStatus || (ok ? "valid" : "invalid"), message };
+}
+
+async function verifyLlmCredential(body: Record<string, unknown>, token: string, onTokenChange: (token: string) => void): Promise<LlmValidationResult> {
+  const res = await authorizedFetch(
+    "/api/settings/verify-llm",
+    {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ ...body, live: true }),
+    },
+    { token, onTokenChange },
+  );
+  const payload = await res.json().catch(() => ({}));
+  return normalizeLlmValidationResult(res.ok, payload);
+}
 
 function makeSessionId(): string {
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
@@ -406,6 +486,7 @@ export function AgentHome() {
   const [firstRunSettings, setFirstRunSettings] = useState<FirstRunSettingsPayload | null>(null);
   const [firstRunLlm, setFirstRunLlm] = useState({ provider: "", model: "", custom_base_url: "", ollama_base_url: "", custom_api_format: "openai" });
   const [firstRunCredential, setFirstRunCredential] = useState("");
+  const [firstRunValidation, setFirstRunValidation] = useState<LlmValidationState>(emptyLlmValidation);
   const [firstRunBusy, setFirstRunBusy] = useState(false);
   const [firstRunError, setFirstRunError] = useState("");
   const [firstRunMessage, setFirstRunMessage] = useState("");
@@ -470,6 +551,9 @@ export function AgentHome() {
   const isManagerIdle = selectedSurface === "manager" && !managerHasConversation && !pendingAction && !managerBusy;
   const firstRunProviderChoices = Object.keys(firstRunSettings?.sections?.llm?.provider_model_choices || {});
   const firstRunModelChoices = firstRunSettings?.sections?.llm?.provider_model_choices?.[firstRunLlm.provider] || [];
+  const firstRunValidationRequired = requiresHostedProviderValidation(firstRunLlm.provider);
+  const firstRunValidationSignature = llmValidationSignature(firstRunLlm, firstRunCredential);
+  const currentFirstRunValidation = firstRunValidation.signature === firstRunValidationSignature ? firstRunValidation : emptyLlmValidation;
 
   const setRailOpen = (value: boolean | ((current: boolean) => boolean)) => {
     setRailOpenState((current) => {
@@ -556,14 +640,16 @@ export function AgentHome() {
     const llm = payload.sections?.llm || {};
     const providerChoices = Object.keys(llm.provider_model_choices || {});
     const savedProvider = String(llm.provider || "").trim();
-    const provider = savedProvider && savedProvider !== "unconfigured"
+    const providerPersisted = typeof llm.provider_persisted === "boolean" ? llm.provider_persisted : Boolean(savedProvider);
+    const provider = savedProvider && savedProvider !== "unconfigured" && providerPersisted
       ? savedProvider
       : llm.codex_auth_present && providerChoices.includes("openai-codex")
         ? "openai-codex"
       : providerChoices.includes("openai")
         ? "openai"
         : providerChoices[0] || "";
-    const model = String(llm.model || llm.provider_default_models?.[provider] || llm.provider_model_choices?.[provider]?.[0] || "").trim();
+    const savedModel = typeof llm.model_persisted === "boolean" ? (llm.model_persisted ? llm.model : "") : llm.model;
+    const model = String(savedModel || llm.provider_default_models?.[provider] || llm.provider_model_choices?.[provider]?.[0] || "").trim();
     setFirstRunLlm((current) => current.provider
       ? current
       : {
@@ -575,9 +661,47 @@ export function AgentHome() {
         });
   };
 
+  const firstRunCredentialPayload = (): Record<string, unknown> => ({
+    provider: firstRunLlm.provider,
+    model: firstRunLlm.model,
+    api_key: firstRunCredential,
+    custom_base_url: firstRunLlm.custom_base_url,
+    ollama_base_url: firstRunLlm.ollama_base_url,
+    custom_api_format: firstRunLlm.custom_api_format,
+  });
+
+  const validateFirstRunModel = async () => {
+    if (firstRunBusy || !firstRunValidationRequired) return;
+    const signature = firstRunValidationSignature;
+    setFirstRunBusy(true);
+    setFirstRunError("");
+    setFirstRunMessage("");
+    setFirstRunValidation({ status: "validating", signature, message: "Validating hosted provider key..." });
+    try {
+      const validation = await verifyLlmCredential(firstRunCredentialPayload(), token, setToken);
+      if (!validation.ok) {
+        setFirstRunValidation({ status: "invalid", signature, message: validation.message });
+        setFirstRunError(`Validation failed: ${validation.message}`);
+        return;
+      }
+      setFirstRunValidation({ status: "valid", signature, message: validation.message || "Hosted provider key validated." });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Could not validate model credential.";
+      setFirstRunValidation({ status: "invalid", signature, message });
+      setFirstRunError(message);
+    } finally {
+      setFirstRunBusy(false);
+    }
+  };
+
   const saveFirstRunModel = async (event: FormEvent) => {
     event.preventDefault();
     if (firstRunBusy) return;
+    if (firstRunValidationRequired && currentFirstRunValidation.status !== "valid") {
+      setFirstRunError("Validate the hosted provider key before saving and entering Armorer.");
+      setFirstRunMessage("");
+      return;
+    }
     setFirstRunBusy(true);
     setFirstRunError("");
     setFirstRunMessage("");
@@ -585,18 +709,12 @@ export function AgentHome() {
       const res = await authorizedFetch("/api/vault/model-credentials", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          provider: firstRunLlm.provider,
-          model: firstRunLlm.model,
-          api_key: firstRunCredential,
-          custom_base_url: firstRunLlm.custom_base_url,
-          ollama_base_url: firstRunLlm.ollama_base_url,
-          custom_api_format: firstRunLlm.custom_api_format,
-        }),
+        body: JSON.stringify(firstRunCredentialPayload()),
       }, { token, onTokenChange: setToken });
       const payload = await res.json();
       if (!res.ok || payload.ok === false) throw new Error(payload.message || "Could not save model credential.");
       setFirstRunCredential("");
+      setFirstRunValidation(emptyLlmValidation);
       setFirstRunMessage("Armorer setup is ready. Opening the agent workspace.");
       await loadFirstRunSettings();
       await loadOperationalContext();
@@ -1357,18 +1475,39 @@ export function AgentHome() {
         providerChoices={firstRunProviderChoices}
         modelChoices={firstRunModelChoices}
         credential={firstRunCredential}
+        validation={currentFirstRunValidation}
+        validationRequired={firstRunValidationRequired}
         busy={firstRunBusy}
         error={firstRunError}
         message={firstRunMessage}
-        onCredentialChange={setFirstRunCredential}
+        onCredentialChange={(value) => {
+          setFirstRunCredential(value);
+          setFirstRunValidation(emptyLlmValidation);
+          setFirstRunError("");
+          setFirstRunMessage("");
+        }}
         onProviderChange={(provider) => {
           const model = firstRunSettings?.sections?.llm?.provider_default_models?.[provider]
             || firstRunSettings?.sections?.llm?.provider_model_choices?.[provider]?.[0]
             || "";
+          setFirstRunValidation(emptyLlmValidation);
+          setFirstRunError("");
+          setFirstRunMessage("");
           setFirstRunLlm((current) => ({ ...current, provider, model }));
         }}
-        onModelChange={(model) => setFirstRunLlm((current) => ({ ...current, model }))}
-        onEndpointChange={(field, value) => setFirstRunLlm((current) => ({ ...current, [field]: value }))}
+        onModelChange={(model) => {
+          setFirstRunValidation(emptyLlmValidation);
+          setFirstRunError("");
+          setFirstRunMessage("");
+          setFirstRunLlm((current) => ({ ...current, model }));
+        }}
+        onEndpointChange={(field, value) => {
+          setFirstRunValidation(emptyLlmValidation);
+          setFirstRunError("");
+          setFirstRunMessage("");
+          setFirstRunLlm((current) => ({ ...current, [field]: value }));
+        }}
+        onValidate={validateFirstRunModel}
         onSubmit={saveFirstRunModel}
         onRefresh={() => {
           void loadFirstRunSettings();
@@ -1486,6 +1625,8 @@ function FirstRunSetupGate({
   providerChoices,
   modelChoices,
   credential,
+  validation,
+  validationRequired,
   busy,
   error,
   message,
@@ -1493,6 +1634,7 @@ function FirstRunSetupGate({
   onProviderChange,
   onModelChange,
   onEndpointChange,
+  onValidate,
   onSubmit,
   onRefresh,
 }: {
@@ -1501,6 +1643,8 @@ function FirstRunSetupGate({
   providerChoices: string[];
   modelChoices: string[];
   credential: string;
+  validation: LlmValidationState;
+  validationRequired: boolean;
   busy: boolean;
   error: string;
   message: string;
@@ -1508,6 +1652,7 @@ function FirstRunSetupGate({
   onProviderChange: (value: string) => void;
   onModelChange: (value: string) => void;
   onEndpointChange: (field: "custom_base_url" | "ollama_base_url" | "custom_api_format", value: string) => void;
+  onValidate: () => void;
   onSubmit: (event: FormEvent) => void;
   onRefresh: () => void;
 }) {
@@ -1515,7 +1660,10 @@ function FirstRunSetupGate({
   const isCodex = llm.provider === "openai-codex";
   const credentialReady = Boolean(llmSettings.credential_present);
   const codexReady = Boolean(llmSettings.codex_auth_present);
-  const canSave = Boolean(llm.provider && llm.model && (isCodex ? codexReady : credential.trim() || credentialReady));
+  const authReady = isCodex ? codexReady : validationRequired ? validation.status === "valid" : true;
+  const canValidate = Boolean(settings && llm.provider && llm.model && validationRequired && !busy);
+  const canSave = Boolean(llm.provider && llm.model && authReady);
+  const credentialLabel = isCodex ? "Codex auth" : validationRequired ? llmSettings.required_key || "API key" : "Local auth";
   const codexLoginHome = String(llmSettings.codex_login_home || "").trim();
   const codexLoginCommand = codexLoginHome ? `HOME="${codexLoginHome}" codex login` : "codex login";
 
@@ -1540,8 +1688,8 @@ function FirstRunSetupGate({
             </p>
             <div className="mt-6 grid gap-2 sm:grid-cols-3 lg:max-w-xl">
               <FirstRunStep label="Model selected" ready={Boolean(llm.provider && llm.model)} />
-              <FirstRunStep label="Credential ready" ready={isCodex ? codexReady : credentialReady} />
-              <FirstRunStep label="Agent ready" ready={Boolean(isCodex ? codexReady : credentialReady)} />
+              <FirstRunStep label={validationRequired ? "Key validated" : "Auth ready"} ready={authReady} />
+              <FirstRunStep label="Ready to save" ready={canSave} />
             </div>
           </div>
 
@@ -1578,15 +1726,15 @@ function FirstRunSetupGate({
                 </select>
               </FirstRunField>
 
-              <FirstRunField label={isCodex ? "Codex auth" : llmSettings.required_key || "API key"}>
+              <FirstRunField label={credentialLabel}>
                 <input
                   className={firstRunInputClass()}
                   type="password"
                   autoComplete="new-password"
                   value={credential}
                   onChange={(event) => onCredentialChange(event.target.value)}
-                  placeholder={isCodex ? (codexReady ? "Codex auth detected" : "Codex auth is not detected in this appliance") : credentialReady ? "Credential already saved" : "Paste credential"}
-                  disabled={isCodex || busy}
+                  placeholder={isCodex ? (codexReady ? "Codex auth detected" : "Codex auth is not detected in this appliance") : validationRequired ? credentialReady ? "Credential already saved" : "Paste credential" : "No hosted key required"}
+                  disabled={isCodex || !validationRequired || busy}
                 />
               </FirstRunField>
 
@@ -1627,6 +1775,24 @@ function FirstRunSetupGate({
               </div>
             ) : null}
 
+            {validationRequired ? (
+              <div className={`mt-4 rounded-2xl border px-4 py-3 text-sm leading-6 ${
+                validation.status === "valid"
+                  ? "border-emerald-500/25 bg-emerald-500/10 text-emerald-100"
+                  : validation.status === "invalid"
+                    ? "border-rose-500/30 bg-rose-500/10 text-rose-100"
+                    : "border-amber-500/30 bg-amber-500/10 text-amber-100"
+              }`}>
+                {validation.status === "valid"
+                  ? validation.message || "Hosted provider key is validated for this provider and model."
+                  : validation.status === "invalid"
+                    ? validation.message || "Hosted provider key validation failed."
+                    : validation.status === "validating"
+                      ? validation.message || "Validating hosted provider key..."
+                    : "Validate the hosted provider key before saving and entering Armorer."}
+              </div>
+            ) : null}
+
             <div className="mt-4 rounded-2xl border border-zinc-800 bg-zinc-900/35 px-4 py-3 text-sm leading-6 text-zinc-400">
               Codex is a host add-on: Armorer keeps a stable Codex auth folder mounted into the appliance, so new Codex login state is detected by Refresh without restarting Armorer.
             </div>
@@ -1638,14 +1804,27 @@ function FirstRunSetupGate({
               <Link href="/settings?tab=setup" className="text-sm font-medium text-zinc-400 transition hover:text-zinc-100">
                 Advanced setup
               </Link>
-              <button
-                type="submit"
-                disabled={!canSave || busy}
-                className="inline-flex h-11 items-center justify-center gap-2 rounded-xl bg-emerald-500 px-5 text-sm font-semibold text-zinc-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:bg-zinc-800 disabled:text-zinc-500"
-              >
-                {busy ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
-                Save and Enter Armorer
-              </button>
+              <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                {validationRequired ? (
+                  <button
+                    type="button"
+                    onClick={onValidate}
+                    disabled={!canValidate}
+                    className="inline-flex h-11 items-center justify-center gap-2 rounded-xl border border-zinc-700 px-5 text-sm font-semibold text-zinc-100 transition hover:border-emerald-500/50 disabled:cursor-not-allowed disabled:border-zinc-800 disabled:text-zinc-500"
+                  >
+                    {busy && validation.status === "validating" ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <CheckCircle2 className="h-4 w-4" />}
+                    Validate key
+                  </button>
+                ) : null}
+                <button
+                  type="submit"
+                  disabled={!canSave || busy}
+                  className="inline-flex h-11 items-center justify-center gap-2 rounded-xl bg-emerald-500 px-5 text-sm font-semibold text-zinc-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:bg-zinc-800 disabled:text-zinc-500"
+                >
+                  {busy && validation.status !== "validating" ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
+                  Save and Enter Armorer
+                </button>
+              </div>
             </div>
           </form>
         </section>

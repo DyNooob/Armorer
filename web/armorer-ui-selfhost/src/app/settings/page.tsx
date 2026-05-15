@@ -75,7 +75,8 @@ type SettingsPayload = {
   message?: string;
 };
 
-type SaveState = { loading: boolean; error: string; success: string };
+type SaveState = { loading: boolean; error: string; success: string; status?: string };
+type LlmValidationResult = { ok: boolean; status: string; message: string };
 type SettingsTab = "setup" | "general" | "security" | "advanced";
 
 const emptySave: SaveState = { loading: false, error: "", success: "" };
@@ -92,6 +93,55 @@ function inputClass() {
 
 function sectionClass() {
   return "rounded-xl border border-zinc-800/80 bg-zinc-950/55 p-5";
+}
+
+function recordValue(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
+}
+
+function providerUsesLocalAuth(provider: string): boolean {
+  const normalized = String(provider || "").trim().toLowerCase();
+  return !normalized
+    || normalized === "openai-codex"
+    || normalized === "codex"
+    || normalized === "ollama"
+    || normalized === "local"
+    || normalized === "mock"
+    || normalized === "flue"
+    || normalized.startsWith("local-");
+}
+
+function requiresHostedProviderValidation(provider: string): boolean {
+  return Boolean(String(provider || "").trim()) && !providerUsesLocalAuth(provider);
+}
+
+function normalizeLlmValidationResult(responseOk: boolean, payload: unknown): LlmValidationResult {
+  const body = recordValue(payload) || {};
+  const validation = recordValue(body.validation);
+  const validationText = typeof body.validation === "string" ? body.validation : "";
+  const rawStatus = String(validation?.status || body.status || validationText || "").trim().toLowerCase();
+  const payloadOk = typeof body.ok === "boolean" ? body.ok : undefined;
+  const validationOk = typeof validation?.ok === "boolean" ? validation.ok : undefined;
+  const statusFailed = ["fail", "error", "invalid", "reject", "missing", "required", "unauthorized", "forbidden"]
+    .some((term) => rawStatus.includes(term));
+  const ok = responseOk && payloadOk !== false && validationOk !== false && !statusFailed;
+  const message = String(validation?.message || body.message || body.detail || body.error || "").trim()
+    || (ok ? "Model credential validated." : "Model credential validation failed.");
+  return { ok, status: rawStatus || (ok ? "valid" : "invalid"), message };
+}
+
+async function verifyLlmCredential(body: Record<string, unknown>, token: string, onTokenChange: (token: string) => void): Promise<LlmValidationResult> {
+  const res = await authorizedFetch(
+    "/api/settings/verify-llm",
+    {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ ...body, live: true }),
+    },
+    { token, onTokenChange },
+  );
+  const payload = await res.json().catch(() => ({}));
+  return normalizeLlmValidationResult(res.ok, payload);
 }
 
 export default function SettingsPage() {
@@ -114,6 +164,9 @@ export default function SettingsPage() {
   });
 
   const feedback = (key: string) => save[key] || emptySave;
+  const clearFeedback = (key: string) => {
+    setSave((current) => current[key] ? { ...current, [key]: emptySave } : current);
+  };
 
   const load = async () => {
     const currentToken = token || (await loadInitialUiToken());
@@ -161,6 +214,7 @@ export default function SettingsPage() {
   const modelChoices = settings?.sections.llm.provider_model_choices?.[llm.provider] || [];
   const telegram = settings?.sections.channels.catalog?.find((channel) => channel.key === "telegram");
   const lockedChannels = (settings?.sections.channels.catalog || []).filter((channel) => channel.key !== "telegram");
+  const selectedProviderRequiresHostedValidation = requiresHostedProviderValidation(llm.provider);
   const modelSelected = Boolean(llm.provider && llm.model);
   const credentialReady = Boolean(settings?.sections.llm.credential_present);
   const agentReady = modelSelected && credentialReady;
@@ -173,7 +227,7 @@ export default function SettingsPage() {
   };
 
   const saveSection = async (key: string, body: Record<string, unknown>) => {
-    setSave((current) => ({ ...current, [key]: { loading: true, error: "", success: "" } }));
+    setSave((current) => ({ ...current, [key]: { loading: true, error: "", success: "", status: "Saving..." } }));
     try {
       const res = await authorizedFetch(
         "/api/settings",
@@ -196,8 +250,8 @@ export default function SettingsPage() {
     }
   };
 
-  const runAction = async (key: string, action: () => Promise<string>) => {
-    setSave((current) => ({ ...current, [key]: { loading: true, error: "", success: "" } }));
+  const runAction = async (key: string, action: () => Promise<string>, status = "Working...") => {
+    setSave((current) => ({ ...current, [key]: { loading: true, error: "", success: "", status } }));
     try {
       const success = await action();
       setSave((current) => ({ ...current, [key]: { loading: false, error: "", success } }));
@@ -212,19 +266,25 @@ export default function SettingsPage() {
   const saveModelCredential = async (event: FormEvent) => {
     event.preventDefault();
     await runAction("model", async () => {
+      const body = {
+        provider: llm.provider,
+        model: llm.model,
+        api_key: modelApiKey,
+        ollama_base_url: llm.ollama_base_url,
+        custom_base_url: llm.custom_base_url,
+        custom_api_format: llm.custom_api_format,
+      };
+      const requiresValidation = requiresHostedProviderValidation(llm.provider);
+      if (requiresValidation) {
+        const validation = await verifyLlmCredential(body, token, setToken);
+        if (!validation.ok) throw new Error(`Validation failed: ${validation.message}`);
+      }
       const res = await authorizedFetch(
         "/api/vault/model-credentials",
         {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({
-            provider: llm.provider,
-            model: llm.model,
-            api_key: modelApiKey,
-            ollama_base_url: llm.ollama_base_url,
-            custom_base_url: llm.custom_base_url,
-            custom_api_format: llm.custom_api_format,
-          }),
+          body: JSON.stringify(body),
         },
         { token, onTokenChange: setToken },
       );
@@ -232,8 +292,8 @@ export default function SettingsPage() {
       if (!res.ok || payload.ok === false) throw new Error(payload.message || "Could not save model credential.");
       setModelApiKey("");
       await load();
-      return agentReady ? "Armorer agent is ready." : "Model setup saved.";
-    });
+      return requiresValidation ? "Model credential validated and saved." : agentReady ? "Armorer agent is ready." : "Model setup saved.";
+    }, requiresHostedProviderValidation(llm.provider) ? "Validating model credential..." : "Saving model setup...");
   };
 
   const saveTelegram = async () => {
@@ -275,7 +335,8 @@ export default function SettingsPage() {
       const payload = await res.json();
       if (!res.ok || payload.sync?.ok === false) throw new Error(payload.sync?.message || "Could not check Telegram messages.");
       await load();
-      return payload.sync?.message || "Telegram messages checked.";
+      const warnings = Array.isArray(payload.sync?.warnings) ? payload.sync.warnings.map(String).filter(Boolean) : [];
+      return [payload.sync?.message || "Telegram messages checked.", warnings.length ? `Warning: ${warnings[0]}` : ""].filter(Boolean).join(" ");
     });
   };
 
@@ -367,6 +428,7 @@ export default function SettingsPage() {
                       value={llm.provider}
                       onChange={(event) => {
                         const provider = event.target.value;
+                        clearFeedback("model");
                         setLlm((current) => ({
                           ...current,
                           provider,
@@ -382,7 +444,10 @@ export default function SettingsPage() {
                     </select>
                   </Field>
                   <Field label="Model">
-                    <select className={inputClass()} value={llm.model} onChange={(event) => setLlm((current) => ({ ...current, model: event.target.value }))}>
+                    <select className={inputClass()} value={llm.model} onChange={(event) => {
+                      clearFeedback("model");
+                      setLlm((current) => ({ ...current, model: event.target.value }));
+                    }}>
                       {modelChoices.map((model) => (
                         <option key={model} value={model}>
                           {model}
@@ -390,20 +455,23 @@ export default function SettingsPage() {
                       ))}
                     </select>
                   </Field>
-                  <Field label={llm.provider === "openai-codex" ? "Codex auth" : settings?.sections.llm.required_key || "API key"}>
+                  <Field label={llm.provider === "openai-codex" ? "Codex auth" : selectedProviderRequiresHostedValidation ? settings?.sections.llm.required_key || "API key" : "Local auth"}>
                     <input
                       className={inputClass()}
                       type="password"
                       autoComplete="new-password"
                       value={modelApiKey}
-                      onChange={(event) => setModelApiKey(event.target.value)}
-                      placeholder={llm.provider === "openai-codex" ? (settings?.sections.llm.codex_auth_present ? "Codex auth detected" : "Run codex login") : credentialReady ? "Already saved" : "Paste credential"}
-                      disabled={llm.provider === "openai-codex"}
+                      onChange={(event) => {
+                        clearFeedback("model");
+                        setModelApiKey(event.target.value);
+                      }}
+                      placeholder={llm.provider === "openai-codex" ? (settings?.sections.llm.codex_auth_present ? "Codex auth detected" : "Run codex login") : selectedProviderRequiresHostedValidation ? credentialReady ? "Already saved" : "Paste credential" : "No hosted key required"}
+                      disabled={!selectedProviderRequiresHostedValidation}
                     />
                   </Field>
-                  <button type="submit" className="inline-flex h-10 items-center justify-center gap-2 rounded-lg bg-emerald-500 px-4 text-sm font-semibold text-zinc-950 transition hover:bg-emerald-400">
+                  <button type="submit" disabled={feedback("model").loading} className="inline-flex h-10 items-center justify-center gap-2 rounded-lg bg-emerald-500 px-4 text-sm font-semibold text-zinc-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:bg-zinc-800 disabled:text-zinc-500">
                     <Save className="h-4 w-4" />
-                    Save
+                    {feedback("model").loading ? "Saving..." : "Save"}
                   </button>
                 </div>
                 <details className="rounded-lg border border-zinc-800 bg-zinc-900/35 p-4" open={Boolean(llm.ollama_base_url || llm.custom_base_url)}>
@@ -411,13 +479,22 @@ export default function SettingsPage() {
                   <p className="mt-2 text-sm leading-6 text-zinc-500">Use this only when the selected provider should go through a local server, proxy, or compatible gateway.</p>
                   <div className="mt-4 grid gap-4 md:grid-cols-3">
                     <Field label="Ollama base URL">
-                      <input className={inputClass()} value={llm.ollama_base_url} onChange={(event) => setLlm((current) => ({ ...current, ollama_base_url: event.target.value }))} placeholder="http://localhost:11434" />
+                      <input className={inputClass()} value={llm.ollama_base_url} onChange={(event) => {
+                        clearFeedback("model");
+                        setLlm((current) => ({ ...current, ollama_base_url: event.target.value }));
+                      }} placeholder="http://localhost:11434" />
                     </Field>
                     <Field label="Custom base URL">
-                      <input className={inputClass()} value={llm.custom_base_url} onChange={(event) => setLlm((current) => ({ ...current, custom_base_url: event.target.value }))} placeholder="https://..." />
+                      <input className={inputClass()} value={llm.custom_base_url} onChange={(event) => {
+                        clearFeedback("model");
+                        setLlm((current) => ({ ...current, custom_base_url: event.target.value }));
+                      }} placeholder="https://..." />
                     </Field>
                     <Field label="API format">
-                      <select className={inputClass()} value={llm.custom_api_format} onChange={(event) => setLlm((current) => ({ ...current, custom_api_format: event.target.value }))}>
+                      <select className={inputClass()} value={llm.custom_api_format} onChange={(event) => {
+                        clearFeedback("model");
+                        setLlm((current) => ({ ...current, custom_api_format: event.target.value }));
+                      }}>
                         <option value="openai">OpenAI-compatible</option>
                         <option value="anthropic">Anthropic-compatible</option>
                       </select>
@@ -634,7 +711,8 @@ function StatusBadge({ ok, good, bad }: { ok?: boolean; good: string; bad: strin
 }
 
 function Feedback({ state }: { state: SaveState }) {
-  if (!state.error && !state.success) return null;
+  if (!state.loading && !state.error && !state.success) return null;
+  if (state.loading) return <div className="mt-3 text-sm text-amber-100">{state.status || "Working..."}</div>;
   return <div className={`mt-3 text-sm ${state.error ? "text-rose-200" : "text-emerald-200"}`}>{state.error || state.success}</div>;
 }
 
@@ -645,6 +723,7 @@ function SaveBar({ state }: { state: SaveState }) {
         <Save className="h-4 w-4" />
         {state.loading ? "Saving..." : "Save"}
       </button>
+      {state.loading ? <span className="text-sm text-amber-100">{state.status || "Saving..."}</span> : null}
       {state.success ? <span className="text-sm text-emerald-200">{state.success}</span> : null}
       {state.error ? <span className="text-sm text-rose-200">{state.error}</span> : null}
     </div>

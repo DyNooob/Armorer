@@ -8,7 +8,11 @@ import {
 } from "@armorer/core";
 import type { CoreResponse, JsonObject } from "@armorer/shared";
 
-import { armorerAgentToolNames, createModelBackedArmorerAgent, flueBuiltinToolNames } from "./model-agent.js";
+import {
+  armorerAgentToolNames,
+  createModelBackedArmorerAgent,
+  flueBuiltinToolNames
+} from "./model-agent.js";
 
 export interface FlueHarnessSession {
   id: string;
@@ -95,7 +99,16 @@ export function createArmorerFlueHarness(options: ArmorerFlueHarnessOptions = {}
   return new ArmorerFlueHarness(options);
 }
 
-export { armorerAgentToolNames, createModelBackedArmorerAgent, flueBuiltinToolNames, ModelBackedArmorerAgent } from "./model-agent.js";
+export {
+  armorerAgentToolNames,
+  armorerDefaultBaseUrlFor,
+  armorerFlueProviderFor,
+  createModelBackedArmorerAgent,
+  flueBuiltinToolNames,
+  ModelBackedArmorerAgent,
+  resolveArmorerModelProviderConfig
+} from "./model-agent.js";
+export type { ResolvedArmorerModelProviderConfig } from "./model-agent.js";
 
 export interface ArmorerFlueCliTurn {
   prompt?: unknown;

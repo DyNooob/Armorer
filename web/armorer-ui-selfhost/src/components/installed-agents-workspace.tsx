@@ -559,7 +559,11 @@ function newNanoClawSetupForm(payload: NanoClawSetupPayload): NanoClawSetupForm 
     providerApiKey: "",
     anthropicApiKey: "",
     anthropicBaseUrl: "",
-    enabledChannels: defaults.enabled_channels || payload.channels?.enabled || ["telegram"],
+    enabledChannels: Array.isArray(defaults.enabled_channels)
+      ? defaults.enabled_channels
+      : payload.channels?.enabled?.length
+        ? payload.channels.enabled
+        : [],
     telegramBotToken: "",
     slackBotToken: "",
     slackSigningSecret: "",
@@ -602,7 +606,7 @@ function automaticNanoClawSetupForm(payload: NanoClawSetupPayload): NanoClawSetu
           return "UTC";
         }
       })(),
-    enabledChannels: form.enabledChannels?.length ? form.enabledChannels : ["telegram"],
+    enabledChannels: form.enabledChannels,
     buildContainer: true,
     initCliAgent: true,
     setupService: false,
@@ -1777,7 +1781,7 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
                       <div className="rounded-[22px] border border-emerald-500/20 bg-emerald-500/[0.06] p-4">
                         <div className="text-sm font-medium text-zinc-100">Model provider</div>
                         <p className="mt-1 text-sm leading-7 text-zinc-400">
-                          NanoClaw currently exposes Claude Code as the production provider in this install. Mock is available for local smoke tests.
+                          These provider and model choices come from the NanoClaw setup payload served by Armorer, including any supported hosted providers such as MiniMax.
                         </p>
                         <div className="mt-4 grid gap-3 sm:grid-cols-2">
                           <div>
@@ -1882,9 +1886,26 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
                     <div className="rounded-[22px] border border-zinc-800/80 bg-zinc-900/70 p-4">
                       <div className="text-sm font-medium text-zinc-100">Channels</div>
                       <p className="mt-1 text-sm leading-7 text-zinc-400">
-                        Pick the channels this NanoClaw agent should use. Telegram can be installed from Armorer; QR/pairing-heavy channels stay visible but defer to a native pairing job.
+                        Pick the channels this NanoClaw agent should use, or start without messaging and add a channel later.
                       </p>
                       <div className="mt-4 space-y-3">
+                        <button
+                          type="button"
+                          onClick={() => setNanoSetupForm((current) => current ? { ...current, enabledChannels: [] } : current)}
+                          className={`w-full rounded-2xl border p-3 text-left text-sm transition ${
+                            nanoSetupForm.enabledChannels.length === 0
+                              ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-100"
+                              : "border-zinc-800/70 bg-zinc-950/60 text-zinc-200 hover:border-zinc-700"
+                          }`}
+                        >
+                          <span className="flex items-start justify-between gap-3">
+                            <span>
+                              <span className="block font-medium text-zinc-100">No channels for now</span>
+                              <span className="mt-1 block text-xs leading-5 text-zinc-500">Configure NanoClaw for local use without Telegram, Slack, or Discord.</span>
+                            </span>
+                            {statusPill(nanoSetupForm.enabledChannels.length === 0 ? "Selected" : "Optional", nanoSetupForm.enabledChannels.length === 0 ? "good" : "neutral")}
+                          </span>
+                        </button>
                         {nanoSetupPayload.channels.options.map((channel) => {
                           const selected = nanoSetupForm.enabledChannels.includes(channel.key);
                           return (
@@ -1917,6 +1938,11 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
                           );
                         })}
                       </div>
+                      {nanoSetupForm.enabledChannels.length === 0 ? (
+                        <div className="mt-4 rounded-2xl border border-emerald-500/20 bg-emerald-500/[0.07] px-4 py-3 text-sm leading-6 text-emerald-100/85">
+                          No channel credentials are needed for this setup.
+                        </div>
+                      ) : null}
                       {nanoSetupForm.enabledChannels.includes("telegram") ? (
                         <input
                           type="password"
@@ -1956,7 +1982,7 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
                     <div className="flex items-start gap-3">
                       <ShieldCheck className="mt-0.5 h-4 w-4 text-emerald-300" />
                       <div className="text-sm leading-7 text-zinc-300">
-                        Review: Armorer will configure provider <span className="font-medium text-zinc-100">{nanoSetupForm.provider}</span>, model <span className="font-medium text-zinc-100">{nanoSetupForm.model}</span>, {nanoSetupForm.enabledChannels.length} channel{nanoSetupForm.enabledChannels.length === 1 ? "" : "s"}, write timezone <span className="font-medium text-zinc-100">{nanoSetupForm.timezone}</span>, then automatically prepare NanoClaw runtime and local routing.
+                        Review: Armorer will configure provider <span className="font-medium text-zinc-100">{nanoSetupForm.provider}</span>, model <span className="font-medium text-zinc-100">{nanoSetupForm.model}</span>, {nanoSetupForm.enabledChannels.length ? `${nanoSetupForm.enabledChannels.length} channel${nanoSetupForm.enabledChannels.length === 1 ? "" : "s"}` : "no channels"}, write timezone <span className="font-medium text-zinc-100">{nanoSetupForm.timezone}</span>, then automatically prepare NanoClaw runtime and local routing.
                       </div>
                     </div>
                   </div>
