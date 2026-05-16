@@ -16,7 +16,8 @@ import {
   revokeArmorerVaultConnectionGrant,
   startArmorerConnectionOAuth,
   testArmorerVaultConnection,
-  upsertArmorerConnectionOAuthClient
+  upsertArmorerConnectionOAuthClient,
+  upsertArmorerConnectionToken
 } from "./connections.js";
 import { resolveArmorerConfigDir, writeJsonAtomic } from "./storage.js";
 import { ArmorerVaultStore, armorerVaultCustomSecretKey } from "./vault.js";
@@ -539,6 +540,12 @@ export async function deleteArmorerVaultConnectionOAuthClient(provider: string, 
 
 export async function startArmorerVaultConnectionOAuth(payload: JsonRecord, options: ArmorerConfigStoreOptions = {}): Promise<JsonRecord> {
   return startArmorerConnectionOAuth(payload, options);
+}
+
+export async function upsertArmorerVaultConnectionToken(payload: JsonRecord, options: ArmorerConfigStoreOptions = {}): Promise<JsonRecord> {
+  const result = await upsertArmorerConnectionToken(payload, options);
+  if (result.ok === false) return result;
+  return armorerVaultSummary(options);
 }
 
 export async function completeArmorerVaultConnectionOAuth(payload: JsonRecord, options: ArmorerConfigStoreOptions = {}): Promise<JsonRecord> {

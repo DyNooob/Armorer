@@ -10,7 +10,7 @@ type ConnectionManifest = {
   name: string;
   description: string;
   implemented: boolean;
-  auth_type: "oauth_user_owned";
+  auth_type: "oauth_user_owned" | "api_token";
   authorization_url?: string;
   token_url?: string;
   default_scopes: string[];
@@ -46,11 +46,9 @@ const CONNECTION_MANIFESTS: ConnectionManifest[] = [
   {
     key: "notion",
     name: "Notion",
-    description: "Connect a Notion workspace for page/database search, reading, and approved updates.",
+    description: "Connect a Notion workspace with an internal integration token for page/database search, reading, and approved updates.",
     implemented: true,
-    auth_type: "oauth_user_owned",
-    authorization_url: "https://api.notion.com/v1/oauth/authorize",
-    token_url: "https://api.notion.com/v1/oauth/token",
+    auth_type: "api_token",
     default_scopes: [],
     optional_scopes: [],
     capabilities: ["notion.read", "notion.update", "notion.insert", "notion.comment", "notion.user_info"],
@@ -86,20 +84,23 @@ export function armorerConnectionManifests(): JsonRecord[] {
 export async function armorerVaultConnectionsSummary(options: ArmorerConfigStoreOptions = {}): Promise<JsonRecord> {
   const store = new ArmorerVaultStore({ configDir: options.configDir });
   const payload = await store.load();
-  const clients = Object.values(payload.connection_oauth_clients);
+  const oauthProviders = new Set(CONNECTION_MANIFESTS.filter((manifest) => manifest.auth_type === "oauth_user_owned").map((manifest) => manifest.key));
+  const clients = Object.values(payload.connection_oauth_clients).filter((client) => oauthProviders.has(client.provider));
   const connections = Object.values(payload.connections).map((connection) => sanitizeConnection(connection, Object.values(payload.connection_grants)));
   const grants = Object.values(payload.connection_grants).sort((a, b) => a.grantee_id.localeCompare(b.grantee_id));
   return {
     ok: true,
     catalog: CONNECTION_MANIFESTS.map((manifest) => {
-      const providerClients = clients.filter((client) => client.provider === manifest.key).sort((a, b) => Number(b.default_for_provider) - Number(a.default_for_provider) || a.label.localeCompare(b.label));
+      const providerClients = manifest.auth_type === "oauth_user_owned"
+        ? clients.filter((client) => client.provider === manifest.key).sort((a, b) => Number(b.default_for_provider) - Number(a.default_for_provider) || a.label.localeCompare(b.label))
+        : [];
       const oauthClient = providerClients.find((client) => client.default_for_provider) || providerClients[0];
       const providerConnections = connections.filter((connection) => connection.provider === manifest.key);
       return {
         ...manifest,
         oauth_client: oauthClient ? sanitizeOAuthClient(oauthClient) : null,
         oauth_clients: providerClients.map(sanitizeOAuthClient),
-        configured: providerClients.some((client) => client.client_id && client.client_secret_key),
+        configured: manifest.auth_type === "api_token" ? providerConnections.length > 0 : providerClients.some((client) => client.client_id && client.client_secret_key),
         connected_accounts: providerConnections,
         grants: grants.filter((grant) => providerConnections.some((connection) => connection.id === grant.connection_id))
       };
@@ -119,6 +120,7 @@ export async function upsertArmorerConnectionOAuthClient(payload: JsonRecord, op
   const provider = normalizeProvider(payload.provider);
   const manifest = implementedManifest(provider);
   if (!manifest) return { ok: false, message: `${provider || "Provider"} is not supported for Vault connections yet.` };
+  if (manifest.auth_type !== "oauth_user_owned") return { ok: false, message: `${manifest.name} uses token setup in Armorer.` };
   const label = String(payload.label || payload.name || `${manifest.name} OAuth App`).trim();
   const requestedId = String(payload.oauth_client_id || payload.oauthClientId || payload.id || "").trim();
   const clientId = String(payload.client_id || payload.clientId || "").trim();
@@ -188,6 +190,7 @@ export async function startArmorerConnectionOAuth(payload: JsonRecord, options: 
   const provider = normalizeProvider(payload.provider);
   const manifest = implementedManifest(provider);
   if (!manifest || !manifest.authorization_url) return { ok: false, message: `${provider || "Provider"} is not connectable yet.` };
+  if (manifest.auth_type !== "oauth_user_owned") return { ok: false, message: `${manifest.name} uses token setup in Armorer.` };
   const store = new ArmorerVaultStore({ configDir: options.configDir });
   const vault = await store.load();
   const selectedClientId = String(payload.oauth_client_id || payload.oauthClientId || "").trim();
@@ -239,6 +242,45 @@ export async function startArmorerConnectionOAuth(payload: JsonRecord, options: 
     scopes,
     message: `Open the ${manifest.name} authorization URL to connect your account.`
   };
+}
+
+export async function upsertArmorerConnectionToken(payload: JsonRecord, options: ArmorerConfigStoreOptions = {}): Promise<JsonRecord> {
+  const provider = normalizeProvider(payload.provider);
+  const manifest = implementedManifest(provider);
+  if (!manifest) return { ok: false, message: `${provider || "Provider"} is not supported for Vault connections yet.` };
+  if (manifest.auth_type !== "api_token") return { ok: false, message: `${manifest.name} uses OAuth setup in Armorer.` };
+  const token = String(payload.token || payload.access_token || payload.accessToken || "").trim();
+  const label = String(payload.label || payload.name || "").trim();
+  if (!token) return { ok: false, message: `${manifest.name} token is required.` };
+  const store = new ArmorerVaultStore({ configDir: options.configDir });
+  const account = await accountMetadata(manifest, token);
+  const health = await providerHealth(manifest, token);
+  if (health.ok === false) return { ok: false, message: String(health.message || `${manifest.name} token test failed.`), health };
+  const accountLabel = label || account.account_label || `${manifest.name} workspace`;
+  const connectionId = stableConnectionId(manifest.key, account.account_id || accountLabel);
+  const accessTokenKey = connectionSecretKey(manifest.key, `${connectionId}_ACCESS_TOKEN`);
+  await store.setSecret({ key: accessTokenKey, value: token, type: "connection_credential", label: `${manifest.name} integration token` });
+  const next = await store.load();
+  const now = new Date().toISOString();
+  next.connections[connectionId] = {
+    id: connectionId,
+    provider: manifest.key,
+    oauth_client_id: "",
+    oauth_client_label: "Internal integration token",
+    account_id: account.account_id || connectionId,
+    account_label: accountLabel,
+    scopes: [],
+    capabilities: connectionCapabilities(manifest, [], account.capabilities),
+    access_token_key: accessTokenKey,
+    refresh_token_key: "",
+    expires_at: "",
+    metadata: { ...account.metadata, auth_type: "api_token" },
+    health: { ...health, message: String(health.message || "Token connection is healthy.") },
+    created_at: next.connections[connectionId]?.created_at || now,
+    updated_at: now
+  };
+  await store.save(next);
+  return { ok: true, connection: sanitizeConnection(next.connections[connectionId], Object.values(next.connection_grants)), connections: await armorerVaultConnectionsSummary(options) };
 }
 
 export async function completeArmorerConnectionOAuth(payload: JsonRecord, options: ArmorerConfigStoreOptions = {}): Promise<JsonRecord> {

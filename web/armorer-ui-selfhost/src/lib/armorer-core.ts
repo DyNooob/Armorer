@@ -51,6 +51,7 @@ import {
   updateArmorerVaultChannels,
   updateArmorerVaultModelCredential,
   upsertArmorerVaultConnectionOAuthClient,
+  upsertArmorerVaultConnectionToken,
   upsertArmorerVaultCustomSecret,
   upsertChatSession,
   updateSettings,
@@ -328,6 +329,10 @@ export async function vaultChannelsPayload(body: Record<string, unknown>) {
 
 export async function vaultConnectionOAuthClientPayload(body: Record<string, unknown>) {
   return upsertArmorerVaultConnectionOAuthClient(body);
+}
+
+export async function vaultConnectionTokenPayload(body: Record<string, unknown>) {
+  return upsertArmorerVaultConnectionToken(body);
 }
 
 export async function vaultDeleteConnectionOAuthClientPayload(searchParams: URLSearchParams) {

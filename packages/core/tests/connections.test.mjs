@@ -14,7 +14,8 @@ import {
   grantArmorerVaultConnection,
   startArmorerConnectionOAuth,
   testArmorerVaultConnection,
-  upsertArmorerConnectionOAuthClient
+  upsertArmorerConnectionOAuthClient,
+  upsertArmorerConnectionToken
 } from "../dist/index.js";
 
 test("old provider-keyed OAuth clients migrate to default OAuth apps", async () => {
@@ -143,39 +144,31 @@ test("Armorer Vault connections store OAuth clients, tokens, and grants without 
   }
 });
 
-test("Notion OAuth connection records workspace metadata and capabilities", async () => {
+test("Notion token connection records workspace metadata and capabilities", async () => {
   const configDir = await mkdtemp(join(tmpdir(), "armorer-connections-notion-"));
   const originalFetch = globalThis.fetch;
   try {
-    await upsertArmorerConnectionOAuthClient(
-      {
-        provider: "notion",
-        client_id: "notion-client",
-        client_secret: "notion-secret",
-        redirect_uri: "http://127.0.0.1:3099/api/vault/connections/oauth/callback"
-      },
-      { configDir }
-    );
-    const started = await startArmorerConnectionOAuth({ provider: "notion" }, { configDir });
-    assert.equal(started.ok, true);
-    assert.match(started.auth_url, /api\.notion\.com\/v1\/oauth\/authorize/);
+    const oauthStart = await startArmorerConnectionOAuth({ provider: "notion" }, { configDir });
+    assert.equal(oauthStart.ok, false);
 
     globalThis.fetch = async (url) => {
       const href = String(url);
-      if (href.includes("api.notion.com/v1/oauth/token")) {
-        return jsonResponse({ access_token: "notion-access", workspace_name: "Armorer Lab" });
-      }
       if (href.includes("api.notion.com/v1/users/me")) {
-        return jsonResponse({ id: "bot-id", name: "Armorer Lab" });
+        return jsonResponse({ id: "bot-id", name: "Armorer Lab", bot: { owner: { workspace: "workspace-id" } } });
       }
       throw new Error(`Unexpected URL ${href}`);
     };
 
-    const completed = await completeArmorerConnectionOAuth({ code: "code", state: started.state }, { configDir });
+    const completed = await upsertArmorerConnectionToken({ provider: "notion", token: "secret_not_really", label: "Armorer Lab" }, { configDir });
     assert.equal(completed.ok, true);
     assert.equal(completed.connection.provider, "notion");
     assert.equal(completed.connection.account_label, "Armorer Lab");
     assert.equal(completed.connection.capabilities.includes("notion.update"), true);
+    const summary = await armorerVaultConnectionsSummary({ configDir });
+    const notion = summary.catalog.find((provider) => provider.key === "notion");
+    assert.equal(notion.auth_type, "api_token");
+    assert.equal(notion.oauth_clients.length, 0);
+    assert.equal(notion.connected_accounts.length, 1);
   } finally {
     globalThis.fetch = originalFetch;
     await rm(configDir, { recursive: true, force: true });

@@ -120,6 +120,7 @@ type ConnectionProvider = {
   capabilities: string[];
   tools: string[];
   configured: boolean;
+  auth_type?: "oauth_user_owned" | "api_token";
   oauth_client?: { client_id: string; redirect_uri: string; configured: boolean } | null;
   oauth_clients?: OAuthClient[];
   connected_accounts: ConnectionAccount[];
@@ -136,6 +137,17 @@ type ConnectionGrantForm = {
   agentId: string;
   tools: string[];
   defaultForProvider: boolean;
+};
+
+type ConnectionForm = {
+  label: string;
+  clientId: string;
+  clientSecret: string;
+  redirectUri: string;
+  includeSend: boolean;
+  grantAgent: string;
+  defaultForProvider: boolean;
+  token: string;
 };
 
 type SaveState = { loading: boolean; error: string; success: string };
@@ -155,6 +167,7 @@ const oauthFieldHelp = {
   clientId: "The public identifier for the OAuth app you created with the provider. It is safe to display, but Armorer still stores it with the app config.",
   clientSecret: "The private secret for that OAuth app. Armorer encrypts it in Vault and never shows it again after saving.",
   defaultApp: "Use this OAuth app when Armorer needs a provider default and no specific app was selected.",
+  notionToken: "Paste the secret token from a Notion internal integration. Armorer encrypts it in Vault and uses it only for approved Notion tools.",
 };
 
 function inputClass() {
@@ -174,7 +187,7 @@ export default function ConnectionsPage() {
   const [modelForm, setModelForm] = useState({ provider: "", model: "", apiKey: "" });
   const [telegramToken, setTelegramToken] = useState("");
   const [secretForm, setSecretForm] = useState({ name: "", value: "", description: "" });
-  const [connectionForms, setConnectionForms] = useState<Record<string, { label: string; clientId: string; clientSecret: string; redirectUri: string; includeSend: boolean; grantAgent: string; defaultForProvider: boolean }>>({});
+  const [connectionForms, setConnectionForms] = useState<Record<string, ConnectionForm>>({});
   const [grantForms, setGrantForms] = useState<Record<string, ConnectionGrantForm>>({});
   const [installedAgents, setInstalledAgents] = useState<InstalledAgent[]>([]);
   const [selectedConnectionKey, setSelectedConnectionKey] = useState("gmail");
@@ -211,6 +224,7 @@ export default function ConnectionsPage() {
           includeSend: false,
           grantAgent: "",
           defaultForProvider: oauthClients.length === 0,
+          token: "",
         };
         for (const client of oauthClients) {
           forms[client.id] = {
@@ -221,6 +235,7 @@ export default function ConnectionsPage() {
             includeSend: forms[client.id]?.includeSend || false,
             grantAgent: forms[client.id]?.grantAgent || "",
             defaultForProvider: forms[client.id]?.defaultForProvider ?? Boolean(client.default_for_provider),
+            token: forms[client.id]?.token || "",
           };
         }
       }
@@ -397,7 +412,7 @@ export default function ConnectionsPage() {
     });
   };
 
-  const updateConnectionForm = (formKey: string, patch: Partial<{ label: string; clientId: string; clientSecret: string; redirectUri: string; includeSend: boolean; grantAgent: string; defaultForProvider: boolean }>) => {
+  const updateConnectionForm = (formKey: string, patch: Partial<ConnectionForm>) => {
     setConnectionForms((current) => ({ ...current, [formKey]: { ...connectionForm(formKey), ...patch } }));
   };
 
@@ -473,6 +488,26 @@ export default function ConnectionsPage() {
       if (!res.ok || next.ok === false) throw new Error(next.message || `Could not start ${provider.name} OAuth.`);
       window.location.href = String(next.auth_url || "");
       return `Opening ${provider.name} authorization.`;
+    });
+  };
+
+  const saveTokenConnection = async (provider: ConnectionProvider, formKey: string) => {
+    const form = connectionForm(formKey);
+    await runAction(`token-connection-${provider.key}`, async () => {
+      const res = await authorizedFetch(
+        "/api/vault/connections/token",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ provider: provider.key, label: form.label, token: form.token }),
+        },
+        { token, onTokenChange: setToken },
+      );
+      const next = await res.json();
+      if (!res.ok || next.ok === false) throw new Error(next.message || `Could not connect ${provider.name}.`);
+      setPayload(next);
+      updateConnectionForm(formKey, { token: "" });
+      return `${provider.name} connected.`;
     });
   };
 
@@ -588,6 +623,7 @@ export default function ConnectionsPage() {
       includeSend: false,
       grantAgent: "",
       defaultForProvider: false,
+      token: "",
     };
   }
 
@@ -825,7 +861,7 @@ export default function ConnectionsPage() {
               <div>
                 <h2 className="text-lg font-semibold text-white">Connections</h2>
                 <p className="mt-1 max-w-2xl text-sm leading-6 text-zinc-400">
-                  Connect tool accounts with user-owned OAuth apps. Armorer stores tokens in Armorer Vault, then grants access explicitly to Armorer or installed agents.
+                  Connect tool accounts with provider OAuth apps or integration tokens. Armorer stores credentials in Armorer Vault, then grants access explicitly to Armorer or installed agents.
                 </p>
               </div>
               <div className="grid grid-cols-3 gap-2 text-center">
@@ -860,7 +896,7 @@ export default function ConnectionsPage() {
                     <div className="flex items-start justify-between gap-3">
 	                      <ProviderLogo provider={provider.key} locked={!provider.implemented} />
 	                      <span className={`rounded-full border px-2 py-1 text-[11px] font-medium ${provider.implemented ? "border-emerald-500/25 text-emerald-200" : "border-zinc-700 text-zinc-500"}`}>
-	                        {provider.implemented ? provider.oauth_clients?.length ? `${provider.oauth_clients.length} apps · ${provider.connected_accounts.length} accounts` : "Available" : "Coming soon"}
+	                        {provider.implemented ? provider.auth_type === "api_token" ? `${provider.connected_accounts.length} workspace${provider.connected_accounts.length === 1 ? "" : "s"}` : provider.oauth_clients?.length ? `${provider.oauth_clients.length} apps · ${provider.connected_accounts.length} accounts` : "Available" : "Coming soon"}
 	                      </span>
                     </div>
                     <div className="mt-4 font-semibold text-white">{provider.name}</div>
@@ -883,14 +919,17 @@ export default function ConnectionsPage() {
                 <div className="scrollbar-soft max-h-[92vh] w-full max-w-6xl overflow-y-auto rounded-2xl border border-zinc-800 bg-zinc-950/95 p-4 shadow-2xl shadow-black/60 sm:p-5">
               {activeConnectionProviders.filter((provider) => provider.key === modalConnectionProvider.key).map((provider) => {
                 const instructions = connectionInstructions(provider.key);
+                const tokenAuth = provider.auth_type === "api_token";
                 const oauthClients = provider.oauth_clients || [];
                 const newFormKey = newOAuthClientFormKey(provider.key);
                 const newForm = connectionForm(newFormKey);
 	                const selectedOAuthClientId = selectedOAuthClientIds[provider.key] || oauthClients.find((client) => client.default_for_provider)?.id || oauthClients[0]?.id || "";
 	                const selectedClient = oauthClients.find((client) => client.id === selectedOAuthClientId) || oauthClients[0];
 	                const selectedForm = selectedClient ? connectionForm(selectedClient.id) : null;
-	                const creatingOAuthApp = !oauthClients.length || Boolean(newOAuthAppOpen[provider.key]);
-	                const visibleConnections = creatingOAuthApp || !selectedClient
+	                const creatingOAuthApp = !tokenAuth && (!oauthClients.length || Boolean(newOAuthAppOpen[provider.key]));
+	                const visibleConnections = tokenAuth
+	                  ? provider.connected_accounts
+	                  : creatingOAuthApp || !selectedClient
 	                  ? []
 	                  : provider.connected_accounts.filter((connection) => connection.oauth_client_id === selectedClient.id);
 	                const modalTab: string = "previous";
@@ -905,14 +944,14 @@ export default function ConnectionsPage() {
                             <div className="text-xs font-semibold uppercase tracking-[0.18em] text-emerald-300/80">Connection setup</div>
                             <div className="mt-1 flex flex-wrap items-center gap-2">
                               <h3 className="text-xl font-semibold text-white">{provider.name}</h3>
-                              <StatusBadge ok={provider.connected_accounts.length > 0} good="Connected" bad={provider.configured ? "Ready to connect" : "Needs OAuth app"} />
+                              <StatusBadge ok={provider.connected_accounts.length > 0} good="Connected" bad={provider.configured ? "Ready to connect" : tokenAuth ? "Needs token" : "Needs OAuth app"} />
                             </div>
                             <p className="mt-2 max-w-2xl text-sm leading-6 text-zinc-400">{provider.description}</p>
                           </div>
                         </div>
                       </div>
 	                      <div className="flex flex-wrap gap-2">
-	                        {!creatingOAuthApp && selectedClient ? (
+	                        {!tokenAuth && !creatingOAuthApp && selectedClient ? (
 			                        <button
 			                          type="button"
 			                          onClick={() => void startOAuth(provider, selectedClient)}
@@ -939,7 +978,9 @@ export default function ConnectionsPage() {
 	                          <div className="text-xs font-semibold uppercase tracking-[0.16em] text-emerald-300/80">How to connect</div>
 	                          <p className="mt-2 max-w-2xl text-sm leading-6 text-emerald-50/80">{instructions.summary}</p>
 	                          <p className="mt-3 max-w-2xl text-sm leading-6 text-zinc-400">
-	                            Create one named OAuth app for each client ID/client secret you want to use. Then add accounts from the OAuth app that should own that authorization flow.
+	                            {tokenAuth
+	                              ? "Create a Notion internal integration, share pages or databases with it, then paste its secret token here."
+	                              : "Create one named OAuth app for each client ID/client secret you want to use. Then add accounts from the OAuth app that should own that authorization flow."}
 	                          </p>
 	                        </div>
                         <div className="grid gap-2 text-sm text-zinc-300 md:grid-cols-2 xl:min-w-[520px]">
@@ -962,7 +1003,7 @@ export default function ConnectionsPage() {
                           ))}
 		                        </div>
 		                      </div>
-			                      <div className="mt-4 flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+			                      {!tokenAuth ? <div className="mt-4 flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
 			                        <div className="scrollbar-soft flex w-full gap-1 overflow-x-auto rounded-lg border border-emerald-500/20 bg-black/20 p-1">
 			                          {oauthClients.map((client) => {
 			                            const tabForm = connectionForm(client.id);
@@ -1000,21 +1041,44 @@ export default function ConnectionsPage() {
 			                        <p className="max-w-xl text-xs leading-5 text-zinc-400">
 			                          Saved OAuth apps appear as named tabs. Rename one with its App label field, then save it.
 			                        </p>
-			                      </div>
+			                      </div> : null}
 			                    </div>
 
                     <div className="mt-4 grid gap-3 lg:grid-cols-[1fr_1fr]">
 	                      <div className="rounded-lg border border-zinc-800 bg-zinc-950/45 p-4">
 	                        <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
 	                          <div>
-	                            <div className="text-xs font-semibold uppercase tracking-[0.16em] text-zinc-500">OAuth app</div>
+	                            <div className="text-xs font-semibold uppercase tracking-[0.16em] text-zinc-500">{tokenAuth ? "Integration token" : "OAuth app"}</div>
 	                            <p className="mt-1 text-sm leading-6 text-zinc-400">
-	                              {creatingOAuthApp ? "Create a named client ID/client secret for this provider." : "Choose which OAuth app/client config this connection should use."}
+	                              {tokenAuth ? "Paste a Notion internal integration token. Armorer stores it encrypted in Vault." : creatingOAuthApp ? "Create a named client ID/client secret for this provider." : "Choose which OAuth app/client config this connection should use."}
 	                            </p>
 	                          </div>
 	                        </div>
+
+	                        {tokenAuth ? (
+	                          <div className="mt-3 rounded-lg border border-emerald-500/20 bg-emerald-500/[0.04] p-3">
+	                            <div className="grid gap-3 md:grid-cols-2">
+	                              <Field label="Workspace label" help="A friendly name for this Notion workspace in Armorer, like Team Wiki or Product Docs.">
+	                                <input className={inputClass()} value={newForm.label} onChange={(event) => updateConnectionForm(newFormKey, { label: event.target.value })} placeholder="e.g. Product Notion" />
+	                              </Field>
+	                              <Field label="Internal integration token" help={oauthFieldHelp.notionToken}>
+	                                <input className={inputClass()} type="password" value={newForm.token} onChange={(event) => updateConnectionForm(newFormKey, { token: event.target.value })} placeholder="secret_..." />
+	                              </Field>
+	                            </div>
+	                            <div className="mt-3 rounded-lg border border-zinc-800 bg-zinc-950/50 p-3 text-sm leading-6 text-zinc-400">
+	                              After creating the token, open the Notion pages or databases Armorer should use, choose Share, and invite the integration. Notion tokens only see pages shared with that integration.
+	                            </div>
+	                            <div className="mt-3 flex flex-wrap items-center gap-2">
+	                              <button type="button" onClick={() => void saveTokenConnection(provider, newFormKey)} className="inline-flex h-10 items-center justify-center gap-2 rounded-lg border border-emerald-500/40 px-3 text-sm text-emerald-100 hover:bg-emerald-500/10">
+	                                <Save className="h-4 w-4" />
+	                                Save and test token
+	                              </button>
+	                              <Feedback state={feedback(`token-connection-${provider.key}`)} />
+	                            </div>
+	                          </div>
+	                        ) : null}
 	
-	                        {!creatingOAuthApp && oauthClients.length ? (
+	                        {!tokenAuth && !creatingOAuthApp && oauthClients.length ? (
 	                          <div className="mt-3 grid gap-3">
 	                            {selectedClient && selectedForm ? (
 	                              <div className="rounded-lg border border-zinc-800/80 bg-zinc-950/50 p-3">
@@ -1066,11 +1130,11 @@ export default function ConnectionsPage() {
                               </div>
                             ) : null}
                           </div>
-	                        ) : !creatingOAuthApp ? (
+	                        ) : !tokenAuth && !creatingOAuthApp ? (
 	                          <EmptyState icon={PlugZap} title={`No ${provider.name} OAuth app yet`} body="Create an OAuth app before adding accounts." />
 	                        ) : null}
 	
-	                        {creatingOAuthApp ? (
+	                        {!tokenAuth && creatingOAuthApp ? (
                           <div className="mt-3 rounded-lg border border-emerald-500/20 bg-emerald-500/[0.04] p-3">
                             <div className="text-xs font-semibold uppercase tracking-[0.16em] text-emerald-300/80">Create OAuth app</div>
                             <div className="mt-3 grid gap-3">
@@ -1144,7 +1208,7 @@ export default function ConnectionsPage() {
                                 <div className="flex flex-wrap items-center gap-2">
                                   <div className="font-medium text-white">{connection.account_label}</div>
                                   <StatusBadge ok={connection.health?.ok !== false} good="Healthy" bad="Needs check" />
-                                  <span className="rounded-full border border-zinc-800 px-2 py-0.5 text-[11px] text-zinc-400">via {connection.oauth_client_label || "Default app"}</span>
+                                  <span className="rounded-full border border-zinc-800 px-2 py-0.5 text-[11px] text-zinc-400">{tokenAuth ? "internal token" : `via ${connection.oauth_client_label || "Default app"}`}</span>
                                 </div>
                                 <div className="mt-1 break-all font-mono text-xs text-zinc-500">{connection.id}</div>
                                 <div className="mt-2 flex flex-wrap gap-2">
@@ -1187,8 +1251,8 @@ export default function ConnectionsPage() {
 	                      {visibleConnections.length ? null : (
 	                        <EmptyState
 	                          icon={PlugZap}
-	                          title={creatingOAuthApp ? `No accounts for this new ${provider.name} OAuth app yet` : `No accounts connected with ${selectedForm?.label || selectedClient?.label || provider.name}`}
-	                          body={creatingOAuthApp ? "Save this OAuth app first, then add accounts from the saved app tab." : "Add an account from the selected OAuth app to keep accounts separated by client ID and client secret."}
+	                          title={tokenAuth ? `No ${provider.name} workspace connected yet` : creatingOAuthApp ? `No accounts for this new ${provider.name} OAuth app yet` : `No accounts connected with ${selectedForm?.label || selectedClient?.label || provider.name}`}
+	                          body={tokenAuth ? "Paste and save a Notion internal integration token to add a workspace." : creatingOAuthApp ? "Save this OAuth app first, then add accounts from the saved app tab." : "Add an account from the selected OAuth app to keep accounts separated by client ID and client secret."}
 	                        />
 	                      )}
 	                    </div>
@@ -1853,12 +1917,12 @@ function connectionInstructions(provider: string) {
   }
   if (provider === "notion") {
     return {
-      summary: "Create a public Notion integration, copy its OAuth credentials, then authorize the workspace/pages Armorer should be able to use.",
+      summary: "Create a Notion internal integration, copy its secret token, then share the pages or databases Armorer should be able to use.",
       steps: [
-        { label: "Open Notion integrations and create a public integration.", href: "https://www.notion.so/my-integrations" },
-        { label: "Review Notion’s OAuth setup guide if you need the exact settings.", href: "https://developers.notion.com/docs/authorization" },
-        { label: "Add the redirect URI shown below, then paste the OAuth client ID and secret." },
-        { label: "Save the OAuth app, click Connect Notion, and choose the workspace or pages to share." },
+        { label: "Open Notion integrations and create an internal integration.", href: "https://www.notion.so/my-integrations" },
+        { label: "Copy the integration secret token from Notion." },
+        { label: "Share the target pages or databases with that integration in Notion." },
+        { label: "Paste the token here, save, then grant exact tools to Armorer or installed agents." },
       ],
     };
   }
