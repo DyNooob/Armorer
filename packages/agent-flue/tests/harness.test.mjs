@@ -10,8 +10,10 @@ import {
   armorerAgentToolNames,
   armorerDefaultBaseUrlFor,
   armorerFlueProviderFor,
+  createModelBackedArmorerAgent,
   createArmorerFlueHarness,
   flueBuiltinToolNames,
+  includeFlueEventsInResponse,
   resolveArmorerModelProviderConfig
 } from "../dist/index.js";
 
@@ -89,6 +91,42 @@ test("startRun delegates to autonomous fallback agents", async () => {
   assert.equal(response.data.run_id, "run-1");
 });
 
+test("omits Flue event payloads from Telegram source responses", async () => {
+  assert.equal(includeFlueEventsInResponse("telegram"), false);
+  assert.equal(includeFlueEventsInResponse("Telegram"), false);
+  assert.equal(includeFlueEventsInResponse("web"), true);
+  assert.equal(includeFlueEventsInResponse("cli"), true);
+});
+
+test("Telegram source model errors stay final-only without streamed event payloads", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-flue-telegram-events-"));
+  try {
+    const agent = createModelBackedArmorerAgent({
+      storage: new ArmorerCoreStorage({ configDir: root }),
+      provider: "not-a-real-provider",
+      model: "not-a-real-model",
+      apiKey: "test-key",
+      maxEvents: 5
+    });
+
+    const telegram = await agent.run({
+      session: { id: "telegram:123", source: "telegram", metadata: {} },
+      prompt: "hello"
+    });
+    assert.equal(telegram.status, "flue_error");
+    assert.equal(Object.hasOwn(telegram.data, "flue_events"), false);
+
+    const web = await agent.run({
+      session: { id: "web", source: "web", metadata: {} },
+      prompt: "hello"
+    });
+    assert.equal(web.status, "flue_error");
+    assert.equal(Array.isArray(web.data.flue_events), true);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("documents local Flue shell and filesystem tools for diagnostics", async () => {
   assert.deepEqual(flueBuiltinToolNames(), ["read", "write", "edit", "bash", "grep", "glob", "task"]);
 });
@@ -160,6 +198,30 @@ test("exposes a JSON CLI boundary for the Flue harness", async () => {
   const parsed = JSON.parse(stdout);
   assert.equal(parsed.ok, true);
   assert.equal(parsed.response.message, "Found 1 installed agent.");
+});
+
+test("exposes a final-only JSON CLI boundary for Telegram turns", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-flue-cli-telegram-"));
+  try {
+    await writeFile(
+      join(root, "registry.json"),
+      JSON.stringify({
+        demo: {
+          name: "demo",
+          install_path: "/tmp/demo",
+          agent_id: "demo",
+          install_type: "docker-compose"
+        }
+      })
+    );
+    const stdout = await runCliWithInput(JSON.stringify({ prompt: "agents list", source: "telegram", session_id: "telegram:123", config_dir: root }));
+    const parsed = JSON.parse(stdout);
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.response.message, "Found 1 installed agent.");
+    assert.equal(Object.hasOwn(parsed.response.data, "flue_events"), false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 function runCliWithInput(input) {

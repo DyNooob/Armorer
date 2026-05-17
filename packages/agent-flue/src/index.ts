@@ -12,7 +12,8 @@ import type { CoreResponse, JsonObject } from "@armorer/shared";
 import {
   armorerAgentToolNames,
   createModelBackedArmorerAgent,
-  flueBuiltinToolNames
+  flueBuiltinToolNames,
+  includeFlueEventsInResponse
 } from "./model-agent.js";
 
 export interface FlueHarnessSession {
@@ -116,6 +117,7 @@ export {
   armorerFlueProviderFor,
   createModelBackedArmorerAgent,
   flueBuiltinToolNames,
+  includeFlueEventsInResponse,
   ModelBackedArmorerAgent,
   resolveArmorerModelProviderConfig
 } from "./model-agent.js";
@@ -147,7 +149,7 @@ export async function runArmorerFlueCliTurn(input: ArmorerFlueCliTurn): Promise<
 async function main(argv = process.argv.slice(2)): Promise<void> {
   const [command] = argv;
   if (command !== "run") {
-    process.stdout.write(
+    await writeStdout(
       [
         "armorer-flue is the Armorer Flue harness boundary.",
         "Usage:",
@@ -159,7 +161,7 @@ async function main(argv = process.argv.slice(2)): Promise<void> {
   const stdin = await readStdin();
   const input = stdin.trim() ? JSON.parse(stdin) : {};
   const response = await runArmorerFlueCliTurn(input);
-  process.stdout.write(JSON.stringify({ ok: true, response }, null, 2) + "\n");
+  await writeStdout(JSON.stringify({ ok: true, response }, null, 2) + "\n");
 }
 
 async function readStdin(): Promise<string> {
@@ -174,13 +176,19 @@ function isJsonObject(value: unknown): value is JsonObject {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function writeStdout(value: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    process.stdout.write(value, (error) => {
+      if (error) reject(error);
+      else resolve();
+    });
+  });
+}
+
 if (process.argv[1]?.endsWith("/index.js") || process.argv[1]?.endsWith("\\index.js")) {
   main()
-    .then(() => {
-      process.exit(0);
-    })
     .catch((error) => {
       process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
-      process.exit(1);
+      process.exitCode = 1;
     });
 }

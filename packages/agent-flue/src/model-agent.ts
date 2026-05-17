@@ -227,6 +227,10 @@ export function flueBuiltinToolNames(): string[] {
   return [...FLUE_BUILTIN_TOOL_NAMES];
 }
 
+export function includeFlueEventsInResponse(source: string): boolean {
+  return String(source || "").trim().toLowerCase() !== "telegram";
+}
+
 async function readCodexAccessToken(): Promise<string> {
   try {
     const auth = JSON.parse(await readFile(join(homedir(), ".codex", "auth.json"), "utf8")) as {
@@ -328,6 +332,8 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
     const validation = this.validateProviderConfig(config);
     if (validation) return validation;
 
+    const includeEventsInResponse = includeFlueEventsInResponse(turn.session.source);
+    const captureEvents = includeEventsInResponse || Boolean(options.runId);
     const events: JsonObject[] = [];
     this.configureFlueProvider(config);
     const context = createFlueContext({
@@ -348,7 +354,7 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
       defaultStore: createArmorerFlueSessionStore(this.storage.paths.configDir) as unknown as SessionStore
     });
     context.subscribeEvent((event) => {
-      if (events.length < (this.options.maxEvents ?? 50)) events.push(toSanitizedJsonObject(event));
+      if (captureEvents && events.length < (this.options.maxEvents ?? 50)) events.push(toSanitizedJsonObject(event));
       if (options.runId) this.recordFlueEvent(options.runId, event);
     });
 
@@ -362,26 +368,28 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
       });
       const session = await harness.session(safeSessionName(turn.session.id));
       const response = await session.prompt(options.overridePrompt || userPrompt(turn));
+      const data: JsonObject = {
+        provider: config.provider,
+        flue_provider: config.flueProvider,
+        model: response.model.id,
+        usage: toJson(response.usage)
+      };
+      if (includeEventsInResponse) data.flue_events = events as unknown as JsonValue;
       return {
         message: response.text.trim() || "Armorer agent completed without a text response.",
-        data: {
-          provider: config.provider,
-          flue_provider: config.flueProvider,
-          model: response.model.id,
-          usage: toJson(response.usage),
-          flue_events: events as unknown as JsonValue
-        }
+        data
       };
     } catch (error) {
+      const data: JsonObject = {
+        provider: config.provider,
+        flue_provider: config.flueProvider,
+        model: config.model
+      };
+      if (includeEventsInResponse) data.flue_events = events as unknown as JsonValue;
       return {
         status: "flue_error",
         message: error instanceof Error ? error.message : String(error),
-        data: {
-          provider: config.provider,
-          flue_provider: config.flueProvider,
-          model: config.model,
-          flue_events: events as unknown as JsonValue
-        }
+        data
       };
     }
   }
