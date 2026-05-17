@@ -95,6 +95,7 @@ type SendManagerPromptOptions = {
 type ChatResponse = {
   ok: boolean;
   message: string;
+  code?: string;
   ui_action?: UiAction;
   status?: string;
   data?: { run_id?: string };
@@ -276,6 +277,16 @@ const emptyLlmValidation: LlmValidationState = { status: "idle", signature: "", 
 
 function recordValue(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
+}
+
+async function safeJsonResponse<T>(res: Response, fallbackMessage: string): Promise<T> {
+  const text = await res.text();
+  if (!text.trim()) return { ok: false, message: fallbackMessage } as T;
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    return { ok: false, message: fallbackMessage } as T;
+  }
 }
 
 function providerUsesLocalAuth(provider: string): boolean {
@@ -1401,7 +1412,7 @@ export function AgentHome() {
           ...(options.sensitiveInput ? { sensitiveInput: options.sensitiveInput } : {}),
         }),
       }, { token, onTokenChange: setToken });
-      const data = (await res.json()) as ChatResponse;
+      const data = await safeJsonResponse<ChatResponse>(res, res.ok ? "Armorer returned an empty response." : "Armorer API request failed without a JSON response.");
       const reply = data?.message || (res.ok ? "No response." : "Chat request failed.");
       setManagerMessages((prev) => [...prev, { role: "assistant", text: reply }]);
       setPendingAction(isPendingUiAction(data?.ui_action) ? data.ui_action : null);

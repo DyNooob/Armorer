@@ -1,0 +1,35 @@
+export type ApiErrorPayload = {
+  ok: false;
+  message: string;
+  code: string;
+};
+
+export function apiErrorPayload(error: unknown, fallback = "Request failed."): ApiErrorPayload {
+  const rawMessage = error instanceof Error ? error.message : String(error || "");
+  if (isSqliteNativeBindingError(rawMessage)) {
+    return {
+      ok: false,
+      code: "sqlite_native_binding_unavailable",
+      message: "Armorer could not load its local SQLite runtime. Run pnpm install or pnpm rebuild better-sqlite3 with the same Node.js version used to run Armorer, then restart Armorer.",
+    };
+  }
+  return {
+    ok: false,
+    code: "internal_error",
+    message: sanitizeErrorMessage(rawMessage) || fallback,
+  };
+}
+
+function isSqliteNativeBindingError(message: string): boolean {
+  const mentionsSqlite = /better[-_]sqlite3|better_sqlite3/i.test(message);
+  const missingBinding = /bindings file|Cannot find module|module not found|Could not locate/i.test(message);
+  const wrongNodeAbi = /NODE_MODULE_VERSION|ERR_DLOPEN_FAILED|different Node\.js version/i.test(message);
+  return mentionsSqlite && (missingBinding || wrongNodeAbi);
+}
+
+function sanitizeErrorMessage(message: string): string {
+  return message
+    .replace(/\/Users\/[^/\s]+\/[^\s'")]+/g, "[local path]")
+    .replace(/[A-Z]:\\[^\s'")]+/g, "[local path]")
+    .trim();
+}
