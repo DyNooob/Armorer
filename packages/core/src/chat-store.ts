@@ -122,11 +122,9 @@ export async function renameChatSession(input: {
   const sessionId = safeSegment(input.sessionId || "web");
   const existing = await readChatSession(input.storage, surface, sessionId);
   if (!existing) return null;
-  const now = input.now?.() ?? Date.now() / 1000;
   const session: StoredChatSession = {
     ...existing,
     title: sanitizeTextForDisplay(input.title || existing.title || deriveTitle(existing.messages)),
-    updated_at: now,
   };
   await writeJsonAtomic(chatSessionPath(input.storage, surface, sessionId), session);
   return session;

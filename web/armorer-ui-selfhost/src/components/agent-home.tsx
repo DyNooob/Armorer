@@ -417,6 +417,16 @@ function deriveSessionTitle(messages: ChatMessage[]): string {
   return clipped.charAt(0).toUpperCase() + clipped.slice(1);
 }
 
+function sortManagerSessionsByActivity(sessions: SavedSession[]): SavedSession[] {
+  return sessions
+    .map((session, index) => ({ session, index }))
+    .sort((left, right) => {
+      const activityDiff = Number(right.session.updatedAt || 0) - Number(left.session.updatedAt || 0);
+      return activityDiff || left.index - right.index;
+    })
+    .map(({ session }) => session);
+}
+
 function relativeTimeLabel(timestamp: number): string {
   const diff = Math.max(0, Date.now() - timestamp);
   const minutes = Math.floor(diff / 60000);
@@ -650,8 +660,9 @@ export function AgentHome() {
   const [managerMessages, setManagerMessages] = useState<ChatMessage[]>(defaultManagerMessages);
   const [managerSessions, setManagerSessions] = useState<SavedSession[]>([]);
   const [managerPrompt, setManagerPrompt] = useState("");
-  const [managerBusy, setManagerBusy] = useState(false);
-  const [pendingAction, setPendingAction] = useState<UiAction | null>(null);
+  const [managerBusySessionIds, setManagerBusySessionIds] = useState<string[]>([]);
+  const [managerPendingActions, setManagerPendingActions] = useState<Record<string, UiAction>>({});
+  const [newMessagesBelow, setNewMessagesBelow] = useState(false);
 
   const [openclawSessionId, setOpenclawSessionId] = useState("armorer-ui-chat");
   const [openclawMessages, setOpenclawMessages] = useState<ChatMessage[]>([
@@ -665,6 +676,12 @@ export function AgentHome() {
   const [agentThreads, setAgentThreads] = useState<Record<string, AgentThreadState>>({});
   const feedRef = useRef<HTMLDivElement | null>(null);
   const activeRunWatchers = useRef<Set<string>>(new Set());
+  const sessionIdRef = useRef("");
+  const managerMessagesRef = useRef<ChatMessage[]>(defaultManagerMessages());
+  const managerSessionsRef = useRef<SavedSession[]>([]);
+  const managerSessionSaveTimers = useRef<Record<string, number>>({});
+  const feedNearBottomRef = useRef(true);
+  const forceNextScrollRef = useRef(true);
 
   const selectedAgent = useMemo(() => {
     if (!selectedSurface.startsWith("agent:")) return null;
@@ -675,6 +692,7 @@ export function AgentHome() {
   const selectedThread = selectedAgent ? agentThreads[selectedAgent.alias] : null;
   const isOpenClawSurface = selectedSurface === "openclaw" || selectedSurface.toLowerCase() === "agent:openclaw" || String(selectedAgent?.agent_id || "").toLowerCase() === "openclaw";
   const activeJobs = (jobsPayload?.jobs || []).filter((job) => ["queued", "running"].includes(String(job.status || "").toLowerCase()));
+  const pendingAction = sessionId ? managerPendingActions[sessionId] || null : null;
   const actionLabel = normalizeActionType(pendingAction);
   const actionOptions = actionChoices(pendingAction);
   const actionPrompt = actionMessage(pendingAction);
@@ -694,7 +712,7 @@ export function AgentHome() {
       })),
   ], [installedAgents]);
 
-  const visibleManagerHistory = managerSessions.filter((entry) => entry.messages?.length);
+  const visibleManagerHistory = sortManagerSessionsByActivity(managerSessions.filter((entry) => entry.messages?.length));
   const alertItems = useMemo(() => {
     const raw = alertsPayloadState?.items || alertsPayloadState?.alerts || [];
     return Array.isArray(raw) ? raw : [];
@@ -703,6 +721,7 @@ export function AgentHome() {
     const raw = runtimeEventsPayloadState?.items || [];
     return Array.isArray(raw) ? raw : [];
   }, [runtimeEventsPayloadState]);
+  const managerBusy = Boolean(sessionId && managerBusySessionIds.includes(sessionId));
   const managerHasConversation = managerMessages.some((message) => message.role !== "system" && message.text.trim());
   const isManagerIdle = selectedSurface === "manager" && !managerHasConversation && !pendingAction && !managerBusy;
   const firstRunProviderChoices = Object.keys(firstRunSettings?.sections?.llm?.provider_model_choices || {});
@@ -789,6 +808,83 @@ export function AgentHome() {
     } catch {
       // Keep selection in memory when persistence is unavailable.
     }
+  };
+
+  const setManagerSessionBusy = (targetSessionId: string, busy: boolean) => {
+    const target = targetSessionId.trim();
+    if (!target) return;
+    setManagerBusySessionIds((current) => {
+      if (busy) return current.includes(target) ? current : [...current, target];
+      return current.filter((id) => id !== target);
+    });
+  };
+
+  const setManagerSessionAction = (targetSessionId: string, action: UiAction | null) => {
+    const target = targetSessionId.trim();
+    if (!target) return;
+    setManagerPendingActions((current) => {
+      if (action) return { ...current, [target]: action };
+      const next = { ...current };
+      delete next[target];
+      return next;
+    });
+  };
+
+  const persistManagerSession = (session: SavedSession) => {
+    const sessionKey = session.id;
+    const existing = managerSessionSaveTimers.current[sessionKey];
+    if (existing) window.clearTimeout(existing);
+    managerSessionSaveTimers.current[sessionKey] = window.setTimeout(() => {
+      delete managerSessionSaveTimers.current[sessionKey];
+      void fetch("/api/chat/history", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          surface: "manager",
+          sessionId: session.id,
+          title: session.title,
+          messages: session.messages,
+        }),
+      }).catch(() => {
+        // Server-side chat history is a convenience cache; local state remains authoritative during the session.
+      });
+    }, 700);
+  };
+
+  const updateManagerSessionMessages = (
+    targetSessionId: string,
+    updater: (messages: ChatMessage[]) => ChatMessage[],
+    options: { persist?: boolean; forceScroll?: boolean } = {},
+  ) => {
+    const target = targetSessionId.trim();
+    if (!target) return;
+    const active = sessionIdRef.current === target;
+    const existing = managerSessionsRef.current.find((entry) => entry.id === target);
+    const baseMessages = active ? managerMessagesRef.current : existing?.messages || defaultManagerMessages();
+    const nextMessages = updater(baseMessages);
+    const nextSession: SavedSession = {
+      id: target,
+      title: deriveSessionTitle(nextMessages),
+      updatedAt: Date.now(),
+      messages: nextMessages,
+    };
+    const nextSessions = sortManagerSessionsByActivity([
+      nextSession,
+      ...managerSessionsRef.current.filter((entry) => entry.id !== target),
+    ]).slice(0, 12);
+    managerSessionsRef.current = nextSessions;
+    setManagerSessions(nextSessions);
+    try {
+      localStorage.setItem(MANAGER_HISTORY_KEY, JSON.stringify(nextSessions));
+    } catch {
+      // Ignore local cache errors.
+    }
+    if (active) {
+      managerMessagesRef.current = nextMessages;
+      setManagerMessages(nextMessages);
+      if (options.forceScroll) forceNextScrollRef.current = true;
+    }
+    if (options.persist !== false) persistManagerSession(nextSession);
   };
 
   const setInspectorMode = (value: InspectorMode) => {
@@ -951,6 +1047,26 @@ export function AgentHome() {
   };
 
   useEffect(() => {
+    sessionIdRef.current = sessionId;
+  }, [sessionId]);
+
+  useEffect(() => {
+    managerMessagesRef.current = managerMessages;
+  }, [managerMessages]);
+
+  useEffect(() => {
+    managerSessionsRef.current = managerSessions;
+  }, [managerSessions]);
+
+  useEffect(() => {
+    return () => {
+      for (const timer of Object.values(managerSessionSaveTimers.current)) {
+        window.clearTimeout(timer);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
     void loadInitialUiToken().then((value) => {
       setToken(value);
       void loadOperationalContext(value);
@@ -979,12 +1095,15 @@ export function AgentHome() {
       localStorage.setItem(CHAT_SESSION_KEY, remembered);
 
       const rawManagerSessions = JSON.parse(localStorage.getItem(MANAGER_HISTORY_KEY) || "[]");
-      const storedManagerSessions = Array.isArray(rawManagerSessions)
+      const storedManagerSessions = sortManagerSessionsByActivity(Array.isArray(rawManagerSessions)
         ? (rawManagerSessions as SavedSession[]).map((entry) => ({
             ...entry,
-            title: deriveSessionTitle(entry.messages || []),
+            title: String(entry.title || deriveSessionTitle(entry.messages || [])),
+            updatedAt: Number(entry.updatedAt || 0),
+            messages: Array.isArray(entry.messages) ? entry.messages : [],
           }))
-        : [];
+        : []);
+      managerSessionsRef.current = storedManagerSessions;
       setManagerSessions(storedManagerSessions);
       localStorage.setItem(MANAGER_HISTORY_KEY, JSON.stringify(storedManagerSessions));
       const matchingManagerSession = storedManagerSessions.find((entry) => entry.id === remembered);
@@ -992,14 +1111,15 @@ export function AgentHome() {
       fetch(`/api/chat/history?surface=manager&sessionId=${encodeURIComponent(remembered)}`, { cache: "no-store" })
         .then((response) => response.json())
         .then((data) => {
-          const serverSessions = Array.isArray(data?.sessions)
+          const serverSessions = sortManagerSessionsByActivity(Array.isArray(data?.sessions)
             ? (data.sessions as StoredChatSessionPayload[]).map((entry) => ({
                 id: String(entry.id || entry.session_id || ""),
                 title: String(entry.title || deriveSessionTitle(entry.messages || [])),
                 updatedAt: Number(entry.updated_at || Date.now() / 1000) * 1000,
                 messages: Array.isArray(entry.messages) ? entry.messages : [],
               })).filter((entry) => entry.id)
-            : [];
+            : []);
+          managerSessionsRef.current = serverSessions;
           setManagerSessions(serverSessions);
           try {
             localStorage.setItem(MANAGER_HISTORY_KEY, JSON.stringify(serverSessions));
@@ -1060,33 +1180,6 @@ export function AgentHome() {
   }, [openclawSessionId]);
 
   useEffect(() => {
-    if (!sessionId) return;
-    const nextSession: SavedSession = {
-      id: sessionId,
-      title: deriveSessionTitle(managerMessages),
-      updatedAt: Date.now(),
-      messages: managerMessages,
-    };
-    setManagerSessions((current) => {
-      const nextSessions = [
-        nextSession,
-        ...current.filter((entry) => entry.id !== sessionId),
-      ].slice(0, 12);
-      try {
-        localStorage.setItem(MANAGER_HISTORY_KEY, JSON.stringify(nextSessions));
-      } catch {
-        // Ignore persistence errors.
-      }
-      return nextSessions;
-    });
-    try {
-      localStorage.setItem(CHAT_SESSION_KEY, sessionId);
-    } catch {
-      // Ignore persistence errors.
-    }
-  }, [managerMessages, sessionId]);
-
-  useEffect(() => {
     setAgentThreads((prev) => {
       const next = { ...prev };
       for (const agent of installedAgents) {
@@ -1143,15 +1236,41 @@ export function AgentHome() {
     return () => window.clearTimeout(timer);
   }, [agentThreads]);
 
+  const feedIsNearBottom = (node: HTMLDivElement) => node.scrollHeight - node.scrollTop - node.clientHeight < 96;
+
+  const scrollFeedToLatest = (behavior: ScrollBehavior = "smooth") => {
+    const node = feedRef.current;
+    if (!node) return;
+    node.scrollTo({ top: node.scrollHeight, behavior });
+    feedNearBottomRef.current = true;
+    forceNextScrollRef.current = false;
+    setNewMessagesBelow(false);
+  };
+
+  const handleFeedScroll = () => {
+    const node = feedRef.current;
+    if (!node) return;
+    const nearBottom = feedIsNearBottom(node);
+    feedNearBottomRef.current = nearBottom;
+    if (nearBottom) setNewMessagesBelow(false);
+  };
+
   useEffect(() => {
     const node = feedRef.current;
     if (!node) return;
     if (isManagerIdle) {
       node.scrollTo({ top: 0, behavior: "auto" });
+      setNewMessagesBelow(false);
+      feedNearBottomRef.current = true;
+      forceNextScrollRef.current = false;
       return;
     }
-    node.scrollTo({ top: node.scrollHeight, behavior: "smooth" });
-  }, [selectedSurface, managerMessages, pendingAction, managerBusy, openclawMessages, openclawBusy, agentThreads, isManagerIdle]);
+    if (forceNextScrollRef.current || feedNearBottomRef.current) {
+      window.requestAnimationFrame(() => scrollFeedToLatest(forceNextScrollRef.current ? "auto" : "smooth"));
+      return;
+    }
+    setNewMessagesBelow(true);
+  }, [selectedSurface, sessionId, managerMessages, pendingAction, managerBusy, openclawMessages, openclawBusy, agentThreads, isManagerIdle]);
 
   useEffect(() => {
     const jobsToWatch = Object.entries(agentThreads)
@@ -1259,10 +1378,12 @@ export function AgentHome() {
     }
   };
 
-  const watchManagerRun = (runId: string) => {
+  const watchManagerRun = (runId: string, originSessionId: string) => {
     const id = runId.trim();
-    if (!id || activeRunWatchers.current.has(id)) return;
+    const targetSessionId = originSessionId.trim();
+    if (!id || !targetSessionId || activeRunWatchers.current.has(id)) return;
     activeRunWatchers.current.add(id);
+    setManagerSessionBusy(targetSessionId, true);
     let lastEventId = 0;
     let assistantBuffer = "";
     let assistantTextSoFar = "";
@@ -1272,7 +1393,9 @@ export function AgentHome() {
     const assistantStreamId = `agent-run:${id}:assistant`;
     const thinkingStreamId = `agent-run:${id}:thinking`;
 
-    const append = (message: ChatMessage) => setManagerMessages((prev) => [...prev, message]);
+    const append = (message: ChatMessage) => {
+      updateManagerSessionMessages(targetSessionId, (messages) => [...messages, message]);
+    };
     const appendProgress = (text: string) => {
       const clean = text.replace(/\s+/g, " ").trim();
       if (!clean || clean === lastProgressLine) return;
@@ -1282,10 +1405,10 @@ export function AgentHome() {
     const updateAssistantStream = (text: string) => {
       const clean = text.trim();
       if (!clean) return;
-      setManagerMessages((prev) => {
-        const index = prev.findIndex((message) => message.streamId === assistantStreamId);
-        if (index === -1) return [...prev, { role: "assistant", text: clean, streamId: assistantStreamId }];
-        const next = [...prev];
+      updateManagerSessionMessages(targetSessionId, (messages) => {
+        const index = messages.findIndex((message) => message.streamId === assistantStreamId);
+        if (index === -1) return [...messages, { role: "assistant", text: clean, streamId: assistantStreamId }];
+        const next = [...messages];
         next[index] = { ...next[index], text: clean };
         return next;
       });
@@ -1295,11 +1418,11 @@ export function AgentHome() {
       if (!clean || thinkingDetails.includes(clean)) return;
       thinkingDetails = [...thinkingDetails, clean].slice(-5);
       const details = thinkingDetails.join("\n");
-      setManagerMessages((prev) => {
-        const index = prev.findIndex((message) => message.streamId === thinkingStreamId);
+      updateManagerSessionMessages(targetSessionId, (messages) => {
+        const index = messages.findIndex((message) => message.streamId === thinkingStreamId);
         const message: ChatMessage = { role: "system", kind: "thinking", text: "Thinking", details, streamId: thinkingStreamId };
-        if (index === -1) return [...prev, message];
-        const next = [...prev];
+        if (index === -1) return [...messages, message];
+        const next = [...messages];
         next[index] = message;
         return next;
       });
@@ -1353,7 +1476,7 @@ export function AgentHome() {
         if (["completed", "failed", "cancelled", "waiting_input"].includes(status)) {
           flushBuffers();
           activeRunWatchers.current.delete(id);
-          setManagerBusy(false);
+          setManagerSessionBusy(targetSessionId, false);
           void loadOperationalContext();
           return;
         }
@@ -1376,7 +1499,7 @@ export function AgentHome() {
         flushBuffers();
         stream.close();
         activeRunWatchers.current.delete(id);
-        setManagerBusy(false);
+        setManagerSessionBusy(targetSessionId, false);
         void loadOperationalContext();
       });
       stream.addEventListener("error", () => {
@@ -1391,10 +1514,16 @@ export function AgentHome() {
   const sendManagerPrompt = async (nextPrompt: string, options: SendManagerPromptOptions = {}) => {
     const trimmed = nextPrompt.trim();
     if (!trimmed || managerBusy) return;
+    const originSessionId = sessionIdRef.current || sessionId;
+    if (!originSessionId) return;
     const displayText = String(options.displayText || trimmed).trim();
+    const history = originSessionId === sessionIdRef.current
+      ? managerMessagesRef.current
+      : managerSessionsRef.current.find((entry) => entry.id === originSessionId)?.messages || [];
 
-    setManagerBusy(true);
-    setManagerMessages((prev) => [...prev, { role: "user", text: displayText }]);
+    setManagerSessionBusy(originSessionId, true);
+    forceNextScrollRef.current = true;
+    updateManagerSessionMessages(originSessionId, (messages) => [...messages, { role: "user", text: displayText }], { forceScroll: true });
     setManagerPrompt("");
     revealContextAfterUserMessage();
 
@@ -1406,26 +1535,26 @@ export function AgentHome() {
           prompt: trimmed,
           displayText,
           surface: "manager",
-          sessionId,
-          history: redactedHistory(managerMessages),
+          sessionId: originSessionId,
+          history: redactedHistory(history),
           ...(options.intent ? { intent: options.intent } : {}),
           ...(options.sensitiveInput ? { sensitiveInput: options.sensitiveInput } : {}),
         }),
       }, { token, onTokenChange: setToken });
       const data = await safeJsonResponse<ChatResponse>(res, res.ok ? "Armorer returned an empty response." : "Armorer API request failed without a JSON response.");
       const reply = data?.message || (res.ok ? "No response." : "Chat request failed.");
-      setManagerMessages((prev) => [...prev, { role: "assistant", text: reply }]);
-      setPendingAction(isPendingUiAction(data?.ui_action) ? data.ui_action : null);
+      updateManagerSessionMessages(originSessionId, (messages) => [...messages, { role: "assistant", text: reply }]);
+      setManagerSessionAction(originSessionId, isPendingUiAction(data?.ui_action) ? data.ui_action : null);
       const runId = String(data?.ui_action?.run_id || data?.data?.run_id || "").trim();
       if (runId) {
-        watchManagerRun(runId);
+        watchManagerRun(runId, originSessionId);
         return;
       }
-      setManagerBusy(false);
+      setManagerSessionBusy(originSessionId, false);
     } catch (error) {
       const detail = error instanceof Error ? error.message : "Chat request failed.";
-      setManagerMessages((prev) => [...prev, { role: "system", text: detail }]);
-      setManagerBusy(false);
+      updateManagerSessionMessages(originSessionId, (messages) => [...messages, { role: "system", text: detail }]);
+      setManagerSessionBusy(originSessionId, false);
     }
   };
 
@@ -1564,9 +1693,10 @@ export function AgentHome() {
 
   const switchManagerSession = (nextSessionId: string) => {
     const found = managerSessions.find((entry) => entry.id === nextSessionId);
+    forceNextScrollRef.current = true;
+    setNewMessagesBelow(false);
     setSessionId(nextSessionId);
     setManagerMessages(found?.messages?.length ? found.messages : defaultManagerMessages());
-    setPendingAction(null);
     setManagerPrompt("");
     try {
       localStorage.setItem(CHAT_SESSION_KEY, nextSessionId);
@@ -1588,7 +1718,8 @@ export function AgentHome() {
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data?.message || "Rename failed.");
       setManagerSessions((current) => {
-        const next = current.map((entry) => entry.id === targetSessionId ? { ...entry, title: nextTitle.trim(), updatedAt: Date.now() } : entry);
+        const next = sortManagerSessionsByActivity(current.map((entry) => entry.id === targetSessionId ? { ...entry, title: nextTitle.trim() } : entry));
+        managerSessionsRef.current = next;
         try {
           localStorage.setItem(MANAGER_HISTORY_KEY, JSON.stringify(next));
         } catch {
@@ -1613,7 +1744,9 @@ export function AgentHome() {
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data?.message || "Delete failed.");
-      const nextSessions = managerSessions.filter((entry) => entry.id !== targetSessionId);
+      const nextSessions = sortManagerSessionsByActivity(managerSessions.filter((entry) => entry.id !== targetSessionId));
+      setManagerSessionAction(targetSessionId, null);
+      managerSessionsRef.current = nextSessions;
       setManagerSessions(nextSessions);
       try {
         localStorage.setItem(MANAGER_HISTORY_KEY, JSON.stringify(nextSessions));
@@ -1640,9 +1773,10 @@ export function AgentHome() {
 
   const startFresh = () => {
     const next = makeSessionId();
+    forceNextScrollRef.current = true;
+    setNewMessagesBelow(false);
     setSessionId(next);
     setManagerMessages([{ role: "system", text: "Started a new manager session. Previous history remains available in the left history rail." }]);
-    setPendingAction(null);
     setManagerPrompt("");
     try {
       localStorage.setItem(CHAT_SESSION_KEY, next);
@@ -1733,7 +1867,13 @@ export function AgentHome() {
   if (selectedSurface === "manager") {
     centerContent = (
       <>
-        <AgentWorkstream feedRef={feedRef} idle={isManagerIdle}>
+        <AgentWorkstream
+          feedRef={feedRef}
+          idle={isManagerIdle}
+          showNewMessagesBelow={newMessagesBelow}
+          onScroll={handleFeedScroll}
+          onScrollToLatest={() => scrollFeedToLatest("auto")}
+        >
           {isManagerIdle ? (
             <IdleAgentIntro />
           ) : (
@@ -1751,15 +1891,15 @@ export function AgentHome() {
               actionPrompt={actionPrompt}
               actionOptions={actionOptions}
               onSelect={(option) => {
-                setPendingAction(null);
+                setManagerSessionAction(sessionIdRef.current || sessionId, null);
                 void sendManagerPrompt(`UI selection: ${option}`);
               }}
               onConfirm={(accepted) => {
-                setPendingAction(null);
+                setManagerSessionAction(sessionIdRef.current || sessionId, null);
                 void sendManagerPrompt(`UI confirmation: ${accepted ? "yes" : "no"}`);
               }}
               onSecretSubmit={(value) => {
-                setPendingAction(null);
+                setManagerSessionAction(sessionIdRef.current || sessionId, null);
                 void sendManagerPrompt(`Sensitive value provided for: ${actionPrompt}`, {
                   displayText: `${actionPrompt}\n[secret provided]`,
                   sensitiveInput: { label: actionPrompt, value },
@@ -1787,7 +1927,12 @@ export function AgentHome() {
   } else if (isOpenClawSurface) {
     centerContent = (
       <>
-        <AgentWorkstream feedRef={feedRef}>
+        <AgentWorkstream
+          feedRef={feedRef}
+          showNewMessagesBelow={newMessagesBelow}
+          onScroll={handleFeedScroll}
+          onScrollToLatest={() => scrollFeedToLatest("auto")}
+        >
           {openclawError ? <Notice tone="danger">{openclawError}</Notice> : null}
           {openclawMessages.map((message, index) => (
             <MessageEvent key={`openclaw-${message.role}-${index}`} message={message} speaker={message.role === "user" ? "You" : message.role === "assistant" ? "OpenClaw" : "System"} />
@@ -1808,7 +1953,12 @@ export function AgentHome() {
   } else if (selectedAgent && selectedThread) {
     centerContent = (
       <>
-        <AgentWorkstream feedRef={feedRef}>
+        <AgentWorkstream
+          feedRef={feedRef}
+          showNewMessagesBelow={newMessagesBelow}
+          onScroll={handleFeedScroll}
+          onScrollToLatest={() => scrollFeedToLatest("auto")}
+        >
           {selectedThread.messages.map((message, index) => (
             <MessageEvent key={`${selectedAgent.alias}-${message.role}-${index}`} message={message} speaker={message.role === "user" ? "You" : message.role === "assistant" ? selectedAgent.alias : "System"} />
           ))}
@@ -1917,6 +2067,7 @@ export function AgentHome() {
           }}
           installedCount={installedAgents.length}
           managerSessions={visibleManagerHistory}
+          managerBusySessionIds={managerBusySessionIds}
           sessionId={sessionId}
           onRenameManagerSession={renameManagerSession}
           onDeleteManagerSession={deleteManagerSession}
@@ -2253,6 +2404,7 @@ function SurfaceRail({
   onStartFresh,
   installedCount,
   managerSessions,
+  managerBusySessionIds,
   sessionId,
   onSelectManagerSession,
   onRenameManagerSession,
@@ -2268,6 +2420,7 @@ function SurfaceRail({
   onStartFresh: () => void;
   installedCount: number;
   managerSessions: SavedSession[];
+  managerBusySessionIds: string[];
   sessionId: string;
   onSelectManagerSession: (id: string) => void;
   onRenameManagerSession: (id: string) => void;
@@ -2352,7 +2505,9 @@ function SurfaceRail({
             <span>{managerSessions.length}</span>
           </div>
           <div className="scrollbar-soft mt-2 max-h-[34vh] space-y-1 overflow-y-auto pr-1">
-            {managerSessions.slice(0, 10).map((entry) => (
+            {managerSessions.slice(0, 10).map((entry) => {
+              const entryWorking = managerBusySessionIds.includes(entry.id);
+              return (
               <div
                 key={entry.id}
                 className={`group flex items-center gap-1 rounded-2xl pr-1 transition ${
@@ -2363,12 +2518,13 @@ function SurfaceRail({
               >
                 <button
                   type="button"
+                  aria-current={entry.id === sessionId ? "page" : undefined}
                   onClick={() => onSelectManagerSession(entry.id)}
                   className="min-w-0 flex-1 px-3 py-2.5 text-left"
                 >
                   <span className="block truncate text-sm font-medium">{entry.title}</span>
                   <span className={`mt-1 block text-xs ${entry.id === sessionId ? "text-zinc-600" : "text-zinc-600"}`}>
-                    {entry.messages.length} messages · {relativeTimeLabel(entry.updatedAt)}
+                    {entryWorking ? "Working" : `${entry.messages.length} messages · ${relativeTimeLabel(entry.updatedAt)}`}
                   </span>
                 </button>
                 <button
@@ -2386,7 +2542,8 @@ function SurfaceRail({
                   Delete
                 </button>
               </div>
-            ))}
+              );
+            })}
             {managerSessions.length ? null : (
               <div className="rounded-2xl border border-dashed border-zinc-800 px-3 py-3 text-sm leading-6 text-zinc-600">
                 Recent manager chats will appear here.
@@ -2480,10 +2637,35 @@ function AgentHeader({
   );
 }
 
-function AgentWorkstream({ children, feedRef, idle = false }: { children: ReactNode; feedRef: React.RefObject<HTMLDivElement | null>; idle?: boolean }) {
+function AgentWorkstream({
+  children,
+  feedRef,
+  idle = false,
+  showNewMessagesBelow = false,
+  onScroll,
+  onScrollToLatest,
+}: {
+  children: ReactNode;
+  feedRef: React.RefObject<HTMLDivElement | null>;
+  idle?: boolean;
+  showNewMessagesBelow?: boolean;
+  onScroll?: () => void;
+  onScrollToLatest?: () => void;
+}) {
   return (
-    <div ref={feedRef} className="scrollbar-soft min-h-0 flex-1 overflow-y-auto px-3 py-4 sm:px-6 sm:py-6">
-      <div className={`flex w-full flex-col gap-5 ${idle ? "min-h-full items-center justify-center" : ""}`}>{children}</div>
+    <div className="relative min-h-0 flex-1">
+      <div ref={feedRef} onScroll={onScroll} className="scrollbar-soft h-full min-h-0 overflow-y-auto px-3 py-4 sm:px-6 sm:py-6">
+        <div className={`flex w-full flex-col gap-5 ${idle ? "min-h-full items-center justify-center" : ""}`}>{children}</div>
+      </div>
+      {showNewMessagesBelow ? (
+        <button
+          type="button"
+          onClick={onScrollToLatest}
+          className="absolute bottom-4 left-1/2 z-10 -translate-x-1/2 rounded-full border border-emerald-400/30 bg-zinc-950/95 px-4 py-2 text-xs font-semibold text-emerald-100 shadow-[0_12px_36px_rgba(0,0,0,0.38)] transition hover:border-emerald-300/60 hover:bg-zinc-900"
+        >
+          New messages below
+        </button>
+      ) : null}
     </div>
   );
 }
