@@ -3,9 +3,9 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
-    "dev": "next dev",
+    "dev": "node ../../scripts/run-armorer-ui.mjs dev",
     "build": "next build",
-    "start": "node server.js",
+    "start": "node ../../scripts/run-armorer-ui.mjs start",
     "lint": "next lint"
   },
   "dependencies": {

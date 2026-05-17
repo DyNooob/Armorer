@@ -2,6 +2,12 @@ export type ApiErrorPayload = {
   ok: false;
   message: string;
   code: string;
+  runtime?: {
+    node: string;
+    exec_path: string;
+    managed_node: string;
+    repair: string;
+  };
 };
 
 export function apiErrorPayload(error: unknown, fallback = "Request failed."): ApiErrorPayload {
@@ -11,6 +17,12 @@ export function apiErrorPayload(error: unknown, fallback = "Request failed."): A
       ok: false,
       code: "sqlite_native_binding_unavailable",
       message: "Armorer could not load its local SQLite runtime. Run pnpm install or pnpm rebuild better-sqlite3 with the same Node.js version used to run Armorer, then restart Armorer.",
+      runtime: {
+        node: process.version,
+        exec_path: sanitizeErrorMessage(process.execPath),
+        managed_node: sanitizeErrorMessage(process.env.ARMORER_MANAGED_NODE_RESOLVED || ""),
+        repair: "Restart Armorer through pnpm dev or pnpm armorer so the managed Node preflight can rebuild better-sqlite3."
+      }
     };
   }
   return {

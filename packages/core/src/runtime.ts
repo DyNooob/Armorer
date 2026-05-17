@@ -114,6 +114,9 @@ export async function collectAgentStatuses(apps: AppRegistryEntry[]): Promise<Re
 
 function hostProcessStatus(app: AppRegistryEntry): AgentStatus {
   const installPath = app.install_path || "";
+  if (!installPath || !existsSync(installPath)) {
+    return { ...notRunningStatus(), summary: "Not running (install path missing)" };
+  }
   const candidates = [
     join(installPath, ".armorer-run.pid"),
     join(installPath, ".armorer", "run.pid"),

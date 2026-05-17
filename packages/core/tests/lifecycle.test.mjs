@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import test from "node:test";
 
-import { ArmorerCoreStorage, readRegistry, startLifecycleJob } from "../dist/index.js";
+import { ArmorerCoreStorage, listInstalledAgents, readRegistry, startLifecycleJob } from "../dist/index.js";
 
 const execFileAsync = promisify(execFile);
 process.env.ARMORER_OBSERVABILITY_AUTOSTART = "0";
@@ -95,6 +95,57 @@ test("runs, stops, and uninstalls a host-process app through TypeScript", async 
   assert.equal(uninstall.ok, true);
   const after = await readRegistry(fixture.configDir);
   assert.equal(after["demo-two"], undefined);
+});
+
+test("host-process status does not report running when install path is gone", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-lifecycle-missing-path-"));
+  const configDir = join(root, "config");
+  const installDir = join(root, "missing-app");
+  await mkdir(join(configDir, "host_processes"), { recursive: true });
+  try {
+    await writeFile(
+      join(configDir, "registry.json"),
+      JSON.stringify({
+        gone: {
+          name: "gone",
+          install_path: installDir,
+          agent_id: "nanoclaw",
+          install_type: "host-process"
+        }
+      })
+    );
+    await writeFile(join(configDir, "host_processes", "gone.json"), JSON.stringify({ pid: process.pid, log_path: join(installDir, ".armorer-run.log") }));
+
+    const agents = await listInstalledAgents(configDir);
+    assert.equal(agents[0].status.state, "not_running");
+    assert.match(agents[0].status.summary, /install path missing/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("custom host-process commands preserve arguments with spaces", async () => {
+  const fixture = await makeLifecycleFixture("custom-command");
+  await startLifecycleJob({
+    action: "install",
+    agent: "demo",
+    alias: "demo-command",
+    storage: fixture.storage,
+    projectRoot: fixture.projectRoot
+  });
+
+  const script = "require('fs').writeFileSync('custom-command.txt', process.argv[1])";
+  const run = await startLifecycleJob({
+    action: "run",
+    agent: "demo-command",
+    command: ["node", "-e", script, "hello spaced world"],
+    mode: "foreground",
+    waitForCompletion: true,
+    storage: fixture.storage,
+    projectRoot: fixture.projectRoot
+  });
+  assert.equal(run.ok, true);
+  assert.equal(await readFile(join(fixture.installRoot, "demo-command", "custom-command.txt"), "utf8"), "hello spaced world");
 });
 
 async function makeLifecycleFixture(name) {

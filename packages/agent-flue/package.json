@@ -11,7 +11,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "node --test tests/*.test.mjs"
+    "test": "node ../../scripts/run-managed-command.mjs node --test tests/*.test.mjs"
   },
   "dependencies": {
     "@armorer/core": "workspace:*",

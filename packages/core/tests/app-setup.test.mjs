@@ -9,10 +9,15 @@ import {
   ArmorerCoreStorage,
   applyNanoclawSetup,
   applyOpenclawSetup,
+  installNanoclawProviderAddon,
   nanoclawSetupSummary,
   readRegistry,
   startLifecycleJob
 } from "../dist/index.js";
+import {
+  parseOneCliCertVolumeSpec,
+  relocateOneCliCertMounts
+} from "../dist/nanoclaw-onecli-certs.js";
 
 process.env.ARMORER_OBSERVABILITY_AUTOSTART = "0";
 
@@ -122,22 +127,13 @@ test("NanoClaw run injects Armorer Vault secrets without changing .env", async (
   }
 });
 
-test("NanoClaw MiniMax run injects MINIMAX_API_KEY without OPENAI_API_KEY fallback", async () => {
-  const root = await mkdtemp(join(tmpdir(), "armorer-nanoclaw-run-minimax-vault-"));
-  const previousOpenAiKey = process.env.OPENAI_API_KEY;
+test("NanoClaw setup rejects providers Armorer cannot make runnable", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-nanoclaw-reject-minimax-"));
   try {
-    delete process.env.OPENAI_API_KEY;
     const configDir = join(root, "config");
     const installDir = join(root, "nanoclaw");
     await mkdir(configDir, { recursive: true });
     await mkdir(installDir, { recursive: true });
-    await writeFile(join(installDir, ".env"), "NANOCLAW_DISPLAY_NAME=Operator\n");
-    const runCommand = [
-      "node -e",
-      JSON.stringify(
-        "require('fs').writeFileSync('runtime-env.json', JSON.stringify({ minimax: process.env.MINIMAX_API_KEY || '', openai: process.env.OPENAI_API_KEY || '' }))"
-      )
-    ].join(" ");
     await writeFile(
       join(configDir, "registry.json"),
       JSON.stringify({
@@ -146,18 +142,17 @@ test("NanoClaw MiniMax run injects MINIMAX_API_KEY without OPENAI_API_KEY fallba
           install_path: installDir,
           agent_id: "nanoclaw",
           install_type: "host-process",
-          run_commands: [{ category: "run", service: "host", command: runCommand }],
-          app_config_state: {},
-          vault_provider: "armorer",
-          armorer_vault: {
-            secret_keys: { MINIMAX_API_KEY: "NANOCLAW__MINIMAX_API_KEY" }
-          }
+          app_config_state: {}
         }
       })
     );
 
     const storage = new ArmorerCoreStorage({ configDir });
-    await applyNanoclawSetup(
+    const before = await nanoclawSetupSummary("nanoclaw", { configDir, storage });
+    assert.deepEqual(before.options.providers, ["claude", "codex"]);
+    assert.equal(before.options.provider_models.minimax, undefined);
+
+    const applied = await applyNanoclawSetup(
       "nanoclaw",
       {
         displayName: "Operator",
@@ -168,19 +163,128 @@ test("NanoClaw MiniMax run injects MINIMAX_API_KEY without OPENAI_API_KEY fallba
       },
       { configDir, storage }
     );
-
-    const run = await startLifecycleJob({ action: "run", agent: "nanoclaw", storage, mode: "foreground", waitForCompletion: true });
-    assert.equal(run.ok, true);
-    const runtime = JSON.parse(await readFile(join(installDir, "runtime-env.json"), "utf8"));
-    assert.equal(runtime.minimax, "sk-minimax-runtime");
-    assert.equal(runtime.openai, "");
-    const env = await readFile(join(installDir, ".env"), "utf8");
-    assert.doesNotMatch(env, /MINIMAX_API_KEY=/);
-    assert.doesNotMatch(env, /sk-minimax-runtime/);
+    assert.equal(applied.ok, false);
+    assert.match(applied.message, /not available in Armorer-managed setup/);
+    await assert.rejects(readFile(join(installDir, ".env"), "utf8"));
   } finally {
-    if (previousOpenAiKey === undefined) delete process.env.OPENAI_API_KEY;
-    else process.env.OPENAI_API_KEY = previousOpenAiKey;
     await sleep(100);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("NanoClaw Codex add-on patches OneCLI cert mounts and provider errors before build", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-nanoclaw-codex-addon-"));
+  try {
+    const configDir = join(root, "config");
+    const installDir = join(root, "nanoclaw");
+    await mkdir(configDir, { recursive: true });
+    await mkdir(installDir, { recursive: true });
+    await writeFile(
+      join(configDir, "registry.json"),
+      JSON.stringify({
+        nanoclaw: {
+          name: "nanoclaw",
+          install_path: installDir,
+          agent_id: "nanoclaw",
+          install_type: "host-process",
+          app_config_state: {}
+        }
+      })
+    );
+
+    const storage = new ArmorerCoreStorage({ configDir });
+    const started = await installNanoclawProviderAddon("nanoclaw", "codex", { configDir, storage });
+    assert.equal(started.ok, true);
+
+    const job = await storage.readJob(started.job_id);
+    assert.ok(job);
+    const command = job.command;
+    assert.match(command, /ARMORER_ONECLI_CERT_RELOCATION_PATCH/);
+    assert.match(command, /parseOneCliCertVolumeSpec/);
+    assert.match(command, /relocateOneCliCertMounts\(args\);/);
+    assert.match(command, /ARMORER_PROVIDER_ERROR_VISIBILITY_PATCH/);
+    assert.match(command, /dispatchProviderError\(event, routing\);/);
+    assert.ok(command.indexOf("ensureOneCliCertRelocationPatch();") < command.indexOf("corepack pnpm run build"));
+    assert.ok(command.indexOf("ensureProviderErrorVisibilityPatch();") < command.indexOf("corepack pnpm run build"));
+  } finally {
+    await sleep(100);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("OneCLI cert mount relocation handles host temp paths and Docker volume edge cases", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-onecli-certs-"));
+  try {
+    const dataDir = join(root, "data");
+    const macCert = join(root, "var", "folders", "zz", "T", "onecli-combined-ca.pem");
+    const linuxCert = join(root, "tmp", "onecli-gateway-ca.pem");
+    const spacedColonCert = join(root, "drive:C", "path with spaces", "onecli-combined-ca.pem");
+    await mkdir(join(macCert, ".."), { recursive: true });
+    await mkdir(join(linuxCert, ".."), { recursive: true });
+    await mkdir(join(spacedColonCert, ".."), { recursive: true });
+    await writeFile(macCert, "mac-cert");
+    await writeFile(linuxCert, "linux-cert");
+    await writeFile(spacedColonCert, "colon-cert");
+
+    assert.deepEqual(parseOneCliCertVolumeSpec(`${spacedColonCert}:/tmp/onecli-combined-ca.pem:ro`), {
+      hostPath: spacedColonCert,
+      containerPath: "/tmp/onecli-combined-ca.pem",
+      mode: "ro"
+    });
+
+    const args = [
+      "-v",
+      `${macCert}:/tmp/onecli-combined-ca.pem:ro`,
+      "--volume",
+      `${linuxCert}:/tmp/onecli-gateway-ca.pem:ro`,
+      "-v",
+      `${spacedColonCert}:/tmp/onecli-combined-ca.pem:ro`
+    ];
+    const logs = [];
+    const relocated = relocateOneCliCertMounts(args, {
+      dataDir,
+      logger: { info: (message, details) => logs.push({ message, details }) }
+    });
+
+    assert.deepEqual(relocated, [
+      "/tmp/onecli-combined-ca.pem",
+      "/tmp/onecli-gateway-ca.pem",
+      "/tmp/onecli-combined-ca.pem"
+    ]);
+    assert.match(args[1], /runtime\/onecli-certs\/onecli-combined-ca\.pem:\/tmp\/onecli-combined-ca\.pem:ro$/);
+    assert.match(args[3], /runtime\/onecli-certs\/onecli-gateway-ca\.pem:\/tmp\/onecli-gateway-ca\.pem:ro$/);
+    assert.match(args[5], /runtime\/onecli-certs\/onecli-combined-ca\.pem:\/tmp\/onecli-combined-ca\.pem:ro$/);
+    assert.equal(await readFile(join(dataDir, "runtime", "onecli-certs", "onecli-combined-ca.pem"), "utf8"), "colon-cert");
+    assert.equal(await readFile(join(dataDir, "runtime", "onecli-certs", "onecli-gateway-ca.pem"), "utf8"), "linux-cert");
+    assert.equal(logs[0].message, "Relocated OneCLI cert mounts");
+    assert.equal(logs[0].details.count, 3);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("OneCLI cert mount relocation rejects missing, directory, and empty cert sources", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-onecli-certs-invalid-"));
+  try {
+    const dataDir = join(root, "data");
+    const directorySource = join(root, "cert-dir");
+    const emptySource = join(root, "empty.pem");
+    await mkdir(directorySource, { recursive: true });
+    await writeFile(emptySource, "");
+
+    assert.throws(
+      () => relocateOneCliCertMounts(["-v", `${join(root, "missing.pem")}:/tmp/onecli-combined-ca.pem:ro`], { dataDir }),
+      /OneCLI CA mount source is missing for \/tmp\/onecli-combined-ca\.pem/
+    );
+    assert.throws(
+      () => relocateOneCliCertMounts(["--volume", `${directorySource}:/tmp/onecli-gateway-ca.pem:ro`], { dataDir }),
+      /must be a non-empty file, got directory/
+    );
+    assert.throws(
+      () => relocateOneCliCertMounts(["-v", `${emptySource}:/tmp/onecli-combined-ca.pem:ro`], { dataDir }),
+      /must be a non-empty file/
+    );
+  } finally {
     await rm(root, { recursive: true, force: true });
   }
 });
@@ -245,7 +349,7 @@ test("NanoClaw setup automatically reuses compatible Armorer Vault credentials",
   }
 });
 
-test("OpenClaw and NanoClaw setup support Minimax provider secrets", async () => {
+test("OpenClaw supports Minimax while NanoClaw hides unsupported Minimax setup", async () => {
   const root = await mkdtemp(join(tmpdir(), "armorer-minimax-setup-"));
   try {
     const configDir = join(root, "config");
@@ -275,11 +379,11 @@ test("OpenClaw and NanoClaw setup support Minimax provider secrets", async () =>
     );
     const storage = new ArmorerCoreStorage({ configDir });
     const beforeNanoClaw = await nanoclawSetupSummary("nanoclaw", { configDir, storage });
-    assert.equal(beforeNanoClaw.options.providers.includes("minimax"), true);
-    assert.equal(beforeNanoClaw.options.installed_providers.includes("minimax"), true);
-    assert.deepEqual(beforeNanoClaw.options.provider_models.minimax, ["MiniMax-M2.7"]);
-    assert.equal(beforeNanoClaw.options.provider_default_models.minimax, "MiniMax-M2.7");
-    assert.equal(beforeNanoClaw.options.provider_secret_routes.minimax.key, "MINIMAX_API_KEY");
+    assert.equal(beforeNanoClaw.options.providers.includes("minimax"), false);
+    assert.equal(beforeNanoClaw.options.installed_providers.includes("minimax"), false);
+    assert.equal(beforeNanoClaw.options.provider_models.minimax, undefined);
+    assert.equal(beforeNanoClaw.options.provider_default_models.minimax, undefined);
+    assert.equal(beforeNanoClaw.options.provider_secret_routes.minimax, undefined);
     assert.deepEqual(beforeNanoClaw.defaults.enabled_channels, []);
 
     const openclaw = await applyOpenclawSetup(
@@ -300,8 +404,8 @@ test("OpenClaw and NanoClaw setup support Minimax provider secrets", async () =>
       },
       { configDir, storage }
     );
-    assert.equal(nanoclaw.ok, true);
-    assert.equal(nanoclaw.armorer_vault.secret_keys.MINIMAX_API_KEY, "NANOCLAW__MINIMAX_API_KEY");
+    assert.equal(nanoclaw.ok, false);
+    assert.match(nanoclaw.message, /not available in Armorer-managed setup/);
   } finally {
     await sleep(100);
     await rm(root, { recursive: true, force: true });
@@ -360,7 +464,7 @@ test("NanoClaw setup persists explicit no-channel intent", async () => {
   }
 });
 
-test("NanoClaw setup accepts explicit routed provider secrets", async () => {
+test("NanoClaw setup rejects custom provider secrets without a managed provider add-on", async () => {
   const root = await mkdtemp(join(tmpdir(), "armorer-nanoclaw-explicit-vault-"));
   try {
     const configDir = join(root, "config");
@@ -398,10 +502,9 @@ test("NanoClaw setup accepts explicit routed provider secrets", async () => {
       },
       { configDir, storage }
     );
-    assert.equal(applied.ok, true);
-    assert.equal(applied.armorer_vault.secret_keys.CUSTOM_PROVIDER_KEY, "NANOCLAW__CUSTOM_PROVIDER_KEY");
-    const vaultFile = await readFile(join(configDir, "armorer-vault.json"), "utf8");
-    assert.doesNotMatch(vaultFile, /custom-secret/);
+    assert.equal(applied.ok, false);
+    assert.match(applied.message, /not available in Armorer-managed setup/);
+    await assert.rejects(readFile(join(configDir, "armorer-vault.json"), "utf8"));
   } finally {
     await sleep(100);
     await rm(root, { recursive: true, force: true });

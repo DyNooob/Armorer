@@ -7,6 +7,7 @@ import { resolveArmorerAppSpec, resolveInstallRoot, type ArmorerPlaybook, type P
 import { armorerConnectionRuntimeEnvForAgent } from "./connections.js";
 import { ArmorerConfigStore } from "./config.js";
 import { ArmorerJobRunner, type CommandJobResult, type JobObservabilityParent } from "./jobs.js";
+import { compatibleManagedNodeEnv, compatibleManagedNodePreflightScript } from "./node-runtime.js";
 import { emitObservabilityEvent, ensureObservabilityGatewayRuntime, observabilityEnvForAgent } from "./observability.js";
 import { readRegistry, removeRegistryEntry, upsertRegistryEntry } from "./registry.js";
 import { ArmorerCoreStorage } from "./storage.js";
@@ -73,6 +74,7 @@ async function startInstallJob(options: LifecycleJobOptions): Promise<CommandJob
   const composeDir = join(installDir, playbook.compose_subdir || ".");
   const script = [
     "set -euo pipefail",
+    ...installPreflightScript(playbook),
     `mkdir -p ${sh(installRoot)}`,
     `[ -d ${sh(installDir)} ] || git clone ${sh(playbook.repo_url)} ${sh(installDir)}`,
     `[ -d ${sh(installDir)} ]`,
@@ -87,6 +89,7 @@ async function startInstallJob(options: LifecycleJobOptions): Promise<CommandJob
     type: "install_agent",
     command: ["bash", "-c", script],
     cwd: projectRoot,
+    env: installEnvForPlaybook(playbook),
     description: `Installing ${alias}...`,
     waitForCompletion: options.waitForCompletion,
     observability: {
@@ -222,7 +225,7 @@ async function startUninstallJob(options: LifecycleJobOptions): Promise<CommandJ
 }
 
 async function startHostProcessRunJob(app: AppRegistryEntry, options: LifecycleJobOptions, mode: string): Promise<CommandJobResult> {
-  const command = options.command?.length ? options.command.join(" ") : hostRunCommand(app);
+  const command = options.command?.length ? shellJoin(options.command) : hostRunCommand(app);
   if (!command) throw new Error(`No host-process run command is configured for '${app.name}'.`);
   const configDir = options.storage?.paths.configDir || "";
   const hostStateDir = join(configDir, "host_processes");
@@ -292,7 +295,9 @@ async function runtimeEnvForApp(app: AppRegistryEntry, storage?: ArmorerCoreStor
     agentAlias: app.name,
     source: `${app.agent_id || app.name}:runtime`
   }));
-  Object.assign(env, dockerClientEnv());
+  const dockerEnv = dockerClientEnv();
+  Object.assign(env, dockerEnv);
+  Object.assign(env, compatibleManagedNodeEnv(dockerEnv.PATH || process.env.PATH || ""));
   for (const [envKey, vaultKey] of Object.entries(secretKeys || {})) {
     const value = await store.getKey(String(vaultKey || ""));
     if (value) env[String(envKey)] = value;
@@ -340,6 +345,16 @@ function dockerClientEnv(): Record<string, string> {
   if (!out.DOCKER_HOST && process.env.DOCKER_HOST) out.DOCKER_HOST = process.env.DOCKER_HOST;
   if (!out.DOCKER_HOST && process.env.DOCKER_CONTEXT) out.DOCKER_CONTEXT = process.env.DOCKER_CONTEXT;
   return out;
+}
+
+function installPreflightScript(playbook: ArmorerPlaybook): string[] {
+  if (playbook.id !== "nanoclaw") return [];
+  return [compatibleManagedNodePreflightScript("NanoClaw")];
+}
+
+function installEnvForPlaybook(playbook: ArmorerPlaybook): Record<string, string> | undefined {
+  if (playbook.id !== "nanoclaw") return undefined;
+  return compatibleManagedNodeEnv(process.env.PATH || "");
 }
 
 function loadAppEnv(installPath: string): Record<string, string> {
@@ -418,4 +433,8 @@ function validateAlias(value: string): string {
 
 function sh(value: string): string {
   return `'${String(value).replace(/'/g, `'\\''`)}'`;
+}
+
+function shellJoin(parts: string[]): string {
+  return parts.map((part) => sh(String(part))).join(" ");
 }

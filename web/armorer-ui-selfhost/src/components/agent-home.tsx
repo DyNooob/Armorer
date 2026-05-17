@@ -99,6 +99,17 @@ type ChatResponse = {
   ui_action?: UiAction;
   status?: string;
   data?: { run_id?: string };
+  runtime?: {
+    node?: string;
+    exec_path?: string;
+    managed_node?: string;
+    repair?: string;
+  };
+};
+
+type RuntimeNotice = {
+  message: string;
+  detail: string;
 };
 
 type AgentRunEventPayload = {
@@ -287,6 +298,17 @@ async function safeJsonResponse<T>(res: Response, fallbackMessage: string): Prom
   } catch {
     return { ok: false, message: fallbackMessage } as T;
   }
+}
+
+function sqliteRuntimeNotice(payload: ChatResponse | null | undefined): RuntimeNotice | null {
+  if (payload?.code !== "sqlite_native_binding_unavailable") return null;
+  const node = payload.runtime?.node ? `Node ${payload.runtime.node}` : "the current Node runtime";
+  const managed = payload.runtime?.managed_node ? `Managed Node: ${payload.runtime.managed_node}.` : "";
+  const repair = payload.runtime?.repair || "Restart Armorer through pnpm dev so the managed native-dependency preflight can run.";
+  return {
+    message: "Armorer host SQLite runtime needs repair.",
+    detail: `${payload.message} Runtime: ${node}. ${managed} ${repair}`.replace(/\s+/g, " ").trim(),
+  };
 }
 
 function providerUsesLocalAuth(provider: string): boolean {
@@ -662,6 +684,7 @@ export function AgentHome() {
   const [managerPrompt, setManagerPrompt] = useState("");
   const [managerBusySessionIds, setManagerBusySessionIds] = useState<string[]>([]);
   const [managerPendingActions, setManagerPendingActions] = useState<Record<string, UiAction>>({});
+  const [runtimeNotice, setRuntimeNotice] = useState<RuntimeNotice | null>(null);
   const [newMessagesBelow, setNewMessagesBelow] = useState(false);
 
   const [openclawSessionId, setOpenclawSessionId] = useState("armorer-ui-chat");
@@ -680,8 +703,15 @@ export function AgentHome() {
   const managerMessagesRef = useRef<ChatMessage[]>(defaultManagerMessages());
   const managerSessionsRef = useRef<SavedSession[]>([]);
   const managerSessionSaveTimers = useRef<Record<string, number>>({});
+  const runtimeNoticeTimer = useRef<number | null>(null);
   const feedNearBottomRef = useRef(true);
   const forceNextScrollRef = useRef(true);
+
+  useEffect(() => {
+    return () => {
+      if (runtimeNoticeTimer.current) window.clearTimeout(runtimeNoticeTimer.current);
+    };
+  }, []);
 
   const selectedAgent = useMemo(() => {
     if (!selectedSurface.startsWith("agent:")) return null;
@@ -828,6 +858,15 @@ export function AgentHome() {
       delete next[target];
       return next;
     });
+  };
+
+  const showRuntimeNotice = (notice: RuntimeNotice) => {
+    setRuntimeNotice(notice);
+    if (runtimeNoticeTimer.current) window.clearTimeout(runtimeNoticeTimer.current);
+    runtimeNoticeTimer.current = window.setTimeout(() => {
+      runtimeNoticeTimer.current = null;
+      setRuntimeNotice(null);
+    }, 15000);
   };
 
   const persistManagerSession = (session: SavedSession) => {
@@ -1542,6 +1581,17 @@ export function AgentHome() {
         }),
       }, { token, onTokenChange: setToken });
       const data = await safeJsonResponse<ChatResponse>(res, res.ok ? "Armorer returned an empty response." : "Armorer API request failed without a JSON response.");
+      const runtimeFailure = sqliteRuntimeNotice(data);
+      if (!res.ok && runtimeFailure) {
+        showRuntimeNotice(runtimeFailure);
+        setManagerSessionBusy(originSessionId, false);
+        return;
+      }
+      if (!res.ok) {
+        updateManagerSessionMessages(originSessionId, (messages) => [...messages, { role: "system", text: data?.message || "Chat request failed." }]);
+        setManagerSessionBusy(originSessionId, false);
+        return;
+      }
       const reply = data?.message || (res.ok ? "No response." : "Chat request failed.");
       updateManagerSessionMessages(originSessionId, (messages) => [...messages, { role: "assistant", text: reply }]);
       setManagerSessionAction(originSessionId, isPendingUiAction(data?.ui_action) ? data.ui_action : null);
@@ -1623,6 +1673,10 @@ export function AgentHome() {
     const nextCommand = String(command || "").trim();
     const current = agentThreads[agent.alias] || newAgentThread(agent.alias);
     if (current.busy) return;
+    const isNanoClawAgent = String(agent.agent_id || "").toLowerCase() === "nanoclaw";
+    const commandPayload = isNanoClawAgent && nextCommand
+      ? { mode: "foreground", command: ["corepack", "pnpm", "run", "chat", nextCommand] }
+      : { mode: "background" };
 
     updateAgentThread(agent.alias, (thread) => ({
       ...thread,
@@ -1638,8 +1692,7 @@ export function AgentHome() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           agent: agent.alias,
-          mode: "background",
-          ...(nextCommand ? { command: nextCommand } : {}),
+          ...commandPayload,
         }),
       }, { token, onTokenChange: setToken });
       const data = await res.json();
@@ -1878,6 +1931,7 @@ export function AgentHome() {
             <IdleAgentIntro />
           ) : (
             <>
+              {runtimeNotice ? <RuntimeNoticeBanner notice={runtimeNotice} onClose={() => setRuntimeNotice(null)} /> : null}
               {showSetupBanner ? <SetupBanner /> : null}
               {managerMessages.map((message, index) => (
                 <MessageEvent key={`manager-${message.role}-${index}`} message={message} speaker={message.role === "user" ? "You" : message.role === "assistant" ? "Armorer" : "System"} />
@@ -3551,6 +3605,28 @@ function SetupBanner() {
           Open Setup
           <ChevronRight className="h-4 w-4" />
         </Link>
+      </div>
+    </div>
+  );
+}
+
+function RuntimeNoticeBanner({ notice, onClose }: { notice: RuntimeNotice; onClose: () => void }) {
+  return (
+    <div className="rounded-3xl border border-rose-500/30 bg-rose-500/10 p-5 text-rose-50">
+      <div className="flex items-start gap-3">
+        <TriangleAlert className="mt-0.5 h-5 w-5 shrink-0 text-rose-200" />
+        <div className="min-w-0 flex-1">
+          <div className="text-sm font-semibold">{notice.message}</div>
+          <p className="mt-1 text-sm leading-6 text-rose-100/80">{notice.detail}</p>
+        </div>
+        <button
+          type="button"
+          onClick={onClose}
+          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-rose-300/20 text-rose-100 transition hover:bg-rose-200/10"
+          aria-label="Dismiss runtime notice"
+        >
+          <X className="h-4 w-4" />
+        </button>
       </div>
     </div>
   );

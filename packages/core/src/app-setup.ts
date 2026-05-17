@@ -10,6 +10,7 @@ import type { AppRegistryEntry } from "@armorer/shared";
 import { grantArmorerVaultConnection } from "./connections.js";
 import { ArmorerConfigStore } from "./config.js";
 import { runCommandJob } from "./jobs.js";
+import { compatibleManagedNodeEnv } from "./node-runtime.js";
 import { ensureObservabilityGatewayRuntime, observabilityEnvForAgent } from "./observability.js";
 import { readRegistry, writeRegistry } from "./registry.js";
 import { ArmorerCoreStorage } from "./storage.js";
@@ -75,6 +76,8 @@ const NANOCLAW_DEFAULT_MODELS: Record<string, string> = {
   minimax: "MiniMax-M2.7",
   ollama: "llama3.1"
 };
+
+const NANOCLAW_ARMORER_MANAGED_PROVIDERS = new Set(["claude", "codex"]);
 
 const NANOCLAW_PROVIDER_SECRET_ROUTES: Record<string, {
   key: string;
@@ -375,6 +378,7 @@ export async function nanoclawSetupSummary(agent: string, options: SetupOptions 
   const secretKeys = recordValue(armorerVault.secret_keys) || {};
   const store = new ArmorerConfigStore(options);
   const provider = String(env.NANOCLAW_PROVIDER || env.PROVIDER || "claude").trim().toLowerCase();
+  const managedProvider = NANOCLAW_ARMORER_MANAGED_PROVIDERS.has(provider);
   const model = String(env.NANOCLAW_MODEL || env.MODEL || NANOCLAW_DEFAULT_MODELS[provider] || "").trim();
   const credentialGateway = "armorer_vault";
   const providerRoute = NANOCLAW_PROVIDER_SECRET_ROUTES[provider];
@@ -435,13 +439,13 @@ export async function nanoclawSetupSummary(agent: string, options: SetupOptions 
       ]
     },
     options: {
-      providers: ["claude", "codex", "opencode", "minimax", "ollama"],
-      installed_providers: ["claude", "codex", "opencode", "minimax", "ollama"],
-      provider_default_models: NANOCLAW_DEFAULT_MODELS,
-      provider_models: NANOCLAW_PROVIDER_MODELS,
+      providers: nanoclawManagedProviderList(),
+      installed_providers: nanoclawManagedProviderList(),
+      provider_default_models: pickNanoclawManagedProviders(NANOCLAW_DEFAULT_MODELS),
+      provider_models: pickNanoclawManagedProviders(NANOCLAW_PROVIDER_MODELS),
       provider_addons: [],
       provider_secret_routes: Object.fromEntries(
-        Object.entries(NANOCLAW_PROVIDER_SECRET_ROUTES).map(([key, route]) => [
+        Object.entries(NANOCLAW_PROVIDER_SECRET_ROUTES).filter(([key]) => NANOCLAW_ARMORER_MANAGED_PROVIDERS.has(key)).map(([key, route]) => [
           key,
           {
             key: route.key,
@@ -454,8 +458,9 @@ export async function nanoclawSetupSummary(agent: string, options: SetupOptions 
       )
     },
     setup: {
-      requires_setup: !env.NANOCLAW_DISPLAY_NAME || (providerRoute ? !Boolean(secretKeys[providerRoute.key] || reusableProviderKey) : false),
+      requires_setup: !managedProvider || !env.NANOCLAW_DISPLAY_NAME || (providerRoute ? !Boolean(secretKeys[providerRoute.key] || reusableProviderKey) : false),
       cli_agent_ready: Boolean(env.NANOCLAW_DISPLAY_NAME),
+      unsupported_provider: managedProvider ? "" : provider,
       container_ready: false,
       container_images: [],
       service_managed_by_armorer: true,
@@ -464,8 +469,8 @@ export async function nanoclawSetupSummary(agent: string, options: SetupOptions 
     defaults: {
       display_name: env.NANOCLAW_DISPLAY_NAME || process.env.USER || "Operator",
       agent_name: env.NANOCLAW_AGENT_NAME || "Terminal Agent",
-      provider,
-      model: model || NANOCLAW_DEFAULT_MODELS[provider] || "claude-sonnet-4-5-20250514",
+      provider: managedProvider ? provider : "claude",
+      model: managedProvider ? model || NANOCLAW_DEFAULT_MODELS[provider] || "claude-sonnet-4-5-20250514" : NANOCLAW_DEFAULT_MODELS.claude,
       credential_gateway: credentialGateway,
       enabled_channels: enabledChannels,
       timezone: env.TZ || process.env.TZ || "UTC",
@@ -483,6 +488,12 @@ export async function applyNanoclawSetup(agent: string, payload: JsonRecord, opt
   const displayName = String(payload.displayName || "").trim();
   if (!displayName) return { ok: false, message: "Tell NanoClaw what to call you before applying setup." };
   const provider = String(payload.provider || "claude").trim().toLowerCase();
+  if (!NANOCLAW_ARMORER_MANAGED_PROVIDERS.has(provider)) {
+    return {
+      ok: false,
+      message: `NanoClaw provider '${provider}' is not available in Armorer-managed setup yet. Choose Claude or Codex; other NanoClaw providers need their provider add-on installed before Armorer can run them.`
+    };
+  }
   const model = String(payload.model || NANOCLAW_DEFAULT_MODELS[provider] || "").trim();
   const providerSecrets = nanoclawProviderSecretsFromPayload(provider, payload);
   const providerRoute = NANOCLAW_PROVIDER_SECRET_ROUTES[provider];
@@ -594,13 +605,15 @@ export async function applyNanoclawSetup(agent: string, payload: JsonRecord, opt
       "set -euo pipefail",
       "printf '%s\\n' '[armorer] NanoClaw setup saved. Verifying provider/runtime pieces...'",
       provider === "codex" ? nanoclawProviderAddonScript("codex") : "printf '%s\\n' '[armorer] Native provider does not require an add-on build.'",
+      nanoclawEnsureOneCliScript(envWrites.ONECLI_URL),
+      provider === "codex" ? "printf '%s\\n' '[armorer] Container image prepared by Codex provider add-on.'" : nanoclawEnsureContainerScript(),
       nanoclawEnsureCliAgentScript(displayName, envWrites.NANOCLAW_AGENT_NAME),
       nanoclawSyncProviderScript(provider, model, envWrites.NANOCLAW_AGENT_NAME),
       "printf '%s\\n' '[armorer] NanoClaw setup verification complete.'"
     ].join("\n")],
     cwd: resolved.installDir,
     description: "Applying NanoClaw TypeScript setup.",
-    env: dockerClientEnv(),
+    env: nanoclawProcessEnv(),
     storage: options.storage,
     waitForCompletion: false,
     observability: {
@@ -636,7 +649,7 @@ export async function installNanoclawProviderAddon(agent: string, provider: stri
     command: ["bash", "-lc", nanoclawProviderAddonScript(normalized)],
     cwd: resolved.installDir,
     description: `Installing NanoClaw ${normalized} provider add-on.`,
-    env: dockerClientEnv(),
+    env: nanoclawProcessEnv(),
     storage: options.storage,
     waitForCompletion: false,
     observability: {
@@ -942,7 +955,7 @@ async function nanoclawRuntimeEnvForEntry(entry: AppRegistryEntry, storage?: Arm
     agentAlias: String(entry.name || "nanoclaw"),
     source: "nanoclaw:telegram"
   }));
-  Object.assign(env, dockerClientEnv());
+  Object.assign(env, nanoclawProcessEnv());
   const secretKeys = recordValue(recordValue(entry.armorer_vault)?.secret_keys) || {};
   const store = new ArmorerConfigStore({ configDir: storage?.paths.configDir });
   for (const [envKey, vaultKey] of Object.entries(secretKeys)) {
@@ -969,9 +982,25 @@ function dockerClientEnv(): Record<string, string> {
   return out;
 }
 
+function nanoclawProcessEnv(base: Record<string, string> = dockerClientEnv()): Record<string, string> {
+  const nodeEnv = compatibleManagedNodeEnv(base.PATH || process.env.PATH || "");
+  return {
+    ...base,
+    ...nodeEnv
+  };
+}
+
 function optionalString(value: unknown): string | undefined {
   const text = String(value || "").trim();
   return text || undefined;
+}
+
+function nanoclawManagedProviderList(): string[] {
+  return Object.keys(NANOCLAW_PROVIDER_MODELS).filter((provider) => NANOCLAW_ARMORER_MANAGED_PROVIDERS.has(provider));
+}
+
+function pickNanoclawManagedProviders<T>(record: Record<string, T>): Record<string, T> {
+  return Object.fromEntries(Object.entries(record).filter(([provider]) => NANOCLAW_ARMORER_MANAGED_PROVIDERS.has(provider)));
 }
 
 function nanoclawProviderAddonScript(provider: string): string {
@@ -1014,10 +1043,118 @@ function nanoclawProviderAddonScript(provider: string): string {
     "  const insertAt = lineEnd < 0 ? text.length : lineEnd + 1;",
     "  fs.writeFileSync(path, `${text.slice(0, insertAt)}\\n${insert}\\n${text.slice(insertAt)}`);",
     "}",
+    "function ensureOneCliCertRelocationPatch() {",
+    "  const path = 'src/container-runner.ts';",
+    "  let text = fs.readFileSync(path, 'utf8');",
+    "  if (!text.includes('ARMORER_ONECLI_CERT_RELOCATION_PATCH')) {",
+    "    const helper = String.raw`",
+    "// ARMORER_ONECLI_CERT_RELOCATION_PATCH",
+    "const ONECLI_CERT_CONTAINER_PATHS = ['/tmp/onecli-gateway-ca.pem', '/tmp/onecli-combined-ca.pem'];",
+    "",
+    "function parseOneCliCertVolumeSpec(spec: string): { hostPath: string; containerPath: string; mode: string } | null {",
+    "  for (const containerPath of ONECLI_CERT_CONTAINER_PATHS) {",
+    "    const marker = ':' + containerPath;",
+    "    const index = spec.lastIndexOf(marker);",
+    "    if (index <= 0) continue;",
+    "    const suffix = spec.slice(index + marker.length);",
+    "    if (suffix && !suffix.startsWith(':')) continue;",
+    "    return {",
+    "      hostPath: spec.slice(0, index),",
+    "      containerPath,",
+    "      mode: suffix.startsWith(':') ? suffix.slice(1) : ''",
+    "    };",
+    "  }",
+    "  return null;",
+    "}",
+    "",
+    "function relocateOneCliCertMounts(args: string[]): void {",
+    "  const certDir = path.join(DATA_DIR, 'runtime', 'onecli-certs');",
+    "  const relocated: string[] = [];",
+    "",
+    "  for (let index = 0; index < args.length - 1; index++) {",
+    "    if (args[index] !== '-v' && args[index] !== '--volume') continue;",
+    "    const parsed = parseOneCliCertVolumeSpec(args[index + 1]);",
+    "    if (!parsed) continue;",
+    "",
+    "    let stat: ReturnType<typeof fs.statSync>;",
+    "    try {",
+    "      stat = fs.statSync(parsed.hostPath);",
+    "    } catch (err) {",
+    "      throw new Error('OneCLI CA mount source is missing for ' + parsed.containerPath + ': ' + (err instanceof Error ? err.message : String(err)));",
+    "    }",
+    "    if (!stat.isFile() || stat.size <= 0) {",
+    "      throw new Error('OneCLI CA mount source for ' + parsed.containerPath + ' must be a non-empty file, got ' + (stat.isDirectory() ? 'directory' : 'non-file'));",
+    "    }",
+    "",
+    "    fs.mkdirSync(certDir, { recursive: true });",
+    "    const target = path.join(certDir, path.basename(parsed.containerPath));",
+    "    if (path.resolve(parsed.hostPath) !== path.resolve(target)) {",
+    "      fs.copyFileSync(parsed.hostPath, target);",
+    "      fs.chmodSync(target, 0o644);",
+    "    }",
+    "    const mode = parsed.mode ? ':' + parsed.mode : '';",
+    "    args[index + 1] = target + ':' + parsed.containerPath + mode;",
+    "    relocated.push(parsed.containerPath);",
+    "  }",
+    "",
+    "  if (relocated.length > 0) {",
+    "    log.info('Relocated OneCLI cert mounts', { count: relocated.length, targets: relocated, certDir });",
+    "  }",
+    "}",
+    "`;",
+    "    const marker = 'async function buildContainerArgs(';",
+    "    if (!text.includes(marker)) throw new Error(`Could not find ${marker} in ${path}`);",
+    "    text = text.replace(marker, `${helper}\\n\\n${marker}`);",
+    "  }",
+    "  const after = \"  const onecliApplied = await onecli.applyContainerConfig(args, { addHostMapping: false, agent: agentIdentifier });\\n  if (!onecliApplied) {\\n    throw new Error('OneCLI gateway not applied — refusing to spawn container without credentials');\\n  }\";",
+    "  if (!text.includes('relocateOneCliCertMounts(args);')) {",
+    "    if (!text.includes(after)) throw new Error(`Could not find OneCLI apply block in ${path}`);",
+    "    text = text.replace(after, `${after}\\n  relocateOneCliCertMounts(args);`);",
+    "  }",
+    "  fs.writeFileSync(path, text);",
+    "}",
+    "function ensureProviderErrorVisibilityPatch() {",
+    "  const path = 'container/agent-runner/src/poll-loop.ts';",
+    "  let text = fs.readFileSync(path, 'utf8');",
+    "  if (!text.includes('ARMORER_PROVIDER_ERROR_VISIBILITY_PATCH')) {",
+    "    const helper = String.raw`",
+    "// ARMORER_PROVIDER_ERROR_VISIBILITY_PATCH",
+    "function dispatchProviderError(event: Extract<ProviderEvent, { type: 'error' }>, routing: RoutingContext): void {",
+    "  if (event.retryable) return;",
+    "  const detail = event.classification ? event.message + ' (' + event.classification + ')' : event.message;",
+    "  writeMessageOut({",
+    "    id: generateId(),",
+    "    in_reply_to: routing.inReplyTo,",
+    "    kind: 'chat',",
+    "    platform_id: routing.platformId,",
+    "    channel_type: routing.channelType,",
+    "    thread_id: routing.threadId,",
+    "    content: JSON.stringify({ text: 'NanoClaw provider error: ' + detail }),",
+    "  });",
+    "}",
+    "`;",
+    "    const marker = 'function handleEvent(event: ProviderEvent, _routing: RoutingContext): void {';",
+    "    if (!text.includes(marker)) throw new Error(`Could not find ${marker} in ${path}`);",
+    "    text = text.replace(marker, `${helper}\\n\\n${marker}`);",
+    "  }",
+    "  if (!text.includes('dispatchProviderError(event, routing);')) {",
+    "    const marker = \"      } else if (event.type === 'result') {\\n\";",
+    "    if (!text.includes(marker)) throw new Error(`Could not find result event branch in ${path}`);",
+    "    text = text.replace(marker, \"      } else if (event.type === 'error' && !event.retryable) {\\n        markCompleted(initialBatchIds);\\n        dispatchProviderError(event, routing);\\n        query.abort();\\n        break;\\n      } else if (event.type === 'result') {\\n\");",
+    "  }",
+    "  if (!text.includes('ARMORER_CODEX_TURN_CLOSURE_PATCH')) {",
+    "    const marker = \"        }\\n      }\\n    }\\n  } finally {\\n\";",
+    "    if (!text.includes(marker)) throw new Error(`Could not find result branch close in ${path}`);",
+    "    text = text.replace(marker, \"        }\\n        // ARMORER_CODEX_TURN_CLOSURE_PATCH\\n        query.end();\\n        break;\\n      }\\n    }\\n  } finally {\\n\");",
+    "  }",
+    "  fs.writeFileSync(path, text);",
+    "}",
     "ensureLine('src/providers/index.ts', \"import './codex.js';\");",
     "ensureLine('container/agent-runner/src/providers/index.ts', \"import './codex.js';\");",
     "ensureAfter('container/Dockerfile', 'ARG CLAUDE_CODE_VERSION=2.1.128', 'ARG CODEX_VERSION=0.124.0');",
     "ensureDockerCliInstall('container/Dockerfile', 'pnpm install -g \"@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}\"', 'RUN --mount=type=cache,target=/root/.cache/pnpm pnpm install -g \"@openai/codex@${CODEX_VERSION}\"');",
+    "ensureOneCliCertRelocationPatch();",
+    "ensureProviderErrorVisibilityPatch();",
     "NODE",
     "corepack pnpm add -D @types/bun",
     "corepack pnpm run build",
@@ -1027,7 +1164,8 @@ function nanoclawProviderAddonScript(provider: string): string {
 }
 
 function nanoclawDockerShellExports(): string {
-  const nodeBin = dirname(process.execPath).replace(/"/g, "\\\"");
+  const nodePath = compatibleManagedNodeEnv(process.env.PATH || "").ARMORER_NANOCLAW_NODE_RESOLVED || process.execPath;
+  const nodeBin = dirname(nodePath).replace(/"/g, "\\\"");
   return [
     `export PATH="${nodeBin}:/opt/homebrew/bin:/opt/homebrew/sbin:$PATH"`,
     "if [ \"$(uname -s)\" = \"Darwin\" ] && [ -S \"$HOME/.colima/default/docker.sock\" ]; then",
@@ -1052,6 +1190,42 @@ function nanoclawSyncProviderScript(provider: string, model: string, assistantNa
     "db.prepare(\"update container_configs set provider = ?, model = ?, assistant_name = coalesce(nullif(assistant_name, ''), ?), updated_at = datetime('now')\").run(provider, model, assistantName);",
     "console.log(`[armorer] Synced NanoClaw groups to provider=${provider} model=${model || 'default'}.`);",
     "NODE"
+  ].join("\n");
+}
+
+function nanoclawEnsureOneCliScript(onecliUrl: string): string {
+  const url = String(onecliUrl || "http://127.0.0.1:10254").trim();
+  const defaultLocalUrl = "http://127.0.0.1:10254";
+  return [
+    `onecli_url=${shellQuote(url)}`,
+    "if node --input-type=module <<'NODE'",
+    `const url = ${JSON.stringify(url)};`,
+    "const controller = new AbortController();",
+    "const timer = setTimeout(() => controller.abort(), 3000);",
+    "try {",
+    "  const res = await fetch(`${url.replace(/\\/+$/, '')}/api/health`, { signal: controller.signal });",
+    "  process.exit(res.ok ? 0 : 42);",
+    "} catch {",
+    "  process.exit(42);",
+    "} finally {",
+    "  clearTimeout(timer);",
+    "}",
+    "NODE",
+    "then",
+    "  printf '%s\\n' '[armorer] OneCLI gateway is reachable.'",
+    "else",
+    "  printf '%s\\n' '[armorer] Preparing OneCLI gateway for NanoClaw...'",
+    url && url !== defaultLocalUrl
+      ? `  pnpm exec tsx setup/index.ts --step onecli --remote-url "$onecli_url"`
+      : "  pnpm exec tsx setup/index.ts --step onecli",
+    "fi"
+  ].join("\n");
+}
+
+function nanoclawEnsureContainerScript(): string {
+  return [
+    "printf '%s\\n' '[armorer] Building/verifying NanoClaw agent container...'",
+    "corepack pnpm exec tsx setup/index.ts --step container"
   ].join("\n");
 }
 
