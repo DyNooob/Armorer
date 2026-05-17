@@ -4,6 +4,7 @@ import { dirname, join, resolve } from "node:path";
 import type { AppRegistryEntry } from "@armorer/shared";
 
 import { resolveArmorerAppSpec, resolveInstallRoot, type ArmorerPlaybook, type PlaybookCommand } from "./catalog.js";
+import { armorerConnectionRuntimeEnvForAgent } from "./connections.js";
 import { ArmorerConfigStore } from "./config.js";
 import { ArmorerJobRunner, type CommandJobResult, type JobObservabilityParent } from "./jobs.js";
 import { emitObservabilityEvent, ensureObservabilityGatewayRuntime, observabilityEnvForAgent } from "./observability.js";
@@ -261,11 +262,13 @@ async function startHostProcessRunJob(app: AppRegistryEntry, options: LifecycleJ
 }
 
 async function runtimeEnvForApp(app: AppRegistryEntry, storage?: ArmorerCoreStorage): Promise<Record<string, string>> {
-  if (String(app.agent_id || "").toLowerCase() !== "nanoclaw") return {};
+  const configDir = storage?.paths.configDir;
+  const connectionEnv = await armorerConnectionRuntimeEnvForAgent(app.name, { configDir });
+  if (String(app.agent_id || "").toLowerCase() !== "nanoclaw") return connectionEnv;
   const vault = recordValue(app.armorer_vault);
   const secretKeys = recordValue(vault?.secret_keys);
-  const store = new ArmorerConfigStore({ configDir: storage?.paths.configDir });
-  const env: Record<string, string> = {};
+  const store = new ArmorerConfigStore({ configDir });
+  const env: Record<string, string> = { ...connectionEnv };
   const appEnv = loadAppEnv(app.install_path);
   for (const key of [
     "WEBHOOK_PORT",
@@ -387,7 +390,7 @@ function registryEntryForInstall(alias: string, installDir: string, playbook: Ar
 
 function hostRunCommand(app: AppRegistryEntry): string {
   const commands = Array.isArray(app.run_commands) ? app.run_commands : [];
-  const run = commands.find((item) => String(item?.category || "").toLowerCase() === "run" && String(item?.service || "").toLowerCase() === "host");
+  const run = commands.find((item: Record<string, unknown>) => String(item?.category || "").toLowerCase() === "run" && String(item?.service || "").toLowerCase() === "host");
   return String(run?.command || "");
 }
 

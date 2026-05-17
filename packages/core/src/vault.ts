@@ -17,7 +17,7 @@ interface EncryptedValue {
 interface VaultSecretRecord {
   key: string;
   label: string;
-  type: "model_credential" | "channel_credential" | "custom_secret" | "secret";
+  type: "model_credential" | "channel_credential" | "connection_credential" | "custom_secret" | "secret";
   value: EncryptedValue;
   source: "armorer_vault";
   aliases: string[];
@@ -33,11 +33,68 @@ interface VaultModelCredential {
   updated_at: string;
 }
 
+export interface VaultConnectionOAuthClient {
+  id: string;
+  provider: string;
+  label: string;
+  client_id: string;
+  client_secret_key: string;
+  redirect_uri: string;
+  default_for_provider: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface VaultConnectionAccount {
+  id: string;
+  provider: string;
+  oauth_client_id: string;
+  oauth_client_label: string;
+  account_id: string;
+  account_label: string;
+  scopes: string[];
+  capabilities: string[];
+  access_token_key: string;
+  refresh_token_key: string;
+  expires_at: string;
+  metadata: JsonRecord;
+  health: JsonRecord;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface VaultConnectionGrant {
+  id: string;
+  connection_id: string;
+  grantee_type: "armorer_agent" | "installed_agent" | "user" | string;
+  grantee_id: string;
+  access: "read" | "write" | "admin" | string;
+  scopes: string[];
+  tools: string[];
+  default_for_provider: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface VaultConnectionOAuthState {
+  state: string;
+  provider: string;
+  oauth_client_id: string;
+  scopes: string[];
+  redirect_uri: string;
+  created_at: string;
+  expires_at: string;
+}
+
 interface ArmorerVaultPayload {
   version: 1;
   secrets: Record<string, VaultSecretRecord>;
   model_credentials: Record<string, VaultModelCredential>;
   custom_secret_keys: string[];
+  connection_oauth_clients: Record<string, VaultConnectionOAuthClient>;
+  connections: Record<string, VaultConnectionAccount>;
+  connection_grants: Record<string, VaultConnectionGrant>;
+  oauth_states: Record<string, VaultConnectionOAuthState>;
 }
 
 export interface ArmorerVaultOptions {
@@ -204,12 +261,18 @@ export class ArmorerVaultStore {
         encrypted: true
       },
       model_credentials: Object.values(payload.model_credentials).sort((a, b) => a.provider.localeCompare(b.provider)),
+      connections: Object.values(payload.connections).sort((a, b) => a.provider.localeCompare(b.provider) || a.account_label.localeCompare(b.account_label)).map(sanitizeConnectionRecord),
+      connection_grants: Object.values(payload.connection_grants).sort((a, b) => a.grantee_id.localeCompare(b.grantee_id) || a.connection_id.localeCompare(b.connection_id)),
+      oauth_clients: Object.values(payload.connection_oauth_clients).sort((a, b) => a.provider.localeCompare(b.provider)).map(sanitizeOAuthClientRecord),
       custom_secrets: await this.customSecrets(),
       secrets,
       counts: {
         secrets: secrets.length,
         model_credentials: Object.keys(payload.model_credentials).length,
-        custom_secrets: payload.custom_secret_keys.length
+        custom_secrets: payload.custom_secret_keys.length,
+        connections: Object.keys(payload.connections).length,
+        connection_grants: Object.keys(payload.connection_grants).length,
+        oauth_clients: Object.keys(payload.connection_oauth_clients).length
       }
     };
   }
@@ -310,6 +373,42 @@ function sanitizeSecretRecord(record: VaultSecretRecord): JsonRecord {
   };
 }
 
+function sanitizeOAuthClientRecord(record: VaultConnectionOAuthClient): JsonRecord {
+  return {
+    id: record.id,
+    provider: record.provider,
+    label: record.label,
+    client_id: record.client_id,
+    client_secret_key: record.client_secret_key,
+    redirect_uri: record.redirect_uri,
+    default_for_provider: record.default_for_provider,
+    configured: Boolean(record.client_id && record.client_secret_key),
+    masked: "••••••••",
+    created_at: record.created_at,
+    updated_at: record.updated_at
+  };
+}
+
+function sanitizeConnectionRecord(record: VaultConnectionAccount): JsonRecord {
+  return {
+    id: record.id,
+    provider: record.provider,
+    oauth_client_id: record.oauth_client_id,
+    oauth_client_label: record.oauth_client_label,
+    account_id: record.account_id,
+    account_label: record.account_label,
+    scopes: record.scopes,
+    capabilities: record.capabilities,
+    metadata: record.metadata,
+    health: record.health,
+    configured: true,
+    token_masked: "••••••••",
+    expires_at: record.expires_at,
+    created_at: record.created_at,
+    updated_at: record.updated_at
+  };
+}
+
 function normalizeArmorerVault(raw: unknown): ArmorerVaultPayload {
   const payload = recordValue(raw) || {};
   const secretsRaw = recordValue(payload.secrets) || {};
@@ -348,6 +447,86 @@ function normalizeArmorerVault(raw: unknown): ArmorerVaultPayload {
       updated_at: String(model.updated_at || "")
     };
   }
+  const clientsRaw = recordValue(payload.connection_oauth_clients) || {};
+  const connection_oauth_clients: Record<string, VaultConnectionOAuthClient> = {};
+  for (const [id, value] of Object.entries(clientsRaw)) {
+    const client = recordValue(value) || {};
+    const normalizedProvider = String(client.provider || id).trim().toLowerCase();
+    if (!normalizedProvider) continue;
+    const normalizedId = String(client.id || (String(id).includes("_") ? id : `${normalizedProvider}_default`)).trim().toLowerCase().replace(/[^a-z0-9_]+/g, "_");
+    connection_oauth_clients[normalizedId] = {
+      id: normalizedId,
+      provider: normalizedProvider,
+      label: String(client.label || `${titleCase(normalizedProvider)} OAuth App`),
+      client_id: String(client.client_id || ""),
+      client_secret_key: normalizeSecretKey(String(client.client_secret_key || "")),
+      redirect_uri: String(client.redirect_uri || ""),
+      default_for_provider: Boolean(client.default_for_provider || normalizedId === `${normalizedProvider}_default`),
+      created_at: String(client.created_at || client.updated_at || new Date(0).toISOString()),
+      updated_at: String(client.updated_at || "")
+    };
+  }
+  const connectionsRaw = recordValue(payload.connections) || {};
+  const connections: Record<string, VaultConnectionAccount> = {};
+  for (const [id, value] of Object.entries(connectionsRaw)) {
+    const record = recordValue(value) || {};
+    const normalizedId = String(record.id || id).trim();
+    const provider = String(record.provider || "").trim().toLowerCase();
+    if (!normalizedId || !provider) continue;
+    connections[normalizedId] = {
+      id: normalizedId,
+      provider,
+      oauth_client_id: String(record.oauth_client_id || `${provider}_default`).trim(),
+      oauth_client_label: String(record.oauth_client_label || connection_oauth_clients[String(record.oauth_client_id || `${provider}_default`).trim()]?.label || `${titleCase(provider)} OAuth App`),
+      account_id: String(record.account_id || ""),
+      account_label: String(record.account_label || provider),
+      scopes: stringArray(record.scopes),
+      capabilities: stringArray(record.capabilities),
+      access_token_key: normalizeSecretKey(String(record.access_token_key || "")),
+      refresh_token_key: normalizeSecretKey(String(record.refresh_token_key || "")),
+      expires_at: String(record.expires_at || ""),
+      metadata: recordValue(record.metadata) || {},
+      health: recordValue(record.health) || {},
+      created_at: String(record.created_at || new Date(0).toISOString()),
+      updated_at: String(record.updated_at || new Date(0).toISOString())
+    };
+  }
+  const grantsRaw = recordValue(payload.connection_grants) || {};
+  const connection_grants: Record<string, VaultConnectionGrant> = {};
+  for (const [id, value] of Object.entries(grantsRaw)) {
+    const grant = recordValue(value) || {};
+    const normalizedId = String(grant.id || id).trim();
+    const connectionId = String(grant.connection_id || "").trim();
+    if (!normalizedId || !connectionId) continue;
+    connection_grants[normalizedId] = {
+      id: normalizedId,
+      connection_id: connectionId,
+      grantee_type: String(grant.grantee_type || "installed_agent"),
+      grantee_id: String(grant.grantee_id || "").trim(),
+      access: String(grant.access || "read"),
+      scopes: stringArray(grant.scopes),
+      tools: stringArray(grant.tools),
+      default_for_provider: Boolean(grant.default_for_provider),
+      created_at: String(grant.created_at || new Date(0).toISOString()),
+      updated_at: String(grant.updated_at || new Date(0).toISOString())
+    };
+  }
+  const statesRaw = recordValue(payload.oauth_states) || {};
+  const oauth_states: Record<string, VaultConnectionOAuthState> = {};
+  for (const [state, value] of Object.entries(statesRaw)) {
+    const record = recordValue(value) || {};
+    const normalizedState = String(record.state || state).trim();
+    if (!normalizedState) continue;
+    oauth_states[normalizedState] = {
+      state: normalizedState,
+      provider: String(record.provider || "").trim().toLowerCase(),
+      oauth_client_id: String(record.oauth_client_id || "").trim(),
+      scopes: stringArray(record.scopes),
+      redirect_uri: String(record.redirect_uri || ""),
+      created_at: String(record.created_at || new Date(0).toISOString()),
+      expires_at: String(record.expires_at || "")
+    };
+  }
   return {
     version: 1,
     secrets,
@@ -355,15 +534,28 @@ function normalizeArmorerVault(raw: unknown): ArmorerVaultPayload {
     custom_secret_keys: Array.isArray(payload.custom_secret_keys)
       ? [...new Set(payload.custom_secret_keys.map((value) => normalizeSecretKey(String(value))).filter(Boolean))].sort()
       : Object.values(secrets).filter((record) => record.type === "custom_secret").map((record) => record.key).sort(),
+    connection_oauth_clients,
+    connections,
+    connection_grants,
+    oauth_states,
   };
 }
 
 function emptyArmorerVault(): ArmorerVaultPayload {
-  return { version: 1, secrets: {}, model_credentials: {}, custom_secret_keys: [] };
+  return {
+    version: 1,
+    secrets: {},
+    model_credentials: {},
+    custom_secret_keys: [],
+    connection_oauth_clients: {},
+    connections: {},
+    connection_grants: {},
+    oauth_states: {}
+  };
 }
 
 function normalizeSecretType(value: unknown): VaultSecretRecord["type"] {
-  if (value === "model_credential" || value === "channel_credential" || value === "custom_secret") return value;
+  if (value === "model_credential" || value === "channel_credential" || value === "connection_credential" || value === "custom_secret") return value;
   return "secret";
 }
 
@@ -371,6 +563,19 @@ function normalizeSource(value: unknown): VaultSecretRecord["source"] {
   return "armorer_vault";
 }
 
+function titleCase(value: string): string {
+  return String(value || "")
+    .split(/[-_\s]+/)
+    .filter(Boolean)
+    .map((part) => `${part.slice(0, 1).toUpperCase()}${part.slice(1)}`)
+    .join(" ");
+}
+
 function recordValue(value: unknown): JsonRecord | null {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as JsonRecord) : null;
+}
+
+function stringArray(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.map((entry) => String(entry || "").trim()).filter(Boolean);
 }

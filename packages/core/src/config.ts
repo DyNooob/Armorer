@@ -9,6 +9,18 @@ import { fileURLToPath } from "node:url";
 
 import { armorerChannelsSummary, startArmorerChannelPairing, unpairArmorerChannel, updateArmorerChannels } from "./channels.js";
 import { ensureObservabilityGatewayRuntime } from "./observability.js";
+import {
+  armorerVaultConnectionsSummary,
+  completeArmorerConnectionOAuth,
+  deleteArmorerConnectionOAuthClient,
+  deleteArmorerVaultConnection,
+  grantArmorerVaultConnection,
+  revokeArmorerVaultConnectionGrant,
+  startArmorerConnectionOAuth,
+  testArmorerVaultConnection,
+  upsertArmorerConnectionOAuthClient,
+  upsertArmorerConnectionToken
+} from "./connections.js";
 import { resolveArmorerConfigDir, writeJsonAtomic } from "./storage.js";
 import { ArmorerVaultStore, armorerVaultCustomSecretKey } from "./vault.js";
 
@@ -512,6 +524,7 @@ export async function armorerVaultSummary(options: ArmorerConfigStoreOptions = {
     vault_path: summary.vault_path,
     vault_provider: summary.vault_provider,
     vault: summary.vault,
+    connections: await armorerVaultConnectionsSummary(options),
     llm: sections.llm || {},
     channels: sections.channels || {},
     telegram: sections.telegram || {},
@@ -640,6 +653,58 @@ export async function deleteArmorerVaultCustomSecret(key: string, options: Armor
   if (!normalized) return { ok: false, message: "Secret key is required." };
   const store = new ArmorerConfigStore(options);
   await store.armorerVault.deleteSecret(normalized);
+  return armorerVaultSummary(options);
+}
+
+export async function armorerVaultConnectionsPayload(options: ArmorerConfigStoreOptions = {}): Promise<JsonRecord> {
+  return armorerVaultConnectionsSummary(options);
+}
+
+export async function upsertArmorerVaultConnectionOAuthClient(payload: JsonRecord, options: ArmorerConfigStoreOptions = {}): Promise<JsonRecord> {
+  const result = await upsertArmorerConnectionOAuthClient(payload, options);
+  if (result.ok === false) return result;
+  return armorerVaultSummary(options);
+}
+
+export async function deleteArmorerVaultConnectionOAuthClient(provider: string, options: ArmorerConfigStoreOptions = {}): Promise<JsonRecord> {
+  const result = await deleteArmorerConnectionOAuthClient(provider, options);
+  if (result.ok === false) return result;
+  return armorerVaultSummary(options);
+}
+
+export async function startArmorerVaultConnectionOAuth(payload: JsonRecord, options: ArmorerConfigStoreOptions = {}): Promise<JsonRecord> {
+  return startArmorerConnectionOAuth(payload, options);
+}
+
+export async function upsertArmorerVaultConnectionToken(payload: JsonRecord, options: ArmorerConfigStoreOptions = {}): Promise<JsonRecord> {
+  const result = await upsertArmorerConnectionToken(payload, options);
+  if (result.ok === false) return result;
+  return armorerVaultSummary(options);
+}
+
+export async function completeArmorerVaultConnectionOAuth(payload: JsonRecord, options: ArmorerConfigStoreOptions = {}): Promise<JsonRecord> {
+  return completeArmorerConnectionOAuth(payload, options);
+}
+
+export async function testArmorerVaultConnectionById(connectionId: string, options: ArmorerConfigStoreOptions = {}): Promise<JsonRecord> {
+  return testArmorerVaultConnection(connectionId, options);
+}
+
+export async function deleteArmorerVaultConnectionById(connectionId: string, options: ArmorerConfigStoreOptions = {}): Promise<JsonRecord> {
+  const result = await deleteArmorerVaultConnection(connectionId, options);
+  if (result.ok === false) return result;
+  return armorerVaultSummary(options);
+}
+
+export async function grantArmorerVaultConnectionAccess(payload: JsonRecord, options: ArmorerConfigStoreOptions = {}): Promise<JsonRecord> {
+  const result = await grantArmorerVaultConnection(payload, options);
+  if (result.ok === false) return result;
+  return armorerVaultSummary(options);
+}
+
+export async function revokeArmorerVaultConnectionAccess(grantId: string, options: ArmorerConfigStoreOptions = {}): Promise<JsonRecord> {
+  const result = await revokeArmorerVaultConnectionGrant(grantId, options);
+  if (result.ok === false) return result;
   return armorerVaultSummary(options);
 }
 

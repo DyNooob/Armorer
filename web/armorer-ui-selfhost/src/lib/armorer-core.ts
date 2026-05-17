@@ -10,6 +10,9 @@ import {
   appendChatMessages,
   applyNanoclawSetup,
   applyOpenclawSetup,
+  completeArmorerVaultConnectionOAuth,
+  deleteArmorerVaultConnectionById,
+  deleteArmorerVaultConnectionOAuthClient,
   armorerVaultRuntimeSummary,
   armorerVaultSummary,
   armorerChannelRuntimeStatus,
@@ -42,6 +45,7 @@ import {
   saveOpenclawSecret,
   sanitizeJobForDisplay,
   settingsSummary,
+  startArmorerVaultConnectionOAuth,
   startNanoclawTelegramPairing,
   startArmorerChannelPairing,
   startArmorerVaultTelegramPairing,
@@ -50,8 +54,13 @@ import {
   syncTelegramSetup,
   syncTelegramShortcuts,
   unpairArmorerVaultTelegram,
+  grantArmorerVaultConnectionAccess,
+  revokeArmorerVaultConnectionAccess,
+  testArmorerVaultConnectionById,
   updateArmorerVaultChannels,
   updateArmorerVaultModelCredential,
+  upsertArmorerVaultConnectionOAuthClient,
+  upsertArmorerVaultConnectionToken,
   upsertArmorerVaultCustomSecret,
   upsertChatSession,
   updateSettings,
@@ -417,6 +426,45 @@ export async function vaultDeleteCustomSecretPayload(searchParams: URLSearchPara
 
 export async function vaultChannelsPayload(body: Record<string, unknown>) {
   return updateArmorerVaultChannels(body);
+}
+
+export async function vaultConnectionOAuthClientPayload(body: Record<string, unknown>) {
+  return upsertArmorerVaultConnectionOAuthClient(body);
+}
+
+export async function vaultConnectionTokenPayload(body: Record<string, unknown>) {
+  return upsertArmorerVaultConnectionToken(body);
+}
+
+export async function vaultDeleteConnectionOAuthClientPayload(searchParams: URLSearchParams) {
+  return deleteArmorerVaultConnectionOAuthClient(searchParams.get("oauth_client_id") || searchParams.get("id") || searchParams.get("provider") || "");
+}
+
+export async function vaultConnectionOAuthStartPayload(body: Record<string, unknown>) {
+  return startArmorerVaultConnectionOAuth(body);
+}
+
+export async function vaultConnectionOAuthCallbackPayload(searchParams: URLSearchParams) {
+  return completeArmorerVaultConnectionOAuth({
+    code: searchParams.get("code") || "",
+    state: searchParams.get("state") || "",
+  });
+}
+
+export async function vaultConnectionTestPayload(searchParams: URLSearchParams, body: Record<string, unknown>) {
+  return testArmorerVaultConnectionById(searchParams.get("id") || String(body.id || body.connection_id || ""));
+}
+
+export async function vaultDeleteConnectionPayload(searchParams: URLSearchParams) {
+  return deleteArmorerVaultConnectionById(searchParams.get("id") || "");
+}
+
+export async function vaultConnectionGrantPayload(body: Record<string, unknown>) {
+  return grantArmorerVaultConnectionAccess(body);
+}
+
+export async function vaultDeleteConnectionGrantPayload(searchParams: URLSearchParams) {
+  return revokeArmorerVaultConnectionAccess(searchParams.get("grant_id") || searchParams.get("id") || "");
 }
 
 export async function vaultTelegramPairPayload() {

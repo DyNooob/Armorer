@@ -8,6 +8,7 @@ import { join } from "node:path";
 import {
   applyNanoclawSetup,
   applyOpenclawSetup,
+  armorerVaultConnectionsSummary,
   armorerChannelRuntimeStatus,
   armorerChannelsSummary,
   armorerVaultRuntimeSummary,
@@ -20,6 +21,10 @@ import {
   fetchProviderModels,
   getInstalledAgentDetails,
   installNanoclawProviderAddon,
+  gmailReadMessage,
+  gmailSearchMessages,
+  gmailSendMessage,
+  grantArmorerVaultConnection,
   listArmorerAppSpecs,
   listInstalledAgents,
   nanoclawSetupSummary,
@@ -28,6 +33,9 @@ import {
   openclawProviderAuthAction,
   openclawProviderAuthStatus,
   openclawSetupSummary,
+  notionReadPage,
+  notionSearch,
+  notionUpdatePage,
   runtimeEventsSummary,
   saveOpenclawSecret,
   sanitizeJobForDisplay,
@@ -35,6 +43,7 @@ import {
   settingsSummary,
   startLifecycleJob,
   startArmorerVaultTelegramPairing,
+  testArmorerVaultConnection,
   startNanoclawTelegramPairing,
   syncArmorerChannelPairings,
   syncTelegramSetup,
@@ -168,6 +177,15 @@ const TOOL_NAMES = [
   "armorer_vault_delete_model_credential",
   "armorer_vault_upsert_custom_secret",
   "armorer_vault_delete_custom_secret",
+  "armorer_vault_connections",
+  "armorer_vault_connection_test",
+  "armorer_vault_connection_grant",
+  "armorer_gmail_search",
+  "armorer_gmail_read",
+  "armorer_gmail_send",
+  "armorer_notion_search",
+  "armorer_notion_read",
+  "armorer_notion_update",
   "armorer_channels_summary",
   "armorer_channels_update",
   "armorer_telegram_start_pairing",
@@ -417,6 +435,90 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
         description: "Delete an Armorer Vault custom secret by key.",
         parameters: Type.Object({ key: Type.String() }),
         execute: async (args) => toolJson(await deleteArmorerVaultCustomSecret(requiredArg(args, "key"), this.configOptions()))
+      },
+      {
+        name: "armorer_vault_connections",
+        description: "List Armorer Vault connection providers, OAuth app setup state, connected accounts, and explicit grants. Secrets and tokens are redacted.",
+        parameters: Type.Object({}),
+        execute: async () => toolJson(await armorerVaultConnectionsSummary(this.configOptions()))
+      },
+      {
+        name: "armorer_vault_connection_test",
+        description: "Run a read-only health check for one connected Vault account.",
+        parameters: Type.Object({ connection_id: Type.String() }),
+        execute: async (args) => toolJson(await testArmorerVaultConnection(requiredArg(args, "connection_id"), this.configOptions()))
+      },
+      {
+        name: "armorer_vault_connection_grant",
+        description: "Grant one Vault connection to Armorer agent or an installed agent after explicit user approval.",
+        parameters: Type.Object({
+          connection_id: Type.String(),
+          grantee_type: Type.String(),
+          grantee_id: Type.String(),
+          access: Type.Optional(Type.String()),
+          scopes: Type.Optional(Type.Array(Type.String())),
+          tools: Type.Optional(Type.Array(Type.String())),
+          default_for_provider: Type.Optional(Type.Boolean())
+        }),
+        execute: async (args) => toolJson(await grantArmorerVaultConnection(args, this.configOptions()))
+      },
+      {
+        name: "armorer_gmail_search",
+        description: "Search Gmail messages through an explicitly granted Armorer Vault Gmail connection. Pass connection_id when choosing between multiple Gmail accounts; otherwise Armorer uses the default grant.",
+        parameters: Type.Object({
+          connection_id: Type.Optional(Type.String()),
+          query: Type.Optional(Type.String()),
+          max_results: Type.Optional(Type.Number())
+        }),
+        execute: async (args) => toolJson(await gmailSearchMessages(args, this.configOptions()))
+      },
+      {
+        name: "armorer_gmail_read",
+        description: "Read Gmail message metadata through an explicitly granted Armorer Vault Gmail connection. Pass connection_id when choosing between multiple Gmail accounts; otherwise Armorer uses the default grant.",
+        parameters: Type.Object({
+          connection_id: Type.Optional(Type.String()),
+          message_id: Type.String()
+        }),
+        execute: async (args) => toolJson(await gmailReadMessage(args, this.configOptions()))
+      },
+      {
+        name: "armorer_gmail_send",
+        description: "Send a Gmail message only through an explicit Gmail send grant. Pass connection_id when choosing between multiple Gmail accounts; otherwise Armorer uses the default grant.",
+        parameters: Type.Object({
+          connection_id: Type.Optional(Type.String()),
+          to: Type.String(),
+          subject: Type.String(),
+          body: Type.String()
+        }),
+        execute: async (args) => toolJson(await gmailSendMessage(args, this.configOptions()))
+      },
+      {
+        name: "armorer_notion_search",
+        description: "Search Notion through an explicitly granted Armorer Vault Notion connection. Pass connection_id when choosing between multiple Notion workspaces; otherwise Armorer uses the default grant.",
+        parameters: Type.Object({
+          connection_id: Type.Optional(Type.String()),
+          query: Type.Optional(Type.String())
+        }),
+        execute: async (args) => toolJson(await notionSearch(args, this.configOptions()))
+      },
+      {
+        name: "armorer_notion_read",
+        description: "Read a Notion page through an explicitly granted Armorer Vault Notion connection. Pass connection_id when choosing between multiple Notion workspaces; otherwise Armorer uses the default grant.",
+        parameters: Type.Object({
+          connection_id: Type.Optional(Type.String()),
+          page_id: Type.String()
+        }),
+        execute: async (args) => toolJson(await notionReadPage(args, this.configOptions()))
+      },
+      {
+        name: "armorer_notion_update",
+        description: "Update a Notion page only through an explicit Notion write grant. Pass connection_id when choosing between multiple Notion workspaces; otherwise Armorer uses the default grant.",
+        parameters: Type.Object({
+          connection_id: Type.Optional(Type.String()),
+          page_id: Type.String(),
+          properties: Type.Any()
+        }),
+        execute: async (args) => toolJson(await notionUpdatePage(args, this.configOptions()))
       },
       {
         name: "armorer_channels_summary",
@@ -739,6 +841,8 @@ function systemPrompt(): string {
     "For agent setup, use armorer_agent_setup_summary and the matching apply setup tool as the source of truth. Do not invent setup fields outside those tools.",
     "Interview in this order when values are missing: alias, provider, exact model id, credential reuse or replacement, channels, skills, identity/timezone, and Telegram pairing when selected.",
     "Before applying setup or starting the agent, present a concise final review and ask for confirmation. Do not call apply setup or run tools until confirmation is clear.",
+    "For Vault connections such as Gmail and Notion, list readiness first, request explicit grants before use or injection, and never broaden scopes beyond what the user approved.",
+    "When configuring installed agents, inject only connection grants explicitly approved for that agent; do not reuse all connected accounts automatically.",
     "You also have Flue local sandbox tools for repository and host diagnostics: read, write, edit, bash, grep, glob, and task.",
     "Use shell/file tools when structured Armorer state is not enough: inspect installed agent directories, compose files, env templates, host-process logs, docker ps, docker compose ps, and docker logs.",
     "For debugging and post-mortems, gather evidence first, cite concrete files/commands/jobs/log lines, then apply the smallest repair and verify it.",

@@ -7,6 +7,7 @@ import { dirname, join, resolve } from "node:path";
 
 import type { AppRegistryEntry } from "@armorer/shared";
 
+import { grantArmorerVaultConnection } from "./connections.js";
 import { ArmorerConfigStore } from "./config.js";
 import { runCommandJob } from "./jobs.js";
 import { ensureObservabilityGatewayRuntime, observabilityEnvForAgent } from "./observability.js";
@@ -213,6 +214,8 @@ export async function applyOpenclawSetup(agent: string, payload: JsonRecord, opt
   const telegramEnabled = Boolean(payload.telegramEnabled ?? true);
   const enabledChannels = telegramEnabled ? ["telegram"] : [];
   const enabledSkills = stringArray(payload.enabledSkills, []);
+  const currentVault = recordValue(entry.armorer_vault) || {};
+  const connectionGrantIds = await applyConnectionGrantsForAgent(agent, payload, options, stringArray(currentVault.connection_grants));
   const nextState = {
     ...(recordValue(entry.app_config_state) || {}),
     access_mode: String(payload.accessMode || "local"),
@@ -223,7 +226,17 @@ export async function applyOpenclawSetup(agent: string, payload: JsonRecord, opt
     enabled_skills: enabledSkills,
     web_search_provider: String(payload.webSearchProvider || "disabled")
   };
-  await updateRegistryEntry(agent, { ...entry, app_config_state: nextState }, options.configDir);
+  await updateRegistryEntry(agent, {
+    ...entry,
+    app_config_state: nextState,
+    vault_provider: "armorer",
+    armorer_vault: {
+      ...currentVault,
+      provider: "armorer",
+      connection_grants: connectionGrantIds,
+      last_connection_grant_update_at: new Date().toISOString()
+    }
+  }, options.configDir);
   const envWrites: Record<string, string> = {
     OPENCLAW_GATEWAY_TOKEN: appEnv.OPENCLAW_GATEWAY_TOKEN || randomBytes(24).toString("base64url"),
     OPENCLAW_CONFIG_DIR: join(homedir(), ".openclaw"),
@@ -300,6 +313,32 @@ export async function saveOpenclawSecret(agent: string, key: string, value: stri
     message: `${normalized} saved.`,
     setup: (await openclawSetupSummary(agent, options)).setup
   };
+}
+
+async function applyConnectionGrantsForAgent(agent: string, payload: JsonRecord, options: SetupOptions, existing: string[] = []): Promise<string[]> {
+  const requested = Array.isArray(payload.connectionGrants)
+    ? payload.connectionGrants
+    : Array.isArray(payload.connection_grants)
+      ? payload.connection_grants
+      : [];
+  if (!requested.length) return existing;
+  const grantIds = new Set(existing);
+  for (const item of requested) {
+    const record = recordValue(item);
+    const connectionId = record ? String(record.connection_id || record.connectionId || "").trim() : String(item || "").trim();
+    if (!connectionId) continue;
+    const result = await grantArmorerVaultConnection({
+      connection_id: connectionId,
+      grantee_type: "installed_agent",
+      grantee_id: agent,
+      access: record ? String(record.access || "read") : "read",
+      scopes: record ? stringArray(record.scopes) : [],
+      tools: record ? stringArray(record.tools) : []
+    }, options);
+    const grant = recordValue(result.grant);
+    if (grant?.id) grantIds.add(String(grant.id));
+  }
+  return [...grantIds].sort();
 }
 
 export async function openclawProviderAuthStatus(agent: string, provider: string, options: SetupOptions = {}): Promise<JsonRecord> {
@@ -522,6 +561,7 @@ export async function applyNanoclawSetup(agent: string, payload: JsonRecord, opt
     const reusedKey = await reusableVaultSecretKey(store, envKey, agent);
     if (reusedKey) nextSecretKeys[envKey] = reusedKey;
   }
+  const connectionGrantIds = await applyConnectionGrantsForAgent(agent, payload, options, stringArray(currentVault.connection_grants));
   await mergeEnvFile(join(resolved.installDir, ".env"), envWrites, [
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
@@ -543,6 +583,7 @@ export async function applyNanoclawSetup(agent: string, payload: JsonRecord, opt
     armorer_vault: {
       provider: "armorer",
       secret_keys: nextSecretKeys,
+      connection_grants: connectionGrantIds,
       last_provisioned_at: new Date().toISOString(),
       reuse_mode: "automatic"
     }
@@ -578,6 +619,7 @@ export async function applyNanoclawSetup(agent: string, payload: JsonRecord, opt
     armorer_vault: {
       provider: "armorer",
       secret_keys: nextSecretKeys,
+      connection_grants: connectionGrantIds,
       reuse_mode: "automatic"
     },
     steps: ["environment", "model-config", "secrets", "verification"]

@@ -14,6 +14,7 @@ export * from "./catalog.js";
 export * from "./channel-runtime.js";
 export * from "./channels.js";
 export * from "./chat-store.js";
+export * from "./connections.js";
 export * from "./config.js";
 export * from "./lifecycle.js";
 export * from "./observability.js";
