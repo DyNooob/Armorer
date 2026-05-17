@@ -311,7 +311,7 @@ dev_install() {
   sync_source
 
   cd "$INSTALL_DIR"
-  corepack enable
+  corepack enable >/dev/null 2>&1 || log "Corepack global shims are not writable; using corepack directly."
   corepack pnpm install --frozen-lockfile
   corepack pnpm build
   corepack pnpm --filter armorer-ui-selfhost build
@@ -323,7 +323,8 @@ dev_install() {
       kill "$old_pid" 2>/dev/null || true
     fi
   fi
-  (PORT="$PORT" corepack pnpm start > "$HOME/.armorer/ui.log" 2>&1 & echo "$!" > "$HOME/.armorer/ui.pid")
+  nohup sh -c 'cd "$1" && exec env PORT="$2" corepack pnpm start' sh "$INSTALL_DIR" "$PORT" > "$HOME/.armorer/ui.log" 2>&1 &
+  echo "$!" > "$HOME/.armorer/ui.pid"
   log "Armorer development UI is ready at http://127.0.0.1:$PORT"
 }
 
