@@ -56,6 +56,8 @@ test("exposes Armorer Ops tools for lifecycle, setup, vault, channels, and telem
   const tools = armorerAgentToolNames();
   for (const name of [
     "armorer_install_agent",
+    "armorer_job_wait",
+    "armorer_job_diagnose_context",
     "armorer_agent_setup_summary",
     "armorer_apply_nanoclaw_setup",
     "armorer_apply_openclaw_setup",
@@ -70,6 +72,21 @@ test("exposes Armorer Ops tools for lifecycle, setup, vault, channels, and telem
   ]) {
     assert.equal(tools.includes(name), true, `${name} should be exposed`);
   }
+});
+
+test("startRun delegates to autonomous fallback agents", async () => {
+  const harness = createArmorerFlueHarness({
+    fallbackAgent: {
+      run: async () => ({ message: "run fallback should not be used" }),
+      startRun: async () => ({ message: "started autonomous run", status: "running", data: { run_id: "run-1" } })
+    }
+  });
+  const response = await harness.startRun({
+    session: { id: "s1", source: "web", metadata: {} },
+    prompt: "install nanoclaw"
+  });
+  assert.equal(response.status, "running");
+  assert.equal(response.data.run_id, "run-1");
 });
 
 test("documents local Flue shell and filesystem tools for diagnostics", async () => {

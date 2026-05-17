@@ -28,10 +28,12 @@ export interface FlueHarnessTurn {
 
 export interface FlueFallbackAgent {
   run(turn: FlueHarnessTurn): Promise<CoreResponse>;
+  startRun?(turn: FlueHarnessTurn): Promise<CoreResponse>;
 }
 
 export interface FlueHarness {
   runTurn(turn: FlueHarnessTurn): Promise<CoreResponse>;
+  startRun(turn: FlueHarnessTurn): Promise<CoreResponse>;
 }
 
 export interface ArmorerFlueHarnessOptions {
@@ -54,6 +56,13 @@ export class ArmorerFlueHarness implements FlueHarness {
   async runTurn(turn: FlueHarnessTurn): Promise<CoreResponse> {
     const deterministic = await this.tryDeterministicTool(turn);
     if (deterministic) return deterministic;
+    return this.fallbackAgent.run(turn);
+  }
+
+  async startRun(turn: FlueHarnessTurn): Promise<CoreResponse> {
+    const deterministic = await this.tryDeterministicTool(turn);
+    if (deterministic) return deterministic;
+    if (this.fallbackAgent.startRun) return this.fallbackAgent.startRun(turn);
     return this.fallbackAgent.run(turn);
   }
 

@@ -1,22 +1,24 @@
 "use client";
 
 import Link from "next/link";
-import { type FormEvent, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import { type CSSProperties, type FormEvent, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   Bot,
   Brain,
   CheckCircle2,
+  ChevronDown,
   ChevronRight,
   Clipboard,
-  Clock3,
   Command,
-  DatabaseZap,
   ExternalLink,
   History,
   KeyRound,
   LoaderCircle,
   PanelRight,
+  PanelLeft,
+  PanelLeftClose,
+  PanelRightClose,
   Plus,
   Radio,
   Save,
@@ -37,19 +39,31 @@ const CHAT_SURFACE_KEY = "armorer.chatSelectedSurface";
 const CHAT_INSPECTOR_KEY = "armorer.chatInspectorMode";
 const CHAT_LEFT_RAIL_KEY = "armorer.chatLeftRailOpen";
 const CHAT_RIGHT_INSPECTOR_KEY = "armorer.chatRightInspectorOpen";
+const CHAT_LEFT_RAIL_WIDTH_KEY = "armorer.chatLeftRailWidth";
+const CHAT_RIGHT_INSPECTOR_WIDTH_KEY = "armorer.chatRightInspectorWidth";
 const CHAT_CONTEXT_DRAWER_SEEN_KEY = "armorer.chatContextDrawerSeen";
 const CHAT_CONSUMED_INTENT_PREFIX = "armorer.chatConsumedIntent";
 const OPENCLAW_SESSION_KEY = "armorer.openclawSessionId";
 const MANAGER_HISTORY_KEY = "armorer.managerChatHistory";
 const OPENCLAW_RECENT_SESSIONS_KEY = "armorer.openclawRecentSessions";
+const DEFAULT_RAIL_WIDTH = 300;
+const DEFAULT_INSPECTOR_WIDTH = 340;
+const MIN_RAIL_WIDTH = 236;
+const MAX_RAIL_WIDTH = 440;
+const MIN_INSPECTOR_WIDTH = 280;
+const MAX_INSPECTOR_WIDTH = 520;
 
 type ChatMessage = {
   role: "user" | "assistant" | "system";
   text: string;
+  streamId?: string;
+  kind?: "thinking";
+  details?: string;
 };
 
 type UiAction = {
   type: string;
+  run_id?: string;
   message?: string;
   prompt?: string;
   options?: string[];
@@ -82,6 +96,17 @@ type ChatResponse = {
   ok: boolean;
   message: string;
   ui_action?: UiAction;
+  status?: string;
+  data?: { run_id?: string };
+};
+
+type AgentRunEventPayload = {
+  id: number;
+  run_id: string;
+  category: string;
+  message: string;
+  payload?: Record<string, unknown>;
+  created_at: number;
 };
 
 type VaultRuntimePayload = {
@@ -231,7 +256,7 @@ type StoredChatSessionPayload = {
   messages?: ChatMessage[];
 };
 
-type InspectorMode = "context" | "activity" | "history";
+type InspectorMode = "context" | "activity";
 
 const NEXT_ACTIONS = [
   { label: "System status", prompt: "Show current system status", icon: Activity },
@@ -430,14 +455,16 @@ function surfaceButtonClass(active: boolean) {
 }
 
 function composerShellClass() {
-  return "rounded-3xl border border-zinc-800 bg-zinc-950/95 px-3 py-2.5 shadow-[0_18px_55px_rgba(0,0,0,0.32)] transition focus-within:border-emerald-500/45 sm:px-4 sm:py-3";
+  return "rounded-2xl border border-zinc-800 bg-zinc-950/95 px-3 py-2 shadow-[0_14px_42px_rgba(0,0,0,0.30)] transition focus-within:border-emerald-500/45 sm:px-3.5 sm:py-2.5";
 }
 
-function cockpitGridClass(railOpen: boolean, inspectorOpen: boolean) {
-  if (railOpen && inspectorOpen) return "lg:grid-cols-[320px_minmax(0,1fr)_340px]";
-  if (railOpen) return "lg:grid-cols-[320px_minmax(0,1fr)_0px]";
-  if (inspectorOpen) return "lg:grid-cols-[0px_minmax(0,1fr)_340px]";
-  return "lg:grid-cols-[0px_minmax(0,1fr)_0px]";
+function cockpitGridColumns(railOpen: boolean, inspectorOpen: boolean, railWidth: number, inspectorWidth: number) {
+  return `${railOpen ? `${railWidth}px` : "0px"} minmax(0,1fr) ${inspectorOpen ? `${inspectorWidth}px` : "0px"}`;
+}
+
+function clampNumber(value: number, min: number, max: number) {
+  if (!Number.isFinite(value)) return min;
+  return Math.min(max, Math.max(min, value));
 }
 
 function normalizeActionType(action: UiAction | null): string {
@@ -445,6 +472,11 @@ function normalizeActionType(action: UiAction | null): string {
   if (raw === "text_input" && action?.sensitive) return "secret_input";
   if (raw === "text") return action?.sensitive ? "secret_input" : "text_input";
   return raw;
+}
+
+function isPendingUiAction(action: UiAction | null | undefined): action is UiAction {
+  const type = normalizeActionType(action || null);
+  return ["text_input", "secret_input", "select", "choice", "confirm", "setup_review"].includes(type);
 }
 
 function actionMessage(action: UiAction | null): string {
@@ -468,12 +500,110 @@ function redactedHistory(messages: ChatMessage[]) {
     }));
 }
 
+function agentRunProgressLine(event: AgentRunEventPayload): string {
+  const category = String(event.category || "");
+  const message = String(event.message || "").trim();
+  const payload = event.payload && typeof event.payload === "object" ? event.payload : {};
+  const result = payload.result && typeof payload.result === "object" ? payload.result as Record<string, unknown> : {};
+  const toolName = String(payload.toolName || payload.tool_name || "").trim();
+  const jobId = String(payload.job_id || result.job_id || "").trim();
+  const jobType = String(payload.job_type || result.job_type || result.type || "").trim();
+  const agent = String(payload.agent || result.agent || "").trim();
+  const status = String(payload.status || result.status || "").trim().toLowerCase();
+  const isError = Boolean(payload.isError || result.error || result.ok === false);
+
+  if (category === "tool_start") return toolStartLine(toolName);
+  if (category === "tool_result") {
+    if (isError) return `${humanToolName(toolName)} needs attention.`;
+    if (jobId) return `Started ${humanJobType(jobType)}${agent ? ` for ${agent}` : ""}; tracking job ${jobId}.`;
+    return "";
+  }
+  if (category === "job_linked") return `Tracking job ${jobId || message.replace(/^Tracking job\s*/i, "").replace(/\.$/, "")}.`;
+  if (category === "job_progress") {
+    const readable = message.replace(/_/g, " ").replace(/\s+/g, " ").trim();
+    if (!readable) return "";
+    if (/\bcompleted\b/i.test(readable)) return `Job completed: ${readable}.`;
+    if (/\bfailed\b|\bstale\b|\bcancelled\b/i.test(readable)) return `Job needs attention: ${readable}.`;
+    return `Still working: ${readable}.`;
+  }
+  if (category === "repair_attempt") return message || "Trying a bounded repair.";
+  if (category === "verification") return message || "Verifying the result.";
+  if (category === "diagnosis") return firstSentence(message) || "Diagnosed the failure and chose the next repair step.";
+  if (category === "status_change") {
+    if (["queued", "running"].includes(status)) return "";
+    if (/monitoring linked armorer jobs/i.test(message)) return "Watching the Armorer job until it finishes.";
+    if (/starting flue session/i.test(message)) return "Starting the Armorer Agent run.";
+    if (/repair attempt/i.test(message)) return message;
+    return "";
+  }
+  return "";
+}
+
+function agentRunThinkingLine(event: AgentRunEventPayload): string {
+  const payload = event.payload && typeof event.payload === "object" ? event.payload : {};
+  const type = String(payload.type || "").trim();
+  if (type === "thinking_start") return "Analyzing the request and choosing the next step.";
+  if (type === "thinking_end") return "Finished that reasoning step.";
+  if (type === "thinking_delta") return "";
+  return "Thinking through the next step.";
+}
+
+function toolStartLine(toolName: string): string {
+  const known: Record<string, string> = {
+    armorer_core_status: "Checking Armorer Core status.",
+    armorer_jobs_list: "Checking current Armorer jobs.",
+    armorer_jobs_get: "Reading the job details.",
+    armorer_job_wait: "Waiting for the job to finish.",
+    armorer_job_diagnose_context: "Collecting diagnostic context.",
+    armorer_agents_list: "Checking installed agents.",
+    armorer_agents_get: "Reading the installed agent details.",
+    armorer_supported_agents: "Checking supported apps.",
+    armorer_install_agent: "Starting an install job.",
+    armorer_run_agent: "Starting the app through Armorer.",
+    armorer_stop_agent: "Stopping the app through Armorer.",
+    armorer_uninstall_agent: "Starting an uninstall job.",
+    armorer_settings_get: "Checking Armorer settings.",
+    armorer_settings_update: "Updating Armorer settings.",
+    armorer_model_provider_models: "Checking available model choices.",
+    armorer_model_verify: "Verifying the model provider.",
+    armorer_vault_summary: "Checking Armorer Vault readiness.",
+    armorer_nanoclaw_setup_summary: "Checking NanoClaw setup state.",
+    armorer_nanoclaw_setup_apply: "Applying NanoClaw setup.",
+    armorer_nanoclaw_provider_setup: "Checking NanoClaw provider setup.",
+    armorer_nanoclaw_telegram_pairing: "Starting NanoClaw Telegram pairing.",
+    armorer_openclaw_setup_summary: "Checking OpenClaw setup state.",
+    armorer_openclaw_setup_apply: "Applying OpenClaw setup.",
+  };
+  return known[toolName] || `Running ${humanToolName(toolName)}.`;
+}
+
+function humanToolName(toolName: string): string {
+  return String(toolName || "Armorer tool")
+    .replace(/^armorer_/, "")
+    .replace(/_/g, " ")
+    .replace(/\b\w/g, (letter) => letter.toUpperCase());
+}
+
+function humanJobType(jobType: string): string {
+  const normalized = String(jobType || "job").replace(/_/g, " ").trim();
+  return normalized || "job";
+}
+
+function firstSentence(text: string): string {
+  const clean = text.replace(/\s+/g, " ").trim();
+  if (!clean) return "";
+  const match = clean.match(/^(.{1,220}?[.!?])\s/);
+  return match ? match[1] : clean.slice(0, 220);
+}
+
 function installIntentPrompt(agent: string, alias: string) {
   return [
     `Install and set up ${agent} as ${alias}.`,
     "This request came from the Discover page's Install with Armorer action.",
     "The initial click authorizes starting the install job for this selected agent.",
     "Interview me for missing setup choices using the same setup steps and setup summary/apply tools as the manual setup UI.",
+    "After the install job completes, inspect setup for the installed alias and continue the setup interview if setup is required.",
+    "Do not stop at installation complete when the installed app still needs setup.",
     "Follow this order: alias, provider, exact model id, credential reuse or new credential, channels, skills, identity/timezone, and Telegram pairing if selected.",
     "Before applying setup or starting the agent, show a final review summary and ask for confirmation.",
     "After any long-running job, read the tracked job status before claiming progress.",
@@ -487,6 +617,8 @@ export function AgentHome() {
   const [inspectorMode, setInspectorModeState] = useState<InspectorMode>("context");
   const [railOpen, setRailOpenState] = useState(false);
   const [inspectorOpen, setInspectorOpenState] = useState(false);
+  const [railWidth, setRailWidth] = useState(DEFAULT_RAIL_WIDTH);
+  const [inspectorWidth, setInspectorWidth] = useState(DEFAULT_INSPECTOR_WIDTH);
   const [contextDrawerSeen, setContextDrawerSeen] = useState(false);
 
   const [status, setStatus] = useState<StatusPayload | null>(null);
@@ -521,6 +653,7 @@ export function AgentHome() {
 
   const [agentThreads, setAgentThreads] = useState<Record<string, AgentThreadState>>({});
   const feedRef = useRef<HTMLDivElement | null>(null);
+  const activeRunWatchers = useRef<Set<string>>(new Set());
 
   const selectedAgent = useMemo(() => {
     if (!selectedSurface.startsWith("agent:")) return null;
@@ -540,7 +673,6 @@ export function AgentHome() {
 
   const surfaces = useMemo(() => [
     { key: "manager", label: "Armorer", subtitle: "Manager", kind: "manager" },
-    { key: "openclaw", label: "OpenClaw", subtitle: "Advanced gateway", kind: "openclaw" },
     ...installedAgents
       .filter((agent) => String(agent.agent_id || "").toLowerCase() !== "openclaw")
       .map((agent) => ({
@@ -590,6 +722,53 @@ export function AgentHome() {
       }
       return next;
     });
+  };
+
+  const setRailPanelWidth = (value: number) => {
+    const next = clampNumber(value, MIN_RAIL_WIDTH, MAX_RAIL_WIDTH);
+    setRailWidth(next);
+    try {
+      localStorage.setItem(CHAT_LEFT_RAIL_WIDTH_KEY, String(Math.round(next)));
+    } catch {
+      // Width remains in memory when storage is unavailable.
+    }
+  };
+
+  const setInspectorPanelWidth = (value: number) => {
+    const next = clampNumber(value, MIN_INSPECTOR_WIDTH, MAX_INSPECTOR_WIDTH);
+    setInspectorWidth(next);
+    try {
+      localStorage.setItem(CHAT_RIGHT_INSPECTOR_WIDTH_KEY, String(Math.round(next)));
+    } catch {
+      // Width remains in memory when storage is unavailable.
+    }
+  };
+
+  const startPanelResize = (side: "left" | "right", clientX: number) => {
+    const startX = clientX;
+    const startWidth = side === "left" ? railWidth : inspectorWidth;
+    const previousCursor = document.body.style.cursor;
+    const previousUserSelect = document.body.style.userSelect;
+    document.body.style.cursor = "col-resize";
+    document.body.style.userSelect = "none";
+
+    const onMove = (event: MouseEvent) => {
+      const delta = event.clientX - startX;
+      if (side === "left") {
+        setRailPanelWidth(startWidth + delta);
+      } else {
+        setInspectorPanelWidth(startWidth - delta);
+      }
+    };
+    const onUp = () => {
+      document.body.style.cursor = previousCursor;
+      document.body.style.userSelect = previousUserSelect;
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
   };
 
   const setSelectedSurface = (value: string) => {
@@ -767,17 +946,21 @@ export function AgentHome() {
     });
     try {
       const rememberedSurface = localStorage.getItem(CHAT_SURFACE_KEY);
-      if (rememberedSurface) setSelectedSurfaceState(rememberedSurface);
+      if (rememberedSurface) {
+        setSelectedSurfaceState(rememberedSurface === "openclaw" || rememberedSurface.toLowerCase() === "agent:openclaw" ? "manager" : rememberedSurface);
+      }
 
       const rememberedInspector = localStorage.getItem(CHAT_INSPECTOR_KEY);
-      if (rememberedInspector === "context" || rememberedInspector === "activity" || rememberedInspector === "history") {
+      if (rememberedInspector === "context" || rememberedInspector === "activity") {
         setInspectorModeState(rememberedInspector);
-      } else if (rememberedInspector === "jobs") {
+      } else if (rememberedInspector === "jobs" || rememberedInspector === "history") {
         setInspectorModeState("activity");
       }
 
       setRailOpenState(localStorage.getItem(CHAT_LEFT_RAIL_KEY) === "true");
       setInspectorOpenState(localStorage.getItem(CHAT_RIGHT_INSPECTOR_KEY) === "true");
+      setRailWidth(clampNumber(Number(localStorage.getItem(CHAT_LEFT_RAIL_WIDTH_KEY) || DEFAULT_RAIL_WIDTH), MIN_RAIL_WIDTH, MAX_RAIL_WIDTH));
+      setInspectorWidth(clampNumber(Number(localStorage.getItem(CHAT_RIGHT_INSPECTOR_WIDTH_KEY) || DEFAULT_INSPECTOR_WIDTH), MIN_INSPECTOR_WIDTH, MAX_INSPECTOR_WIDTH));
       setContextDrawerSeen(localStorage.getItem(CHAT_CONTEXT_DRAWER_SEEN_KEY) === "true");
 
       const remembered = localStorage.getItem(CHAT_SESSION_KEY) || makeSessionId();
@@ -1065,6 +1248,135 @@ export function AgentHome() {
     }
   };
 
+  const watchManagerRun = (runId: string) => {
+    const id = runId.trim();
+    if (!id || activeRunWatchers.current.has(id)) return;
+    activeRunWatchers.current.add(id);
+    let lastEventId = 0;
+    let assistantBuffer = "";
+    let assistantTextSoFar = "";
+    let flushTimer: number | null = null;
+    let thinkingDetails: string[] = [];
+    let lastProgressLine = "";
+    const assistantStreamId = `agent-run:${id}:assistant`;
+    const thinkingStreamId = `agent-run:${id}:thinking`;
+
+    const append = (message: ChatMessage) => setManagerMessages((prev) => [...prev, message]);
+    const appendProgress = (text: string) => {
+      const clean = text.replace(/\s+/g, " ").trim();
+      if (!clean || clean === lastProgressLine) return;
+      lastProgressLine = clean;
+      append({ role: "system", text: clean });
+    };
+    const updateAssistantStream = (text: string) => {
+      const clean = text.trim();
+      if (!clean) return;
+      setManagerMessages((prev) => {
+        const index = prev.findIndex((message) => message.streamId === assistantStreamId);
+        if (index === -1) return [...prev, { role: "assistant", text: clean, streamId: assistantStreamId }];
+        const next = [...prev];
+        next[index] = { ...next[index], text: clean };
+        return next;
+      });
+    };
+    const updateThinkingStream = (line: string) => {
+      const clean = line.replace(/\s+/g, " ").trim();
+      if (!clean || thinkingDetails.includes(clean)) return;
+      thinkingDetails = [...thinkingDetails, clean].slice(-5);
+      const details = thinkingDetails.join("\n");
+      setManagerMessages((prev) => {
+        const index = prev.findIndex((message) => message.streamId === thinkingStreamId);
+        const message: ChatMessage = { role: "system", kind: "thinking", text: "Thinking", details, streamId: thinkingStreamId };
+        if (index === -1) return [...prev, message];
+        const next = [...prev];
+        next[index] = message;
+        return next;
+      });
+    };
+    const flushBuffers = () => {
+      if (flushTimer) window.clearTimeout(flushTimer);
+      flushTimer = null;
+      const assistantText = assistantBuffer;
+      assistantBuffer = "";
+      if (assistantText) {
+        assistantTextSoFar = `${assistantTextSoFar}${assistantText}`;
+        updateAssistantStream(assistantTextSoFar);
+      }
+    };
+    const scheduleFlush = () => {
+      if (flushTimer) return;
+      flushTimer = window.setTimeout(flushBuffers, 450);
+    };
+    const handleEvent = (event: AgentRunEventPayload) => {
+      lastEventId = Math.max(lastEventId, Number(event.id || 0));
+      const category = String(event.category || "");
+      const rawMessage = String(event.message || "");
+      const message = rawMessage.trim();
+      if (category === "assistant_text") {
+        assistantBuffer += rawMessage;
+        scheduleFlush();
+        return;
+      }
+      if (!message && !["tool_start", "tool_result"].includes(category)) return;
+      if (category === "thinking") {
+        updateThinkingStream(agentRunThinkingLine(event));
+        scheduleFlush();
+        return;
+      }
+      flushBuffers();
+      const progress = agentRunProgressLine(event);
+      if (category === "final") {
+        assistantTextSoFar = message;
+        updateAssistantStream(message);
+      } else if (progress) {
+        appendProgress(progress);
+      }
+    };
+
+    const pollFallback = async () => {
+      try {
+        const res = await fetch(`/api/agent-runs/${encodeURIComponent(id)}/events?after=${lastEventId}`, { cache: "no-store" });
+        const payload = await res.json();
+        if (Array.isArray(payload?.events)) payload.events.forEach(handleEvent);
+        const status = String(payload?.status || "").toLowerCase();
+        if (["completed", "failed", "cancelled", "waiting_input"].includes(status)) {
+          flushBuffers();
+          activeRunWatchers.current.delete(id);
+          setManagerBusy(false);
+          void loadOperationalContext();
+          return;
+        }
+      } catch {
+        // Keep polling; the stream may reconnect after transient failures.
+      }
+      window.setTimeout(pollFallback, 1500);
+    };
+
+    try {
+      const stream = new EventSource(`/api/agent-runs/${encodeURIComponent(id)}/stream`);
+      stream.addEventListener("event", (raw) => {
+        try {
+          handleEvent(JSON.parse((raw as MessageEvent).data) as AgentRunEventPayload);
+        } catch {
+          // Ignore malformed stream frames.
+        }
+      });
+      stream.addEventListener("done", () => {
+        flushBuffers();
+        stream.close();
+        activeRunWatchers.current.delete(id);
+        setManagerBusy(false);
+        void loadOperationalContext();
+      });
+      stream.addEventListener("error", () => {
+        stream.close();
+        void pollFallback();
+      });
+    } catch {
+      void pollFallback();
+    }
+  };
+
   const sendManagerPrompt = async (nextPrompt: string, options: SendManagerPromptOptions = {}) => {
     const trimmed = nextPrompt.trim();
     if (!trimmed || managerBusy) return;
@@ -1092,11 +1404,16 @@ export function AgentHome() {
       const data = (await res.json()) as ChatResponse;
       const reply = data?.message || (res.ok ? "No response." : "Chat request failed.");
       setManagerMessages((prev) => [...prev, { role: "assistant", text: reply }]);
-      setPendingAction(data?.ui_action || null);
+      setPendingAction(isPendingUiAction(data?.ui_action) ? data.ui_action : null);
+      const runId = String(data?.ui_action?.run_id || data?.data?.run_id || "").trim();
+      if (runId) {
+        watchManagerRun(runId);
+        return;
+      }
+      setManagerBusy(false);
     } catch (error) {
       const detail = error instanceof Error ? error.message : "Chat request failed.";
       setManagerMessages((prev) => [...prev, { role: "system", text: detail }]);
-    } finally {
       setManagerBusy(false);
     }
   };
@@ -1313,7 +1630,7 @@ export function AgentHome() {
   const startFresh = () => {
     const next = makeSessionId();
     setSessionId(next);
-    setManagerMessages([{ role: "system", text: "Started a new manager session. Previous history remains available in the inspector." }]);
+    setManagerMessages([{ role: "system", text: "Started a new manager session. Previous history remains available in the left history rail." }]);
     setPendingAction(null);
     setManagerPrompt("");
     try {
@@ -1389,6 +1706,9 @@ export function AgentHome() {
         ? "Managed command thread"
         : "Select a surface";
   const currentBusy = selectedSurface === "manager" ? managerBusy : isOpenClawSurface ? openclawBusy : Boolean(selectedThread?.busy);
+  const cockpitStyle = {
+    "--armorer-cockpit-columns": cockpitGridColumns(railOpen, inspectorOpen, railWidth, inspectorWidth),
+  } as CSSProperties;
 
   const stateStrip = [
     { label: "Model", value: status?.llm?.provider || "unconfigured", ok: Boolean(status?.llm?.credential_present || vaultRuntime?.model?.ready) },
@@ -1562,11 +1882,18 @@ export function AgentHome() {
 
   return (
     <main className="h-[calc(100svh-4rem)] overflow-hidden bg-[#070708] text-zinc-100 lg:h-auto lg:min-h-[calc(100vh-4rem)] lg:overflow-x-hidden">
-      <div className={`grid h-full w-full min-w-0 grid-rows-[minmax(0,1fr)] px-0 py-0 transition-[grid-template-columns] duration-300 lg:h-auto lg:grid-rows-none ${cockpitGridClass(railOpen, inspectorOpen)}`}>
+      <DesktopSidebarControls
+        railOpen={railOpen}
+        inspectorOpen={inspectorOpen}
+        onToggleRail={() => setRailOpen((value) => !value)}
+        onToggleInspector={() => setInspectorOpen((value) => !value)}
+      />
+      <div className="grid h-full w-full min-w-0 grid-rows-[minmax(0,1fr)] px-0 py-0 transition-[grid-template-columns] duration-300 lg:h-auto lg:grid-cols-[var(--armorer-cockpit-columns)] lg:grid-rows-none" style={cockpitStyle}>
         <SurfaceRail
           open={railOpen}
           onToggle={() => setRailOpen((value) => !value)}
           onClose={() => setRailOpen(false)}
+          onResizeStart={(clientX) => startPanelResize("left", clientX)}
           surfaces={surfaces}
           selectedSurface={selectedSurface}
           onSelect={(value) => {
@@ -1593,15 +1920,7 @@ export function AgentHome() {
           <AgentHeader
             title={currentTitle}
             subtitle={currentSubtitle}
-            busy={currentBusy}
-          stateStrip={stateStrip}
-          pendingAction={Boolean(pendingAction)}
-          idle={isManagerIdle}
-          railOpen={railOpen}
-          inspectorOpen={inspectorOpen}
-          onOpenRail={() => setRailOpen(true)}
-          onOpenInspector={() => setInspectorOpen(true)}
-        />
+          />
           {centerContent}
         </section>
 
@@ -1611,6 +1930,11 @@ export function AgentHome() {
           open={inspectorOpen}
           onToggle={() => setInspectorOpen((value) => !value)}
           onClose={() => setInspectorOpen(false)}
+          onResizeStart={(clientX) => startPanelResize("right", clientX)}
+          title={currentTitle}
+          subtitle={currentSubtitle}
+          busy={currentBusy}
+          stateStrip={stateStrip}
           status={status}
           vaultRuntime={vaultRuntime}
           jobsPayload={jobsPayload}
@@ -1623,13 +1947,7 @@ export function AgentHome() {
           isOpenClawSurface={isOpenClawSurface}
           openclawSessionId={openclawSessionId}
           setOpenclawSessionId={setOpenclawSessionId}
-          openclawRecentSessions={openclawRecentSessions}
           startFreshOpenClawSession={startFreshOpenClawSession}
-          managerSessions={visibleManagerHistory}
-          sessionId={sessionId}
-          switchManagerSession={switchManagerSession}
-          renameManagerSession={renameManagerSession}
-          deleteManagerSession={deleteManagerSession}
           pendingAction={pendingAction}
           nextActions={NEXT_ACTIONS}
           sendManagerPrompt={sendManagerPrompt}
@@ -1917,6 +2235,7 @@ function SurfaceRail({
   open,
   onToggle,
   onClose,
+  onResizeStart,
   surfaces,
   selectedSurface,
   onSelect,
@@ -1931,6 +2250,7 @@ function SurfaceRail({
   open: boolean;
   onToggle: () => void;
   onClose: () => void;
+  onResizeStart: (clientX: number) => void;
   surfaces: Array<{ key: string; label: string; subtitle: string; kind: string }>;
   selectedSurface: string;
   onSelect: (surface: string) => void;
@@ -1942,12 +2262,9 @@ function SurfaceRail({
   onRenameManagerSession: (id: string) => void;
   onDeleteManagerSession: (id: string) => void;
 }) {
-  const primarySurfaces = surfaces.filter((surface) => surface.kind !== "openclaw");
-  const advancedSurfaces = surfaces.filter((surface) => surface.kind === "openclaw");
-
   const renderSurfaceButton = (surface: { key: string; label: string; subtitle: string; kind: string }) => {
     const active = selectedSurface === surface.key;
-    const Icon = surface.kind === "manager" ? Command : surface.kind === "openclaw" ? Brain : Bot;
+    const Icon = surface.kind === "manager" ? Command : Bot;
     return (
       <button key={surface.key} type="button" onClick={() => onSelect(surface.key)} className={surfaceButtonClass(active)}>
         <span className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-2xl ${active ? "bg-zinc-950 text-emerald-300" : "bg-zinc-900 text-zinc-400 group-hover:text-zinc-100"}`}>
@@ -1974,6 +2291,15 @@ function SurfaceRail({
       </button>
       {open ? <button type="button" aria-label="Close history" onClick={onClose} className="fixed inset-0 z-30 bg-black/55 backdrop-blur-sm lg:hidden" /> : null}
       <aside className={`fixed bottom-0 left-0 top-16 z-40 w-[min(20rem,88vw)] min-w-0 border-r border-zinc-800/70 bg-[#0b0b0d] shadow-[24px_0_80px_rgba(0,0,0,0.45)] transition duration-200 lg:sticky lg:bottom-auto lg:left-auto lg:top-16 lg:z-auto lg:h-[calc(100vh-4rem)] lg:w-auto lg:translate-x-0 lg:overflow-hidden lg:shadow-none ${open ? "translate-x-0 lg:opacity-100" : "-translate-x-[calc(100%+1rem)] lg:pointer-events-none lg:opacity-0"}`}>
+      <div
+        role="separator"
+        aria-label="Resize history sidebar"
+        className="absolute right-[-4px] top-0 z-20 hidden h-full w-2 cursor-col-resize bg-transparent transition hover:bg-emerald-400/25 lg:block"
+        onMouseDown={(event) => {
+          event.preventDefault();
+          onResizeStart(event.clientX);
+        }}
+      />
       <div className="scrollbar-soft flex h-full max-w-none flex-col gap-2 overflow-y-auto p-2">
         <div className="hidden px-3 pb-3 pt-2 lg:block">
           <div className="flex items-center justify-between gap-3">
@@ -1984,11 +2310,11 @@ function SurfaceRail({
             <button
               type="button"
               onClick={onClose}
-              className="inline-flex h-8 shrink-0 items-center justify-center rounded-full border border-zinc-800 bg-zinc-950/70 px-3 text-xs font-medium text-zinc-400 transition hover:border-emerald-500/35 hover:text-zinc-100"
+              className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-zinc-800 bg-zinc-950/70 text-zinc-400 transition hover:border-emerald-500/35 hover:text-zinc-100"
               aria-label="Collapse history sidebar"
               title="Collapse history"
             >
-              Collapse
+              <PanelLeftClose className="h-4 w-4" />
             </button>
           </div>
           <h1 className="mt-3 text-2xl font-semibold tracking-tight text-white">Armorer</h1>
@@ -2006,7 +2332,7 @@ function SurfaceRail({
         </button>
 
         <div className="flex gap-2 lg:flex-col">
-          {primarySurfaces.map(renderSurfaceButton)}
+          {surfaces.map(renderSurfaceButton)}
         </div>
 
         <div className="hidden min-h-0 lg:block">
@@ -2058,99 +2384,87 @@ function SurfaceRail({
           </div>
         </div>
 
-        {advancedSurfaces.length ? (
-          <div className="flex gap-2 lg:mt-auto lg:flex-col lg:border-t lg:border-zinc-800/70 lg:pt-3">
-            <div className="hidden px-3 text-[10px] font-semibold uppercase tracking-[0.22em] text-zinc-600 lg:block">Advanced</div>
-            {advancedSurfaces.map(renderSurfaceButton)}
-          </div>
-        ) : null}
         </div>
     </aside>
     </>
   );
 }
 
+function DesktopSidebarControls({
+  railOpen,
+  inspectorOpen,
+  onToggleRail,
+  onToggleInspector,
+}: {
+  railOpen: boolean;
+  inspectorOpen: boolean;
+  onToggleRail: () => void;
+  onToggleInspector: () => void;
+}) {
+  return (
+    <div className="pointer-events-none fixed left-3 right-3 top-[4.75rem] z-30 hidden justify-between lg:flex">
+      <div className="pointer-events-auto">
+        {!railOpen ? (
+          <IconToggleButton
+            label="Show history"
+            onClick={onToggleRail}
+            icon={<PanelLeft className="h-4 w-4" />}
+          />
+        ) : null}
+      </div>
+      <div className="pointer-events-auto">
+        {!inspectorOpen ? (
+          <IconToggleButton
+            label="Show context"
+            onClick={onToggleInspector}
+            icon={<PanelRight className="h-4 w-4" />}
+          />
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+function IconToggleButton({
+  label,
+  active = false,
+  onClick,
+  icon,
+}: {
+  label: string;
+  active?: boolean;
+  onClick: () => void;
+  icon: ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      aria-pressed={active}
+      title={label}
+      className={`inline-flex h-9 items-center gap-2 rounded-lg border px-2.5 text-xs font-medium shadow-[0_10px_30px_rgba(0,0,0,0.28)] backdrop-blur transition ${
+        active
+          ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-100"
+          : "border-zinc-800 bg-zinc-950/90 text-zinc-300 hover:border-emerald-500/35 hover:text-zinc-100"
+      }`}
+    >
+      <span className={active ? "text-emerald-300" : "text-zinc-400"}>{icon}</span>
+      <span>{label}</span>
+    </button>
+  );
+}
+
 function AgentHeader({
   title,
   subtitle,
-  busy,
-  stateStrip,
-  pendingAction,
-  idle = false,
-  railOpen,
-  inspectorOpen,
-  onOpenRail,
-  onOpenInspector,
 }: {
   title: string;
   subtitle: string;
-  busy: boolean;
-  stateStrip: Array<{ label: string; value: string; ok?: boolean; warn?: boolean }>;
-  pendingAction: boolean;
-  idle?: boolean;
-  railOpen: boolean;
-  inspectorOpen: boolean;
-  onOpenRail: () => void;
-  onOpenInspector: () => void;
 }) {
-  if (idle) {
-    return (
-      <header className="sr-only">
-        <h2>{title}</h2>
-        <p>{subtitle}</p>
-      </header>
-    );
-  }
-
   return (
-    <header className="border-b border-zinc-800/70 px-4 py-3 sm:px-6 sm:py-4">
-      <div className="flex items-center justify-between gap-3 xl:items-end">
-        <div className="min-w-0">
-          <div className="mb-3 hidden flex-wrap gap-2 lg:flex">
-            {!railOpen ? (
-              <button
-                type="button"
-                onClick={onOpenRail}
-                className="inline-flex h-8 items-center gap-2 rounded-full border border-zinc-800 bg-zinc-950/70 px-3 text-xs font-medium text-zinc-300 transition hover:border-emerald-500/35 hover:text-zinc-100"
-              >
-                <History className="h-3.5 w-3.5 text-emerald-300" />
-                History
-              </button>
-            ) : null}
-            {!inspectorOpen ? (
-              <button
-                type="button"
-                onClick={onOpenInspector}
-                className="inline-flex h-8 items-center gap-2 rounded-full border border-zinc-800 bg-zinc-950/70 px-3 text-xs font-medium text-zinc-300 transition hover:border-emerald-500/35 hover:text-zinc-100"
-              >
-                <PanelRight className="h-3.5 w-3.5 text-emerald-300" />
-                Context
-              </button>
-            ) : null}
-          </div>
-          <div className="hidden items-center gap-2 text-xs uppercase tracking-[0.26em] text-zinc-500 sm:flex">
-            <DatabaseZap className="h-3.5 w-3.5" />
-            {pendingAction ? "Awaiting operator" : "Live workspace"}
-          </div>
-          <h2 className="text-xl font-semibold tracking-tight text-white sm:mt-2 sm:text-3xl">{title}</h2>
-          <p className="mt-1 hidden text-sm text-zinc-400 sm:block">{subtitle}</p>
-        </div>
-        <div className="inline-flex w-fit shrink-0 items-center gap-2 rounded-full border border-zinc-800 bg-zinc-900/70 px-3 py-2 text-xs font-medium text-zinc-300">
-          {busy ? <LoaderCircle className="h-3.5 w-3.5 animate-spin text-amber-300" /> : <span className="h-2.5 w-2.5 rounded-full bg-emerald-400" />}
-          {busy ? "Working" : "Ready"}
-        </div>
-      </div>
-      <div className="scrollbar-soft mt-4 hidden gap-2 overflow-x-auto pb-1 sm:flex xl:grid xl:grid-cols-5 xl:overflow-visible xl:pb-0">
-        {stateStrip.map((item) => (
-          <div key={item.label} className="min-w-[8.5rem] rounded-2xl border border-zinc-800/70 bg-zinc-950/80 px-3 py-2 xl:min-w-0">
-            <div className="flex items-center gap-2 text-[11px] uppercase tracking-[0.16em] text-zinc-500">
-              <span className={`h-2 w-2 rounded-full ${dotClass(item.ok, item.warn)}`} />
-              {item.label}
-            </div>
-            <div className={`mt-1 truncate text-sm font-medium ${statusTone(item.ok, item.warn)}`}>{item.value || "unknown"}</div>
-          </div>
-        ))}
-      </div>
+    <header className="sr-only">
+      <h2>{title}</h2>
+      <p>{subtitle}</p>
     </header>
   );
 }
@@ -2395,9 +2709,11 @@ function MarkdownMessage({ text, darkText = false }: { text: string; darkText?: 
 }
 
 function MessageEvent({ message, speaker }: { message: ChatMessage; speaker: string }) {
+  if (message.kind === "thinking") return <ThinkingDisclosure message={message} />;
+  if (message.role === "system") return <SystemDisclosure message={message} />;
+
   const { thinking, reply } = extractThinkingSegments(message.text);
   const isUser = message.role === "user";
-  const isSystem = message.role === "system";
 
   return (
     <div className={`flex ${isUser ? "justify-end" : "justify-start"}`}>
@@ -2415,9 +2731,7 @@ function MessageEvent({ message, speaker }: { message: ChatMessage; speaker: str
           className={`rounded-3xl px-4 py-3.5 text-sm shadow-[0_12px_35px_rgba(0,0,0,0.18)] sm:px-5 sm:py-4 ${
             isUser
               ? "bg-zinc-100 text-zinc-950"
-              : isSystem
-                ? "border border-zinc-800/70 bg-zinc-950/70 text-zinc-300"
-                : "border border-zinc-800/70 bg-zinc-900/80 text-zinc-100"
+              : "border border-zinc-800/70 bg-zinc-900/80 text-zinc-100"
           }`}
         >
           <div className={`mb-1.5 text-[10px] font-semibold uppercase tracking-[0.22em] ${isUser ? "text-zinc-600" : "text-zinc-500"}`}>{speaker}</div>
@@ -2426,6 +2740,76 @@ function MessageEvent({ message, speaker }: { message: ChatMessage; speaker: str
       </div>
     </div>
   );
+}
+
+function ThinkingDisclosure({ message }: { message: ChatMessage }) {
+  const [open, setOpen] = useState(false);
+  const details = String(message.details || "Armorer is deciding which check or tool to run next.").trim();
+
+  return (
+    <div className="flex justify-start">
+      <div className="w-full max-w-2xl rounded-2xl border border-zinc-800/70 bg-zinc-950/65 text-sm text-zinc-300">
+        <button
+          type="button"
+          onClick={() => setOpen((value) => !value)}
+          className="flex w-full items-center gap-3 px-4 py-2.5 text-left transition hover:bg-zinc-900/70"
+          aria-expanded={open}
+        >
+          <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-zinc-800 bg-zinc-900 text-emerald-300">
+            <Brain className="h-3.5 w-3.5" />
+          </span>
+          <span className="min-w-0 flex-1">
+            <span className="block text-xs font-semibold uppercase tracking-[0.18em] text-zinc-500">Thinking</span>
+            <span className="block truncate text-sm text-zinc-300">Armorer is planning the next move</span>
+          </span>
+          <ChevronDown className={`h-4 w-4 shrink-0 text-zinc-500 transition ${open ? "rotate-180" : ""}`} />
+        </button>
+        {open ? (
+          <div className="border-t border-zinc-800/70 px-4 py-3 text-sm leading-6 text-zinc-400">
+            <MarkdownMessage text={details} />
+          </div>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+function SystemDisclosure({ message }: { message: ChatMessage }) {
+  const [open, setOpen] = useState(false);
+  const text = String(message.text || "").trim();
+  const summary = systemSummary(text);
+  const details = text || "No additional details.";
+
+  return (
+    <div className="flex justify-start">
+      <div className="w-full max-w-2xl rounded-xl border border-zinc-800/60 bg-zinc-950/45 text-sm text-zinc-300 shadow-[0_10px_30px_rgba(0,0,0,0.14)]">
+        <button
+          type="button"
+          onClick={() => setOpen((value) => !value)}
+          className="flex w-full items-center gap-3 px-3.5 py-2 text-left transition hover:bg-zinc-900/55"
+          aria-expanded={open}
+        >
+          <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-zinc-800 bg-zinc-900 text-zinc-400">
+            <Activity className="h-3.5 w-3.5" />
+          </span>
+          <span className="min-w-0 flex-1 truncate text-sm text-zinc-400">{summary}</span>
+          <span className="hidden rounded-full border border-zinc-800 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-[0.16em] text-zinc-600 sm:inline-flex">System</span>
+          <ChevronDown className={`h-4 w-4 shrink-0 text-zinc-600 transition ${open ? "rotate-180" : ""}`} />
+        </button>
+        {open ? (
+          <div className="border-t border-zinc-800/60 px-3.5 py-3 text-sm leading-6 text-zinc-400">
+            <MarkdownMessage text={details} />
+          </div>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+function systemSummary(text: string): string {
+  const clean = text.replace(/\s+/g, " ").trim();
+  if (!clean) return "System update";
+  return clean.length > 96 ? `${clean.slice(0, 93)}...` : clean;
 }
 
 function PendingActionPanel({
@@ -2567,7 +2951,7 @@ function Composer({
   onSuggestion?: (prompt: string) => void;
 }) {
   return (
-    <div className={`border-t border-zinc-800/70 bg-zinc-950/92 px-3 ${compact ? "py-2 sm:px-6 sm:py-3" : "py-3 sm:px-6 sm:py-4"}`}>
+    <div className={`border-t border-zinc-800/70 bg-zinc-950/92 px-3 ${compact ? "py-2 sm:px-6" : "py-2 sm:px-6 sm:py-3"}`}>
       <div className="w-full">
         {preface ? <Notice tone="warn">{preface}</Notice> : null}
         {suggestions.length ? (
@@ -2592,7 +2976,8 @@ function Composer({
         >
           <div className={composerShellClass()}>
             <textarea
-              className={`w-full resize-none bg-transparent text-[15px] leading-7 text-zinc-100 outline-none placeholder:text-zinc-500 ${compact ? "min-h-12 sm:min-h-14" : "min-h-16 sm:min-h-24"}`}
+              rows={1}
+              className={`max-h-32 w-full resize-none bg-transparent text-[15px] leading-6 text-zinc-100 outline-none placeholder:text-zinc-500 ${compact ? "min-h-10 sm:min-h-11" : "min-h-11 sm:min-h-12"}`}
               value={value}
               onChange={(event) => onChange(event.target.value)}
               onKeyDown={(event) => {
@@ -2603,11 +2988,11 @@ function Composer({
               }}
               placeholder={placeholder}
             />
-            <div className="mt-3 flex items-center justify-between gap-3">
+            <div className="mt-2 flex items-center justify-between gap-3">
               <p className="hidden text-xs text-zinc-500 sm:block">Enter sends. Shift+Enter adds a new line.</p>
               <button
                 disabled={busy || disabled}
-                className="inline-flex items-center gap-2 rounded-full bg-emerald-500 px-4 py-2.5 text-sm font-semibold text-zinc-950 hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50"
+                className="inline-flex h-9 items-center gap-2 rounded-full bg-emerald-500 px-3.5 text-sm font-semibold text-zinc-950 hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 {busy ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
                 {busy ? "Working" : submitLabel}
@@ -2626,6 +3011,11 @@ function ContextInspector({
   open,
   onToggle,
   onClose,
+  onResizeStart,
+  title,
+  subtitle,
+  busy,
+  stateStrip,
   status,
   vaultRuntime,
   jobsPayload,
@@ -2638,13 +3028,7 @@ function ContextInspector({
   isOpenClawSurface,
   openclawSessionId,
   setOpenclawSessionId,
-  openclawRecentSessions,
   startFreshOpenClawSession,
-  managerSessions,
-  sessionId,
-  switchManagerSession,
-  renameManagerSession,
-  deleteManagerSession,
   pendingAction,
   nextActions,
   sendManagerPrompt,
@@ -2658,6 +3042,11 @@ function ContextInspector({
   open: boolean;
   onToggle: () => void;
   onClose: () => void;
+  onResizeStart: (clientX: number) => void;
+  title: string;
+  subtitle: string;
+  busy: boolean;
+  stateStrip: Array<{ label: string; value: string; ok?: boolean; warn?: boolean }>;
   status: StatusPayload | null;
   vaultRuntime: VaultRuntimePayload | null;
   jobsPayload: JobsPayload | null;
@@ -2670,13 +3059,7 @@ function ContextInspector({
   isOpenClawSurface: boolean;
   openclawSessionId: string;
   setOpenclawSessionId: (value: string) => void;
-  openclawRecentSessions: string[];
   startFreshOpenClawSession: () => void;
-  managerSessions: SavedSession[];
-  sessionId: string;
-  switchManagerSession: (id: string) => void;
-  renameManagerSession: (id: string) => void;
-  deleteManagerSession: (id: string) => void;
   pendingAction: UiAction | null;
   nextActions: typeof NEXT_ACTIONS;
   sendManagerPrompt: (prompt: string) => void;
@@ -2701,6 +3084,15 @@ function ContextInspector({
     ) : null}
     {open ? <button type="button" aria-label="Close context" onClick={onClose} className="fixed inset-0 z-30 bg-black/55 backdrop-blur-sm lg:hidden" /> : null}
     <aside className={`scrollbar-soft fixed bottom-0 right-0 top-16 z-40 w-[min(22rem,90vw)] min-w-0 overflow-x-hidden border-l border-zinc-800/70 bg-[#0b0b0d] p-3 shadow-[-24px_0_80px_rgba(0,0,0,0.45)] transition duration-200 lg:sticky lg:top-16 lg:z-auto lg:h-[calc(100vh-4rem)] lg:w-auto lg:overflow-y-auto lg:shadow-none ${open ? "translate-x-0 opacity-100" : "translate-x-[calc(100%+1rem)] opacity-0 lg:pointer-events-none lg:translate-x-0"}`}>
+      <div
+        role="separator"
+        aria-label="Resize context sidebar"
+        className="absolute left-[-4px] top-0 z-20 hidden h-full w-2 cursor-col-resize bg-transparent transition hover:bg-emerald-400/25 lg:block"
+        onMouseDown={(event) => {
+          event.preventDefault();
+          onResizeStart(event.clientX);
+        }}
+      />
       <div className="mb-3 flex items-center justify-between gap-2 lg:hidden">
         <div className="text-xs font-semibold uppercase tracking-[0.24em] text-emerald-300">Context</div>
         <button type="button" onClick={onClose} className="inline-flex h-9 w-9 items-center justify-center rounded-full border border-zinc-800 bg-zinc-950 text-zinc-300">
@@ -2708,8 +3100,8 @@ function ContextInspector({
         </button>
       </div>
       <div className="flex min-w-0 items-center gap-2">
-        <div className="grid min-w-0 flex-1 grid-cols-3 gap-1 rounded-2xl bg-zinc-900/70 p-1">
-          {(["context", "activity", "history"] as InspectorMode[]).map((item) => (
+        <div className="grid min-w-0 flex-1 grid-cols-2 gap-1 rounded-2xl bg-zinc-900/70 p-1">
+          {(["context", "activity"] as InspectorMode[]).map((item) => (
             <button
               key={item}
               type="button"
@@ -2723,16 +3115,36 @@ function ContextInspector({
         <button
           type="button"
           onClick={onClose}
-          className="hidden h-9 shrink-0 items-center justify-center rounded-full border border-zinc-800 bg-zinc-950/70 px-3 text-xs font-medium text-zinc-400 transition hover:border-emerald-500/35 hover:text-zinc-100 lg:inline-flex"
+          className="hidden h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-zinc-800 bg-zinc-950/70 text-zinc-400 transition hover:border-emerald-500/35 hover:text-zinc-100 lg:inline-flex"
           aria-label="Collapse context sidebar"
           title="Collapse context"
         >
-          Collapse
+          <PanelRightClose className="h-4 w-4" />
         </button>
       </div>
 
       {mode === "context" ? (
         <div className="mt-4 space-y-4">
+          <InspectorSection title="Workspace" icon={<Command className="h-4 w-4" />}>
+            <div className="rounded-2xl border border-zinc-800 bg-zinc-950/65 px-3 py-3">
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="truncate text-sm font-semibold text-zinc-100">{title}</div>
+                  <div className="mt-1 truncate text-xs text-zinc-500">{subtitle}</div>
+                </div>
+                <div className="inline-flex shrink-0 items-center gap-2 rounded-full border border-zinc-800 bg-zinc-900/70 px-2.5 py-1 text-xs font-medium text-zinc-300">
+                  {busy ? <LoaderCircle className="h-3.5 w-3.5 animate-spin text-amber-300" /> : <span className="h-2 w-2 rounded-full bg-emerald-400" />}
+                  {busy ? "Working" : "Ready"}
+                </div>
+              </div>
+              <div className="mt-3 grid gap-2">
+                {stateStrip.map((item) => (
+                  <SignalRow key={item.label} label={item.label} ok={Boolean(item.ok)} value={item.value || "unknown"} />
+                ))}
+              </div>
+            </div>
+          </InspectorSection>
+
           <InspectorSection title="Readiness" icon={<GaugeIcon />}>
             <SignalRow label="Model" ok={Boolean(status?.llm?.credential_present || vaultRuntime?.model?.ready)} value={`${status?.llm?.provider || "unconfigured"} ${status?.llm?.model || ""}`.trim()} />
             <SignalRow label="Gateway" ok={Boolean(vaultRuntime?.gateway?.ready)} value={vaultRuntime?.gateway?.status || "unknown"} />
@@ -2876,44 +3288,6 @@ function ContextInspector({
             </div>
             <Link href="/runtime-events" className="mt-3 inline-flex text-sm font-medium text-emerald-300 hover:text-emerald-200">Open runtime</Link>
           </InspectorSection>
-        </div>
-      ) : null}
-
-      {mode === "history" ? (
-        <div className="mt-4 space-y-4">
-          <InspectorSection title="Manager History" icon={<History className="h-4 w-4" />}>
-            <div className="space-y-2">
-              {managerSessions.slice(0, 8).map((entry) => (
-                <div key={entry.id} className={`rounded-2xl border p-3 ${entry.id === sessionId ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-100" : "border-zinc-800 bg-zinc-950/60 text-zinc-300"}`}>
-                  <button type="button" onClick={() => switchManagerSession(entry.id)} className="w-full text-left">
-                    <div className="truncate text-sm font-medium">{entry.title}</div>
-                    <div className="mt-1 text-xs text-zinc-500">{entry.messages.length} messages • {relativeTimeLabel(entry.updatedAt)}</div>
-                  </button>
-                  <div className="mt-3 flex gap-2">
-                    <button type="button" onClick={() => renameManagerSession(entry.id)} className="rounded-full border border-zinc-700 px-2.5 py-1 text-[11px] font-medium text-zinc-300 hover:bg-zinc-800">
-                      Rename
-                    </button>
-                    <button type="button" onClick={() => deleteManagerSession(entry.id)} className="rounded-full border border-rose-500/25 px-2.5 py-1 text-[11px] font-medium text-rose-200 hover:bg-rose-500/10">
-                      Delete
-                    </button>
-                  </div>
-                </div>
-              ))}
-              {managerSessions.length ? null : <div className="text-sm text-zinc-500">Recent manager chats will appear here.</div>}
-            </div>
-          </InspectorSection>
-          {isOpenClawSurface ? (
-            <InspectorSection title="OpenClaw History" icon={<Clock3 className="h-4 w-4" />}>
-              <div className="space-y-2">
-                {openclawRecentSessions.map((value) => (
-                  <button key={value} type="button" onClick={() => setOpenclawSessionId(value)} className={`w-full rounded-2xl border px-3 py-3 text-left ${value === openclawSessionId ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-100" : "border-zinc-800 bg-zinc-950/60 text-zinc-300 hover:bg-zinc-900"}`}>
-                    <div className="truncate text-sm font-medium">{value}</div>
-                    <div className="mt-1 text-xs text-zinc-500">Switch transcript</div>
-                  </button>
-                ))}
-              </div>
-            </InspectorSection>
-          ) : null}
         </div>
       ) : null}
     </aside>

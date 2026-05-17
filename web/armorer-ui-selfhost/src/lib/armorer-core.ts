@@ -35,8 +35,10 @@ import {
   openclawProviderAuthAction,
   openclawProviderAuthStatus,
   openclawSetupSummary,
+  readAgentRun,
   recordTrainingTrace,
   revealSecretValue,
+  listAgentRunEvents,
   listChatSessions,
   listArmorerAppSpecs,
   readChatSession,
@@ -197,6 +199,21 @@ export async function jobPayload(jobId: string) {
   const job = await coreStorage().readJob(jobId);
   if (!job) return null;
   return sanitizeJobForDisplay(job);
+}
+
+export async function agentRunPayload(runId: string) {
+  const run = readAgentRun(runId, { configDir: coreStorage().paths.configDir });
+  if (!run) return null;
+  return { ok: true, run };
+}
+
+export async function agentRunEventsPayload(runId: string, searchParams: URLSearchParams) {
+  const after = Number(searchParams.get("after") || 0);
+  const limit = Number(searchParams.get("limit") || 200);
+  const events = listAgentRunEvents({ configDir: coreStorage().paths.configDir, runId, after, limit });
+  const run = readAgentRun(runId, { configDir: coreStorage().paths.configDir });
+  if (!run) return { ok: false, message: "Agent run not found.", events: [] };
+  return { ok: true, run_id: runId, status: run.status, events };
 }
 
 export async function actionPayload(action: ActionName, body: Record<string, unknown>) {
@@ -749,6 +766,9 @@ function installIntentLines(value: unknown): string[] {
     `Requested alias: ${alias || agent}.`,
     "The user clicked Install with Armorer, which authorizes starting the install job for this selected agent.",
     "Use the existing Armorer setup summary/apply tools as the source of truth; do not invent a separate setup schema.",
+    "After the install job completes, immediately inspect setup for the installed alias.",
+    "If setup is required, continue into the guided setup interview in chat instead of reporting that install alone is done.",
+    "Ask one setup question at a time and explain what value is needed.",
     "Before applying setup or starting the agent, present a final review and ask for confirmation.",
   ];
 }
@@ -803,21 +823,14 @@ export async function chatPayload(body: Record<string, unknown>) {
       emitLinkSpan: false,
     },
   });
-  const response = await withTimeout(
-    harness.runTurn({
-      session: {
-        id: sessionId,
-        source: "web",
-        metadata: JSON.parse(JSON.stringify(recordValue(body.intent) || {})),
-      },
-      prompt: effectivePrompt,
-    }),
-    MANAGER_CHAT_TIMEOUT_MS,
-    {
-      status: "timeout",
-      message: "Manager chat timed out while waiting for the configured provider. Check the selected provider/model credential in Settings, then retry."
-    }
-  );
+  const response = await harness.startRun({
+    session: {
+      id: sessionId,
+      source: "web",
+      metadata: JSON.parse(JSON.stringify({ ...(recordValue(body.intent) || {}), surface })),
+    },
+    prompt: effectivePrompt,
+  });
   const message = redactLikelySecrets(String(response.message || "").trim(), secret?.value || "");
   const safeResponse = redactUnknown({
     ...response,

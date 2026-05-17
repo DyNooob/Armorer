@@ -1,11 +1,12 @@
 import { configureProvider } from "@flue/sdk/app";
-import { Type, type ToolDef } from "@flue/sdk/client";
-import { createFlueContext, InMemorySessionStore, resolveModel } from "@flue/sdk/internal";
+import { Type, type FlueEvent, type SessionStore, type ToolDef } from "@flue/sdk/client";
+import { createFlueContext, resolveModel } from "@flue/sdk/internal";
 import { createLocalSessionEnv } from "@flue/sdk/node";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import {
+  appendAgentRunEvent,
   applyNanoclawSetup,
   applyOpenclawSetup,
   armorerVaultConnectionsSummary,
@@ -15,6 +16,8 @@ import {
   armorerVaultSummary,
   ArmorerConfigStore,
   ArmorerCoreStorage,
+  createAgentRun,
+  createArmorerFlueSessionStore,
   deleteArmorerVaultCustomSecret,
   deleteArmorerVaultModelCredential,
   ensureArmorerChannelRuntime,
@@ -25,6 +28,7 @@ import {
   gmailSearchMessages,
   gmailSendMessage,
   grantArmorerVaultConnection,
+  linkAgentRunJob,
   listArmorerAppSpecs,
   listInstalledAgents,
   nanoclawSetupSummary,
@@ -41,6 +45,7 @@ import {
   sanitizeJobForDisplay,
   sanitizeJsonForDisplay,
   settingsSummary,
+  readAgentRun,
   startLifecycleJob,
   startArmorerVaultTelegramPairing,
   testArmorerVaultConnection,
@@ -51,6 +56,8 @@ import {
   unpairArmorerVaultTelegram,
   updateArmorerVaultChannels,
   updateArmorerVaultModelCredential,
+  updateAgentRun,
+  updateAgentRunJobLink,
   upsertArmorerVaultCustomSecret,
   updateSettings,
   verifyLlmConnection
@@ -83,6 +90,9 @@ export interface ModelBackedArmorerAgentOptions {
   baseUrl?: string;
   maxEvents?: number;
   observabilityParent?: JobObservabilityParent;
+  supervisorPollMs?: number;
+  supervisorTimeoutMs?: number;
+  maxRepairAttempts?: number;
 }
 
 const PROVIDER_KEY_MAP: Record<string, string> = {
@@ -160,6 +170,8 @@ const TOOL_NAMES = [
   "armorer_core_status",
   "armorer_jobs_list",
   "armorer_jobs_get",
+  "armorer_job_wait",
+  "armorer_job_diagnose_context",
   "armorer_agents_list",
   "armorer_agents_get",
   "armorer_supported_agents",
@@ -233,7 +245,85 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
     this.storage = options.storage ?? new ArmorerCoreStorage();
   }
 
+  async startRun(turn: FlueHarnessTurn): Promise<CoreResponse> {
+    const config = await this.providerConfig();
+    const validation = this.validateProviderConfig(config);
+    if (validation) return validation;
+
+    const run = createAgentRun({
+      configDir: this.storage.paths.configDir,
+      surface: turn.session.source === "web" ? String(turn.session.metadata?.surface || "manager") : turn.session.source,
+      sessionId: turn.session.id,
+      prompt: turn.prompt,
+      metadata: turn.session.metadata
+    });
+
+    void this.runAutonomous(turn, run.run_id).catch((error) => {
+      const message = error instanceof Error ? error.message : String(error);
+      appendAgentRunEvent({
+        configDir: this.storage.paths.configDir,
+        runId: run.run_id,
+        category: "final",
+        message,
+        payload: { error: message }
+      });
+      updateAgentRun({
+        configDir: this.storage.paths.configDir,
+        runId: run.run_id,
+        status: "failed",
+        message,
+        finalMessage: message,
+        completed: true
+      });
+    });
+
+    return {
+      status: "running",
+      message: "Armorer Agent is working. Live progress is available in the workstream.",
+      ui_action: {
+        type: "track_agent_run",
+        run_id: run.run_id,
+        message: "Tracking autonomous Armorer Agent run."
+      },
+      data: { run_id: run.run_id }
+    };
+  }
+
   async run(turn: FlueHarnessTurn): Promise<CoreResponse> {
+    return this.runPrompt(turn);
+  }
+
+  private async runAutonomous(turn: FlueHarnessTurn, runId: string): Promise<void> {
+    updateAgentRun({ configDir: this.storage.paths.configDir, runId, status: "running", message: "Starting Flue session." });
+    const first = await this.runPrompt(turn, { runId });
+    if (first.status === "model_unconfigured" || first.status === "flue_error") {
+      updateAgentRun({
+        configDir: this.storage.paths.configDir,
+        runId,
+        status: "failed",
+        message: first.message,
+        finalMessage: first.message,
+        completed: true
+      });
+      appendAgentRunEvent({ configDir: this.storage.paths.configDir, runId, category: "final", message: first.message, payload: first.data || {} });
+      return;
+    }
+
+    const monitored = await this.monitorLinkedJobs(turn, runId);
+    if (monitored) return;
+
+    updateAgentRun({
+      configDir: this.storage.paths.configDir,
+      runId,
+      status: "completed",
+      message: first.message,
+      finalMessage: first.message,
+      completed: true
+    });
+    appendAgentRunEvent({ configDir: this.storage.paths.configDir, runId, category: "final", message: first.message, payload: first.data || {} });
+  }
+
+  private async runPrompt(turn: FlueHarnessTurn, options: { runId?: string; overridePrompt?: string } = {}): Promise<CoreResponse> {
     const config = await this.providerConfig();
     const validation = this.validateProviderConfig(config);
     if (validation) return validation;
@@ -255,10 +345,11 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
       },
       createDefaultEnv: async () => createLocalSessionEnv({ cwd: this.cwd() }),
       createLocalEnv: async () => createLocalSessionEnv({ cwd: this.cwd() }),
-      defaultStore: new InMemorySessionStore()
+      defaultStore: createArmorerFlueSessionStore(this.storage.paths.configDir) as unknown as SessionStore
     });
     context.subscribeEvent((event) => {
       if (events.length < (this.options.maxEvents ?? 50)) events.push(toSanitizedJsonObject(event));
+      if (options.runId) this.recordFlueEvent(options.runId, event);
     });
 
     try {
@@ -267,10 +358,10 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
         model: `${config.flueProvider}/${config.model}`,
         sandbox: "local",
         cwd: this.cwd(),
-        tools: this.tools()
+        tools: this.tools(options.runId)
       });
       const session = await harness.session(safeSessionName(turn.session.id));
-      const response = await session.prompt(userPrompt(turn));
+      const response = await session.prompt(options.overridePrompt || userPrompt(turn));
       return {
         message: response.text.trim() || "Armorer agent completed without a text response.",
         data: {
@@ -295,7 +386,144 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
     }
   }
 
-  private tools(): ToolDef[] {
+  private async monitorLinkedJobs(turn: FlueHarnessTurn, runId: string): Promise<boolean> {
+    const timeoutMs = Math.max(10000, this.options.supervisorTimeoutMs ?? Number(process.env.ARMORER_AGENT_SUPERVISOR_TIMEOUT_MS || 10 * 60 * 1000));
+    const pollMs = Math.max(500, this.options.supervisorPollMs ?? Number(process.env.ARMORER_AGENT_SUPERVISOR_POLL_MS || 1500));
+    const maxRepairAttempts = Math.max(0, this.options.maxRepairAttempts ?? Number(process.env.ARMORER_AGENT_MAX_REPAIR_ATTEMPTS || 2));
+    const deadline = Date.now() + timeoutMs;
+    const seen = new Map<string, string>();
+    let completedOnce = false;
+
+    while (Date.now() < deadline) {
+      const run = readAgentRun(runId, { configDir: this.storage.paths.configDir });
+      const links = run?.jobs || [];
+      if (!links.length) return false;
+      updateAgentRun({ configDir: this.storage.paths.configDir, runId, status: "monitoring_job", message: "Monitoring linked Armorer jobs." });
+
+      let active = false;
+      let failedJobId = "";
+      for (const link of links) {
+        const job = await this.storage.readJob(link.job_id);
+        if (!job) continue;
+        const statusKey = `${job.status}:${job.phase}:${job.message}`;
+        if (seen.get(link.job_id) !== statusKey) {
+          seen.set(link.job_id, statusKey);
+          updateAgentRunJobLink({ configDir: this.storage.paths.configDir, runId, jobId: link.job_id, status: String(job.status || ""), jobType: job.type, agent: link.agent });
+          appendAgentRunEvent({
+            configDir: this.storage.paths.configDir,
+            runId,
+            category: "job_progress",
+            message: `${job.type} ${job.status}: ${job.message}`,
+            payload: compactJobForTool(job)
+          });
+        }
+        const status = String(job.status || "").toLowerCase();
+        if (["queued", "running"].includes(status)) active = true;
+        if (["failed", "stale", "cancelled"].includes(status)) failedJobId = link.job_id;
+      }
+
+      if (failedJobId) {
+        const attempts = Number(run?.repair_attempts || 0);
+        const job = await this.storage.readJob(failedJobId);
+        if (attempts >= maxRepairAttempts) {
+          const message = `Armorer Agent stopped after ${attempts} repair attempt${attempts === 1 ? "" : "s"}. Job ${failedJobId} is ${job?.status || "failed"}.`;
+          appendAgentRunEvent({ configDir: this.storage.paths.configDir, runId, category: "final", message, payload: job ? compactJobForTool(job) : { job_id: failedJobId } });
+          updateAgentRun({ configDir: this.storage.paths.configDir, runId, status: "waiting_input", message, finalMessage: message, completed: true });
+          return true;
+        }
+        const nextAttempt = attempts + 1;
+        updateAgentRun({
+          configDir: this.storage.paths.configDir,
+          runId,
+          status: "repairing",
+          message: `Repair attempt ${nextAttempt} for job ${failedJobId}.`,
+          repairAttempts: nextAttempt
+        });
+        appendAgentRunEvent({
+          configDir: this.storage.paths.configDir,
+          runId,
+          category: "repair_attempt",
+          message: `Repair attempt ${nextAttempt} for job ${failedJobId}.`,
+          payload: job ? compactJobForTool(job) : { job_id: failedJobId }
+        });
+        const repair = await this.runPrompt(turn, {
+          runId,
+          overridePrompt: repairPrompt(failedJobId, job ? compactJobForTool(job) : { job_id: failedJobId })
+        });
+        appendAgentRunEvent({ configDir: this.storage.paths.configDir, runId, category: "diagnosis", message: repair.message, payload: repair.data || {} });
+        await sleep(pollMs);
+        continue;
+      }
+
+      if (!active) {
+        const verify = await this.runPrompt(turn, {
+          runId,
+          overridePrompt: [
+            "All linked Armorer jobs have reached terminal state.",
+            "Verify the requested outcome using Armorer tools or shell diagnostics.",
+            "If any completed linked job was an install_agent job, do not treat install completion as the whole outcome.",
+            "For installed OpenClaw or NanoClaw agents, call armorer_agent_setup_summary for the installed alias.",
+            "If setup.requires_setup is true, continue the guided setup interview now: tell the user install is complete, summarize what setup still needs, and ask exactly one next setup question.",
+            "Only report final success after setup is complete and the requested app is verified, or when you are waiting for a specific user setup value.",
+            "If the outcome is unhealthy, start the smallest safe repair."
+          ].join("\n")
+        });
+        completedOnce = true;
+        const refreshed = readAgentRun(runId, { configDir: this.storage.paths.configDir });
+        let hasActiveAfterVerify = false;
+        for (const link of refreshed?.jobs || []) {
+          const job = await this.storage.readJob(link.job_id);
+          const status = String(job?.status || link.status || "").toLowerCase();
+          if (["queued", "running"].includes(status)) hasActiveAfterVerify = true;
+        }
+        if (hasActiveAfterVerify) {
+          await sleep(pollMs);
+          continue;
+        }
+        updateAgentRun({ configDir: this.storage.paths.configDir, runId, status: "completed", message: verify.message, finalMessage: verify.message, completed: true });
+        appendAgentRunEvent({ configDir: this.storage.paths.configDir, runId, category: "final", message: verify.message, payload: verify.data || {} });
+        return true;
+      }
+
+      await sleep(pollMs);
+    }
+
+    const message = "Armorer Agent supervisor timed out while monitoring long-running jobs.";
+    updateAgentRun({ configDir: this.storage.paths.configDir, runId, status: completedOnce ? "waiting_input" : "failed", message, finalMessage: message, completed: true });
+    appendAgentRunEvent({ configDir: this.storage.paths.configDir, runId, category: "final", message, payload: { timeout_ms: timeoutMs } });
+    return true;
+  }
+
+  private recordFlueEvent(runId: string, event: FlueEvent): void {
+    const record = toSanitizedJsonObject(event);
+    const type = String(record.type || "");
+    const category = flueEventCategory(type);
+    const message = flueEventMessage(record);
+    if (!category || (!message && !["tool_start", "tool_result"].includes(category))) return;
+    appendAgentRunEvent({
+      configDir: this.storage.paths.configDir,
+      runId,
+      category,
+      message,
+      payload: record as JsonValue
+    });
+    if (type === "tool_call") {
+      const result = recordLike(record.result);
+      const jobId = stringValue(result.job_id);
+      if (jobId) {
+        linkAgentRunJob({
+          configDir: this.storage.paths.configDir,
+          runId,
+          jobId,
+          jobType: stringValue(result.job_type || result.type),
+          agent: stringValue(result.agent),
+          status: "running"
+        });
+      }
+    }
+  }
+
+  private tools(runId?: string): ToolDef[] {
     return [
       {
         name: "armorer_core_status",
@@ -316,6 +544,48 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
         execute: async (args) => {
           const job = await this.storage.readJob(requiredArg(args, "job_id"));
           return toolJson(job ? sanitizeJobForDisplay(job) : { ok: false, message: "Job not found." });
+        }
+      },
+      {
+        name: "armorer_job_wait",
+        description: "Wait briefly for one Armorer job to reach a terminal state and return its latest sanitized status.",
+        parameters: Type.Object({
+          job_id: Type.String(),
+          timeout_ms: Type.Optional(Type.Number())
+        }),
+        execute: async (args) => {
+          const jobId = requiredArg(args, "job_id");
+          const timeoutMs = Math.min(Math.max(optionalNumber(args, "timeout_ms") || 15000, 1000), 120000);
+          const deadline = Date.now() + timeoutMs;
+          let job = await this.storage.readJob(jobId);
+          while (job && ["queued", "running"].includes(String(job.status || "").toLowerCase()) && Date.now() < deadline) {
+            await sleep(750);
+            job = await this.storage.readJob(jobId);
+          }
+          return toolJson(job ? sanitizeJobForDisplay(job) : { ok: false, message: "Job not found.", job_id: jobId });
+        }
+      },
+      {
+        name: "armorer_job_diagnose_context",
+        description: "Return compact diagnostic context for an Armorer job, including recent output and likely next inspection targets.",
+        parameters: Type.Object({ job_id: Type.String() }),
+        execute: async (args) => {
+          const jobId = requiredArg(args, "job_id");
+          const job = await this.storage.readJob(jobId);
+          if (!job) return toolJson({ ok: false, message: "Job not found.", job_id: jobId });
+          const output = (job.recent_output || []).join("\n");
+          const lower = output.toLowerCase();
+          const hints = [];
+          if (/docker|colima|container runtime|docker info/.test(lower)) {
+            hints.push("inspect docker info", "inspect docker context ls", "check Colima socket", "inspect managed app runtime logs");
+          }
+          if (/terminated: 15|sigterm|returncode.*143|\\b143\\b/.test(lower)) hints.push("check whether caller timeout or process supervisor killed the command");
+          if (/circuit breaker|cli\\.sock|ncl\\.sock/.test(lower)) hints.push("check NanoClaw data/circuit-breaker.json and runtime socket files");
+          return toolJson({
+            ok: true,
+            job: compactJobForTool(job),
+            hints: hints.length ? hints : ["read recent output", "inspect app logs", "verify runtime status through Armorer"]
+          });
         }
       },
       {
@@ -348,9 +618,9 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
             }))
           })
       },
-      lifecycleTool("armorer_install_agent", "Start a tracked install job for a supported agent.", "install", this.storage, () => this.cwd(), (agent) => this.setupState(agent), () => this.options.observabilityParent),
-      lifecycleTool("armorer_run_agent", "Start a tracked run job for an installed agent. This refuses to run if setup is incomplete.", "run", this.storage, () => this.cwd(), (agent) => this.setupState(agent), () => this.options.observabilityParent),
-      lifecycleTool("armorer_stop_agent", "Start a tracked stop job for an installed agent.", "stop", this.storage, () => this.cwd(), (agent) => this.setupState(agent), () => this.options.observabilityParent),
+      lifecycleTool("armorer_install_agent", "Start a tracked install job for a supported agent.", "install", this.storage, () => this.cwd(), (agent) => this.setupState(agent), () => this.options.observabilityParent, runId),
+      lifecycleTool("armorer_run_agent", "Start a tracked run job for an installed agent. This refuses to run if setup is incomplete.", "run", this.storage, () => this.cwd(), (agent) => this.setupState(agent), () => this.options.observabilityParent, runId),
+      lifecycleTool("armorer_stop_agent", "Start a tracked stop job for an installed agent.", "stop", this.storage, () => this.cwd(), (agent) => this.setupState(agent), () => this.options.observabilityParent, runId),
       lifecycleTool(
         "armorer_uninstall_agent",
         "Start a tracked uninstall job for an installed agent.",
@@ -358,7 +628,8 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
         this.storage,
         () => this.cwd(),
         (agent) => this.setupState(agent),
-        () => this.options.observabilityParent
+        () => this.options.observabilityParent,
+        runId
       ),
       {
         name: "armorer_settings_get",
@@ -624,7 +895,7 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
       },
       {
         name: "armorer_agent_setup_summary",
-        description: "Read setup requirements and current readiness for an installed OpenClaw or NanoClaw agent.",
+        description: "Read setup requirements and current readiness for an installed OpenClaw or NanoClaw agent. Call this immediately after installing OpenClaw or NanoClaw before attempting to run it.",
         parameters: Type.Object({ agent: Type.String() }),
         execute: async (args) => toolJson(await this.setupSummary(requiredArg(args, "agent")))
       },
@@ -632,7 +903,7 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
         name: "armorer_apply_openclaw_setup",
         description: "Apply OpenClaw setup after provider, model, credentials, channels, and skill choices are known.",
         parameters: Type.Object({ agent: Type.String(), payload: Type.Any() }),
-        execute: async (args) => toolJson(await applyOpenclawSetup(requiredArg(args, "agent"), recordArg(args, "payload"), this.setupOptions()))
+        execute: async (args) => this.toolResult(await applyOpenclawSetup(requiredArg(args, "agent"), recordArg(args, "payload"), this.setupOptions()), runId)
       },
       {
         name: "armorer_openclaw_save_secret",
@@ -654,27 +925,51 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
       },
       {
         name: "armorer_apply_nanoclaw_setup",
-        description: "Apply NanoClaw setup after display name, provider, model, credentials, channels, and skill choices are known.",
+        description: "Apply NanoClaw setup after display name, provider, model, credentials, channels, and skill choices are known. Ask the user for missing values first and present a final review before calling this tool.",
         parameters: Type.Object({ agent: Type.String(), payload: Type.Any() }),
-        execute: async (args) => toolJson(await applyNanoclawSetup(requiredArg(args, "agent"), recordArg(args, "payload"), this.setupOptions()))
+        execute: async (args) => this.toolResult(await applyNanoclawSetup(requiredArg(args, "agent"), recordArg(args, "payload"), this.setupOptions()), runId)
       },
       {
         name: "armorer_nanoclaw_provider_addon",
         description: "Check or install a NanoClaw provider add-on through a tracked Armorer job.",
         parameters: Type.Object({ agent: Type.String(), provider: Type.String() }),
-        execute: async (args) => toolJson(await installNanoclawProviderAddon(requiredArg(args, "agent"), requiredArg(args, "provider"), this.setupOptions()))
+        execute: async (args) => this.toolResult(await installNanoclawProviderAddon(requiredArg(args, "agent"), requiredArg(args, "provider"), this.setupOptions()), runId)
       },
       {
         name: "armorer_nanoclaw_telegram_pair",
         description: "Start NanoClaw Telegram pairing through its native adapter path.",
         parameters: Type.Object({ agent: Type.String() }),
-        execute: async (args) => toolJson(await startNanoclawTelegramPairing(requiredArg(args, "agent"), this.setupOptions()))
+        execute: async (args) => this.toolResult(await startNanoclawTelegramPairing(requiredArg(args, "agent"), this.setupOptions()), runId)
       }
     ];
   }
 
   private configOptions(): { configDir: string } {
     return { configDir: this.storage.paths.configDir };
+  }
+
+  private toolResult(value: unknown, runId?: string): string {
+    const record = recordLike(value);
+    const jobId = stringValue(record.job_id);
+    if (runId && jobId) {
+      const jobType = stringValue(record.job_type || record.type);
+      const agent = stringValue(record.agent);
+      linkAgentRunJob({
+        configDir: this.storage.paths.configDir,
+        runId,
+        jobId,
+        jobType,
+        agent,
+        status: "running"
+      });
+      return toolJson({
+        ...record,
+        job_type: jobType,
+        agent,
+        next: "track_job"
+      });
+    }
+    return toolJson(value);
   }
 
   private setupOptions(): { configDir: string; storage: ArmorerCoreStorage } {
@@ -784,7 +1079,8 @@ function lifecycleTool(
   storage: ArmorerCoreStorage,
   projectRoot: () => string,
   setupState: (agent: string) => Promise<JsonObject | null>,
-  observabilityParent: () => JobObservabilityParent | undefined
+  observabilityParent: () => JobObservabilityParent | undefined,
+  runId?: string
 ): ToolDef {
   return {
     name,
@@ -827,7 +1123,17 @@ function lifecycleTool(
           ? { ...observabilityParent(), emitLinkSpan: false }
           : undefined
       });
-      return toolJson(result);
+      if (runId && result.job_id) {
+        linkAgentRunJob({
+          configDir: storage.paths.configDir,
+          runId,
+          jobId: result.job_id,
+          jobType: `${action}_agent`,
+          agent,
+          status: "running"
+        });
+      }
+      return toolJson({ ...result, job_type: `${action}_agent`, agent, next: result.job_id ? "track_job" : undefined });
     }
   };
 }
@@ -838,6 +1144,9 @@ function systemPrompt(): string {
     "Operate Armorer through the provided tools and verify state before claiming success.",
     "Prefer Armorer lifecycle/tools for install, run, stop, uninstall, status, setup, jobs, vault, and channel operations.",
     "For install_agent UI intents, the user has authorized starting the selected install job; use armorer_install_agent, then inspect the tracked job before continuing.",
+    "After an install_agent job completes for OpenClaw or NanoClaw, immediately call armorer_agent_setup_summary for the installed alias.",
+    "If the installed agent still requires setup, continue the setup interview in the same chat. Do not stop at 'installed' or tell the user to go elsewhere.",
+    "When setup input is needed, ask exactly one concrete question and wait for the user answer.",
     "For agent setup, use armorer_agent_setup_summary and the matching apply setup tool as the source of truth. Do not invent setup fields outside those tools.",
     "Interview in this order when values are missing: alias, provider, exact model id, credential reuse or replacement, channels, skills, identity/timezone, and Telegram pairing when selected.",
     "Before applying setup or starting the agent, present a concise final review and ask for confirmation. Do not call apply setup or run tools until confirmation is clear.",
@@ -1031,4 +1340,47 @@ function jsonScalar(value: unknown): JsonValue {
 
 function truncateString(value: string, max: number): string {
   return value.length > max ? `${value.slice(0, Math.max(0, max - 24))}... [${value.length - max} more chars]` : value;
+}
+
+function flueEventCategory(type: string): string {
+  if (type === "text_delta") return "assistant_text";
+  if (type === "thinking_start" || type === "thinking_delta" || type === "thinking_end") return "thinking";
+  if (type === "tool_start") return "tool_start";
+  if (type === "tool_call") return "tool_result";
+  if (type === "task_start") return "tool_start";
+  if (type === "task") return "tool_result";
+  if (type === "operation" || type === "turn" || type === "log") return "status_change";
+  return "";
+}
+
+function flueEventMessage(record: Record<string, unknown>): string {
+  const type = stringValue(record.type);
+  if (type === "text_delta") return stringValue(record.text);
+  if (type === "thinking_delta") return stringValue(record.delta);
+  if (type === "thinking_start") return "Thinking started.";
+  if (type === "thinking_end") return truncateString(stringValue(record.content), 800);
+  if (type === "tool_start") return `Starting tool ${stringValue(record.toolName)}.`;
+  if (type === "tool_call") return `${stringValue(record.toolName)} ${record.isError ? "failed" : "finished"}.`;
+  if (type === "task_start") return `Starting task ${stringValue(record.taskId)}.`;
+  if (type === "task") return `Task ${stringValue(record.taskId)} ${record.isError ? "failed" : "finished"}.`;
+  if (type === "operation") return `${stringValue(record.operationKind)} ${record.isError ? "failed" : "finished"}.`;
+  if (type === "turn") return record.isError ? "Model turn failed." : "Model turn finished.";
+  if (type === "log") return stringValue(record.message);
+  return "";
+}
+
+function repairPrompt(jobId: string, job: JsonObject): string {
+  return [
+    `Armorer job ${jobId} failed while handling the user's request.`,
+    "Diagnose the failure using Armorer tools and local diagnostics.",
+    "If the repair is safe and bounded, perform it and start the smallest retry/verification job.",
+    "For NanoClaw Docker/Colima failures, inspect docker info, docker context ls, Colima socket state, NanoClaw logs, and the install directory before retrying.",
+    "For NanoClaw stale socket or circuit-breaker crashes, only clean NanoClaw-owned runtime files inside the NanoClaw install directory.",
+    "Do not delete user data or credentials. Ask for user input if a credential or destructive action is required.",
+    `Failed job context:\n${JSON.stringify(job, null, 2)}`
+  ].join("\n\n");
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }

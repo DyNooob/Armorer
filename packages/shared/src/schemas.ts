@@ -21,6 +21,12 @@ export interface TrackJobAction {
   message?: string;
 }
 
+export interface TrackAgentRunAction {
+  type: "track_agent_run";
+  run_id: string;
+  message?: string;
+}
+
 export interface SelectAction {
   type: "select";
   prompt?: string;
@@ -63,6 +69,7 @@ export interface InteractiveCommandAction {
 
 export type UiAction =
   | TrackJobAction
+  | TrackAgentRunAction
   | SelectAction
   | TextInputAction
   | ConfirmAction
@@ -85,6 +92,65 @@ export interface OutboxEnvelope {
 }
 
 export type JobStatus = "queued" | "running" | "completed" | "failed" | "cancelled" | "stale" | string;
+
+export type AgentRunStatus =
+  | "queued"
+  | "running"
+  | "monitoring_job"
+  | "repairing"
+  | "waiting_input"
+  | "completed"
+  | "failed"
+  | "cancelled"
+  | string;
+
+export type AgentRunEventCategory =
+  | "assistant_text"
+  | "thinking"
+  | "tool_start"
+  | "tool_result"
+  | "job_linked"
+  | "job_progress"
+  | "diagnosis"
+  | "repair_attempt"
+  | "verification"
+  | "status_change"
+  | "final"
+  | string;
+
+export interface AgentRunRecord {
+  run_id: string;
+  surface: string;
+  session_id: string;
+  prompt: string;
+  status: AgentRunStatus;
+  message: string;
+  final_message?: string;
+  repair_attempts: number;
+  metadata?: JsonObject;
+  created_at: number;
+  updated_at: number;
+  completed_at?: number | null;
+}
+
+export interface AgentRunEvent {
+  id: number;
+  run_id: string;
+  category: AgentRunEventCategory;
+  message: string;
+  payload?: JsonValue;
+  created_at: number;
+}
+
+export interface AgentRunJobLink {
+  run_id: string;
+  job_id: string;
+  job_type?: string;
+  agent?: string;
+  status?: string;
+  created_at: number;
+  updated_at: number;
+}
 
 export interface JobRecord {
   job_id: string;

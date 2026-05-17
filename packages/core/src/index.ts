@@ -10,6 +10,7 @@ export {
 export * from "./guard.js";
 export * from "./jobs.js";
 export * from "./app-setup.js";
+export * from "./agent-runs.js";
 export * from "./catalog.js";
 export * from "./channel-runtime.js";
 export * from "./channels.js";
