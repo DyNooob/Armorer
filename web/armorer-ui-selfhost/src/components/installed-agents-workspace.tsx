@@ -13,6 +13,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { authorizedFetch } from "@/lib/authed-fetch";
+import { CodexLoginCard } from "@/components/codex-login-card";
 import { loadInitialUiToken } from "@/lib/ui-token";
 
 const PENDING_INSTALL_KEY = "armorer.pendingInstall";
@@ -669,6 +670,7 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
   const [nanoSetupForm, setNanoSetupForm] = useState<NanoClawSetupForm | null>(null);
   const [nanoSetupBusy, setNanoSetupBusy] = useState(false);
   const [nanoSetupMessage, setNanoSetupMessage] = useState("");
+  const [nanoCodexLoginJobId, setNanoCodexLoginJobId] = useState("");
   const [openingNativeUiAlias, setOpeningNativeUiAlias] = useState("");
 
   const fetchInstalled = async () => {
@@ -1158,6 +1160,26 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
       await fetchInstalled();
     } catch (error) {
       setNanoSetupMessage(error instanceof Error ? error.message : "NanoClaw setup failed.");
+    } finally {
+      setNanoSetupBusy(false);
+    }
+  };
+
+  const startNanoCodexLogin = async () => {
+    setNanoSetupBusy(true);
+    setNanoSetupMessage("");
+    try {
+      const res = await authorizedFetch("/api/settings/codex-login/start", { method: "POST" }, { token, onTokenChange: setToken });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || data?.ok === false || !data?.job_id) {
+        setNanoSetupMessage(data?.detail || data?.message || "Could not start Codex login.");
+        return;
+      }
+      localStorage.setItem("armorer.activeJobId", data.job_id);
+      setNanoCodexLoginJobId(String(data.job_id));
+      setNanoSetupMessage(data?.message || "Codex login started. Open the job output for the device code.");
+    } catch (error) {
+      setNanoSetupMessage(error instanceof Error ? error.message : "Could not start Codex login.");
     } finally {
       setNanoSetupBusy(false);
     }
@@ -1837,7 +1859,18 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
                           </div>
                         ) : nanoSetupForm.provider === "codex" ? (
                           <div className="mt-4 rounded-2xl border border-emerald-500/25 bg-emerald-500/10 px-4 py-3 text-sm leading-6 text-emerald-100">
-                            Codex uses local Codex authentication on this machine, not an OpenAI API key. Run <span className="font-mono">codex login</span> locally if Codex is not authenticated yet.
+                            <div>Codex uses device auth on this machine, not an OpenAI API key.</div>
+                            <div className="mt-3 flex flex-wrap gap-2">
+                              <button
+                                type="button"
+                                onClick={() => void startNanoCodexLogin()}
+                                disabled={nanoSetupBusy}
+                                className="inline-flex h-9 items-center justify-center rounded-lg border border-emerald-300/25 bg-emerald-300/10 px-3 text-xs font-semibold text-emerald-100 transition hover:bg-emerald-300/15 disabled:cursor-not-allowed disabled:opacity-60"
+                              >
+                                {nanoSetupBusy ? "Starting..." : "Start Codex login"}
+                              </button>
+                            </div>
+                            {nanoCodexLoginJobId ? <CodexLoginCard jobId={nanoCodexLoginJobId} /> : null}
                           </div>
                         ) : nanoSetupForm.provider !== "ollama" ? (
                           <div className="mt-4">

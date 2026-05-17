@@ -2,6 +2,7 @@ import type { JobRecord, JsonValue } from "@armorer/shared";
 
 export function sanitizeTextForDisplay(value: string): string {
   return String(value ?? "")
+    .replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "")
     .replace(/\b\d{5,}:[A-Za-z0-9_-]{20,}\b/g, "[REDACTED_TELEGRAM_TOKEN]")
     .replace(/\bgh[pousr]_[A-Za-z0-9_]{20,}\b/g, "[REDACTED_GITHUB_TOKEN]")
     .replace(/\bsk-or-v1-[A-Za-z0-9]{32,}\b/gi, "[REDACTED_OPENROUTER_KEY]")

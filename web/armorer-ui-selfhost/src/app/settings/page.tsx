@@ -18,6 +18,7 @@ import {
   TriangleAlert,
 } from "lucide-react";
 import { authorizedFetch } from "@/lib/authed-fetch";
+import { CodexLoginCard } from "@/components/codex-login-card";
 import { loadInitialUiToken } from "@/lib/ui-token";
 
 type SettingsPayload = {
@@ -36,6 +37,8 @@ type SettingsPayload = {
       required_key: string;
       credential_present: boolean;
       codex_auth_present?: boolean;
+      codex_auth_source?: string;
+      codex_login_home?: string;
       provider_model_choices: Record<string, string[]>;
       provider_default_models: Record<string, string>;
     };
@@ -151,6 +154,7 @@ export default function SettingsPage() {
   const [save, setSave] = useState<Record<string, SaveState>>({});
   const [llm, setLlm] = useState({ provider: "", model: "", ollama_base_url: "", custom_base_url: "", custom_api_format: "openai" });
   const [modelApiKey, setModelApiKey] = useState("");
+  const [codexLoginJobId, setCodexLoginJobId] = useState("");
   const [telegramToken, setTelegramToken] = useState("");
   const [dailyReports, setDailyReports] = useState({ enabled: true, time: "09:00", window_hours: "24" });
   const [telemetry, setTelemetry] = useState({ collector_enabled: true, collector_port: "4318", collector_image: "", endpoint: "" });
@@ -294,6 +298,19 @@ export default function SettingsPage() {
       await load();
       return requiresValidation ? "Model credential validated and saved." : agentReady ? "Armorer agent is ready." : "Model setup saved.";
     }, requiresHostedProviderValidation(llm.provider) ? "Validating model credential..." : "Saving model setup...");
+  };
+
+  const startCodexLogin = async () => {
+    await runAction("model", async () => {
+      const res = await authorizedFetch("/api/settings/codex-login/start", { method: "POST" }, { token, onTokenChange: setToken });
+      const payload = await res.json();
+      if (!res.ok || payload.ok === false || !payload.job_id) {
+        throw new Error(payload.message || "Could not start Codex login.");
+      }
+      setCodexLoginJobId(String(payload.job_id));
+      localStorage.setItem("armorer.activeJobId", String(payload.job_id));
+      return payload.message || "Codex login started. Open the job output for the device code.";
+    }, "Starting Codex login...");
   };
 
   const saveTelegram = async () => {
@@ -465,7 +482,7 @@ export default function SettingsPage() {
                         clearFeedback("model");
                         setModelApiKey(event.target.value);
                       }}
-                      placeholder={llm.provider === "openai-codex" ? (settings?.sections.llm.codex_auth_present ? "Codex auth detected" : "Run codex login") : selectedProviderRequiresHostedValidation ? credentialReady ? "Already saved" : "Paste credential" : "No hosted key required"}
+                      placeholder={llm.provider === "openai-codex" ? (settings?.sections.llm.codex_auth_present ? "Codex auth detected" : "Use device auth below") : selectedProviderRequiresHostedValidation ? credentialReady ? "Already saved" : "Paste credential" : "No hosted key required"}
                       disabled={!selectedProviderRequiresHostedValidation}
                     />
                   </Field>
@@ -503,9 +520,30 @@ export default function SettingsPage() {
                 </details>
               </form>
               {llm.provider === "openai-codex" ? (
-                <p className={`mt-3 text-sm ${settings?.sections.llm.codex_auth_present ? "text-emerald-200" : "text-amber-200"}`}>
-                  {settings?.sections.llm.codex_auth_present ? "Local Codex auth is available." : "Codex uses local auth. Run `codex login`, then refresh this page."}
-                </p>
+                <div className={`mt-3 rounded-lg border px-4 py-3 text-sm leading-6 ${settings?.sections.llm.codex_auth_present ? "border-emerald-500/25 bg-emerald-500/10 text-emerald-100" : "border-amber-500/30 bg-amber-500/10 text-amber-100"}`}>
+                  {settings?.sections.llm.codex_auth_present ? (
+                    `Codex auth is available${settings?.sections.llm.codex_auth_source ? ` from ${settings.sections.llm.codex_auth_source}.` : "."}`
+                  ) : (
+                    <div className="space-y-3">
+                      <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+                        <div>
+                          Codex uses device auth. Start it here, then use the code shown below.
+                        </div>
+                        <div className="flex flex-wrap gap-2">
+                          <button
+                            type="button"
+                            onClick={() => void startCodexLogin()}
+                            disabled={feedback("model").loading}
+                            className="inline-flex h-9 items-center justify-center rounded-lg border border-amber-300/25 bg-amber-300/10 px-3 text-xs font-semibold text-amber-100 transition hover:bg-amber-300/15 disabled:cursor-not-allowed disabled:opacity-60"
+                          >
+                            {feedback("model").loading ? "Starting..." : "Start Codex login"}
+                          </button>
+                        </div>
+                      </div>
+                      {codexLoginJobId ? <CodexLoginCard jobId={codexLoginJobId} /> : null}
+                    </div>
+                  )}
+                </div>
               ) : null}
               <Feedback state={feedback("model")} />
             </section>

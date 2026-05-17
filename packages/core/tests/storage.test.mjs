@@ -358,6 +358,26 @@ test("records failed command jobs", async () => {
   assert.equal(job.returncode, 7);
 });
 
+test("keeps silent running command jobs fresh with heartbeats", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-job-"));
+  const storage = new ArmorerCoreStorage({
+    configDir: root,
+    staleJobAfterSeconds: 1
+  });
+  const resultPromise = new ArmorerJobRunner(storage).runCommandJob({
+    type: "smoke",
+    command: [process.execPath, "-e", "setTimeout(() => {}, 2000);"]
+  });
+
+  await new Promise((resolve) => setTimeout(resolve, 1500));
+  const [job] = await storage.listJobs();
+  assert.equal(job.status, "running");
+  assert.notEqual(job.phase, "stale");
+
+  const result = await resultPromise;
+  assert.equal(result.ok, true);
+});
+
 test("builds lifecycle commands for the TypeScript lifecycle CLI", () => {
   const install = buildLifecycleCommand({
     action: "install",

@@ -29,6 +29,7 @@ import {
   X,
 } from "lucide-react";
 import { authorizedFetch } from "@/lib/authed-fetch";
+import { CodexLoginCard } from "@/components/codex-login-card";
 import { loadInitialUiToken } from "@/lib/ui-token";
 
 const CHAT_SESSION_KEY = "armorer.chatSessionId";
@@ -490,6 +491,7 @@ export function AgentHome() {
   const [firstRunBusy, setFirstRunBusy] = useState(false);
   const [firstRunError, setFirstRunError] = useState("");
   const [firstRunMessage, setFirstRunMessage] = useState("");
+  const [firstRunCodexLoginJobId, setFirstRunCodexLoginJobId] = useState("");
 
   const [managerMessages, setManagerMessages] = useState<ChatMessage[]>(defaultManagerMessages);
   const [managerSessions, setManagerSessions] = useState<SavedSession[]>([]);
@@ -643,8 +645,6 @@ export function AgentHome() {
     const providerPersisted = typeof llm.provider_persisted === "boolean" ? llm.provider_persisted : Boolean(savedProvider);
     const provider = savedProvider && savedProvider !== "unconfigured" && providerPersisted
       ? savedProvider
-      : llm.codex_auth_present && providerChoices.includes("openai-codex")
-        ? "openai-codex"
       : providerChoices.includes("openai")
         ? "openai"
         : providerChoices[0] || "";
@@ -720,6 +720,25 @@ export function AgentHome() {
       await loadOperationalContext();
     } catch (error) {
       setFirstRunError(error instanceof Error ? error.message : "Could not save model credential.");
+    } finally {
+      setFirstRunBusy(false);
+    }
+  };
+
+  const startFirstRunCodexLogin = async () => {
+    if (firstRunBusy) return;
+    setFirstRunBusy(true);
+    setFirstRunError("");
+    setFirstRunMessage("");
+    try {
+      const res = await authorizedFetch("/api/settings/codex-login/start", { method: "POST" }, { token, onTokenChange: setToken });
+      const payload = await res.json();
+      if (!res.ok || payload.ok === false || !payload.job_id) throw new Error(payload.message || "Could not start Codex login.");
+      setFirstRunCodexLoginJobId(String(payload.job_id));
+      localStorage.setItem("armorer.activeJobId", String(payload.job_id));
+      setFirstRunMessage(payload.message || "Codex login started. Open the job output for the device code.");
+    } catch (error) {
+      setFirstRunError(error instanceof Error ? error.message : "Could not start Codex login.");
     } finally {
       setFirstRunBusy(false);
     }
@@ -1513,6 +1532,13 @@ export function AgentHome() {
           void loadFirstRunSettings();
           void loadOperationalContext();
         }}
+        onStartCodexLogin={startFirstRunCodexLogin}
+        onCodexLoginComplete={async () => {
+          setFirstRunMessage("Codex login detected. Refreshing Armorer setup state.");
+          await loadFirstRunSettings();
+          await loadOperationalContext();
+        }}
+        codexLoginJobId={firstRunCodexLoginJobId}
       />
     );
   }
@@ -1637,6 +1663,9 @@ function FirstRunSetupGate({
   onValidate,
   onSubmit,
   onRefresh,
+  onStartCodexLogin,
+  onCodexLoginComplete,
+  codexLoginJobId,
 }: {
   settings: FirstRunSettingsPayload | null;
   llm: { provider: string; model: string; custom_base_url: string; ollama_base_url: string; custom_api_format: string };
@@ -1655,6 +1684,9 @@ function FirstRunSetupGate({
   onValidate: () => void;
   onSubmit: (event: FormEvent) => void;
   onRefresh: () => void;
+  onStartCodexLogin: () => void;
+  onCodexLoginComplete: () => void | Promise<void>;
+  codexLoginJobId: string;
 }) {
   const llmSettings = settings?.sections?.llm || {};
   const isCodex = llm.provider === "openai-codex";
@@ -1664,8 +1696,6 @@ function FirstRunSetupGate({
   const canValidate = Boolean(settings && llm.provider && llm.model && validationRequired && !busy);
   const canSave = Boolean(llm.provider && llm.model && authReady);
   const credentialLabel = isCodex ? "Codex auth" : validationRequired ? llmSettings.required_key || "API key" : "Local auth";
-  const codexLoginHome = String(llmSettings.codex_login_home || "").trim();
-  const codexLoginCommand = codexLoginHome ? `HOME="${codexLoginHome}" codex login` : "codex login";
 
   return (
     <main className="min-h-[calc(100svh-4rem)] overflow-hidden bg-[#070708] text-zinc-100">
@@ -1758,18 +1788,24 @@ function FirstRunSetupGate({
                   "Codex auth is connected. No API key is needed."
                 ) : (
                   <div className="space-y-3">
-                    <p>Codex needs a host login. Run this on your machine, then click Refresh here. No Armorer restart is needed.</p>
+                    <p>Codex needs device auth. Start it here, then use the code shown below.</p>
                     <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
-                      <code className="scrollbar-soft min-w-0 flex-1 overflow-x-auto rounded-xl bg-black/35 px-3 py-2 text-xs text-amber-50">{codexLoginCommand}</code>
                       <button
                         type="button"
-                        onClick={() => void navigator.clipboard?.writeText(codexLoginCommand)}
-                        className="inline-flex h-9 shrink-0 items-center justify-center gap-2 rounded-lg border border-amber-300/25 px-3 text-xs font-semibold text-amber-100 transition hover:bg-amber-300/10"
+                        onClick={onStartCodexLogin}
+                        disabled={busy}
+                        className="inline-flex h-9 shrink-0 items-center justify-center gap-2 rounded-lg border border-amber-300/25 px-3 text-xs font-semibold text-amber-100 transition hover:bg-amber-300/10 disabled:cursor-not-allowed disabled:opacity-60"
                       >
-                        <Clipboard className="h-3.5 w-3.5" />
-                        Copy
+                        {busy ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <ExternalLink className="h-3.5 w-3.5" />}
+                        {busy ? "Starting..." : "Start Codex login"}
                       </button>
                     </div>
+                    {codexLoginJobId ? (
+                      <CodexLoginCard
+                        jobId={codexLoginJobId}
+                        onComplete={onCodexLoginComplete}
+                      />
+                    ) : null}
                   </div>
                 )}
               </div>
@@ -1793,9 +1829,11 @@ function FirstRunSetupGate({
               </div>
             ) : null}
 
-            <div className="mt-4 rounded-2xl border border-zinc-800 bg-zinc-900/35 px-4 py-3 text-sm leading-6 text-zinc-400">
-              Codex is a host add-on: Armorer keeps a stable Codex auth folder mounted into the appliance, so new Codex login state is detected by Refresh without restarting Armorer.
-            </div>
+            {isCodex ? (
+              <div className="mt-4 rounded-2xl border border-zinc-800 bg-zinc-900/35 px-4 py-3 text-sm leading-6 text-zinc-400">
+                Codex is optional and uses local device auth instead of an OpenAI API key. Armorer detects new Codex login state after Refresh.
+              </div>
+            ) : null}
 
             {error ? <div className="mt-4 rounded-2xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-sm text-rose-100">{error}</div> : null}
             {message ? <div className="mt-4 rounded-2xl border border-emerald-500/25 bg-emerald-500/10 px-4 py-3 text-sm text-emerald-100">{message}</div> : null}

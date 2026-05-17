@@ -14,6 +14,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import { authorizedFetch } from "@/lib/authed-fetch";
+import { CodexLoginCard } from "@/components/codex-login-card";
 import { loadInitialUiToken } from "@/lib/ui-token";
 
 type NanoClawSetupPayload = {
@@ -340,6 +341,7 @@ export function NanoClawSetupWorkspace({ alias }: { alias: string }) {
   const [setupJobPayload, setSetupJobPayload] = useState<JobPayload | null>(null);
   const [pairingJob, setPairingJob] = useState<InlineJob | null>(null);
   const [pairingJobPayload, setPairingJobPayload] = useState<JobPayload | null>(null);
+  const [codexLoginJob, setCodexLoginJob] = useState<InlineJob | null>(null);
   const [pairingMessage, setPairingMessage] = useState("");
   const [pairingMessageTone, setPairingMessageTone] = useState<Tone>("neutral");
   const [replaceTelegramBotToken, setReplaceTelegramBotToken] = useState(false);
@@ -773,6 +775,30 @@ export function NanoClawSetupWorkspace({ alias }: { alias: string }) {
     }
   };
 
+  const startCodexLogin = async () => {
+    setBusy(true);
+    setMessage("");
+    setMessageTone("neutral");
+    try {
+      const res = await authorizedFetch("/api/settings/codex-login/start", { method: "POST" }, { token, onTokenChange: setToken });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || data?.ok === false || !data?.job_id) {
+        setMessage(data?.detail || data?.message || "Could not start Codex login.");
+        setMessageTone("error");
+        return;
+      }
+      localStorage.setItem("armorer.activeJobId", data.job_id);
+      setCodexLoginJob({ jobId: data.job_id });
+      setMessage(data?.message || "Codex login started. Open the job output for the device code.");
+      setMessageTone("good");
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "Could not start Codex login.");
+      setMessageTone("error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       <Link href={`/agents/installed/${encodeURIComponent(alias)}`} className="inline-flex items-center gap-2 text-sm text-zinc-400 hover:text-zinc-200">
@@ -932,9 +958,19 @@ export function NanoClawSetupWorkspace({ alias }: { alias: string }) {
                       <div>
                         <div className="text-sm font-semibold text-emerald-100">Codex uses local auth</div>
                         <p className="mt-2 text-sm leading-6 text-emerald-50/75">
-                          Codex does not need an OpenAI API key here. NanoClaw will use the Codex login already available on this machine.
-                          If Codex is not authenticated yet, run <span className="font-mono text-emerald-50">codex login</span> locally before starting NanoClaw.
+                          Codex does not need an OpenAI API key here. Start device auth from Armorer, then use the code shown below.
                         </p>
+                        <div className="mt-3 flex flex-wrap gap-2">
+                          <button
+                            type="button"
+                            onClick={() => void startCodexLogin()}
+                            disabled={busy}
+                            className="inline-flex h-9 items-center justify-center gap-2 rounded-lg border border-emerald-300/25 bg-emerald-300/10 px-3 text-xs font-semibold text-emerald-100 transition hover:bg-emerald-300/15 disabled:cursor-not-allowed disabled:opacity-60"
+                          >
+                            {busy ? "Starting..." : "Start Codex login"}
+                          </button>
+                        </div>
+                        {codexLoginJob?.jobId ? <CodexLoginCard jobId={codexLoginJob.jobId} /> : null}
                       </div>
                       {tonePill("No key required", "good")}
                     </div>

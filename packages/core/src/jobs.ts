@@ -83,6 +83,10 @@ export class ArmorerJobRunner {
         });
         return writeQueue;
       };
+      const heartbeatMs = Math.max(250, Math.min(30000, (this.storage.staleJobAfterSeconds * 1000) / 3));
+      const heartbeat = setInterval(() => {
+        void writeRunning(recent[recent.length - 1] || options.description || "Running.", "running");
+      }, heartbeatMs);
       const append = (chunk: Buffer | string) => {
         for (const rawLine of String(chunk).split(/\r?\n/)) {
           const line = sanitizeTextForDisplay(rawLine.trim());
@@ -96,6 +100,7 @@ export class ArmorerJobRunner {
       child.stderr?.on("data", append);
       child.on("error", async (error) => {
         closed = true;
+        clearInterval(heartbeat);
         await writeQueue.catch(() => undefined);
         const result = { job_id: jobId, ok: false, returncode: 1 };
         await this.storage.writeJob({
@@ -117,6 +122,7 @@ export class ArmorerJobRunner {
       });
       child.on("close", async (code) => {
         closed = true;
+        clearInterval(heartbeat);
         await writeQueue.catch(() => undefined);
         const ok = code === 0;
         const result = { job_id: jobId, ok, returncode: code };

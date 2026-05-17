@@ -5,6 +5,7 @@ import { dirname, join, resolve } from "node:path";
 import {
   ArmorerConfigStore,
   ArmorerCoreStorage,
+  ArmorerJobRunner,
   appendChatMessages,
   applyNanoclawSetup,
   applyOpenclawSetup,
@@ -90,7 +91,13 @@ export async function statusPayload() {
   const llmProvider = String((await config.getKey("MODEL_PROVIDER")) || process.env.MODEL_PROVIDER || "").trim().toLowerCase();
   const llmModel = String((await config.getKey("Armorer_MODEL")) || (await config.getKey("ARMORER_MODEL")) || process.env.ARMORER_MODEL || "").trim();
   const requiredKey = STATUS_PROVIDER_KEYS[llmProvider] || "";
-  const codexAuthPresent = existsSync(join(homedir(), ".codex", "auth.json"));
+  const codexAuthPresent = Boolean(
+    existsSync(join(homedir(), ".codex", "auth.json"))
+    || (process.env.ARMORER_HOST_CODEX_DIR && existsSync(join(String(process.env.ARMORER_HOST_CODEX_DIR), "auth.json")))
+    || (process.env.ARMORER_HOST_CODEX_LOGIN_HOME && existsSync(join(String(process.env.ARMORER_HOST_CODEX_LOGIN_HOME), ".codex", "auth.json")))
+    || String(process.env.CODEX_ACCESS_TOKEN || "").trim()
+    || String(process.env.OPENAI_API_KEY || "").trim()
+  );
   const llmCredentialPresent = Boolean(
     llmProvider &&
       (llmProvider === "openai-codex" ? codexAuthPresent : !requiredKey || (await config.getKey(requiredKey)))
@@ -288,6 +295,26 @@ export async function settingsModelsPayload(searchParams: URLSearchParams) {
 
 export async function verifyLlmPayload(body: Record<string, unknown>) {
   return verifyLlmConnection(body);
+}
+
+export async function startCodexLoginPayload() {
+  const storage = new ArmorerCoreStorage();
+  const loginHome = String(process.env.ARMORER_HOST_CODEX_LOGIN_HOME || process.env.HOME || homedir()).trim() || homedir();
+  const codexBin = String(process.env.ARMORER_CODEX_BIN || "codex").trim() || "codex";
+  const result = await new ArmorerJobRunner(storage).runCommandJob({
+    type: "codex_login",
+    command: [codexBin, "login", "--device-auth"],
+    description: "Starting Codex device authentication.",
+    env: { HOME: loginHome },
+    waitForCompletion: false,
+  });
+  return {
+    ok: result.ok,
+    job_id: result.job_id,
+    returncode: result.returncode,
+    auth_url: "https://auth.openai.com/codex/device",
+    message: "Codex login started. Open the job output for the device code, then complete sign-in in your browser.",
+  };
 }
 
 export async function vaultPayload() {

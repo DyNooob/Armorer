@@ -128,7 +128,18 @@ const OPENAI_COMPATIBLE_VALIDATION_BASE_URLS: Record<string, string> = {
 const envWriteLocks = new Map<string, Promise<void>>();
 
 function codexAuthPresent(): boolean {
-  return existsSync(join(homedir(), ".codex", "auth.json"));
+  return Boolean(codexAuthSource());
+}
+
+function codexAuthSource(): string {
+  if (existsSync(join(homedir(), ".codex", "auth.json"))) return "auth_file";
+  const hostCodexDir = String(process.env.ARMORER_HOST_CODEX_DIR || "").trim();
+  if (hostCodexDir && existsSync(join(hostCodexDir, "auth.json"))) return "ARMORER_HOST_CODEX_DIR";
+  const hostCodexHome = String(process.env.ARMORER_HOST_CODEX_LOGIN_HOME || "").trim();
+  if (hostCodexHome && existsSync(join(hostCodexHome, ".codex", "auth.json"))) return "ARMORER_HOST_CODEX_LOGIN_HOME";
+  if (String(process.env.CODEX_ACCESS_TOKEN || "").trim()) return "CODEX_ACCESS_TOKEN";
+  if (String(process.env.OPENAI_API_KEY || "").trim()) return "OPENAI_API_KEY";
+  return "";
 }
 
 function repoRoot(): string {
@@ -775,6 +786,7 @@ async function structuredSettingsPayload(
       required_key: requiredKey,
       credential_present: Boolean(provider && model && (provider === "openai-codex" ? codexAuthenticated : requiredKey ? await store.getKey(requiredKey) : true)),
       codex_auth_present: codexAuthenticated,
+      codex_auth_source: codexAuthSource(),
       codex_login_home: String(process.env.ARMORER_HOST_CODEX_LOGIN_HOME || "").trim(),
       codex_auth_dir: String(process.env.ARMORER_HOST_CODEX_DIR || "").trim(),
       model_choices: modelChoices,

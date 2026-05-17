@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { type ComponentType, type FormEvent, type ReactNode, useEffect, useMemo, useState } from "react";
 import {
   Cable,
@@ -15,6 +16,7 @@ import {
   TriangleAlert,
 } from "lucide-react";
 import { authorizedFetch } from "@/lib/authed-fetch";
+import { CodexLoginCard } from "@/components/codex-login-card";
 import { loadInitialUiToken } from "@/lib/ui-token";
 
 type VaultPayload = {
@@ -30,6 +32,7 @@ type VaultPayload = {
     model: string;
     required_key: string;
     credential_present: boolean;
+    codex_auth_present?: boolean;
     provider_model_choices: Record<string, string[]>;
     provider_default_models: Record<string, string>;
   };
@@ -152,6 +155,7 @@ export default function ConnectionsPage() {
   const [activeTab, setActiveTab] = useState<"models" | "channels" | "secrets" | "connected" | "runtime">("models");
   const [save, setSave] = useState<Record<string, SaveState>>({});
   const [modelForm, setModelForm] = useState({ provider: "", model: "", apiKey: "" });
+  const [codexLoginJobId, setCodexLoginJobId] = useState("");
   const [telegramToken, setTelegramToken] = useState("");
   const [secretForm, setSecretForm] = useState({ name: "", value: "", description: "" });
 
@@ -209,6 +213,17 @@ export default function ConnectionsPage() {
       setModelForm((current) => ({ ...current, apiKey: "" }));
       return requiresValidation ? "Model credential validated and saved in Armorer Vault." : "Model credential saved in Armorer Vault.";
     }, requiresHostedProviderValidation(modelForm.provider) ? "Validating model credential..." : "Saving model setup...");
+  };
+
+  const startCodexLogin = async () => {
+    await runAction("model", async () => {
+      const res = await authorizedFetch("/api/settings/codex-login/start", { method: "POST" }, { token, onTokenChange: setToken });
+      const next = await res.json();
+      if (!res.ok || next.ok === false || !next.job_id) throw new Error(next.message || "Could not start Codex login.");
+      setCodexLoginJobId(String(next.job_id));
+      localStorage.setItem("armorer.activeJobId", String(next.job_id));
+      return next.message || "Codex login started. Open the job output for the device code.";
+    }, "Starting Codex login...");
   };
 
   const saveTelegram = async () => {
@@ -413,6 +428,30 @@ export default function ConnectionsPage() {
                 {feedback("model").loading ? "Saving..." : "Save"}
               </button>
             </form>
+            {modelForm.provider === "openai-codex" ? (
+              <div className={`mt-3 rounded-lg border px-4 py-3 text-sm leading-6 ${payload?.llm?.codex_auth_present ? "border-emerald-500/25 bg-emerald-500/10 text-emerald-100" : "border-amber-500/30 bg-amber-500/10 text-amber-100"}`}>
+                {payload?.llm?.codex_auth_present ? (
+                  "Codex auth is available."
+                ) : (
+                  <div className="space-y-3">
+                    <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+                      <div>Start Codex device auth here, then use the code shown below.</div>
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          onClick={() => void startCodexLogin()}
+                          disabled={feedback("model").loading}
+                          className="inline-flex h-9 items-center justify-center rounded-lg border border-amber-300/25 bg-amber-300/10 px-3 text-xs font-semibold text-amber-100 transition hover:bg-amber-300/15 disabled:cursor-not-allowed disabled:opacity-60"
+                        >
+                          {feedback("model").loading ? "Starting..." : "Start Codex login"}
+                        </button>
+                      </div>
+                    </div>
+                    {codexLoginJobId ? <CodexLoginCard jobId={codexLoginJobId} /> : null}
+                  </div>
+                )}
+              </div>
+            ) : null}
             <Feedback state={feedback("model")} />
           </section>
         ) : null}
