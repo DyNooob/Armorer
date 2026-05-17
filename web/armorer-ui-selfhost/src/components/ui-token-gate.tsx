@@ -23,6 +23,8 @@ export function UiTokenGate({ children }: UiTokenGateProps) {
     pathname.startsWith("/chat/") ||
     pathname === "/jobs" ||
     pathname.startsWith("/jobs/") ||
+    pathname === "/observability" ||
+    pathname.startsWith("/observability/") ||
     pathname === "/runtime-events" ||
     pathname.startsWith("/runtime-events/") ||
     pathname === "/agents/installed" ||

@@ -127,6 +127,17 @@ type LlmValidationResult = {
   message: string;
 };
 
+type FirstRunCredentialPayload = {
+  ok?: boolean;
+  message?: string;
+  collector?: {
+    ok?: boolean;
+    status?: string;
+    endpoint?: string;
+    message?: string;
+  };
+};
+
 type StatusPayload = {
   ok?: boolean;
   runtime_mode?: string;
@@ -711,11 +722,16 @@ export function AgentHome() {
         headers: { "content-type": "application/json" },
         body: JSON.stringify(firstRunCredentialPayload()),
       }, { token, onTokenChange: setToken });
-      const payload = await res.json();
+      const payload = (await res.json()) as FirstRunCredentialPayload;
       if (!res.ok || payload.ok === false) throw new Error(payload.message || "Could not save model credential.");
       setFirstRunCredential("");
       setFirstRunValidation(emptyLlmValidation);
-      setFirstRunMessage("Armorer setup is ready. Opening the agent workspace.");
+      const collectorMessage = payload.collector?.ok
+        ? ` Collector is online${payload.collector.endpoint ? ` at ${payload.collector.endpoint}` : ""}.`
+        : payload.collector?.message
+          ? ` Collector needs attention: ${payload.collector.message}`
+          : "";
+      setFirstRunMessage(`Armorer setup is ready.${collectorMessage} Opening the agent workspace.`);
       await loadFirstRunSettings();
       await loadOperationalContext();
     } catch (error) {
@@ -790,13 +806,14 @@ export function AgentHome() {
                 messages: Array.isArray(entry.messages) ? entry.messages : [],
               })).filter((entry) => entry.id)
             : [];
-          if (serverSessions.length) {
-            setManagerSessions(serverSessions);
-            try {
-              localStorage.setItem(MANAGER_HISTORY_KEY, JSON.stringify(serverSessions));
-            } catch {
-              // Keep server history in memory if local persistence is unavailable.
-            }
+          setManagerSessions(serverSessions);
+          try {
+            localStorage.setItem(MANAGER_HISTORY_KEY, JSON.stringify(serverSessions));
+          } catch {
+            // Keep server history in memory if local persistence is unavailable.
+          }
+          if (!serverSessions.some((entry) => entry.id === remembered)) {
+            setManagerMessages(defaultManagerMessages());
           }
           if (Array.isArray(data?.messages) && data.messages.length) {
             setManagerMessages(data.messages as ChatMessage[]);

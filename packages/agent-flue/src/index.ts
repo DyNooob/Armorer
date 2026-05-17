@@ -4,7 +4,8 @@ import {
   ArmorerCoreStorage,
   getInstalledAgentDetails,
   listInstalledAgents,
-  sanitizeJobForDisplay
+  sanitizeJobForDisplay,
+  type JobObservabilityParent
 } from "@armorer/core";
 import type { CoreResponse, JsonObject } from "@armorer/shared";
 
@@ -36,6 +37,7 @@ export interface FlueHarness {
 export interface ArmorerFlueHarnessOptions {
   storage?: ArmorerCoreStorage;
   fallbackAgent?: FlueFallbackAgent;
+  observabilityParent?: JobObservabilityParent;
 }
 
 export const FLUE_HARNESS_TARGET = "nanoclaw-style-inbox-outbox";
@@ -46,7 +48,7 @@ export class ArmorerFlueHarness implements FlueHarness {
 
   constructor(private readonly options: ArmorerFlueHarnessOptions = {}) {
     this.storage = options.storage ?? new ArmorerCoreStorage();
-    this.fallbackAgent = options.fallbackAgent ?? createModelBackedArmorerAgent({ storage: this.storage });
+    this.fallbackAgent = options.fallbackAgent ?? createModelBackedArmorerAgent({ storage: this.storage, observabilityParent: options.observabilityParent });
   }
 
   async runTurn(turn: FlueHarnessTurn): Promise<CoreResponse> {

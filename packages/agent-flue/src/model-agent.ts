@@ -23,6 +23,8 @@ import {
   listArmorerAppSpecs,
   listInstalledAgents,
   nanoclawSetupSummary,
+  observabilitySummary,
+  syncObservabilityAdapters,
   openclawProviderAuthAction,
   openclawProviderAuthStatus,
   openclawSetupSummary,
@@ -44,6 +46,7 @@ import {
   updateSettings,
   verifyLlmConnection
 } from "@armorer/core";
+import type { JobObservabilityParent } from "@armorer/core";
 import type { CoreResponse, JsonObject, JsonValue } from "@armorer/shared";
 
 import type { FlueFallbackAgent, FlueHarnessTurn } from "./index.js";
@@ -70,6 +73,7 @@ export interface ModelBackedArmorerAgentOptions {
   apiKey?: string;
   baseUrl?: string;
   maxEvents?: number;
+  observabilityParent?: JobObservabilityParent;
 }
 
 const PROVIDER_KEY_MAP: Record<string, string> = {
@@ -173,6 +177,8 @@ const TOOL_NAMES = [
   "armorer_telegram_shortcuts_sync",
   "armorer_channel_runtime_status",
   "armorer_runtime_events",
+  "armorer_observability_summary",
+  "armorer_observability_sync",
   "armorer_agent_setup_summary",
   "armorer_apply_openclaw_setup",
   "armorer_openclaw_save_secret",
@@ -283,7 +289,7 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
         name: "armorer_jobs_list",
         description: "List Armorer jobs with statuses, phases, messages, and recent output.",
         parameters: Type.Object({}),
-        execute: async () => toolJson({ jobs: (await this.storage.listJobs()).map(sanitizeJobForDisplay) })
+        execute: async () => toolJson({ jobs: (await this.storage.listJobs()).map(sanitizeJobForDisplay).map(compactJobForTool) })
       },
       {
         name: "armorer_jobs_get",
@@ -324,16 +330,17 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
             }))
           })
       },
-      lifecycleTool("armorer_install_agent", "Start a tracked install job for a supported agent.", "install", this.storage, () => this.cwd(), (agent) => this.setupState(agent)),
-      lifecycleTool("armorer_run_agent", "Start a tracked run job for an installed agent. This refuses to run if setup is incomplete.", "run", this.storage, () => this.cwd(), (agent) => this.setupState(agent)),
-      lifecycleTool("armorer_stop_agent", "Start a tracked stop job for an installed agent.", "stop", this.storage, () => this.cwd(), (agent) => this.setupState(agent)),
+      lifecycleTool("armorer_install_agent", "Start a tracked install job for a supported agent.", "install", this.storage, () => this.cwd(), (agent) => this.setupState(agent), () => this.options.observabilityParent),
+      lifecycleTool("armorer_run_agent", "Start a tracked run job for an installed agent. This refuses to run if setup is incomplete.", "run", this.storage, () => this.cwd(), (agent) => this.setupState(agent), () => this.options.observabilityParent),
+      lifecycleTool("armorer_stop_agent", "Start a tracked stop job for an installed agent.", "stop", this.storage, () => this.cwd(), (agent) => this.setupState(agent), () => this.options.observabilityParent),
       lifecycleTool(
         "armorer_uninstall_agent",
         "Start a tracked uninstall job for an installed agent.",
         "uninstall",
         this.storage,
         () => this.cwd(),
-        (agent) => this.setupState(agent)
+        (agent) => this.setupState(agent),
+        () => this.options.observabilityParent
       ),
       {
         name: "armorer_settings_get",
@@ -479,9 +486,38 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
         }),
         execute: async (args) => toolJson(await runtimeEventsSummary({
           configDir: this.storage.paths.configDir,
-          limit: optionalNumber(args, "limit") || 100,
+          limit: Math.min(optionalNumber(args, "limit") || 20, 25),
           agent: stringArg(args, "agent"),
           eventType: stringArg(args, "event_type")
+        }))
+      },
+      {
+        name: "armorer_observability_summary",
+        description: "Read stored Armorer-owned observability traces, spans, latency, token/cost signals, and sanitized events.",
+        parameters: Type.Object({
+          limit: Type.Optional(Type.Number()),
+          agent: Type.Optional(Type.String()),
+          source: Type.Optional(Type.String())
+        }),
+        execute: async (args) => {
+          const summary = await observabilitySummary({
+            configDir: this.storage.paths.configDir,
+            limit: Math.min(optionalNumber(args, "limit") || 8, 12),
+            agent: stringArg(args, "agent"),
+            source: stringArg(args, "source")
+          });
+          return toolJson(compactObservabilityForTool(summary));
+        }
+      },
+      {
+        name: "armorer_observability_sync",
+        description: "Report Observability V1 sync status. Runtime source adapters are deferred; Armorer records owned chat, install, and setup traces.",
+        parameters: Type.Object({
+          agent: Type.Optional(Type.String())
+        }),
+        execute: async (args) => toolJson(await syncObservabilityAdapters({
+          configDir: this.storage.paths.configDir,
+          agent: stringArg(args, "agent")
         }))
       },
       {
@@ -645,7 +681,8 @@ function lifecycleTool(
   action: "install" | "run" | "stop" | "uninstall",
   storage: ArmorerCoreStorage,
   projectRoot: () => string,
-  setupState: (agent: string) => Promise<JsonObject | null>
+  setupState: (agent: string) => Promise<JsonObject | null>,
+  observabilityParent: () => JobObservabilityParent | undefined
 ): ToolDef {
   return {
     name,
@@ -683,7 +720,10 @@ function lifecycleTool(
         skipScan: booleanArg(args, "skipScan", true),
         waitForCompletion: false,
         storage,
-        projectRoot: projectRoot()
+        projectRoot: projectRoot(),
+        observabilityParent: observabilityParent()
+          ? { ...observabilityParent(), emitLinkSpan: false }
+          : undefined
       });
       return toolJson(result);
     }
@@ -759,5 +799,132 @@ function toSanitizedJsonObject(value: unknown): JsonObject {
 }
 
 function toolJson(value: unknown): string {
-  return JSON.stringify(toSanitizedJsonObject(value));
+  const sanitized = toSanitizedJsonObject(value);
+  const json = JSON.stringify(sanitized);
+  if (json.length <= 32_000) return json;
+  return JSON.stringify(toSanitizedJsonObject({
+    ok: recordLike(sanitized).ok ?? true,
+    truncated: true,
+    message: "Tool output was compacted before returning to the model. Use a narrower tool query for full details.",
+    preview: compactForToolPrompt(sanitized, { depth: 0, maxString: 1200, maxArray: 10, maxKeys: 20 })
+  }));
+}
+
+function compactJobForTool(job: unknown): JsonObject {
+  const record = recordLike(job);
+  return {
+    job_id: stringValue(record.job_id),
+    type: stringValue(record.type),
+    status: stringValue(record.status),
+    phase: stringValue(record.phase),
+    message: stringValue(record.message),
+    command: truncateString(stringValue(record.command), 240),
+    cwd: truncateString(stringValue(record.cwd), 180),
+    started_at: jsonScalar(record.started_at),
+    updated_at: jsonScalar(record.updated_at),
+    returncode: jsonScalar(record.returncode),
+    recent_output: Array.isArray(record.recent_output)
+      ? record.recent_output.slice(-8).map((line) => truncateString(String(line || ""), 320))
+      : [],
+    result: compactForToolPrompt(record.result, { depth: 0, maxString: 800, maxArray: 6, maxKeys: 12 })
+  };
+}
+
+function compactObservabilityForTool(summary: unknown): JsonObject {
+  const record = recordLike(summary);
+  const traces = Array.isArray(record.traces) ? record.traces.map(compactTraceForTool).slice(0, 12) : [];
+  const events = Array.isArray(record.events) ? record.events.map(compactEventForTool).slice(0, 20) : [];
+  const spans = Array.isArray(record.spans) ? record.spans.map(compactSpanForTool).slice(0, 30) : [];
+  return {
+    ok: record.ok !== false,
+    message: stringValue(record.message),
+    metrics: compactForToolPrompt(record.metrics, { depth: 0, maxString: 500, maxArray: 12, maxKeys: 20 }),
+    traces,
+    span_count_returned: spans.length,
+    spans,
+    events,
+    note: "Observability tool output is summarized for model context. The UI/API retain full local trace detail."
+  };
+}
+
+function compactTraceForTool(value: unknown): JsonObject {
+  const row = recordLike(value);
+  return {
+    trace_id: stringValue(row.trace_id),
+    trace_type: stringValue(row.trace_type || row.kind),
+    session_id: stringValue(row.session_id),
+    agent_alias: stringValue(row.agent_alias || row.agent_id),
+    source: stringValue(row.source),
+    name: stringValue(row.name),
+    status: stringValue(row.status),
+    latency_ms: jsonScalar(row.latency_ms),
+    created_at: jsonScalar(row.created_at)
+  };
+}
+
+function compactSpanForTool(value: unknown): JsonObject {
+  const row = recordLike(value);
+  return {
+    trace_id: stringValue(row.trace_id),
+    span_type: stringValue(row.span_type),
+    name: stringValue(row.name),
+    status: stringValue(row.status),
+    latency_ms: jsonScalar(row.latency_ms),
+    input: compactForToolPrompt(row.input, { depth: 0, maxString: 300, maxArray: 3, maxKeys: 6 }),
+    output: compactForToolPrompt(row.output, { depth: 0, maxString: 300, maxArray: 3, maxKeys: 6 }),
+    payload: compactForToolPrompt(row.payload, { depth: 0, maxString: 300, maxArray: 3, maxKeys: 6 })
+  };
+}
+
+function compactEventForTool(value: unknown): JsonObject {
+  const row = recordLike(value);
+  return {
+    trace_id: stringValue(row.trace_id),
+    event_type: stringValue(row.event_type),
+    subtype: stringValue(row.subtype),
+    severity: stringValue(row.severity),
+    message: truncateString(stringValue(row.message), 500),
+    ts: jsonScalar(row.ts),
+    source: stringValue(row.source)
+  };
+}
+
+function compactForToolPrompt(value: unknown, options: { depth: number; maxString: number; maxArray: number; maxKeys: number }): JsonValue {
+  if (value === null || value === undefined) return null;
+  if (typeof value === "string") return truncateString(value, options.maxString);
+  if (typeof value === "number" || typeof value === "boolean") return value;
+  if (options.depth >= 4) return "[nested data omitted]";
+  if (Array.isArray(value)) {
+    const items = value.slice(0, options.maxArray).map((item) =>
+      compactForToolPrompt(item, { ...options, depth: options.depth + 1, maxString: Math.max(160, Math.floor(options.maxString / 2)) })
+    );
+    if (value.length > options.maxArray) items.push(`[${value.length - options.maxArray} more item(s) omitted]`);
+    return items as JsonValue;
+  }
+  if (typeof value === "object") {
+    const entries = Object.entries(value as Record<string, unknown>);
+    const out: Record<string, JsonValue> = {};
+    for (const [key, entry] of entries.slice(0, options.maxKeys)) {
+      out[key] = compactForToolPrompt(entry, { ...options, depth: options.depth + 1, maxString: Math.max(160, Math.floor(options.maxString / 2)) });
+    }
+    if (entries.length > options.maxKeys) out.__omitted_keys = entries.length - options.maxKeys;
+    return out as JsonObject;
+  }
+  return String(value);
+}
+
+function recordLike(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+function stringValue(value: unknown): string {
+  return typeof value === "string" ? value : value === undefined || value === null ? "" : String(value);
+}
+
+function jsonScalar(value: unknown): JsonValue {
+  return typeof value === "string" || typeof value === "number" || typeof value === "boolean" || value === null ? value : null;
+}
+
+function truncateString(value: string, max: number): string {
+  return value.length > max ? `${value.slice(0, Math.max(0, max - 24))}... [${value.length - max} more chars]` : value;
 }

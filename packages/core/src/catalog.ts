@@ -75,7 +75,7 @@ const NANOCLAW_APP_SKILL: ArmorerPlaybook = {
       {
         label: "Start NanoClaw",
         service: "host",
-        command: "corepack pnpm run start",
+        command: "node dist/index.js",
         category: "run",
         description: "Start NanoClaw as a host process; NanoClaw manages its own agent containers."
       },

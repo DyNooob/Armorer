@@ -16,6 +16,7 @@ export * from "./channels.js";
 export * from "./chat-store.js";
 export * from "./config.js";
 export * from "./lifecycle.js";
+export * from "./observability.js";
 export * from "./processor.js";
 export * from "./registry.js";
 export * from "./redaction.js";

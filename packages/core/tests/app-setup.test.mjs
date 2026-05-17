@@ -14,6 +14,8 @@ import {
   startLifecycleJob
 } from "../dist/index.js";
 
+process.env.ARMORER_OBSERVABILITY_AUTOSTART = "0";
+
 test("NanoClaw setup stores provider credentials in Armorer Vault", async () => {
   const root = await mkdtemp(join(tmpdir(), "armorer-nanoclaw-vault-"));
   try {
