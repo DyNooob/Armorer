@@ -778,11 +778,15 @@ function installIntentLines(value: unknown): string[] {
     `Selected agent: ${agent}.`,
     `Requested alias: ${alias || agent}.`,
     "The user clicked Install with Armorer, which authorizes starting the install job for this selected agent.",
-    "Use the existing Armorer setup summary/apply tools as the source of truth; do not invent a separate setup schema.",
+    "Use the existing Armorer setup summary and setup workflow tools as the source of truth; do not invent a separate setup schema.",
     "After the install job completes, immediately inspect setup for the installed alias.",
+    "Then call the setup workflow tool and follow its next_action/question/choices/apply_allowed fields.",
     "If setup is required, continue into the guided setup interview in chat instead of reporting that install alone is done.",
+    "Do not treat setup defaults as user choices. Ask the user to choose the model provider first, even if the setup summary shows a default provider or a missing default credential.",
+    "Only ask for a provider credential after the user has explicitly selected that provider and model.",
+    "For NanoClaw, offer provider choices before credential questions, then model choices, then channel choices.",
     "Ask one setup question at a time and explain what value is needed.",
-    "Before applying setup or starting the agent, present a final review and ask for confirmation.",
+    "Before applying setup or starting the agent, present a final review and ask for confirmation. Only apply setup after the setup workflow says apply_allowed=true.",
   ];
 }
 

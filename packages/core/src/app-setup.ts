@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
 import type { AppRegistryEntry } from "@armorer/shared";
@@ -667,6 +667,16 @@ export async function installNanoclawProviderAddon(agent: string, provider: stri
 export async function startNanoclawTelegramPairing(agent: string, options: SetupOptions = {}): Promise<JsonRecord> {
   const resolved = await resolveInstalledApp(agent, "nanoclaw", options.configDir);
   if (!resolved.ok) return resolved;
+  const pairingStatus = await nanoclawTelegramPairingStatus(resolved.installDir);
+  if (pairingStatus.paired) {
+    return {
+      ok: true,
+      message: "NanoClaw Telegram is already paired.",
+      agent,
+      paired: true,
+      paired_groups: pairingStatus.paired_groups
+    };
+  }
   const env = await loadEnvFile(join(resolved.installDir, ".env"));
   const runtimeEnv = await nanoclawRuntimeEnvForEntry(resolved.entry, options.storage);
   if (!env.TELEGRAM_BOT_TOKEN && !runtimeEnv.TELEGRAM_BOT_TOKEN) return { ok: false, message: "Save a Telegram bot token in NanoClaw setup before starting pairing." };
@@ -680,6 +690,7 @@ export async function startNanoclawTelegramPairing(agent: string, options: Setup
   const hostStatePath = join(hostStateDir, `${agent}.json`);
   const logPath = join(resolved.installDir, ".armorer-run.log");
   const pidPath = join(resolved.installDir, ".armorer-run.pid");
+  const socketDir = join(tmpdir(), `armorer-nanoclaw-${agent.replace(/[^a-zA-Z0-9_.-]+/g, "-")}`);
   const script = [
     "set -euo pipefail",
     "read_env(){ node -e \"const fs=require('fs'); const key=process.argv[1]; const raw=fs.existsSync('.env')?fs.readFileSync('.env','utf8'):''; const m=raw.match(new RegExp('^'+key+'=(.*)$','m')); if(m) console.log(m[1].trim())\" \"$1\"; }",
@@ -698,7 +709,12 @@ export async function startNanoclawTelegramPairing(agent: string, options: Setup
     "export ARMORER_SESSION_ID=\"${ARMORER_SESSION_ID:-$(read_env ARMORER_SESSION_ID)}\"",
     "export ARMORER_TRACE_SOURCE=\"${ARMORER_TRACE_SOURCE:-$(read_env ARMORER_TRACE_SOURCE)}\"",
     "bash setup/add-telegram.sh",
+    nanoclawShortSocketPatchScript(),
+    "corepack pnpm run build",
     `mkdir -p ${sh(hostStateDir)}`,
+    `mkdir -p ${sh(socketDir)}`,
+    `export NANOCLAW_CLI_SOCKET_PATH=${sh(join(socketDir, "cli.sock"))}`,
+    `export NANOCLAW_SOCKET_PATH=${sh(join(socketDir, "ncl.sock"))}`,
     `pid_file=${sh(pidPath)}`,
     "pid=''",
     "[ -f \"$pid_file\" ] && pid=\"$(cat \"$pid_file\" || true)\"",
@@ -707,16 +723,16 @@ export async function startNanoclawTelegramPairing(agent: string, options: Setup
     "  kill \"$pid\" || true",
     "  sleep 2",
     "fi",
-    "rm -f data/circuit-breaker.json data/cli.sock data/ncl.sock",
-    `nohup env TELEGRAM_BOT_TOKEN="$TELEGRAM_BOT_TOKEN" WEBHOOK_PORT="$WEBHOOK_PORT" ONECLI_URL="$ONECLI_URL" NANOCLAW_PROVIDER="$NANOCLAW_PROVIDER" PROVIDER="$PROVIDER" NANOCLAW_MODEL="$NANOCLAW_MODEL" MODEL="$MODEL" CODEX_MODEL="$CODEX_MODEL" ARMORER_OBSERVABILITY_ENDPOINT="$ARMORER_OBSERVABILITY_ENDPOINT" ARMORER_AGENT_ID="$ARMORER_AGENT_ID" ARMORER_AGENT_ALIAS="$ARMORER_AGENT_ALIAS" ARMORER_SESSION_ID="$ARMORER_SESSION_ID" ARMORER_TRACE_SOURCE="$ARMORER_TRACE_SOURCE" node dist/index.js >> ${sh(logPath)} 2>&1 &`,
+    "rm -f data/circuit-breaker.json data/cli.sock data/ncl.sock \"$NANOCLAW_CLI_SOCKET_PATH\" \"$NANOCLAW_SOCKET_PATH\"",
+    `nohup env TELEGRAM_BOT_TOKEN="$TELEGRAM_BOT_TOKEN" WEBHOOK_PORT="$WEBHOOK_PORT" ONECLI_URL="$ONECLI_URL" NANOCLAW_PROVIDER="$NANOCLAW_PROVIDER" PROVIDER="$PROVIDER" NANOCLAW_MODEL="$NANOCLAW_MODEL" MODEL="$MODEL" CODEX_MODEL="$CODEX_MODEL" NANOCLAW_CLI_SOCKET_PATH="$NANOCLAW_CLI_SOCKET_PATH" NANOCLAW_SOCKET_PATH="$NANOCLAW_SOCKET_PATH" ARMORER_OBSERVABILITY_ENDPOINT="$ARMORER_OBSERVABILITY_ENDPOINT" ARMORER_AGENT_ID="$ARMORER_AGENT_ID" ARMORER_AGENT_ALIAS="$ARMORER_AGENT_ALIAS" ARMORER_SESSION_ID="$ARMORER_SESSION_ID" ARMORER_TRACE_SOURCE="$ARMORER_TRACE_SOURCE" node dist/index.js >> ${sh(logPath)} 2>&1 &`,
     "pid=$!",
     "printf '%s' \"$pid\" > \"$pid_file\"",
     `node -e ${sh("const fs=require('fs'); const p=process.argv[1]; const row={pid:Number(process.argv[2]),log_path:process.argv[3],started_at:Date.now()/1000}; fs.mkdirSync(require('path').dirname(p),{recursive:true}); fs.writeFileSync(p, JSON.stringify(row,null,2)+'\\n');")} ${sh(hostStatePath)} "$pid" ${sh(logPath)}`,
     "sleep 5",
+    "if ! kill -0 \"$pid\" 2>/dev/null; then printf '%s\\n' '[armorer] NanoClaw runtime exited before Telegram pairing could start. Check .armorer-run.log.' >&2; exit 3; fi",
     nanoclawScrubLocalSecretsScript(),
-    "pnpm exec tsx setup/index.ts --step pair-telegram --intent main",
-    nanoclawWireTelegramPairingScript(),
-    nanoclawSyncProviderScript(env.NANOCLAW_PROVIDER || env.PROVIDER || "claude", env.NANOCLAW_MODEL || env.MODEL || NANOCLAW_DEFAULT_MODELS[env.NANOCLAW_PROVIDER || env.PROVIDER || "claude"] || "", env.NANOCLAW_AGENT_NAME || "Terminal Agent")
+    nanoclawCreateTelegramPairingCodeScript("main"),
+    "printf '%s\\n' '[armorer] Pairing is now waiting asynchronously. Send the code to the Telegram bot, then refresh setup status.'"
   ].join("\n");
   const job = await runCommandJob({
     type: "nanoclaw_telegram_pairing",
@@ -734,7 +750,7 @@ export async function startNanoclawTelegramPairing(agent: string, options: Setup
       name: `Start NanoClaw Telegram pairing for ${agent}`
     }
   });
-  return { ok: true, message: "NanoClaw Telegram pairing started. Send the pairing code shown in setup to your bot.", job_id: job.job_id, agent, runtime_started: true };
+  return { ok: true, message: "NanoClaw Telegram pairing is starting asynchronously. Send the pairing code shown in the job output to your bot.", job_id: job.job_id, agent, runtime_started: true };
 }
 
 async function resolveNanoclawWebhookPort(installDir: string, preferred?: unknown): Promise<number> {
@@ -1314,6 +1330,56 @@ function nanoclawWireTelegramPairingScript(): string {
     "const result = spawnSync('pnpm', ['exec', 'tsx', 'scripts/init-first-agent.ts', '--channel', 'telegram', '--user-id', userId, '--platform-id', platformId, '--display-name', displayName, '--agent-name', agentName, '--role', 'owner'], { stdio: 'inherit', env: process.env });",
     "if (result.status) process.exit(result.status);",
     "console.log(`[armorer] Wired Telegram ${platformId} to NanoClaw agent ${agentName}.`);",
+    "NODE"
+  ].join("\n");
+}
+
+function nanoclawShortSocketPatchScript(): string {
+  return [
+    "node --input-type=module <<'NODE'",
+    "import fs from 'node:fs';",
+    "function replaceOnce(path, needle, replacement) {",
+    "  let text = fs.readFileSync(path, 'utf8');",
+    "  if (text.includes(replacement)) return;",
+    "  if (!text.includes(needle)) throw new Error(`Could not patch ${path}; missing expected socket expression.`);",
+    "  fs.writeFileSync(path, text.replace(needle, replacement));",
+    "}",
+    "replaceOnce('src/channels/cli.ts', \"return path.join(DATA_DIR, 'cli.sock');\", \"return process.env.NANOCLAW_CLI_SOCKET_PATH || path.join(DATA_DIR, 'cli.sock');\");",
+    "replaceOnce('src/cli/socket-client.ts', \"export const DEFAULT_SOCKET_PATH = path.join(DATA_DIR, 'ncl.sock');\", \"export const DEFAULT_SOCKET_PATH = process.env.NANOCLAW_SOCKET_PATH || path.join(DATA_DIR, 'ncl.sock');\");",
+    "console.log('[armorer] Patched NanoClaw socket paths to support short Armorer runtime sockets.');",
+    "NODE"
+  ].join("\n");
+}
+
+function nanoclawCreateTelegramPairingCodeScript(intent: string): string {
+  return [
+    "node --input-type=module <<'NODE'",
+    "import path from 'node:path';",
+    "import fs from 'node:fs';",
+    "import { createPairing } from './dist/channels/telegram-pairing.js';",
+    "import { DATA_DIR } from './dist/config.js';",
+    "import { initDb } from './dist/db/connection.js';",
+    "import { runMigrations } from './dist/db/migrations/index.js';",
+    `const intent = ${JSON.stringify(intent)};`,
+    "const db = initDb(path.join(DATA_DIR, 'v2.db'));",
+    "runMigrations(db);",
+    "const storePath = path.join(DATA_DIR, 'telegram-pairings.json');",
+    "const store = fs.existsSync(storePath) ? JSON.parse(fs.readFileSync(storePath, 'utf8')) : { pairings: [] };",
+    "const existing = Array.isArray(store.pairings) ? store.pairings.find((item) => item?.status === 'consumed' && item?.consumed?.platformId) : null;",
+    "if (existing) {",
+    "  console.log('=== NANOCLAW SETUP: PAIR_TELEGRAM ===');",
+    "  console.log('STATUS: already-paired');",
+    "  console.log(`PLATFORM_ID: ${existing.consumed.platformId}`);",
+    "  console.log('=== END ===');",
+    "  process.exit(0);",
+    "}",
+    "const record = await createPairing(intent);",
+    "console.log('=== NANOCLAW SETUP: PAIR_TELEGRAM_CODE ===');",
+    "console.log(`CODE: ${record.code}`);",
+    "console.log('REASON: initial');",
+    "console.log('ASYNC: true');",
+    "console.log('INSTRUCTION: Send this 4-digit code to the Telegram bot. In groups with privacy enabled, send @botname <code>.');",
+    "console.log('=== END ===');",
     "NODE"
   ].join("\n");
 }

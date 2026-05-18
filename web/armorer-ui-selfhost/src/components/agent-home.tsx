@@ -58,8 +58,9 @@ type ChatMessage = {
   role: "user" | "assistant" | "system";
   text: string;
   streamId?: string;
-  kind?: "thinking";
+  kind?: "thinking" | "workstream";
   details?: string;
+  done?: boolean;
 };
 
 type UiAction = {
@@ -148,6 +149,39 @@ type FirstRunSettingsPayload = {
       provider_model_choices?: Record<string, string[]>;
       provider_default_models?: Record<string, string>;
     };
+  };
+};
+
+type NanoClawSetupPayload = {
+  ok?: boolean;
+  agent?: string;
+  setup?: {
+    requires_setup?: boolean;
+    cli_agent_ready?: boolean;
+  };
+  model_config?: {
+    provider?: string;
+    model?: string;
+    provider_credential_present?: boolean;
+  };
+  environment?: {
+    env_file_present?: boolean;
+    timezone?: string;
+  };
+  channels?: {
+    enabled?: string[];
+    options?: Array<{ key?: string; name?: string; configured?: boolean; paired?: boolean }>;
+  };
+  options?: {
+    providers?: string[];
+    provider_models?: Record<string, string[]>;
+    provider_default_models?: Record<string, string>;
+  };
+  defaults?: {
+    provider?: string;
+    model?: string;
+    enabled_channels?: string[];
+    timezone?: string;
   };
 };
 
@@ -543,6 +577,149 @@ function actionChoices(action: UiAction | null): string[] {
     .filter(Boolean);
 }
 
+function providerFromNanoClawPrompt(text: string): string {
+  const lower = text.toLowerCase();
+  const patterns: Array<[RegExp, string]> = [
+    [/\bcodex\b/, "codex"],
+    [/\bclaude\b|\banthropic\b/, "claude"],
+    [/\bopenai\b/, "openai"],
+    [/\bopenrouter\b/, "openrouter"],
+    [/\bgemini\b|\bgoogle\b/, "gemini"],
+    [/\bgroq\b/, "groq"],
+    [/\bxai\b|\bgrok\b/, "xai"],
+    [/\bmistral\b/, "mistral"],
+    [/\bcerebras\b/, "cerebras"],
+    [/\bminimax\b/, "minimax"],
+  ];
+  for (const [pattern, provider] of patterns) {
+    if (pattern.test(lower)) return provider;
+  }
+  return "";
+}
+
+function labelForProvider(provider: string): string {
+  const normalized = provider.trim().toLowerCase();
+  if (normalized === "codex") return "Codex";
+  if (normalized === "claude" || normalized === "anthropic") return "Claude";
+  if (normalized === "openai") return "OpenAI";
+  if (normalized === "openrouter") return "OpenRouter";
+  if (normalized === "gemini" || normalized === "google") return "Gemini";
+  if (normalized === "xai") return "xAI";
+  return normalized ? normalized[0].toUpperCase() + normalized.slice(1) : "provider";
+}
+
+function guidedNanoClawSetupAction(text: string, setup: NanoClawSetupPayload | null | undefined): UiAction | null {
+  const clean = text.replace(/\s+/g, " ").trim();
+  const lower = clean.toLowerCase();
+  if (!clean || setup?.ok === false || setup?.setup?.requires_setup === false) return null;
+  const promptProvider = providerFromNanoClawPrompt(clean);
+  const provider = String(promptProvider || setup?.model_config?.provider || setup?.defaults?.provider || setup?.options?.providers?.[0] || "").trim();
+
+  if (/\breview nanoclaw setup\b/.test(lower) || (/\bapply setup\b/.test(lower) && /\bchange something\b/.test(lower))) {
+    return {
+      type: "select",
+      prompt: "Review NanoClaw setup.",
+      options: ["Apply setup", "Change something"]
+    };
+  }
+
+  if (provider === "codex" && /\b(authenticate|credential|api key|secret|token|codex auth)\b/.test(lower)) {
+    return {
+      type: "select",
+      prompt: "Use Armorer's existing Codex auth for NanoClaw?",
+      options: ["Reuse Armorer Codex auth", "Choose another provider"]
+    };
+  }
+
+  if (/\btelegram\b/.test(lower) && /\b(bot token|botfather|token)\b/.test(lower)) {
+    if (/\breuse\b/.test(lower) && /\bexisting\b/.test(lower)) {
+      return {
+        type: "select",
+        prompt: "Use an existing Telegram bot token or enter a new one?",
+        options: ["Reuse existing Telegram bot token", "Enter new Telegram bot token", "Choose channels again"]
+      };
+    }
+    return {
+      type: "secret_input",
+      sensitive: true,
+      prompt: "Paste the Telegram bot token from BotFather."
+    };
+  }
+
+  if (
+    setup?.setup?.requires_setup &&
+    /\b(missing|credential|api key|secret|token|still needed|setup is not complete|not complete|required)\b/.test(lower)
+  ) {
+    const providers = (setup?.options?.providers || []).map((entry) => String(entry).trim()).filter(Boolean);
+    if (providers.length) {
+      return {
+        type: "select",
+        prompt: "Choose NanoClaw's model provider before adding credentials.",
+        options: providers
+      };
+    }
+  }
+
+  if (/\b(api key|credential|secret|token)\b/.test(lower)) {
+    return {
+      type: "text_input",
+      sensitive: true,
+      prompt: "Paste the provider credential for NanoClaw."
+    };
+  }
+
+  if (/\b(provider|model provider)\b/.test(lower)) {
+    const providers = (setup?.options?.providers || []).map((entry) => String(entry).trim()).filter(Boolean);
+    if (providers.length) {
+      return {
+        type: "select",
+        prompt: "Choose NanoClaw's model provider.",
+        options: providers
+      };
+    }
+  }
+
+  if (/\b(model|model id)\b/.test(lower)) {
+    const defaultProvider = String(setup?.defaults?.provider || "").trim().toLowerCase();
+    const defaultModel = provider && defaultProvider === provider ? setup?.defaults?.model : "";
+    const models = [
+      ...(provider ? setup?.options?.provider_models?.[provider] || [] : []),
+      ...(provider && setup?.options?.provider_default_models?.[provider] ? [setup.options.provider_default_models[provider]] : []),
+      ...(defaultModel ? [defaultModel] : [])
+    ].map((entry) => String(entry).trim()).filter(Boolean);
+    const uniqueModels = [...new Set(models)];
+    if (uniqueModels.length) {
+      return {
+        type: "select",
+        prompt: `Choose NanoClaw's ${labelForProvider(provider)} model.`,
+        options: uniqueModels
+      };
+    }
+  }
+
+  if (/\b(channel|telegram|slack|discord)\b/.test(lower)) {
+    const channels = (setup?.channels?.options || []).map((entry) => String(entry.key || entry.name || "").trim()).filter(Boolean);
+    const options = [...new Set([...channels, "none"])];
+    if (options.length > 1) {
+      return {
+        type: "select",
+        prompt: "Choose the channel to enable for NanoClaw.",
+        options
+      };
+    }
+  }
+
+  if (/\b(timezone|time zone)\b/.test(lower)) {
+    return {
+      type: "select",
+      prompt: "Choose NanoClaw's timezone.",
+      options: [...new Set([Intl.DateTimeFormat().resolvedOptions().timeZone || "", setup?.defaults?.timezone || "UTC", "UTC"].filter(Boolean))]
+    };
+  }
+
+  return null;
+}
+
 function redactedHistory(messages: ChatMessage[]) {
   return messages
     .filter((message) => message.role !== "system" && message.text.trim())
@@ -653,11 +830,14 @@ function installIntentPrompt(agent: string, alias: string) {
     `Install and set up ${agent} as ${alias}.`,
     "This request came from the Discover page's Install with Armorer action.",
     "The initial click authorizes starting the install job for this selected agent.",
-    "Interview me for missing setup choices using the same setup steps and setup summary/apply tools as the manual setup UI.",
+    "Interview me for missing setup choices using the setup summary and setup workflow tools as the source of truth.",
     "After the install job completes, inspect setup for the installed alias and continue the setup interview if setup is required.",
+    "Then call the setup workflow and follow its next_action, question, choices, review, and apply_allowed fields.",
     "Do not stop at installation complete when the installed app still needs setup.",
+    "If setup already appears complete, show the detected provider, model, channels, credential readiness, and runtime state, then ask whether to keep it or reconfigure provider/model/channels before claiming the install flow is fully done.",
+    "For NanoClaw, always offer channel choices during install/setup even when no channel is required.",
     "Follow this order: alias, provider, exact model id, credential reuse or new credential, channels, skills, identity/timezone, and Telegram pairing if selected.",
-    "Before applying setup or starting the agent, show a final review summary and ask for confirmation.",
+    "Before applying setup or starting the agent, show a final review summary and ask for confirmation. Only apply setup after the setup workflow says apply_allowed=true.",
     "After any long-running job, read the tracked job status before claiming progress.",
   ].join("\n");
 }
@@ -859,6 +1039,19 @@ export function AgentHome() {
       delete next[target];
       return next;
     });
+  };
+
+  const maybeOfferNanoClawSetupChoices = async (targetSessionId: string, assistantText: string) => {
+    const target = targetSessionId.trim();
+    const text = assistantText.trim();
+    if (!target || !text || !/\bnanoclaw\b/i.test(text)) return;
+    if (!/\b(provider|model|model id|channel|telegram|slack|discord|credential|api key|secret|token|timezone|time zone)\b/i.test(text)) return;
+    try {
+      const res = await authorizedFetch("/api/nanoclaw/setup?agent=nanoclaw", { cache: "no-store" }, { token, onTokenChange: setToken });
+      const setup = await res.json().catch(() => null) as NanoClawSetupPayload | null;
+      const action = guidedNanoClawSetupAction(text, setup);
+      if (action) setManagerSessionAction(target, action);
+    } catch {}
   };
 
   const showRuntimeNotice = (notice: RuntimeNotice) => {
@@ -1411,13 +1604,13 @@ export function AgentHome() {
     let assistantBuffer = "";
     let assistantTextSoFar = "";
     let flushTimer: number | null = null;
-    let thinkingDetails: string[] = [];
+    let workstreamDetails: string[] = [];
     let lastProgressLine = "";
     let pollTimer: number | null = null;
     let eventSource: EventSource | null = null;
     let stopped = false;
     const assistantStreamId = `agent-run:${id}:assistant`;
-    const thinkingStreamId = `agent-run:${id}:thinking`;
+    const workstreamStreamId = `agent-run:${id}:workstream`;
 
     const stop = () => {
       if (stopped) return;
@@ -1435,14 +1628,11 @@ export function AgentHome() {
     };
     activeRunWatchers.current.set(id, stop);
 
-    const append = (message: ChatMessage, options: { persist?: boolean } = {}) => {
-      updateManagerSessionMessages(targetSessionId, (messages) => [...messages, message], options);
-    };
     const appendProgress = (text: string) => {
       const clean = text.replace(/\s+/g, " ").trim();
       if (!clean || clean === lastProgressLine) return;
       lastProgressLine = clean;
-      append({ role: "system", text: clean });
+      updateWorkstream(clean);
     };
     const updateAssistantStream = (text: string) => {
       const clean = text.trim();
@@ -1455,17 +1645,17 @@ export function AgentHome() {
         return next;
       });
     };
-    const updateThinkingStream = (line: string) => {
+    const updateWorkstream = (line: string, done = false) => {
       const clean = line.replace(/\s+/g, " ").trim();
-      if (!clean || thinkingDetails.includes(clean)) return;
-      thinkingDetails = [...thinkingDetails, clean].slice(-5);
-      const details = thinkingDetails.join("\n");
+      if (!clean) return;
+      if (!workstreamDetails.includes(clean)) workstreamDetails = [...workstreamDetails, clean].slice(-12);
+      const details = workstreamDetails.join("\n");
       updateManagerSessionMessages(targetSessionId, (messages) => {
-        const index = messages.findIndex((message) => message.streamId === thinkingStreamId);
-        const message: ChatMessage = { role: "system", kind: "thinking", text: "Thinking", details, streamId: thinkingStreamId };
+        const index = messages.findIndex((message) => message.streamId === workstreamStreamId);
+        const message: ChatMessage = { role: "system", kind: "workstream", text: clean, details, streamId: workstreamStreamId, done };
         if (index === -1) return [...messages, message];
         const next = [...messages];
-        next[index] = message;
+        next[index] = { ...message, done: done || next[index].done };
         return next;
       });
     };
@@ -1495,7 +1685,7 @@ export function AgentHome() {
       }
       if (!message && !["tool_start", "tool_result"].includes(category)) return;
       if (category === "thinking") {
-        updateThinkingStream(agentRunThinkingLine(event));
+        updateWorkstream(agentRunThinkingLine(event));
         scheduleFlush();
         return;
       }
@@ -1505,11 +1695,13 @@ export function AgentHome() {
         const runtimeNotice = codexSessionRuntimeNotice(message);
         if (runtimeNotice) {
           showRuntimeNotice(runtimeNotice);
-          append({ role: "system", text: runtimeNotice.detail }, { persist: false });
+          updateManagerSessionMessages(targetSessionId, (messages) => [...messages, { role: "system", text: runtimeNotice.detail }], { persist: false });
           return;
         }
+        updateWorkstream("Finished.", true);
         assistantTextSoFar = message;
         updateAssistantStream(message);
+        void maybeOfferNanoClawSetupChoices(targetSessionId, message);
       } else if (progress) {
         appendProgress(progress);
       }
@@ -1591,14 +1783,16 @@ export function AgentHome() {
         setManagerSessionBusy(originSessionId, false);
         return;
       }
-      const reply = data?.message || (res.ok ? "No response." : "Chat request failed.");
-      updateManagerSessionMessages(originSessionId, (messages) => [...messages, { role: "assistant", text: reply }]);
-      setManagerSessionAction(originSessionId, isPendingUiAction(data?.ui_action) ? data.ui_action : null);
       const runId = String(data?.ui_action?.run_id || data?.data?.run_id || "").trim();
       if (runId) {
+        setManagerSessionAction(originSessionId, null);
         watchManagerRun(runId, originSessionId);
         return;
       }
+      const reply = data?.message || (res.ok ? "No response." : "Chat request failed.");
+      updateManagerSessionMessages(originSessionId, (messages) => [...messages, { role: "assistant", text: reply }]);
+      setManagerSessionAction(originSessionId, isPendingUiAction(data?.ui_action) ? data.ui_action : null);
+      if (!isPendingUiAction(data?.ui_action)) void maybeOfferNanoClawSetupChoices(originSessionId, reply);
       setManagerSessionBusy(originSessionId, false);
     } catch (error) {
       const detail = error instanceof Error ? error.message : "Chat request failed.";
@@ -2955,6 +3149,7 @@ function MarkdownMessage({ text, darkText = false }: { text: string; darkText?: 
 }
 
 function MessageEvent({ message, speaker }: { message: ChatMessage; speaker: string }) {
+  if (message.kind === "workstream") return <WorkstreamDisclosure message={message} />;
   if (message.kind === "thinking") return <ThinkingDisclosure message={message} />;
   if (message.role === "system") return <SystemDisclosure message={message} />;
 
@@ -2983,6 +3178,40 @@ function MessageEvent({ message, speaker }: { message: ChatMessage; speaker: str
           <div className={`mb-1.5 text-[10px] font-semibold uppercase tracking-[0.22em] ${isUser ? "text-zinc-600" : "text-zinc-500"}`}>{speaker}</div>
           <MarkdownMessage text={reply || message.text} darkText={isUser} />
         </div>
+      </div>
+    </div>
+  );
+}
+
+function WorkstreamDisclosure({ message }: { message: ChatMessage }) {
+  const [open, setOpen] = useState(false);
+  const current = String(message.text || "Armorer is working.").trim();
+  const details = String(message.details || current).trim();
+  const done = Boolean(message.done);
+
+  return (
+    <div className="flex justify-start">
+      <div className="w-full max-w-2xl rounded-2xl border border-emerald-500/20 bg-zinc-950/70 text-sm text-zinc-300 shadow-[0_10px_30px_rgba(0,0,0,0.16)]">
+        <button
+          type="button"
+          onClick={() => setOpen((value) => !value)}
+          className="flex w-full items-center gap-3 px-4 py-2.5 text-left transition hover:bg-zinc-900/70"
+          aria-expanded={open}
+        >
+          <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-emerald-500/25 bg-emerald-500/10 text-emerald-300">
+            {done ? <CheckCircle2 className="h-3.5 w-3.5" /> : <LoaderCircle className="h-3.5 w-3.5 animate-spin" />}
+          </span>
+          <span className="min-w-0 flex-1">
+            <span className="block text-xs font-semibold uppercase tracking-[0.18em] text-emerald-300/70">{done ? "Done" : "Working"}</span>
+            <span className="block truncate text-sm text-zinc-200">{current}</span>
+          </span>
+          <ChevronDown className={`h-4 w-4 shrink-0 text-zinc-500 transition ${open ? "rotate-180" : ""}`} />
+        </button>
+        {open ? (
+          <div className="border-t border-zinc-800/70 px-4 py-3 text-sm leading-6 text-zinc-400">
+            <MarkdownMessage text={details} />
+          </div>
+        ) : null}
       </div>
     </div>
   );

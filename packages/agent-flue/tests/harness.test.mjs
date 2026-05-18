@@ -61,6 +61,7 @@ test("exposes Armorer Ops tools for lifecycle, setup, vault, channels, and telem
     "armorer_job_wait",
     "armorer_job_diagnose_context",
     "armorer_agent_setup_summary",
+    "armorer_agent_setup_workflow",
     "armorer_apply_nanoclaw_setup",
     "armorer_apply_openclaw_setup",
     "armorer_vault_save_model_credential",
