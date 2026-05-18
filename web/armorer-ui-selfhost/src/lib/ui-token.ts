@@ -10,6 +10,7 @@ type PersistUiTokenOptions = {
 
 type BootstrapPayload = {
   configured?: boolean;
+  session?: boolean;
 };
 
 function emitUiTokenChange(token: string): void {
@@ -45,7 +46,8 @@ async function fetchBootstrapUiToken(): Promise<string> {
     });
     if (!res.ok) return "";
     const data = (await res.json()) as BootstrapPayload;
-    return data?.configured ? SERVER_SESSION_TOKEN : ACCESS_NOT_REQUIRED_TOKEN;
+    if (data?.session) return SERVER_SESSION_TOKEN;
+    return data?.configured ? "" : ACCESS_NOT_REQUIRED_TOKEN;
   } catch {
     return "";
   }
@@ -53,11 +55,10 @@ async function fetchBootstrapUiToken(): Promise<string> {
 
 export async function loadInitialUiToken(): Promise<string> {
   const stored = readStoredUiToken().trim();
+  const bootstrapped = await fetchBootstrapUiToken();
   if (readManualOverrideFlag() && stored) {
     return stored;
   }
-
-  const bootstrapped = await fetchBootstrapUiToken();
   if (bootstrapped) {
     return bootstrapped;
   }

@@ -362,7 +362,7 @@ export function NanoClawSetupWorkspace({ alias }: { alias: string }) {
   };
 
   const recoverSetupJob = async () => {
-    const res = await fetch("/api/jobs", { cache: "no-store" });
+    const res = await authorizedFetch("/api/jobs", { cache: "no-store" }, { token, onTokenChange: setToken });
     if (!res.ok) return null;
     const data = (await res.json().catch(() => null)) as JobsPayload | null;
     const job = latestNanoClawSetupJob(data?.jobs || [], alias);
@@ -434,7 +434,7 @@ export function NanoClawSetupWorkspace({ alias }: { alias: string }) {
     let cancelled = false;
     const poll = async () => {
       try {
-        const res = await fetch(`/api/jobs/${encodeURIComponent(providerAddonJob.jobId)}`, { cache: "no-store" });
+        const res = await authorizedFetch(`/api/jobs/${encodeURIComponent(providerAddonJob.jobId)}`, { cache: "no-store" }, { token, onTokenChange: setToken });
         if (!res.ok) {
           window.setTimeout(poll, 1800);
           return;
@@ -471,7 +471,7 @@ export function NanoClawSetupWorkspace({ alias }: { alias: string }) {
     let cancelled = false;
     const poll = async () => {
       try {
-        const res = await fetch(`/api/jobs/${encodeURIComponent(setupJob.jobId)}`, { cache: "no-store" });
+        const res = await authorizedFetch(`/api/jobs/${encodeURIComponent(setupJob.jobId)}`, { cache: "no-store" }, { token, onTokenChange: setToken });
         if (!res.ok) {
           window.setTimeout(poll, 1800);
           return;
@@ -515,7 +515,7 @@ export function NanoClawSetupWorkspace({ alias }: { alias: string }) {
     let cancelled = false;
     const poll = async () => {
       try {
-        const res = await fetch(`/api/jobs/${encodeURIComponent(pairingJob.jobId)}`, { cache: "no-store" });
+        const res = await authorizedFetch(`/api/jobs/${encodeURIComponent(pairingJob.jobId)}`, { cache: "no-store" }, { token, onTokenChange: setToken });
         if (!res.ok) {
           window.setTimeout(poll, 1800);
           return;

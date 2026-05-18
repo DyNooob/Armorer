@@ -37,7 +37,6 @@ import {
   openclawSetupSummary,
   readAgentRun,
   recordTrainingTrace,
-  revealSecretValue,
   listAgentRunEvents,
   listChatSessions,
   listArmorerAppSpecs,
@@ -384,7 +383,21 @@ export async function channelSyncPayload() {
 }
 
 export async function settingsSecretPayload(searchParams: URLSearchParams) {
-  return revealSecretValue(searchParams.get("key") || "");
+  const key = String(searchParams.get("key") || "").trim();
+  if (!key) return { ok: false, message: "Secret key is required." };
+  const summary = await settingsSummary();
+  const secrets = Array.isArray(summary.secret_settings) ? summary.secret_settings as Record<string, unknown>[] : [];
+  const secret = secrets.find((entry) => String(entry.key || "") === key);
+  if (!secret) return { ok: true, key, configured: false, masked: "", source: "" };
+  return {
+    ok: true,
+    key,
+    configured: Boolean(secret.configured),
+    masked: secret.configured ? "••••••••" : "",
+    source: String(secret.source || ""),
+    description: String(secret.description || ""),
+    aliases: Array.isArray(secret.aliases) ? secret.aliases.map(String) : [],
+  };
 }
 
 export async function settingsModelsPayload(searchParams: URLSearchParams) {

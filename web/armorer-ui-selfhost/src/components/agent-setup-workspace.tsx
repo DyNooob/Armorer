@@ -5,6 +5,8 @@ import { useEffect, useState } from "react";
 import { ArrowLeft, LoaderCircle } from "lucide-react";
 import { NanoClawSetupWorkspace } from "@/components/nanoclaw-setup-workspace";
 import { OpenClawSetupWorkspace } from "@/components/openclaw-setup-workspace";
+import { authorizedFetch } from "@/lib/authed-fetch";
+import { loadInitialUiToken } from "@/lib/ui-token";
 
 type InstalledAgent = {
   alias: string;
@@ -28,7 +30,8 @@ export function AgentSetupWorkspace({ alias }: { alias: string }) {
     const load = async () => {
       setLoading(true);
       try {
-        const res = await fetch("/api/agents/installed", { cache: "no-store" });
+        const token = await loadInitialUiToken();
+        const res = await authorizedFetch("/api/agents/installed", { cache: "no-store" }, { token });
         const data = (await res.json()) as InstalledAgentsPayload;
         if (!cancelled) {
           setAgent((data.agents || []).find((item) => item.alias === alias) || null);

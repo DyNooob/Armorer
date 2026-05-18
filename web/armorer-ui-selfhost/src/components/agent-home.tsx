@@ -876,7 +876,7 @@ export function AgentHome() {
     if (existing) window.clearTimeout(existing);
     managerSessionSaveTimers.current[sessionKey] = window.setTimeout(() => {
       delete managerSessionSaveTimers.current[sessionKey];
-      void fetch("/api/chat/history", {
+      void authorizedFetch("/api/chat/history", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -885,7 +885,7 @@ export function AgentHome() {
           title: session.title,
           messages: session.messages,
         }),
-      }).catch(() => {
+      }, { token, onTokenChange: setToken }).catch(() => {
       });
     }, 700);
   };
@@ -949,12 +949,12 @@ export function AgentHome() {
   const loadOperationalContext = async (authToken?: string) => {
     const tokenForRequest = authToken ?? token;
     const [statusResult, runtimeResult, jobsResult, agentsResult, alertsResult, runtimeEventsResult] = await Promise.allSettled([
-      fetch("/api/status", { cache: "no-store" }).then((response) => response.json()),
+      authorizedFetch("/api/status", { cache: "no-store" }, { token: tokenForRequest, onTokenChange: setToken }).then((response) => response.json()),
       authorizedFetch("/api/vault/runtime", { cache: "no-store" }, { token: tokenForRequest, onTokenChange: setToken }).then((response) => response.json()),
-      fetch("/api/jobs", { cache: "no-store" }).then((response) => response.json()),
-      fetch("/api/agents/installed", { cache: "no-store" }).then((response) => response.json()),
-      fetch("/api/alerts?sort=criticality&limit=8", { cache: "no-store" }).then((response) => response.json()),
-      fetch("/api/runtime-events?limit=8", { cache: "no-store" }).then((response) => response.json()),
+      authorizedFetch("/api/jobs", { cache: "no-store" }, { token: tokenForRequest, onTokenChange: setToken }).then((response) => response.json()),
+      authorizedFetch("/api/agents/installed", { cache: "no-store" }, { token: tokenForRequest, onTokenChange: setToken }).then((response) => response.json()),
+      authorizedFetch("/api/alerts?sort=criticality&limit=8", { cache: "no-store" }, { token: tokenForRequest, onTokenChange: setToken }).then((response) => response.json()),
+      authorizedFetch("/api/runtime-events?limit=8", { cache: "no-store" }, { token: tokenForRequest, onTokenChange: setToken }).then((response) => response.json()),
     ]);
     if (statusResult.status === "fulfilled") setStatus(statusResult.value);
     if (runtimeResult.status === "fulfilled") setVaultRuntime(runtimeResult.value);
@@ -1141,7 +1141,7 @@ export function AgentHome() {
       localStorage.setItem(MANAGER_HISTORY_KEY, JSON.stringify(storedManagerSessions));
       const matchingManagerSession = storedManagerSessions.find((entry) => entry.id === remembered);
       setManagerMessages(matchingManagerSession?.messages?.length ? matchingManagerSession.messages : defaultManagerMessages());
-      fetch(`/api/chat/history?surface=manager&sessionId=${encodeURIComponent(remembered)}`, { cache: "no-store" })
+      authorizedFetch(`/api/chat/history?surface=manager&sessionId=${encodeURIComponent(remembered)}`, { cache: "no-store" }, { token, onTokenChange: setToken })
         .then((response) => response.json())
         .then((data) => {
           const serverSessions = sortManagerSessionsByActivity(Array.isArray(data?.sessions)
@@ -1222,7 +1222,7 @@ export function AgentHome() {
     let cancelled = false;
     for (const agent of installedAgents) {
       const alias = agent.alias;
-      fetch(`/api/chat/history?surface=${encodeURIComponent(`agent:${alias}`)}&sessionId=${encodeURIComponent(alias)}`, { cache: "no-store" })
+      authorizedFetch(`/api/chat/history?surface=${encodeURIComponent(`agent:${alias}`)}&sessionId=${encodeURIComponent(alias)}`, { cache: "no-store" }, { token, onTokenChange: setToken })
         .then((response) => response.json())
         .then((data) => {
           if (cancelled || !Array.isArray(data?.messages) || !data.messages.length) return;
@@ -1241,13 +1241,13 @@ export function AgentHome() {
     return () => {
       cancelled = true;
     };
-  }, [installedAgents]);
+  }, [installedAgents, token]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
       for (const [alias, thread] of Object.entries(agentThreads)) {
         if (!thread.messages?.length) continue;
-        void fetch("/api/chat/history", {
+        void authorizedFetch("/api/chat/history", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -1256,7 +1256,7 @@ export function AgentHome() {
             title: `${alias} command thread`,
             messages: thread.messages,
           }),
-        }).catch(() => {
+        }, { token, onTokenChange: setToken }).catch(() => {
           // Do not interrupt the command UI if persistence is unavailable.
         });
       }
@@ -1312,7 +1312,7 @@ export function AgentHome() {
     const poll = async () => {
       for (const entry of jobsToWatch) {
         try {
-          const res = await fetch(`/api/jobs/${encodeURIComponent(String(entry.jobId))}`);
+          const res = await authorizedFetch(`/api/jobs/${encodeURIComponent(String(entry.jobId))}`, undefined, { token, onTokenChange: setToken });
           if (!res.ok) continue;
           const payload = (await res.json()) as JobPayload;
           if (cancelled) return;
@@ -1518,7 +1518,7 @@ export function AgentHome() {
     const pollFallback = async () => {
       if (stopped) return;
       try {
-        const res = await fetch(`/api/agent-runs/${encodeURIComponent(id)}/events?after=${lastEventId}`, { cache: "no-store" });
+        const res = await authorizedFetch(`/api/agent-runs/${encodeURIComponent(id)}/events?after=${lastEventId}`, { cache: "no-store" }, { token, onTokenChange: setToken });
         const payload = await res.json();
         if (stopped) return;
         if (Array.isArray(payload?.events)) payload.events.forEach(handleEvent);
@@ -1762,11 +1762,11 @@ export function AgentHome() {
     const nextTitle = window.prompt("Rename chat", found?.title || "");
     if (!nextTitle?.trim()) return;
     try {
-      const res = await fetch("/api/chat/history", {
+      const res = await authorizedFetch("/api/chat/history", {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ surface: "manager", sessionId: targetSessionId, title: nextTitle.trim() }),
-      });
+      }, { token, onTokenChange: setToken });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data?.message || "Rename failed.");
       setManagerSessions((current) => {
@@ -1791,9 +1791,9 @@ export function AgentHome() {
     const found = managerSessions.find((entry) => entry.id === targetSessionId);
     if (!window.confirm(`Delete "${found?.title || "this chat"}"? This removes it from Armorer chat history.`)) return;
     try {
-      const res = await fetch(`/api/chat/history?surface=manager&sessionId=${encodeURIComponent(targetSessionId)}`, {
+      const res = await authorizedFetch(`/api/chat/history?surface=manager&sessionId=${encodeURIComponent(targetSessionId)}`, {
         method: "DELETE",
-      });
+      }, { token, onTokenChange: setToken });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data?.message || "Delete failed.");
       const nextSessions = sortManagerSessionsByActivity(managerSessions.filter((entry) => entry.id !== targetSessionId));

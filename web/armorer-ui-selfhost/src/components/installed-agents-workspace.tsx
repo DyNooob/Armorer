@@ -673,9 +673,9 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
   const [nanoCodexLoginJobId, setNanoCodexLoginJobId] = useState("");
   const [openingNativeUiAlias, setOpeningNativeUiAlias] = useState("");
 
-  const fetchInstalled = async () => {
+  const fetchInstalled = async (activeToken = token) => {
     try {
-      const res = await fetch("/api/agents/installed", { cache: "no-store" });
+      const res = await authorizedFetch("/api/agents/installed", { cache: "no-store" }, { token: activeToken, onTokenChange: setToken });
       const data = (await res.json()) as InstalledAgentsPayload;
       setPayload(data);
       return data;
@@ -687,8 +687,10 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
   };
 
   useEffect(() => {
-    void loadInitialUiToken().then((value) => setToken(value));
-    void fetchInstalled();
+    void loadInitialUiToken().then((value) => {
+      setToken(value);
+      void fetchInstalled(value);
+    });
     try {
       const raw = localStorage.getItem(PENDING_INSTALL_KEY);
       if (raw) {
@@ -731,7 +733,7 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
     const poll = async () => {
       try {
         const activeJobId = pendingInstall.setupJobId || pendingInstall.jobId;
-        const res = await fetch(`/api/jobs/${encodeURIComponent(activeJobId)}`, { cache: "no-store" });
+        const res = await authorizedFetch(`/api/jobs/${encodeURIComponent(activeJobId)}`, { cache: "no-store" }, { token, onTokenChange: setToken });
         if (!res.ok) return;
         const job = (await res.json()) as JobPayload;
         if (cancelled) return;
@@ -874,7 +876,7 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
     let cancelled = false;
     const poll = async () => {
       try {
-        const res = await fetch(`/api/jobs/${encodeURIComponent(pendingUninstall.jobId)}`, { cache: "no-store" });
+        const res = await authorizedFetch(`/api/jobs/${encodeURIComponent(pendingUninstall.jobId)}`, { cache: "no-store" }, { token, onTokenChange: setToken });
         if (!res.ok) return;
         const job = (await res.json()) as JobPayload;
         if (cancelled) return;

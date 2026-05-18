@@ -45,14 +45,17 @@ export default function SupportedAgentsPage() {
   const [error, setError] = useState("");
 
   useEffect(() => {
-    void loadInitialUiToken().then((value) => setToken(value));
-    fetch("/api/agents/supported", { cache: "no-store" })
-      .then((r) => r.json())
-      .then((d) => setAgents(d.agents || []))
-      .catch(() => {
+    void loadInitialUiToken().then(async (value) => {
+      setToken(value);
+      try {
+        const res = await authorizedFetch("/api/agents/supported", { cache: "no-store" }, { token: value, onTokenChange: setToken });
+        const data = await res.json();
+        setAgents(data.agents || []);
+      } catch {
         setAgents([]);
         setError("Armorer could not load the supported agent catalog.");
-      });
+      }
+    });
   }, []);
 
   const availableCount = useMemo(() => agents.filter((agent) => INSTALLABLE_AGENT_IDS.has(agent.id)).length, [agents]);

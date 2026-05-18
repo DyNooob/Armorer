@@ -966,7 +966,7 @@ async function nanoclawRuntimeEnvForEntry(entry: AppRegistryEntry, storage?: Arm
 }
 
 function dockerClientEnv(): Record<string, string> {
-  const out: Record<string, string> = {};
+  const out: Record<string, string> = { DOCKER_BUILDKIT: "1" };
   const nodeBin = dirname(process.execPath);
   if (process.platform === "darwin") {
     const socket = join(process.env.HOME || "", ".colima", "default", "docker.sock");
@@ -1178,6 +1178,7 @@ function nanoclawDockerShellExports(): string {
   const nodePath = compatibleManagedNodeEnv(process.env.PATH || "").ARMORER_NANOCLAW_NODE_RESOLVED || process.execPath;
   const nodeBin = dirname(nodePath).replace(/"/g, "\\\"");
   return [
+    "export DOCKER_BUILDKIT=1",
     `export PATH="${nodeBin}:/opt/homebrew/bin:/opt/homebrew/sbin:$PATH"`,
     "if [ \"$(uname -s)\" = \"Darwin\" ] && [ -S \"$HOME/.colima/default/docker.sock\" ]; then",
     "  export DOCKER_CONTEXT=\"\"",

@@ -343,9 +343,14 @@ function encryptValue(key: Buffer, value: string): EncryptedValue {
 }
 
 function decryptValue(key: Buffer, value: EncryptedValue): string {
-  const decipher = createDecipheriv("aes-256-gcm", key, Buffer.from(value.iv, "base64"));
-  decipher.setAuthTag(Buffer.from(value.tag, "base64"));
-  return Buffer.concat([decipher.update(Buffer.from(value.ciphertext, "base64")), decipher.final()]).toString("utf8");
+  const iv = Buffer.from(value.iv, "base64");
+  const tag = Buffer.from(value.tag, "base64");
+  const ciphertext = Buffer.from(value.ciphertext, "base64");
+  if (iv.length !== 12) throw new Error("Invalid Armorer Vault IV length.");
+  if (tag.length !== 16) throw new Error("Invalid Armorer Vault auth tag length.");
+  const decipher = createDecipheriv("aes-256-gcm", key, iv, { authTagLength: 16 });
+  decipher.setAuthTag(tag);
+  return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8");
 }
 
 function decodeKey(raw: string): Buffer {
