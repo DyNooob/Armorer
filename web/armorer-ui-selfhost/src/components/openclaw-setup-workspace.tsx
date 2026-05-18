@@ -242,6 +242,7 @@ type ProviderAuthSession = {
 
 type WizardStep = 1 | 2 | 3 | 4 | 5 | 6;
 type ProviderAuthAction = "start" | "submit" | "cancel" | "refresh" | null;
+type OpenClawSkill = OpenClawSetupContext["options"]["skills"][number];
 
 type SetupFeedbackTone = "info" | "error";
 
@@ -250,13 +251,19 @@ function panelClass() {
 }
 
 function tonePill(label: string, tone: "good" | "warn" | "neutral" = "neutral") {
-  const toneClass =
-    tone === "good"
-      ? "border-emerald-500/20 bg-emerald-500/10 text-emerald-200"
-      : tone === "warn"
-        ? "border-amber-500/20 bg-amber-500/10 text-amber-200"
-        : "border-zinc-700 bg-zinc-900/80 text-zinc-300";
+  let toneClass = "border-zinc-700 bg-zinc-900/80 text-zinc-300";
+  if (tone === "good") {
+    toneClass = "border-emerald-500/20 bg-emerald-500/10 text-emerald-200";
+  } else if (tone === "warn") {
+    toneClass = "border-amber-500/20 bg-amber-500/10 text-amber-200";
+  }
   return <span className={`rounded-full border px-3 py-1 text-xs font-medium ${toneClass}`}>{label}</span>;
+}
+
+function skillStatusLabel(skill: OpenClawSkill): string {
+  if (skill.ready) return "Ready";
+  if (skill.status) return skill.status.replace(/_/g, " ");
+  return "Needs setup";
 }
 
 function newSetupForm(payload: OpenClawSetupPayload): OpenClawSetupForm {
@@ -1636,11 +1643,7 @@ export function OpenClawSetupWorkspace({ alias }: { alias: string }) {
                 const selected = form.enabledSkills.includes(skill.key);
                 const selectable = skill.selectable !== false;
                 const blocked = !selectable;
-                const statusLabel = skill.ready
-                  ? "Ready"
-                  : skill.status
-                    ? skill.status.replace(/_/g, " ")
-                    : "Needs setup";
+                const statusLabel = skillStatusLabel(skill);
                 const credentialGroup = selectedSkillCredentialMap[skill.key];
                 return (
                   <label

@@ -4,10 +4,10 @@ import {
   ArmorerCoreStorage,
   ArmorerCoreServer,
   ArmorerTaskProcessor,
-  getInstalledAgentDetails,
-  listInstalledAgents,
+  agentDetailsResponse,
+  agentsListResponse,
+  jobsListResponse,
   readRegistry,
-  sanitizeJobForDisplay,
   startLifecycleJob
 } from "@armorer/core";
 import { ARMORER_CONTRACT_VERSION } from "@armorer/shared";
@@ -59,10 +59,9 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
     return;
   }
   if (command === "jobs" && (subcommand === "list" || !subcommand)) {
-    const jobs = await storage.listJobs();
-    process.stdout.write(
-      JSON.stringify({ ok: true, count: jobs.length, jobs: jobs.map(sanitizeJobForDisplay) }, null, 2) + "\n"
-    );
+    const response = await jobsListResponse(storage);
+    const jobs = listData(response.data, "jobs");
+    process.stdout.write(JSON.stringify({ ok: true, count: jobs.length, jobs }, null, 2) + "\n");
     return;
   }
   if (command === "inbox" && (subcommand === "list" || !subcommand)) {
@@ -81,7 +80,8 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
     return;
   }
   if ((command === "agents" && (subcommand === "list" || !subcommand)) || command === "list") {
-    const agents = await listInstalledAgents();
+    const response = await agentsListResponse(storage);
+    const agents = listData(response.data, "agents");
     process.stdout.write(JSON.stringify({ ok: true, count: agents.length, agents }, null, 2) + "\n");
     return;
   }
@@ -92,12 +92,13 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
       process.exitCode = 2;
       return;
     }
-    const agent = await getInstalledAgentDetails(alias);
-    if (!agent) {
+    const response = await agentDetailsResponse(alias, storage);
+    if (response.status === "not_found") {
       process.stderr.write(`Agent '${alias}' is not installed.\n`);
       process.exitCode = 1;
       return;
     }
+    const agent = recordData(response.data, "agent");
     process.stdout.write(JSON.stringify({ ok: true, agent }, null, 2) + "\n");
     return;
   }
@@ -221,4 +222,20 @@ function stringArg(argv: string[], name: string): string | undefined {
 function passthroughArgs(argv: string[]): string[] | undefined {
   const index = argv.indexOf("--");
   return index === -1 ? undefined : argv.slice(index + 1);
+}
+
+function listData(data: unknown, key: string): unknown[] {
+  const record = recordValue(data);
+  const value = record?.[key];
+  return Array.isArray(value) ? value : [];
+}
+
+function recordData(data: unknown, key: string): Record<string, unknown> | null {
+  const record = recordValue(data);
+  const value = record?.[key];
+  return recordValue(value);
+}
+
+function recordValue(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 }

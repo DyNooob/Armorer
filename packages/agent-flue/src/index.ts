@@ -2,9 +2,7 @@
 
 import {
   ArmorerCoreStorage,
-  getInstalledAgentDetails,
-  listInstalledAgents,
-  sanitizeJobForDisplay,
+  routeDeterministicCorePrompt,
   type JobObservabilityParent
 } from "@armorer/core";
 import type { CoreResponse, JsonObject } from "@armorer/shared";
@@ -68,42 +66,12 @@ export class ArmorerFlueHarness implements FlueHarness {
   }
 
   private async tryDeterministicTool(turn: FlueHarnessTurn): Promise<CoreResponse | null> {
-    const prompt = turn.prompt.trim().toLowerCase();
-    if (prompt === "core status" || prompt === "status") {
-      return {
-        message: "TypeScript Core migration shim is available.",
-        data: { paths: JSON.parse(JSON.stringify(this.storage.paths)) }
-      };
-    }
-    if (["capabilities", "ops capabilities", "actions", "armorer actions"].includes(prompt)) {
-      const tools = armorerAgentToolNames();
-      return {
-        message: `Armorer Manager can call ${tools.length} Armorer Ops tool${tools.length === 1 ? "" : "s"} plus Flue local shell/filesystem tools.`,
-        data: { tools, flue_builtin_tools: flueBuiltinToolNames(), sandbox: "local" }
-      };
-    }
-    if (["jobs", "jobs list", "list jobs"].includes(prompt)) {
-      const jobs = (await this.storage.listJobs()).map(sanitizeJobForDisplay);
-      return {
-        message: `Found ${jobs.length} job${jobs.length === 1 ? "" : "s"}.`,
-        data: { jobs: JSON.parse(JSON.stringify(jobs)) }
-      };
-    }
-    if (["agents", "agents list", "list agents", "installed agents", "list installed agents"].includes(prompt)) {
-      const agents = await listInstalledAgents(this.storage.paths.configDir);
-      return {
-        message: `Found ${agents.length} installed agent${agents.length === 1 ? "" : "s"}.`,
-        data: { agents: JSON.parse(JSON.stringify(agents)) }
-      };
-    }
-    const agentMatch = prompt.match(/^(?:agent|get agent|agents get)\s+([a-z0-9_.-]+)$/i);
-    if (agentMatch) {
-      const alias = agentMatch[1];
-      const agent = await getInstalledAgentDetails(alias, this.storage.paths.configDir);
-      if (!agent) return { message: `Agent '${alias}' is not installed.`, status: "not_found" };
-      return { message: `Loaded agent '${alias}'.`, data: { agent: JSON.parse(JSON.stringify(agent)) } };
-    }
-    return null;
+    return routeDeterministicCorePrompt(turn.prompt, this.storage, {
+      capabilities: () => ({
+        tools: armorerAgentToolNames(),
+        flueBuiltinTools: flueBuiltinToolNames()
+      })
+    });
   }
 }
 

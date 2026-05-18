@@ -1,8 +1,7 @@
-import { normalizeOutboxResponse, type ArmorerTask, type CoreResponse, type JsonValue } from "@armorer/shared";
+import { normalizeOutboxResponse, type ArmorerTask, type CoreResponse } from "@armorer/shared";
 
+import { routeDeterministicCorePrompt, toJsonValue, unsupportedDeterministicPromptResponse } from "./deterministic-tools.js";
 import { inspectWithExternalArmorerGuard, type GuardInspectOptions } from "./guard.js";
-import { sanitizeJobForDisplay } from "./redaction.js";
-import { getInstalledAgentDetails, listInstalledAgents } from "./runtime.js";
 import { loadTaskSecurityConfig, verifyTaskSignature, type TaskSecurityConfig } from "./security.js";
 import { ArmorerCoreStorage } from "./storage.js";
 
@@ -139,50 +138,11 @@ export class ArmorerTaskProcessor {
   }
 
   private async routeTask(task: ArmorerTask): Promise<CoreResponse> {
-    const prompt = task.prompt.trim().toLowerCase();
-    if (matches(prompt, ["core status", "status"])) {
-      return {
-        message: "TypeScript Core migration shim is available.",
-        data: {
-          paths: toJsonValue(this.storage.paths)
-        }
-      };
-    }
-    if (matches(prompt, ["jobs list", "list jobs", "jobs"])) {
-      const jobs = (await this.storage.listJobs()).map(sanitizeJobForDisplay);
-      return {
-        message: `Found ${jobs.length} job${jobs.length === 1 ? "" : "s"}.`,
-        data: { jobs: toJsonValue(jobs) }
-      };
-    }
-    if (matches(prompt, ["agents list", "list agents", "installed agents", "list installed agents"])) {
-      const agents = await listInstalledAgents(this.storage.paths.configDir);
-      return {
-        message: `Found ${agents.length} installed agent${agents.length === 1 ? "" : "s"}.`,
-        data: { agents: toJsonValue(agents) }
-      };
-    }
-    const agentMatch = prompt.match(/^(?:agent|get agent|agents get)\s+([a-z0-9_.-]+)$/i);
-    if (agentMatch) {
-      const alias = agentMatch[1];
-      const agent = await getInstalledAgentDetails(alias, this.storage.paths.configDir);
-      if (!agent) return { message: `Agent '${alias}' is not installed.`, status: "not_found" };
-      return { message: `Loaded agent '${alias}'.`, data: { agent: toJsonValue(agent) } };
-    }
-    return {
-      message:
-        "TypeScript Core migration shim can currently handle: core status, jobs list, agents list, agents get <alias>.",
-      status: "unsupported"
-    };
+    const response = await routeDeterministicCorePrompt(task.prompt, this.storage, {
+      unsupportedResponse: unsupportedDeterministicPromptResponse()
+    });
+    return response ?? unsupportedDeterministicPromptResponse();
   }
-}
-
-function matches(value: string, candidates: string[]): boolean {
-  return candidates.includes(value);
-}
-
-function toJsonValue(value: unknown): JsonValue {
-  return JSON.parse(JSON.stringify(value)) as JsonValue;
 }
 
 function loadDefaultGuardConfig(): TaskProcessorOptions["guard"] | undefined {

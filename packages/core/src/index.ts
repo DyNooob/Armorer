@@ -20,6 +20,7 @@ export * from "./chat-store.js";
 export * from "./connections.js";
 export * from "./codex-auth.js";
 export * from "./config.js";
+export * from "./deterministic-tools.js";
 export * from "./lifecycle.js";
 export * from "./observability.js";
 export * from "./processor.js";

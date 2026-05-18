@@ -201,6 +201,18 @@ function requiresHostedProviderValidation(provider: string): boolean {
   return Boolean(String(provider || "").trim()) && !providerUsesLocalAuth(provider);
 }
 
+function providerConnectionSummary(provider: ConnectionProvider): string {
+  if (!provider.implemented) return "Coming soon";
+  if (provider.auth_type === "api_token") {
+    const workspaceCount = provider.connected_accounts.length;
+    return `${workspaceCount} workspace${workspaceCount === 1 ? "" : "s"}`;
+  }
+  if (provider.oauth_clients?.length) {
+    return `${provider.oauth_clients.length} apps · ${provider.connected_accounts.length} accounts`;
+  }
+  return "Available";
+}
+
 function normalizeLlmValidationResult(responseOk: boolean, payload: unknown): LlmValidationResult {
   const body = recordValue(payload) || {};
   const validation = recordValue(body.validation);
@@ -997,10 +1009,10 @@ export default function ConnectionsPage() {
                   >
                     <div className="absolute inset-x-4 top-0 h-px bg-gradient-to-r from-transparent via-emerald-300/40 to-transparent opacity-0 transition group-hover:opacity-100" />
                     <div className="flex items-start justify-between gap-3">
-	                      <ProviderLogo provider={provider.key} locked={!provider.implemented} />
-	                      <span className={`rounded-full border px-2 py-1 text-[11px] font-medium ${provider.implemented ? "border-emerald-500/25 text-emerald-200" : "border-zinc-700 text-zinc-500"}`}>
-	                        {provider.implemented ? provider.auth_type === "api_token" ? `${provider.connected_accounts.length} workspace${provider.connected_accounts.length === 1 ? "" : "s"}` : provider.oauth_clients?.length ? `${provider.oauth_clients.length} apps · ${provider.connected_accounts.length} accounts` : "Available" : "Coming soon"}
-	                      </span>
+                      <ProviderLogo provider={provider.key} locked={!provider.implemented} />
+                      <span className={`rounded-full border px-2 py-1 text-[11px] font-medium ${provider.implemented ? "border-emerald-500/25 text-emerald-200" : "border-zinc-700 text-zinc-500"}`}>
+                        {providerConnectionSummary(provider)}
+                      </span>
                     </div>
                     <div className="mt-4 font-semibold text-white">{provider.name}</div>
                     <p className="mt-1 line-clamp-2 text-sm leading-6 text-zinc-500">{provider.description}</p>
@@ -1838,14 +1850,29 @@ function InfoButton({ label, help }: { label: string; help: string }) {
 }
 
 function HealthPill({ label, ok, warn = false }: { label: string; ok?: boolean; warn?: boolean }) {
-  const Icon = ok ? CheckCircle2 : warn ? TriangleAlert : TriangleAlert;
+  const Icon = ok ? CheckCircle2 : TriangleAlert;
+  let shellClass = "border-zinc-800 bg-zinc-900/70";
+  let iconClass = "text-zinc-500";
+  let textClass = "text-zinc-400";
+  let status = "Needs setup";
+  if (ok) {
+    shellClass = "border-emerald-500/30 bg-emerald-500/10";
+    iconClass = "text-emerald-300";
+    textClass = "text-emerald-100";
+    status = "Healthy";
+  } else if (warn) {
+    shellClass = "border-amber-500/25 bg-amber-500/10";
+    iconClass = "text-amber-300";
+    textClass = "text-amber-100";
+    status = "Pending";
+  }
   return (
-    <div className={`rounded-lg border px-3 py-2 ${ok ? "border-emerald-500/30 bg-emerald-500/10" : warn ? "border-amber-500/25 bg-amber-500/10" : "border-zinc-800 bg-zinc-900/70"}`}>
+    <div className={`rounded-lg border px-3 py-2 ${shellClass}`}>
       <div className="flex items-center gap-2 text-xs font-medium text-zinc-300">
-        <Icon className={`h-4 w-4 ${ok ? "text-emerald-300" : warn ? "text-amber-300" : "text-zinc-500"}`} />
+        <Icon className={`h-4 w-4 ${iconClass}`} />
         {label}
       </div>
-      <div className={`mt-1 text-sm font-semibold ${ok ? "text-emerald-100" : warn ? "text-amber-100" : "text-zinc-400"}`}>{ok ? "Healthy" : warn ? "Pending" : "Needs setup"}</div>
+      <div className={`mt-1 text-sm font-semibold ${textClass}`}>{status}</div>
     </div>
   );
 }
