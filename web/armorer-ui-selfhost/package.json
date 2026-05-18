@@ -11,6 +11,7 @@
   "dependencies": {
     "@armorer/agent-flue": "workspace:^",
     "@armorer/core": "workspace:^",
+    "@armorer/shared": "workspace:^",
     "follow-redirects": "1.16.0",
     "http-proxy": "^1.18.1",
     "lucide-react": "^0.575.0",

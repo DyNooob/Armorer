@@ -5,6 +5,7 @@ import type { AppRegistryEntry } from "@armorer/shared";
 
 import { resolveArmorerAppSpec, resolveInstallRoot, type ArmorerPlaybook, type PlaybookCommand } from "./catalog.js";
 import { armorerConnectionRuntimeEnvForAgent } from "./connections.js";
+import { codexHostAuthEnv } from "./codex-auth.js";
 import { ArmorerConfigStore } from "./config.js";
 import { ArmorerJobRunner, type CommandJobResult, type JobObservabilityParent } from "./jobs.js";
 import { compatibleManagedNodeEnv, compatibleManagedNodePreflightScript } from "./node-runtime.js";
@@ -297,6 +298,7 @@ async function runtimeEnvForApp(app: AppRegistryEntry, storage?: ArmorerCoreStor
   }));
   const dockerEnv = dockerClientEnv();
   Object.assign(env, dockerEnv);
+  Object.assign(env, codexHostAuthEnv());
   Object.assign(env, compatibleManagedNodeEnv(dockerEnv.PATH || process.env.PATH || ""));
   for (const [envKey, vaultKey] of Object.entries(secretKeys || {})) {
     const value = await store.getKey(String(vaultKey || ""));
@@ -354,7 +356,7 @@ function installPreflightScript(playbook: ArmorerPlaybook): string[] {
 
 function installEnvForPlaybook(playbook: ArmorerPlaybook): Record<string, string> | undefined {
   if (playbook.id !== "nanoclaw") return undefined;
-  return compatibleManagedNodeEnv(process.env.PATH || "");
+  return { ...compatibleManagedNodeEnv(process.env.PATH || ""), ...codexHostAuthEnv() };
 }
 
 function loadAppEnv(installPath: string): Record<string, string> {

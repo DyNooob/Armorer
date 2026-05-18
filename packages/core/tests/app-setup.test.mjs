@@ -12,6 +12,7 @@ import {
   installNanoclawProviderAddon,
   nanoclawSetupSummary,
   readRegistry,
+  startNanoclawTelegramPairing,
   startLifecycleJob
 } from "../dist/index.js";
 import {
@@ -200,12 +201,68 @@ test("NanoClaw Codex add-on patches OneCLI cert mounts and provider errors befor
     assert.ok(job);
     const command = job.command;
     assert.match(command, /ARMORER_ONECLI_CERT_RELOCATION_PATCH/);
+    assert.match(command, /ARMORER_CODEX_HOME_AUTH_PATCH/);
+    assert.match(command, /ctx\.hostEnv\.ARMORER_HOST_CODEX_DIR/);
+    assert.match(command, /ctx\.hostEnv\.CODEX_HOME/);
     assert.match(command, /parseOneCliCertVolumeSpec/);
     assert.match(command, /relocateOneCliCertMounts\(args\);/);
     assert.match(command, /ARMORER_PROVIDER_ERROR_VISIBILITY_PATCH/);
     assert.match(command, /dispatchProviderError\(event, routing\);/);
     assert.ok(command.indexOf("ensureOneCliCertRelocationPatch();") < command.indexOf("corepack pnpm run build"));
+    assert.ok(command.indexOf("ensureCodexHomeAuthPatch();") < command.indexOf("corepack pnpm run build"));
     assert.ok(command.indexOf("ensureProviderErrorVisibilityPatch();") < command.indexOf("corepack pnpm run build"));
+  } finally {
+    await sleep(100);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("NanoClaw Telegram pairing restarts runtime with token before scrubbing local files", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-nanoclaw-telegram-pair-"));
+  try {
+    const configDir = join(root, "config");
+    const installDir = join(root, "nanoclaw");
+    await mkdir(configDir, { recursive: true });
+    await mkdir(installDir, { recursive: true });
+    await writeFile(join(installDir, ".env"), "WEBHOOK_PORT=49152\nNANOCLAW_PROVIDER=codex\nNANOCLAW_MODEL=gpt-5.5\n");
+    await writeFile(
+      join(configDir, "registry.json"),
+      JSON.stringify({
+        nanoclaw: {
+          name: "nanoclaw",
+          install_path: installDir,
+          agent_id: "nanoclaw",
+          install_type: "host-process",
+          app_config_state: { enabled_channels: ["telegram"] },
+          vault_provider: "armorer",
+          armorer_vault: {
+            secret_keys: { TELEGRAM_BOT_TOKEN: "NANOCLAW__TELEGRAM_BOT_TOKEN" }
+          }
+        }
+      })
+    );
+    const storage = new ArmorerCoreStorage({ configDir });
+    const store = new ArmorerConfigStore({ configDir });
+    await store.saveToVault("NANOCLAW__TELEGRAM_BOT_TOKEN", "123456:abcdefghijklmnopqrstuvwxyzABCDEFGHI", {
+      description: "NanoClaw Telegram token",
+      aliases: ["TELEGRAM_BOT_TOKEN"]
+    });
+
+    const started = await startNanoclawTelegramPairing("nanoclaw", { configDir, storage });
+    assert.equal(started.ok, true);
+
+    const job = await storage.readJob(started.job_id);
+    assert.ok(job);
+    const command = job.command;
+    assert.match(command, /Restarting NanoClaw so Telegram credentials are loaded/);
+    assert.match(command, /nohup env TELEGRAM_BOT_TOKEN=.*\$TELEGRAM_BOT_TOKEN/);
+    assert.match(command, /ARMORER_INIT_FIRST_AGENT_PROVIDER_PATCH/);
+    assert.match(command, /ensureInitFirstAgentProviderPatch\(\);/);
+    assert.match(command, /Scrubbed local NanoClaw secret files/);
+    assert.ok(command.indexOf("bash setup/add-telegram.sh") < command.indexOf("nohup env TELEGRAM_BOT_TOKEN"));
+    assert.ok(command.indexOf("nohup env TELEGRAM_BOT_TOKEN") < command.indexOf("Scrubbed local NanoClaw secret files"));
+    assert.ok(command.indexOf("Scrubbed local NanoClaw secret files") < command.indexOf("pair-telegram --intent main"));
+    assert.ok(command.indexOf("ensureInitFirstAgentProviderPatch();") < command.lastIndexOf("scripts/init-first-agent.ts"));
   } finally {
     await sleep(100);
     await rm(root, { recursive: true, force: true });

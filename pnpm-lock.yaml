@@ -65,6 +65,9 @@ importers:
       '@armorer/core':
         specifier: workspace:^
         version: link:../../packages/core
+      '@armorer/shared':
+        specifier: workspace:^
+        version: link:../../packages/shared
       follow-redirects:
         specifier: 1.16.0
         version: 1.16.0

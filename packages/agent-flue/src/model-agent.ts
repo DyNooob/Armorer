@@ -2,9 +2,6 @@ import { configureProvider } from "@flue/sdk/app";
 import { Type, type FlueEvent, type SessionStore, type ToolDef } from "@flue/sdk/client";
 import { createFlueContext, resolveModel } from "@flue/sdk/internal";
 import { createLocalSessionEnv } from "@flue/sdk/node";
-import { readFile } from "node:fs/promises";
-import { homedir } from "node:os";
-import { join } from "node:path";
 import {
   appendAgentRunEvent,
   applyNanoclawSetup,
@@ -18,6 +15,7 @@ import {
   ArmorerCoreStorage,
   createAgentRun,
   createArmorerFlueSessionStore,
+  deleteArmorerFlueSessionsForUserSession,
   deleteArmorerVaultCustomSecret,
   deleteArmorerVaultModelCredential,
   ensureArmorerChannelRuntime,
@@ -46,6 +44,7 @@ import {
   sanitizeJsonForDisplay,
   settingsSummary,
   readAgentRun,
+  readCodexAccessToken,
   startLifecycleJob,
   startArmorerVaultTelegramPairing,
   testArmorerVaultConnection,
@@ -231,17 +230,6 @@ export function includeFlueEventsInResponse(source: string): boolean {
   return String(source || "").trim().toLowerCase() !== "telegram";
 }
 
-async function readCodexAccessToken(): Promise<string> {
-  try {
-    const auth = JSON.parse(await readFile(join(homedir(), ".codex", "auth.json"), "utf8")) as {
-      tokens?: { access_token?: unknown };
-    };
-    return typeof auth.tokens?.access_token === "string" ? auth.tokens.access_token.trim() : "";
-  } catch {
-    return "";
-  }
-}
-
 export class ModelBackedArmorerAgent implements FlueFallbackAgent {
   private readonly storage: ArmorerCoreStorage;
 
@@ -327,7 +315,7 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
     appendAgentRunEvent({ configDir: this.storage.paths.configDir, runId, category: "final", message: first.message, payload: first.data || {} });
   }
 
-  private async runPrompt(turn: FlueHarnessTurn, options: { runId?: string; overridePrompt?: string } = {}): Promise<CoreResponse> {
+  private async runPrompt(turn: FlueHarnessTurn, options: { runId?: string; overridePrompt?: string; recoveredInvalidEncryptedContent?: boolean } = {}): Promise<CoreResponse> {
     const config = await this.providerConfig();
     const validation = this.validateProviderConfig(config);
     if (validation) return validation;
@@ -380,6 +368,30 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
         data
       };
     } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (!options.recoveredInvalidEncryptedContent && isInvalidEncryptedContentError(message)) {
+        const deletedSessions = deleteArmorerFlueSessionsForUserSession({
+          configDir: this.storage.paths.configDir,
+          sessionId: turn.session.id
+        });
+        if (options.runId) {
+          appendAgentRunEvent({
+            configDir: this.storage.paths.configDir,
+            runId: options.runId,
+            category: "repair_attempt",
+            message: "Reset corrupted Codex encrypted session state and retrying.",
+            payload: {
+              reason: "invalid_encrypted_content",
+              deleted_sessions: deletedSessions,
+              session_id: turn.session.id
+            }
+          });
+        }
+        return this.runPrompt(turn, {
+          ...options,
+          recoveredInvalidEncryptedContent: true
+        });
+      }
       const data: JsonObject = {
         provider: config.provider,
         flue_provider: config.flueProvider,
@@ -388,7 +400,7 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
       if (includeEventsInResponse) data.flue_events = events as unknown as JsonValue;
       return {
         status: "flue_error",
-        message: error instanceof Error ? error.message : String(error),
+        message,
         data
       };
     }
@@ -1348,6 +1360,10 @@ function jsonScalar(value: unknown): JsonValue {
 
 function truncateString(value: string, max: number): string {
   return value.length > max ? `${value.slice(0, Math.max(0, max - 24))}... [${value.length - max} more chars]` : value;
+}
+
+function isInvalidEncryptedContentError(message: string): boolean {
+  return /invalid_encrypted_content|encrypted content could not be decrypted or parsed/i.test(message);
 }
 
 function flueEventCategory(type: string): string {

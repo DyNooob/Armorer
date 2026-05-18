@@ -30,6 +30,7 @@ import {
   Wand2,
   X,
 } from "lucide-react";
+import { isTerminalAgentRunStatus } from "@armorer/shared";
 import { authorizedFetch } from "@/lib/authed-fetch";
 import { CodexLoginCard } from "@/components/codex-login-card";
 import { loadInitialUiToken } from "@/lib/ui-token";
@@ -308,6 +309,15 @@ function sqliteRuntimeNotice(payload: ChatResponse | null | undefined): RuntimeN
   return {
     message: "Armorer host SQLite runtime needs repair.",
     detail: `${payload.message} Runtime: ${node}. ${managed} ${repair}`.replace(/\s+/g, " ").trim(),
+  };
+}
+
+function codexSessionRuntimeNotice(message: string): RuntimeNotice | null {
+  const text = String(message || "").trim();
+  if (!/invalid_encrypted_content|encrypted content could not be decrypted or parsed/i.test(text)) return null;
+  return {
+    message: "Armorer reset Codex session state.",
+    detail: "Codex rejected a stale encrypted reasoning item. Armorer clears the affected provider session and retries automatically; if this notice persists, start a fresh manager chat.",
   };
 }
 
@@ -610,12 +620,11 @@ function toolStartLine(toolName: string): string {
     armorer_model_provider_models: "Checking available model choices.",
     armorer_model_verify: "Verifying the model provider.",
     armorer_vault_summary: "Checking Armorer Vault readiness.",
-    armorer_nanoclaw_setup_summary: "Checking NanoClaw setup state.",
-    armorer_nanoclaw_setup_apply: "Applying NanoClaw setup.",
-    armorer_nanoclaw_provider_setup: "Checking NanoClaw provider setup.",
-    armorer_nanoclaw_telegram_pairing: "Starting NanoClaw Telegram pairing.",
-    armorer_openclaw_setup_summary: "Checking OpenClaw setup state.",
-    armorer_openclaw_setup_apply: "Applying OpenClaw setup.",
+    armorer_agent_setup_summary: "Checking agent setup state.",
+    armorer_apply_nanoclaw_setup: "Applying NanoClaw setup.",
+    armorer_nanoclaw_provider_addon: "Checking NanoClaw provider setup.",
+    armorer_nanoclaw_telegram_pair: "Starting NanoClaw Telegram pairing.",
+    armorer_apply_openclaw_setup: "Applying OpenClaw setup.",
   };
   return known[toolName] || `Running ${humanToolName(toolName)}.`;
 }
@@ -698,7 +707,7 @@ export function AgentHome() {
 
   const [agentThreads, setAgentThreads] = useState<Record<string, AgentThreadState>>({});
   const feedRef = useRef<HTMLDivElement | null>(null);
-  const activeRunWatchers = useRef<Set<string>>(new Set());
+  const activeRunWatchers = useRef<Map<string, () => void>>(new Map());
   const sessionIdRef = useRef("");
   const managerMessagesRef = useRef<ChatMessage[]>(defaultManagerMessages());
   const managerSessionsRef = useRef<SavedSession[]>([]);
@@ -710,6 +719,8 @@ export function AgentHome() {
   useEffect(() => {
     return () => {
       if (runtimeNoticeTimer.current) window.clearTimeout(runtimeNoticeTimer.current);
+      for (const stop of activeRunWatchers.current.values()) stop();
+      activeRunWatchers.current.clear();
     };
   }, []);
 
@@ -765,9 +776,7 @@ export function AgentHome() {
       const next = typeof value === "function" ? value(current) : value;
       try {
         localStorage.setItem(CHAT_LEFT_RAIL_KEY, next ? "true" : "false");
-      } catch {
-        // Keep the preference in memory when persistence is unavailable.
-      }
+      } catch {}
       return next;
     });
   };
@@ -777,9 +786,7 @@ export function AgentHome() {
       const next = typeof value === "function" ? value(current) : value;
       try {
         localStorage.setItem(CHAT_RIGHT_INSPECTOR_KEY, next ? "true" : "false");
-      } catch {
-        // Keep the preference in memory when persistence is unavailable.
-      }
+      } catch {}
       return next;
     });
   };
@@ -789,9 +796,7 @@ export function AgentHome() {
     setRailWidth(next);
     try {
       localStorage.setItem(CHAT_LEFT_RAIL_WIDTH_KEY, String(Math.round(next)));
-    } catch {
-      // Width remains in memory when storage is unavailable.
-    }
+    } catch {}
   };
 
   const setInspectorPanelWidth = (value: number) => {
@@ -799,9 +804,7 @@ export function AgentHome() {
     setInspectorWidth(next);
     try {
       localStorage.setItem(CHAT_RIGHT_INSPECTOR_WIDTH_KEY, String(Math.round(next)));
-    } catch {
-      // Width remains in memory when storage is unavailable.
-    }
+    } catch {}
   };
 
   const startPanelResize = (side: "left" | "right", clientX: number) => {
@@ -835,9 +838,7 @@ export function AgentHome() {
     setSelectedSurfaceState(value);
     try {
       localStorage.setItem(CHAT_SURFACE_KEY, value);
-    } catch {
-      // Keep selection in memory when persistence is unavailable.
-    }
+    } catch {}
   };
 
   const setManagerSessionBusy = (targetSessionId: string, busy: boolean) => {
@@ -885,7 +886,6 @@ export function AgentHome() {
           messages: session.messages,
         }),
       }).catch(() => {
-        // Server-side chat history is a convenience cache; local state remains authoritative during the session.
       });
     }, 700);
   };
@@ -915,9 +915,7 @@ export function AgentHome() {
     setManagerSessions(nextSessions);
     try {
       localStorage.setItem(MANAGER_HISTORY_KEY, JSON.stringify(nextSessions));
-    } catch {
-      // Ignore local cache errors.
-    }
+    } catch {}
     if (active) {
       managerMessagesRef.current = nextMessages;
       setManagerMessages(nextMessages);
@@ -930,9 +928,7 @@ export function AgentHome() {
     setInspectorModeState(value);
     try {
       localStorage.setItem(CHAT_INSPECTOR_KEY, value);
-    } catch {
-      // Keep selection in memory when persistence is unavailable.
-    }
+    } catch {}
   };
 
   const openOperatorContext = () => {
@@ -946,9 +942,7 @@ export function AgentHome() {
       setContextDrawerSeen(true);
       try {
         localStorage.setItem(CHAT_CONTEXT_DRAWER_SEEN_KEY, "true");
-      } catch {
-        // Keep drawer state in memory when storage is unavailable.
-      }
+      } catch {}
     }
   };
 
@@ -1162,9 +1156,7 @@ export function AgentHome() {
           setManagerSessions(serverSessions);
           try {
             localStorage.setItem(MANAGER_HISTORY_KEY, JSON.stringify(serverSessions));
-          } catch {
-            // Keep server history in memory if local persistence is unavailable.
-          }
+          } catch {}
           if (!serverSessions.some((entry) => entry.id === remembered)) {
             setManagerMessages(defaultManagerMessages());
           }
@@ -1173,7 +1165,6 @@ export function AgentHome() {
           }
         })
         .catch(() => {
-          // Keep local fallback history if the server-side store is unavailable.
         });
 
       const rememberedOpenClaw = localStorage.getItem(OPENCLAW_SESSION_KEY) || "armorer-ui-chat";
@@ -1213,9 +1204,7 @@ export function AgentHome() {
       ].filter(Boolean).slice(0, 10);
       setOpenclawRecentSessions(nextRecentSessions);
       localStorage.setItem(OPENCLAW_RECENT_SESSIONS_KEY, JSON.stringify(nextRecentSessions));
-    } catch {
-      // Ignore storage errors and keep the in-memory value.
-    }
+    } catch {}
   }, [openclawSessionId]);
 
   useEffect(() => {
@@ -1351,9 +1340,7 @@ export function AgentHome() {
               },
             };
           });
-        } catch {
-          // Ignore transient polling failures.
-        }
+        } catch {}
       }
       if (!cancelled) window.setTimeout(poll, Number.isFinite(pollMs) && pollMs >= 500 ? pollMs : 1500);
     };
@@ -1411,9 +1398,7 @@ export function AgentHome() {
       setContextDrawerSeen(true);
       try {
         localStorage.setItem(CHAT_CONTEXT_DRAWER_SEEN_KEY, "true");
-      } catch {
-        // Keep the one-time drawer reveal in memory when persistence is unavailable.
-      }
+      } catch {}
     }
   };
 
@@ -1421,7 +1406,6 @@ export function AgentHome() {
     const id = runId.trim();
     const targetSessionId = originSessionId.trim();
     if (!id || !targetSessionId || activeRunWatchers.current.has(id)) return;
-    activeRunWatchers.current.add(id);
     setManagerSessionBusy(targetSessionId, true);
     let lastEventId = 0;
     let assistantBuffer = "";
@@ -1429,11 +1413,30 @@ export function AgentHome() {
     let flushTimer: number | null = null;
     let thinkingDetails: string[] = [];
     let lastProgressLine = "";
+    let pollTimer: number | null = null;
+    let eventSource: EventSource | null = null;
+    let stopped = false;
     const assistantStreamId = `agent-run:${id}:assistant`;
     const thinkingStreamId = `agent-run:${id}:thinking`;
 
-    const append = (message: ChatMessage) => {
-      updateManagerSessionMessages(targetSessionId, (messages) => [...messages, message]);
+    const stop = () => {
+      if (stopped) return;
+      stopped = true;
+      if (flushTimer) { window.clearTimeout(flushTimer); flushTimer = null; }
+      if (pollTimer) { window.clearTimeout(pollTimer); pollTimer = null; }
+      if (eventSource) { eventSource.close(); eventSource = null; }
+      activeRunWatchers.current.delete(id);
+    };
+    const finish = () => {
+      flushBuffers();
+      stop();
+      setManagerSessionBusy(targetSessionId, false);
+      void loadOperationalContext();
+    };
+    activeRunWatchers.current.set(id, stop);
+
+    const append = (message: ChatMessage, options: { persist?: boolean } = {}) => {
+      updateManagerSessionMessages(targetSessionId, (messages) => [...messages, message], options);
     };
     const appendProgress = (text: string) => {
       const clean = text.replace(/\s+/g, " ").trim();
@@ -1499,6 +1502,12 @@ export function AgentHome() {
       flushBuffers();
       const progress = agentRunProgressLine(event);
       if (category === "final") {
+        const runtimeNotice = codexSessionRuntimeNotice(message);
+        if (runtimeNotice) {
+          showRuntimeNotice(runtimeNotice);
+          append({ role: "system", text: runtimeNotice.detail }, { persist: false });
+          return;
+        }
         assistantTextSoFar = message;
         updateAssistantStream(message);
       } else if (progress) {
@@ -1507,43 +1516,33 @@ export function AgentHome() {
     };
 
     const pollFallback = async () => {
+      if (stopped) return;
       try {
         const res = await fetch(`/api/agent-runs/${encodeURIComponent(id)}/events?after=${lastEventId}`, { cache: "no-store" });
         const payload = await res.json();
+        if (stopped) return;
         if (Array.isArray(payload?.events)) payload.events.forEach(handleEvent);
-        const status = String(payload?.status || "").toLowerCase();
-        if (["completed", "failed", "cancelled", "waiting_input"].includes(status)) {
-          flushBuffers();
-          activeRunWatchers.current.delete(id);
-          setManagerSessionBusy(targetSessionId, false);
-          void loadOperationalContext();
+        if (isTerminalAgentRunStatus(String(payload?.status || ""))) {
+          finish();
           return;
         }
       } catch {
-        // Keep polling; the stream may reconnect after transient failures.
+        if (stopped) return;
       }
-      window.setTimeout(pollFallback, 1500);
+      pollTimer = window.setTimeout(pollFallback, 1500);
     };
 
     try {
-      const stream = new EventSource(`/api/agent-runs/${encodeURIComponent(id)}/stream`);
-      stream.addEventListener("event", (raw) => {
+      eventSource = new EventSource(`/api/agent-runs/${encodeURIComponent(id)}/stream`);
+      eventSource.addEventListener("event", (raw) => {
         try {
           handleEvent(JSON.parse((raw as MessageEvent).data) as AgentRunEventPayload);
-        } catch {
-          // Ignore malformed stream frames.
-        }
+        } catch {}
       });
-      stream.addEventListener("done", () => {
-        flushBuffers();
-        stream.close();
-        activeRunWatchers.current.delete(id);
-        setManagerSessionBusy(targetSessionId, false);
-        void loadOperationalContext();
-      });
-      stream.addEventListener("error", () => {
-        stream.close();
-        void pollFallback();
+      eventSource.addEventListener("done", finish);
+      eventSource.addEventListener("error", () => {
+        if (eventSource) { eventSource.close(); eventSource = null; }
+        if (!stopped) void pollFallback();
       });
     } catch {
       void pollFallback();

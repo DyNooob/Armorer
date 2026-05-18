@@ -1,5 +1,7 @@
 export {
   ARMORER_CONTRACT_VERSION,
+  TERMINAL_AGENT_RUN_STATUSES,
+  isTerminalAgentRunStatus,
   parseAppRegistryFile,
   parseArmorerTask,
   parseJobRecord,
@@ -16,6 +18,7 @@ export * from "./channel-runtime.js";
 export * from "./channels.js";
 export * from "./chat-store.js";
 export * from "./connections.js";
+export * from "./codex-auth.js";
 export * from "./config.js";
 export * from "./lifecycle.js";
 export * from "./observability.js";

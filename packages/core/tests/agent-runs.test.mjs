@@ -8,6 +8,7 @@ import {
   appendAgentRunEvent,
   createAgentRun,
   createArmorerFlueSessionStore,
+  deleteArmorerFlueSessionsForUserSession,
   ensureAgentRunTables,
   linkAgentRunJob,
   listAgentRunEvents,
@@ -56,6 +57,63 @@ test("Armorer Flue session store persists and deletes session data", async () =>
     assert.deepEqual(await store.load("manager:s1"), data);
     await store.delete("manager:s1");
     assert.equal(await store.load("manager:s1"), null);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Armorer Flue session cleanup removes matching internal Codex rows", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-flue-session-cleanup-"));
+  try {
+    const store = createArmorerFlueSessionStore(root);
+    await store.save('agent-session:["armorer","armorer","s1"]', { poisoned: true });
+    await store.save('agent-session:["armorer","armorer","telegram_123"]', { poisoned: "telegram" });
+    await store.save('agent-session:["armorer","armorer","s2"]', { poisoned: false });
+
+    const deleted = deleteArmorerFlueSessionsForUserSession({ configDir: root, sessionId: "s1" });
+    const deletedSanitized = deleteArmorerFlueSessionsForUserSession({ configDir: root, sessionId: "telegram:123" });
+
+    assert.equal(deleted, 1);
+    assert.equal(deletedSanitized, 1);
+    assert.equal(await store.load('agent-session:["armorer","armorer","s1"]'), null);
+    assert.equal(await store.load('agent-session:["armorer","armorer","telegram_123"]'), null);
+    assert.deepEqual(await store.load('agent-session:["armorer","armorer","s2"]'), { poisoned: false });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Armorer Flue session store preserves opaque Codex encrypted content", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-flue-session-opaque-"));
+  try {
+    const store = createArmorerFlueSessionStore(root);
+    const encryptedContent = "gAAAAAB-test-HGHU63-sk-proj-AAAAAAAAAAAAAAAAAAAAAAAA==";
+    const data = {
+      version: 3,
+      entries: [
+        {
+          type: "message",
+          message: {
+            role: "assistant",
+            content: [
+              {
+                type: "thinking",
+                thinkingSignature: JSON.stringify({
+                  id: "rs_test",
+                  type: "reasoning",
+                  encrypted_content: encryptedContent
+                })
+              }
+            ]
+          }
+        }
+      ]
+    };
+
+    await store.save("manager:s1", data);
+    assert.deepEqual(await store.load("manager:s1"), data);
+    assert.equal(JSON.stringify(await store.load("manager:s1")).includes(encryptedContent), true);
+    assert.equal(JSON.stringify(await store.load("manager:s1")).includes("[REDACTED_OPENAI_KEY]"), false);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

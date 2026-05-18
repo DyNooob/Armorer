@@ -9,6 +9,7 @@ import type { AppRegistryEntry } from "@armorer/shared";
 
 import { grantArmorerVaultConnection } from "./connections.js";
 import { ArmorerConfigStore } from "./config.js";
+import { codexAuthPresent, codexHostAuthEnv } from "./codex-auth.js";
 import { runCommandJob } from "./jobs.js";
 import { compatibleManagedNodeEnv } from "./node-runtime.js";
 import { ensureObservabilityGatewayRuntime, observabilityEnvForAgent } from "./observability.js";
@@ -697,19 +698,22 @@ export async function startNanoclawTelegramPairing(agent: string, options: Setup
     "export ARMORER_SESSION_ID=\"${ARMORER_SESSION_ID:-$(read_env ARMORER_SESSION_ID)}\"",
     "export ARMORER_TRACE_SOURCE=\"${ARMORER_TRACE_SOURCE:-$(read_env ARMORER_TRACE_SOURCE)}\"",
     "bash setup/add-telegram.sh",
-    nanoclawScrubLocalSecretsScript(),
     `mkdir -p ${sh(hostStateDir)}`,
     `pid_file=${sh(pidPath)}`,
     "pid=''",
     "[ -f \"$pid_file\" ] && pid=\"$(cat \"$pid_file\" || true)\"",
-    "if [ -z \"$pid\" ] || ! kill -0 \"$pid\" 2>/dev/null; then",
-    "  rm -f data/circuit-breaker.json data/cli.sock data/ncl.sock",
-    `  nohup env WEBHOOK_PORT="$WEBHOOK_PORT" ONECLI_URL="$ONECLI_URL" NANOCLAW_PROVIDER="$NANOCLAW_PROVIDER" PROVIDER="$PROVIDER" NANOCLAW_MODEL="$NANOCLAW_MODEL" MODEL="$MODEL" CODEX_MODEL="$CODEX_MODEL" ARMORER_OBSERVABILITY_ENDPOINT="$ARMORER_OBSERVABILITY_ENDPOINT" ARMORER_AGENT_ID="$ARMORER_AGENT_ID" ARMORER_AGENT_ALIAS="$ARMORER_AGENT_ALIAS" ARMORER_SESSION_ID="$ARMORER_SESSION_ID" ARMORER_TRACE_SOURCE="$ARMORER_TRACE_SOURCE" node dist/index.js >> ${sh(logPath)} 2>&1 &`,
-    "  pid=$!",
-    "  printf '%s' \"$pid\" > \"$pid_file\"",
-    `  node -e ${sh("const fs=require('fs'); const p=process.argv[1]; const row={pid:Number(process.argv[2]),log_path:process.argv[3],started_at:Date.now()/1000}; fs.mkdirSync(require('path').dirname(p),{recursive:true}); fs.writeFileSync(p, JSON.stringify(row,null,2)+'\\n');")} ${sh(hostStatePath)} "$pid" ${sh(logPath)}`,
-    "  sleep 5",
+    "if [ -n \"$pid\" ] && kill -0 \"$pid\" 2>/dev/null; then",
+    "  printf '%s\\n' '[armorer] Restarting NanoClaw so Telegram credentials are loaded.'",
+    "  kill \"$pid\" || true",
+    "  sleep 2",
     "fi",
+    "rm -f data/circuit-breaker.json data/cli.sock data/ncl.sock",
+    `nohup env TELEGRAM_BOT_TOKEN="$TELEGRAM_BOT_TOKEN" WEBHOOK_PORT="$WEBHOOK_PORT" ONECLI_URL="$ONECLI_URL" NANOCLAW_PROVIDER="$NANOCLAW_PROVIDER" PROVIDER="$PROVIDER" NANOCLAW_MODEL="$NANOCLAW_MODEL" MODEL="$MODEL" CODEX_MODEL="$CODEX_MODEL" ARMORER_OBSERVABILITY_ENDPOINT="$ARMORER_OBSERVABILITY_ENDPOINT" ARMORER_AGENT_ID="$ARMORER_AGENT_ID" ARMORER_AGENT_ALIAS="$ARMORER_AGENT_ALIAS" ARMORER_SESSION_ID="$ARMORER_SESSION_ID" ARMORER_TRACE_SOURCE="$ARMORER_TRACE_SOURCE" node dist/index.js >> ${sh(logPath)} 2>&1 &`,
+    "pid=$!",
+    "printf '%s' \"$pid\" > \"$pid_file\"",
+    `node -e ${sh("const fs=require('fs'); const p=process.argv[1]; const row={pid:Number(process.argv[2]),log_path:process.argv[3],started_at:Date.now()/1000}; fs.mkdirSync(require('path').dirname(p),{recursive:true}); fs.writeFileSync(p, JSON.stringify(row,null,2)+'\\n');")} ${sh(hostStatePath)} "$pid" ${sh(logPath)}`,
+    "sleep 5",
+    nanoclawScrubLocalSecretsScript(),
     "pnpm exec tsx setup/index.ts --step pair-telegram --intent main",
     nanoclawWireTelegramPairingScript(),
     nanoclawSyncProviderScript(env.NANOCLAW_PROVIDER || env.PROVIDER || "claude", env.NANOCLAW_MODEL || env.MODEL || NANOCLAW_DEFAULT_MODELS[env.NANOCLAW_PROVIDER || env.PROVIDER || "claude"] || "", env.NANOCLAW_AGENT_NAME || "Terminal Agent")
@@ -817,10 +821,6 @@ function scopedKey(scope: string, key: string): string {
 function isSecretish(key: string): boolean {
   const upper = String(key || "").toUpperCase();
   return upper.endsWith("_KEY") || upper.endsWith("_TOKEN") || upper.endsWith("_SECRET") || upper.includes("PASSWORD");
-}
-
-function codexAuthPresent(): boolean {
-  return existsSync(join(homedir(), ".codex", "auth.json"));
 }
 
 async function armorerTelegramIdentity(store: ArmorerConfigStore): Promise<JsonRecord> {
@@ -986,7 +986,8 @@ function nanoclawProcessEnv(base: Record<string, string> = dockerClientEnv()): R
   const nodeEnv = compatibleManagedNodeEnv(base.PATH || process.env.PATH || "");
   return {
     ...base,
-    ...nodeEnv
+    ...nodeEnv,
+    ...codexHostAuthEnv()
   };
 }
 
@@ -1113,6 +1114,15 @@ function nanoclawProviderAddonScript(provider: string): string {
     "  }",
     "  fs.writeFileSync(path, text);",
     "}",
+    "function ensureCodexHomeAuthPatch() {",
+    "  const path = 'src/providers/codex.ts';",
+    "  let text = fs.readFileSync(path, 'utf8');",
+    "  if (text.includes('ARMORER_CODEX_HOME_AUTH_PATCH')) return;",
+    "  const needle = \"  const hostHome = ctx.hostEnv.HOME;\\n  if (hostHome) {\\n    const hostAuth = path.join(hostHome, '.codex', 'auth.json');\\n    if (fs.existsSync(hostAuth)) {\\n      fs.copyFileSync(hostAuth, path.join(codexDir, 'auth.json'));\\n    }\\n  }\";",
+    "  const insert = \"  // ARMORER_CODEX_HOME_AUTH_PATCH\\n  const hostCodexDirs = [ctx.hostEnv.ARMORER_HOST_CODEX_DIR, ctx.hostEnv.CODEX_HOME, ctx.hostEnv.ARMORER_HOST_CODEX_LOGIN_HOME ? path.join(ctx.hostEnv.ARMORER_HOST_CODEX_LOGIN_HOME, '.codex') : '', ctx.hostEnv.HOME ? path.join(ctx.hostEnv.HOME, '.codex') : ''].filter((value): value is string => Boolean(value));\\n  for (const hostCodexDir of hostCodexDirs) {\\n    const hostAuth = path.join(hostCodexDir, 'auth.json');\\n    if (fs.existsSync(hostAuth)) {\\n      fs.copyFileSync(hostAuth, path.join(codexDir, 'auth.json'));\\n      break;\\n    }\\n  }\";",
+    "  if (!text.includes(needle)) throw new Error('Could not patch Codex auth home lookup.');",
+    "  fs.writeFileSync(path, text.replace(needle, insert));",
+    "}",
     "function ensureProviderErrorVisibilityPatch() {",
     "  const path = 'container/agent-runner/src/poll-loop.ts';",
     "  let text = fs.readFileSync(path, 'utf8');",
@@ -1153,6 +1163,7 @@ function nanoclawProviderAddonScript(provider: string): string {
     "ensureLine('container/agent-runner/src/providers/index.ts', \"import './codex.js';\");",
     "ensureAfter('container/Dockerfile', 'ARG CLAUDE_CODE_VERSION=2.1.128', 'ARG CODEX_VERSION=0.124.0');",
     "ensureDockerCliInstall('container/Dockerfile', 'pnpm install -g \"@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}\"', 'RUN --mount=type=cache,target=/root/.cache/pnpm pnpm install -g \"@openai/codex@${CODEX_VERSION}\"');",
+    "ensureCodexHomeAuthPatch();",
     "ensureOneCliCertRelocationPatch();",
     "ensureProviderErrorVisibilityPatch();",
     "NODE",
@@ -1280,6 +1291,15 @@ function nanoclawWireTelegramPairingScript(): string {
     "node --input-type=module <<'NODE'",
     "import fs from 'node:fs';",
     "import { spawnSync } from 'node:child_process';",
+    "function ensureInitFirstAgentProviderPatch() {",
+    "  const scriptPath = 'scripts/init-first-agent.ts';",
+    "  let text = fs.readFileSync(scriptPath, 'utf8');",
+    "  if (text.includes('ARMORER_INIT_FIRST_AGENT_PROVIDER_PATCH')) return;",
+    "  const needle = \"  initGroupFilesystem(ag, {\\n    instructions:\\n      `# ${args.agentName}\\\\n\\\\n` +\\n      `You are ${args.agentName}, a personal NanoClaw agent for ${args.displayName}. ` +\\n      'When the user first reaches out (or you receive a system welcome prompt), introduce yourself briefly and invite them to chat. Keep replies concise.',\\n  });\";",
+    "  const insert = `${needle}\\n\\n  // ARMORER_INIT_FIRST_AGENT_PROVIDER_PATCH\\n  const setupProvider = process.env.NANOCLAW_PROVIDER || process.env.PROVIDER || '';\\n  const setupModel = process.env.NANOCLAW_MODEL || process.env.MODEL || process.env.CODEX_MODEL || '';\\n  const setupAssistantName = process.env.NANOCLAW_AGENT_NAME || args.agentName;\\n  if (setupProvider || setupModel || setupAssistantName) {\\n    updateContainerConfigScalars(ag.id, {\\n      provider: setupProvider || undefined,\\n      model: setupModel || undefined,\\n      assistant_name: setupAssistantName || undefined,\\n    });\\n  }`;",
+    "  if (!text.includes(needle)) throw new Error('Could not patch init-first-agent provider sync point.');",
+    "  fs.writeFileSync(scriptPath, text.replace(needle, insert));",
+    "}",
     "const path = 'data/telegram-pairings.json';",
     "const raw = fs.existsSync(path) ? JSON.parse(fs.readFileSync(path, 'utf8')) : { pairings: [] };",
     "const consumed = [...(Array.isArray(raw.pairings) ? raw.pairings : [])].reverse().find((item) => item?.status === 'consumed' && item?.consumed?.platformId);",
@@ -1289,6 +1309,7 @@ function nanoclawWireTelegramPairingScript(): string {
     "const userId = adminUserId ? `telegram:${adminUserId}` : platformId;",
     "const displayName = process.env.NANOCLAW_DISPLAY_NAME || process.env.USER || 'Operator';",
     "const agentName = process.env.NANOCLAW_AGENT_NAME || 'Terminal Agent';",
+    "ensureInitFirstAgentProviderPatch();",
     "const result = spawnSync('pnpm', ['exec', 'tsx', 'scripts/init-first-agent.ts', '--channel', 'telegram', '--user-id', userId, '--platform-id', platformId, '--display-name', displayName, '--agent-name', agentName, '--role', 'owner'], { stdio: 'inherit', env: process.env });",
     "if (result.status) process.exit(result.status);",
     "console.log(`[armorer] Wired Telegram ${platformId} to NanoClaw agent ${agentName}.`);",

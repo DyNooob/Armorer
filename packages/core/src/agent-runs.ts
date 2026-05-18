@@ -4,14 +4,15 @@ import { dirname, join } from "node:path";
 
 import Database from "better-sqlite3";
 
-import type {
-  AgentRunEvent,
-  AgentRunEventCategory,
-  AgentRunJobLink,
-  AgentRunRecord,
-  AgentRunStatus,
-  JsonObject,
-  JsonValue
+import {
+  isTerminalAgentRunStatus,
+  type AgentRunEvent,
+  type AgentRunEventCategory,
+  type AgentRunJobLink,
+  type AgentRunRecord,
+  type AgentRunStatus,
+  type JsonObject,
+  type JsonValue
 } from "@armorer/shared";
 
 import { sanitizeJsonForDisplay, sanitizeTextForDisplay } from "./redaction.js";
@@ -60,6 +61,10 @@ export interface ListAgentRunEventsInput extends AgentRunStoreOptions {
   runId: string;
   after?: number;
   limit?: number;
+}
+
+export interface DeleteArmorerFlueSessionsForUserSessionInput extends AgentRunStoreOptions {
+  sessionId: string;
 }
 
 export interface AgentRunDetails extends AgentRunRecord {
@@ -113,7 +118,7 @@ export function updateAgentRun(input: UpdateAgentRunInput): AgentRunRecord | nul
   const finalMessage = input.finalMessage ?? current.final_message ?? "";
   const repairAttempts = input.repairAttempts ?? current.repair_attempts;
   const metadata = input.metadata ?? current.metadata ?? {};
-  const completedAt = input.completed || ["completed", "failed", "cancelled", "waiting_input"].includes(String(status))
+  const completedAt = input.completed || isTerminalAgentRunStatus(status)
     ? current.completed_at || now
     : current.completed_at || null;
   db.prepare(`
@@ -238,11 +243,12 @@ export function createArmorerFlueSessionStore(configDir?: string): ArmorerSessio
     async save(id: string, data: unknown): Promise<void> {
       const db = openAgentDb(configDir);
       const now = Date.now() / 1000;
+      const dataJson = JSON.stringify(data ?? null);
       db.prepare(`
         INSERT INTO armorer_flue_sessions (id, data_json, created_at, updated_at)
         VALUES (?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET data_json = excluded.data_json, updated_at = excluded.updated_at
-      `).run(id, JSON.stringify(sanitizeJsonForDisplay(data as unknown as JsonValue) as JsonValue), now, now);
+      `).run(id, dataJson, now, now);
     },
     async load(id: string): Promise<unknown | null> {
       const db = openAgentDb(configDir);
@@ -257,18 +263,38 @@ export function createArmorerFlueSessionStore(configDir?: string): ArmorerSessio
   };
 }
 
-export function ensureAgentRunTables(configDir?: string): void {
-  openAgentDb(configDir).close();
+export function deleteArmorerFlueSessionsForUserSession(input: DeleteArmorerFlueSessionsForUserSessionInput): number {
+  const sessionId = String(input.sessionId || "").trim();
+  if (!sessionId) return 0;
+  const db = openAgentDb(input.configDir);
+  const flueSessionName = flueSafeSessionName(sessionId);
+  const escapedSessionId = escapeSqlLike(flueSessionName);
+  const info = db.prepare(`
+    DELETE FROM armorer_flue_sessions
+    WHERE id = ?
+       OR id = ?
+       OR id LIKE ? ESCAPE '\\'
+  `).run(sessionId, flueSessionName, `%"${escapedSessionId}"%`);
+  return Number(info.changes || 0);
 }
+
+export function ensureAgentRunTables(configDir?: string): void {
+  openAgentDb(configDir);
+}
+
+const agentDbCache = new Map<string, Db>();
 
 function openAgentDb(configDir?: string): Db {
   const resolved = resolveArmorerConfigDir(configDir);
   const dbPath = join(resolved, "armorer.db");
+  const cached = agentDbCache.get(dbPath);
+  if (cached && cached.open) return cached;
   mkdirSync(dirname(dbPath), { recursive: true });
   const db = new Database(dbPath);
   db.pragma("journal_mode = WAL");
   db.pragma("busy_timeout = 5000");
   migrate(db);
+  agentDbCache.set(dbPath, db);
   return db;
 }
 
@@ -314,6 +340,14 @@ function migrate(db: Db): void {
       updated_at REAL NOT NULL
     );
   `);
+}
+
+function escapeSqlLike(value: string): string {
+  return value.replace(/[\\%_]/g, (match) => `\\${match}`);
+}
+
+function flueSafeSessionName(sessionId: string): string {
+  return sessionId.trim().replace(/[^a-zA-Z0-9_.-]+/g, "_") || "default";
 }
 
 function rowToRun(row: unknown): AgentRunRecord {

@@ -104,6 +104,17 @@ export type AgentRunStatus =
   | "cancelled"
   | string;
 
+export const TERMINAL_AGENT_RUN_STATUSES: readonly AgentRunStatus[] = [
+  "completed",
+  "failed",
+  "cancelled",
+  "waiting_input"
+];
+
+export function isTerminalAgentRunStatus(status: unknown): boolean {
+  return TERMINAL_AGENT_RUN_STATUSES.includes(String(status || "").toLowerCase());
+}
+
 export type AgentRunEventCategory =
   | "assistant_text"
   | "thinking"
