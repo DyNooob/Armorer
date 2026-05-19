@@ -9,6 +9,12 @@ import { promisify } from "node:util";
 import { armorerChannelsSummary, startArmorerChannelPairing, unpairArmorerChannel, updateArmorerChannels } from "./channels.js";
 import { ensureObservabilityGatewayRuntime } from "./observability.js";
 import {
+  armorerGuardStatus,
+  defaultArmorerGuardSettings,
+  loadArmorerGuardSettings,
+  saveArmorerGuardSettings
+} from "./guard.js";
+import {
   armorerVaultConnectionsSummary,
   completeArmorerConnectionOAuth,
   deleteArmorerConnectionOAuthClient,
@@ -375,7 +381,7 @@ export async function settingsSummary(options: ArmorerConfigStoreOptions = {}): 
     });
   }
 
-  const guardSettings = await loadGuardSettings(store.configDir);
+  const guardSettings = await loadArmorerGuardSettings(store.configDir);
   const armorerVault = await store.armorerVault.summary();
   return {
     ok: true,
@@ -709,7 +715,7 @@ export async function unpairArmorerVaultTelegram(options: ArmorerConfigStoreOpti
 
 export async function updateSettings(payload: JsonRecord, options: UpdateSettingsOptions = {}): Promise<JsonRecord> {
   const store = new ArmorerConfigStore(options);
-  const guardSettings = await loadGuardSettings(store.configDir);
+  const guardSettings = await loadArmorerGuardSettings(store.configDir);
   const llm = recordValue(payload.llm);
   if (llm) {
     if (!options.skipLlmValidation) {
@@ -811,12 +817,14 @@ export async function updateSettings(payload: JsonRecord, options: UpdateSetting
       "block_on_flags",
       "disabled_alert_flags",
       "input_scanners",
-      "output_scanners"
+      "output_scanners",
+      "mcp_proxy_enabled",
+      "binary_path"
     ]) {
       if (key in security) guardSettings[key] = security[key];
     }
   }
-  await saveGuardSettings(store.configDir, guardSettings);
+  await saveArmorerGuardSettings(guardSettings, store.configDir);
   const summary = await settingsSummary(options);
   if (telegramRestartRequired) {
     summary.message = "Telegram settings were saved. Restart the Telegram gateway for the change to take effect.";
@@ -871,6 +879,23 @@ async function structuredSettingsPayload(
   const telegramToken = await store.getArmorerTelegramBotToken();
   const telegramShortcuts = telegramShortcutCommands();
   const codexAuthenticated = codexAuthPresent();
+  const guardDefaults = defaultArmorerGuardSettings();
+  const effectiveGuardSettings = { ...guardDefaults, ...guardSettings };
+  const guardStatus = await armorerGuardStatus({ configDir: store.configDir }).catch((error) => ({
+    ok: false,
+    available: false,
+    enabled: false,
+    status: "error",
+    binary_path: String(effectiveGuardSettings.binary_path || process.env.ARMORER_GUARD_BIN || ""),
+    version: String(effectiveGuardSettings.version || ""),
+    required_version: "0.2.4",
+    install_source: String(effectiveGuardSettings.install_source || ""),
+    last_checked_at: String(effectiveGuardSettings.last_checked_at || ""),
+    last_error: error instanceof Error ? error.message : String(error),
+    message: "Armorer Guard status check failed.",
+    config_dir: store.configDir,
+    guard_home: ""
+  }));
   return {
     llm: {
       provider,
@@ -920,16 +945,18 @@ async function structuredSettingsPayload(
     },
     channels: await armorerChannelsSummary({ configDir: store.configDir }),
     security: {
-      guard_enabled: Boolean(guardSettings.guard_enabled ?? guardSettings.alerting_enabled ?? true),
-      alerting_enabled: Boolean(guardSettings.alerting_enabled ?? true),
-      proactive_security_enabled: Boolean(guardSettings.proactive_security_enabled ?? false),
-      alert_confidence_threshold: guardSettings.alert_confidence_threshold ?? 0.0,
-      input_block_enabled: Boolean(guardSettings.input_block_enabled ?? true),
-      input_block_confidence_threshold: guardSettings.input_block_confidence_threshold ?? 0.85,
-      block_on_flags: Array.isArray(guardSettings.block_on_flags) ? guardSettings.block_on_flags : [],
-      disabled_alert_flags: Array.isArray(guardSettings.disabled_alert_flags) ? guardSettings.disabled_alert_flags : [],
-      input_scanners: recordValue(guardSettings.input_scanners) || {},
-      output_scanners: recordValue(guardSettings.output_scanners) || {}
+      guard_status: guardStatus,
+      guard_enabled: Boolean(effectiveGuardSettings.guard_enabled ?? effectiveGuardSettings.alerting_enabled ?? true),
+      alerting_enabled: Boolean(effectiveGuardSettings.alerting_enabled ?? true),
+      proactive_security_enabled: Boolean(effectiveGuardSettings.proactive_security_enabled ?? false),
+      alert_confidence_threshold: effectiveGuardSettings.alert_confidence_threshold ?? 0.0,
+      input_block_enabled: Boolean(effectiveGuardSettings.input_block_enabled ?? true),
+      input_block_confidence_threshold: effectiveGuardSettings.input_block_confidence_threshold ?? 0.85,
+      block_on_flags: Array.isArray(effectiveGuardSettings.block_on_flags) ? effectiveGuardSettings.block_on_flags : [],
+      disabled_alert_flags: Array.isArray(effectiveGuardSettings.disabled_alert_flags) ? effectiveGuardSettings.disabled_alert_flags : [],
+      input_scanners: recordValue(effectiveGuardSettings.input_scanners) || {},
+      output_scanners: recordValue(effectiveGuardSettings.output_scanners) || {},
+      mcp_proxy_enabled: Boolean(effectiveGuardSettings.mcp_proxy_enabled ?? true)
     },
     advanced: {
       non_secret_settings: nonSecretSettings,
@@ -975,20 +1002,6 @@ function normalizeVault(raw: unknown): VaultPayload {
 
 function emptyVault(): VaultPayload {
   return { keys: {}, secrets: {}, secret_refs: {}, secret_sources: {} };
-}
-
-async function loadGuardSettings(configDir: string): Promise<JsonRecord> {
-  const path = join(configDir, "guard_settings.json");
-  if (!existsSync(path)) return {};
-  try {
-    return recordValue(JSON.parse(await readFile(path, "utf8"))) || {};
-  } catch {
-    return {};
-  }
-}
-
-async function saveGuardSettings(configDir: string, settings: JsonRecord): Promise<void> {
-  await writeJsonAtomic(join(configDir, "guard_settings.json"), settings);
 }
 
 async function validateLlmSettingsMutation(

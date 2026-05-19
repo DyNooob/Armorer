@@ -1,12 +1,13 @@
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 
-import type { AppRegistryEntry } from "@armorer/shared";
+import type { AppRegistryEntry, JsonObject } from "@armorer/shared";
 
 import { resolveArmorerAppSpec, resolveInstallRoot, type ArmorerPlaybook, type PlaybookCommand } from "./catalog.js";
 import { armorerConnectionRuntimeEnvForAgent } from "./connections.js";
 import { codexHostAuthEnv } from "./codex-auth.js";
 import { ArmorerConfigStore } from "./config.js";
+import { armorerGuardRuntimeEnv, armorerGuardStatus, defaultArmorerGuardSettings, loadArmorerGuardSettings } from "./guard.js";
 import { ArmorerJobRunner, type CommandJobResult, type JobObservabilityParent } from "./jobs.js";
 import { compatibleManagedNodeEnv, compatibleManagedNodePreflightScript } from "./node-runtime.js";
 import { emitObservabilityEvent, ensureObservabilityGatewayRuntime, observabilityEnvForAgent } from "./observability.js";
@@ -104,12 +105,12 @@ async function startInstallJob(options: LifecycleJobOptions): Promise<CommandJob
     onComplete: async (completed) => {
       await recordLifecycleObservability("install", alias, playbook.id, completed, options.storage);
       if (completed.ok) {
-        await upsertRegistryEntry(registryEntryForInstall(alias, installDir, playbook), options.storage?.paths.configDir);
+        await upsertRegistryEntry(await registryEntryForInstallWithGuard(alias, installDir, playbook, options.storage?.paths.configDir), options.storage?.paths.configDir);
       }
     }
   });
   if (result.ok && result.returncode === 0) {
-    await upsertRegistryEntry(registryEntryForInstall(alias, installDir, playbook), options.storage?.paths.configDir);
+    await upsertRegistryEntry(await registryEntryForInstallWithGuard(alias, installDir, playbook, options.storage?.paths.configDir), options.storage?.paths.configDir);
   }
   return result;
 }
@@ -268,11 +269,12 @@ async function startHostProcessRunJob(app: AppRegistryEntry, options: LifecycleJ
 async function runtimeEnvForApp(app: AppRegistryEntry, storage?: ArmorerCoreStorage): Promise<Record<string, string>> {
   const configDir = storage?.paths.configDir;
   const connectionEnv = await armorerConnectionRuntimeEnvForAgent(app.name, { configDir });
-  if (String(app.agent_id || "").toLowerCase() !== "nanoclaw") return connectionEnv;
+  const guardEnv = await armorerGuardRuntimeEnv(configDir).catch(() => ({}));
+  if (String(app.agent_id || "").toLowerCase() !== "nanoclaw") return { ...connectionEnv, ...guardEnv };
   const vault = recordValue(app.armorer_vault);
   const secretKeys = recordValue(vault?.secret_keys);
   const store = new ArmorerConfigStore({ configDir });
-  const env: Record<string, string> = { ...connectionEnv };
+  const env: Record<string, string> = { ...connectionEnv, ...guardEnv };
   const appEnv = loadAppEnv(app.install_path);
   for (const key of [
     "WEBHOOK_PORT",
@@ -402,6 +404,32 @@ function registryEntryForInstall(alias: string, installDir: string, playbook: Ar
     skills_enabled: [],
     app_config_state: {},
     schema_version: 1
+  };
+}
+
+async function registryEntryForInstallWithGuard(alias: string, installDir: string, playbook: ArmorerPlaybook, configDir?: string): Promise<AppRegistryEntry> {
+  return {
+    ...registryEntryForInstall(alias, installDir, playbook),
+    guard: await guardStateForRegistry(configDir) as JsonObject
+  };
+}
+
+async function guardStateForRegistry(configDir?: string): Promise<JsonObject> {
+  const settings = { ...defaultArmorerGuardSettings(), ...(await loadArmorerGuardSettings(configDir)) };
+  const status = await armorerGuardStatus({ configDir }).catch((error) => ({
+    available: false,
+    enabled: false,
+    binary_path: "",
+    version: "",
+    last_error: error instanceof Error ? error.message : String(error)
+  }));
+  return {
+    available: Boolean(status.available),
+    enabled: Boolean(settings.guard_enabled ?? true) && String(process.env.ARMORER_TS_GUARD_ENABLED || "").trim().toLowerCase() !== "false",
+    mcp_proxy_enabled: Boolean(settings.mcp_proxy_enabled ?? true),
+    binary_path: String(status.binary_path || settings.binary_path || process.env.ARMORER_GUARD_BIN || ""),
+    version: String(status.version || settings.version || ""),
+    last_error: String(status.last_error || settings.last_error || "")
   };
 }
 

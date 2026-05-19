@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { chmod, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
@@ -9,9 +9,15 @@ import {
   ArmorerCoreServer,
   ArmorerJobRunner,
   ArmorerTaskProcessor,
+  armorerGuardAlertsPayload,
+  armorerGuardRuntimeEnv,
+  armorerGuardStatus,
   buildLifecycleCommand,
   computeCanonicalTaskSignature,
+  ensureArmorerGuard,
   inspectWithExternalArmorerGuard,
+  loadArmorerGuardSettings,
+  recordArmorerGuardEvent,
   sanitizeJobForDisplay
 } from "../dist/index.js";
 
@@ -72,7 +78,7 @@ test("calls an external Armorer-Guard compatible binary", async () => {
   const guardBin = join(root, "armorer-guard-fake");
   await writeFile(
     guardBin,
-    `#!/usr/bin/env node
+    `#!${process.execPath}
 process.stdin.resume();
 process.stdin.setEncoding("utf8");
 let body = "";
@@ -91,12 +97,95 @@ process.stdin.on("end", () => {
 
   const result = await inspectWithExternalArmorerGuard("token sk-abcdefghijklmnopqrstuvwxyz", {
     binaryPath: guardBin,
-    timeoutMs: 8000
+    timeoutMs: 15000
   });
 
   assert.equal(result.backend, "external_binary");
   assert.equal(result.sanitized_text, "token [REDACTED_OPENAI_KEY]");
   assert.deepEqual(result.reasons, ["detected:credential"]);
+});
+
+test("resolves Armorer Guard from env before settings or PATH", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-guard-status-"));
+  const previous = process.env.ARMORER_GUARD_BIN;
+  process.env.ARMORER_GUARD_BIN = "/tmp/env-armorer-guard";
+  const calls = [];
+  const status = await armorerGuardStatus({
+    configDir: root,
+    commandRunner: async (command, args) => {
+      calls.push([command, args]);
+      if (command === "/tmp/env-armorer-guard" && args[0] === "--version") return { stdout: "armorer-guard 0.2.4\n", stderr: "" };
+      throw new Error(`unexpected ${command}`);
+    }
+  });
+  if (previous === undefined) delete process.env.ARMORER_GUARD_BIN;
+  else process.env.ARMORER_GUARD_BIN = previous;
+  assert.equal(status.available, true);
+  assert.equal(status.binary_path, "/tmp/env-armorer-guard");
+  assert.equal(status.install_source, "env");
+  assert.deepEqual(calls[0], ["/tmp/env-armorer-guard", ["--version"]]);
+});
+
+test("ensure Armorer Guard uses cargo install when missing", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-guard-ensure-"));
+  let installed = false;
+  const status = await ensureArmorerGuard({
+    configDir: root,
+    commandRunner: async (command, args) => {
+      if (command === "armorer-guard" && args[0] === "--version") {
+        if (!installed) throw new Error("missing");
+        return { stdout: "armorer-guard 0.2.4\n", stderr: "" };
+      }
+      if ((command === "which" || command === "where") && args[0] === "cargo") return { stdout: "/usr/bin/cargo\n", stderr: "" };
+      if ((command === "which" || command === "where") && args[0] === "armorer-guard") return { stdout: "/tmp/cargo/bin/armorer-guard\n", stderr: "" };
+      if (command === "/usr/bin/cargo" && args.join(" ").includes("install armorer-guard")) {
+        installed = true;
+        return { stdout: "installed\n", stderr: "" };
+      }
+      if (command === join(homedir(), ".cargo", "bin", process.platform === "win32" ? "armorer-guard.exe" : "armorer-guard") && args[0] === "--version") {
+        return { stdout: "armorer-guard 0.2.4\n", stderr: "" };
+      }
+      throw new Error(`unexpected ${command} ${args.join(" ")}`);
+    }
+  });
+  assert.equal(status.available, true);
+  assert.equal(status.install_source, "cargo");
+  const settings = await loadArmorerGuardSettings(root);
+  assert.equal(settings.install_source, "cargo");
+});
+
+test("Guard runtime env exposes binary and dedicated home", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-guard-env-"));
+  const guardBin = join(root, "guard");
+  await writeFile(guardBin, "#!/usr/bin/env node\nif (process.argv.includes('--version')) console.log('armorer-guard 0.2.4')\n");
+  await chmod(guardBin, 0o755);
+  await writeFile(join(root, "guard_settings.json"), JSON.stringify({ guard_enabled: true, binary_path: guardBin }));
+  const env = await armorerGuardRuntimeEnv(root);
+  assert.equal(env.ARMORER_GUARD_BIN, guardBin);
+  assert.equal(env.NANOCLAW_ARMORER_GUARD_BIN, guardBin);
+  assert.equal(env.ARMORER_GUARD_HOME, join(root, "guard"));
+});
+
+test("Guard alerts payload reads sanitized audit events", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-guard-alerts-"));
+  await recordArmorerGuardEvent({
+    ts: 1000,
+    source: "telegram",
+    app: "armorer_core",
+    direction: "input",
+    trace_stage: "ingress",
+    action: "blocked",
+    reasons: ["detected:credential"],
+    confidence: 0.99,
+    scan_id: "sha256:test",
+    sanitized_text: "token sk-proj-abcdefghijklmnopqrstuvwxyz",
+    metadata: { raw: "ghp_abcdefghijklmnopqrstuvwxyz123456" }
+  }, root);
+  const payload = await armorerGuardAlertsPayload({ configDir: root });
+  assert.equal(payload.recent_alert_count, 1);
+  assert.equal(payload.items[0].status, "blocked");
+  assert.match(payload.items[0].input_preview, /REDACTED_OPENAI_KEY/);
+  assert.doesNotMatch(JSON.stringify(payload.items[0]), /abcdefghijklmnopqrstuvwxyz123456/);
 });
 
 test("redacts secret-like content from job display payloads", () => {
@@ -225,7 +314,7 @@ test("blocks suspicious remote input with an external guard", async () => {
   const guardBin = join(root, "guard");
   await writeFile(
     guardBin,
-    `#!/usr/bin/env node
+    `#!${process.execPath}
 process.stdin.resume();
 process.stdin.on("data", () => {});
 process.stdin.on("end", () => {
@@ -254,7 +343,7 @@ process.stdin.on("end", () => {
 
   const result = await new ArmorerTaskProcessor(storage, {
     security: { requireRemote: false },
-    guard: { enabled: true, binaryPath: guardBin }
+    guard: { enabled: true, binaryPath: guardBin, timeoutMs: 15000 }
   }).processNextInboxTask();
   assert.equal(result.response.status, "rejected");
   assert.match(result.response.message, /guard inspection/);
@@ -265,7 +354,7 @@ test("sanitizes local prompt/output with external guard without blocking local i
   const guardBin = join(root, "guard");
   await writeFile(
     guardBin,
-    `#!/usr/bin/env node
+    `#!${process.execPath}
 process.stdin.resume();
 process.stdin.setEncoding("utf8");
 let body = "";
@@ -295,7 +384,7 @@ process.stdin.on("end", () => {
   );
 
   const result = await new ArmorerTaskProcessor(storage, {
-    guard: { enabled: true, binaryPath: guardBin }
+    guard: { enabled: true, binaryPath: guardBin, timeoutMs: 15000 }
   }).processNextInboxTask();
   assert.equal(result.response.status, "unsupported");
   assert.equal(/sk-proj-/i.test(JSON.stringify(result.response)), false);

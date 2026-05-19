@@ -36,6 +36,7 @@ export interface InstalledAgentSummary {
   channels_enabled: string[];
   skills_enabled: string[];
   status: AgentStatus;
+  guard?: JsonObject;
 }
 
 export interface AgentDetails extends InstalledAgentSummary {
@@ -66,6 +67,7 @@ export async function listInstalledAgents(configDir?: string): Promise<Installed
     managed_files: app.managed_files || [],
     channels_enabled: app.channels_enabled || [],
     skills_enabled: app.skills_enabled || [],
+    guard: sanitizeJsonForDisplay(app.guard || {}) as JsonObject,
     status: statusMap[app.name] || notRunningStatus()
   }));
 }
@@ -90,6 +92,7 @@ export async function getInstalledAgentDetails(alias: string, configDir?: string
     skills_enabled: app.skills_enabled || [],
     capabilities: app.capabilities || [],
     app_config_state: sanitizeJsonForDisplay(app.app_config_state || {}) as JsonObject,
+    guard: sanitizeJsonForDisplay(app.guard || {}) as JsonObject,
     status: statusMap[app.name] || notRunningStatus()
   };
 }

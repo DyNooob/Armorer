@@ -6,6 +6,11 @@ import {
   ArmorerTaskProcessor,
   agentDetailsResponse,
   agentsListResponse,
+  armorerGuardFeedbackExport,
+  armorerGuardFeedbackRecord,
+  armorerGuardFeedbackStats,
+  armorerGuardStatus,
+  ensureArmorerGuard,
   jobsListResponse,
   readRegistry,
   startLifecycleJob
@@ -14,6 +19,12 @@ import { ARMORER_CONTRACT_VERSION } from "@armorer/shared";
 
 declare const process: {
   argv: string[];
+  stdin: {
+    setEncoding(value: string): void;
+    on(event: "data", listener: (chunk: string) => void): void;
+    on(event: "end", listener: () => void): void;
+    resume(): void;
+  };
   stdout: { write(value: string): void };
   stderr: { write(value: string): void };
   exitCode?: number;
@@ -28,6 +39,34 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
   }
   const storage = new ArmorerCoreStorage();
   const [command, subcommand] = argv;
+  if (command === "guard") {
+    if (subcommand === "status" || !subcommand) {
+      process.stdout.write(JSON.stringify(await armorerGuardStatus({ configDir: storage.paths.configDir }), null, 2) + "\n");
+      return;
+    }
+    if (subcommand === "ensure") {
+      process.stdout.write(JSON.stringify(await ensureArmorerGuard({ configDir: storage.paths.configDir }), null, 2) + "\n");
+      return;
+    }
+    if (subcommand === "feedback-record") {
+      const input = await readStdin();
+      const output = await armorerGuardFeedbackRecord(input, { configDir: storage.paths.configDir });
+      process.stdout.write(output.endsWith("\n") ? output : `${output}\n`);
+      return;
+    }
+    if (subcommand === "feedback-stats") {
+      process.stdout.write(JSON.stringify(await armorerGuardFeedbackStats({ configDir: storage.paths.configDir }), null, 2) + "\n");
+      return;
+    }
+    if (subcommand === "feedback-export") {
+      const output = await armorerGuardFeedbackExport(argv.includes("--reviewed-only"), { configDir: storage.paths.configDir });
+      process.stdout.write(output.endsWith("\n") ? output : `${output}\n`);
+      return;
+    }
+    process.stderr.write("Usage: armorer guard status|ensure|feedback-record|feedback-stats|feedback-export [--reviewed-only]\n");
+    process.exitCode = 2;
+    return;
+  }
   if (command === "core" && subcommand === "status") {
     await storage.ensureDirs();
     process.stdout.write(
@@ -188,6 +227,11 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
       "  core process-once",
       "  core process-all",
       "  core serve [--poll-ms N] [--max-iterations N]",
+      "  guard status",
+      "  guard ensure",
+      "  guard feedback-record",
+      "  guard feedback-stats",
+      "  guard feedback-export [--reviewed-only]",
       "  list",
       "  jobs list",
       "  inbox list",
@@ -238,4 +282,16 @@ function recordData(data: unknown, key: string): Record<string, unknown> | null 
 
 function recordValue(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
+}
+
+function readStdin(): Promise<string> {
+  return new Promise((resolve) => {
+    let body = "";
+    process.stdin.setEncoding("utf8");
+    process.stdin.on("data", (chunk) => {
+      body += chunk;
+    });
+    process.stdin.on("end", () => resolve(body));
+    process.stdin.resume();
+  });
 }

@@ -213,6 +213,7 @@ export interface AppRegistryEntry {
   vault_provider?: VaultProvider;
   credential_refs?: Record<string, string>;
   armorer_vault?: JsonObject;
+  guard?: JsonObject;
 }
 
 export type AppRegistryFile = Record<string, AppRegistryEntry>;

@@ -5,11 +5,12 @@ import { createServer } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
-import type { AppRegistryEntry } from "@armorer/shared";
+import type { AppRegistryEntry, JsonObject } from "@armorer/shared";
 
 import { grantArmorerVaultConnection } from "./connections.js";
 import { ArmorerConfigStore } from "./config.js";
 import { codexAuthPresent, codexHostAuthEnv } from "./codex-auth.js";
+import { armorerGuardRuntimeEnv, armorerGuardStatus, defaultArmorerGuardSettings, loadArmorerGuardSettings } from "./guard.js";
 import { runCommandJob } from "./jobs.js";
 import { compatibleManagedNodeEnv } from "./node-runtime.js";
 import { ensureObservabilityGatewayRuntime, observabilityEnvForAgent } from "./observability.js";
@@ -256,6 +257,7 @@ export async function applyOpenclawSetup(agent: string, payload: JsonRecord, opt
       source: "openclaw"
     })
   };
+  Object.assign(envWrites, await armorerGuardRuntimeEnv(options.configDir).catch(() => ({})));
   await ensureObservabilityGatewayRuntime({ configDir: options.configDir }).catch(() => undefined);
   const providerKey = OPENCLAW_PROVIDER_KEYS[provider] || "";
   const providerSecret = String(payload.providerApiKey || "").trim();
@@ -599,7 +601,8 @@ export async function applyNanoclawSetup(agent: string, payload: JsonRecord, opt
       connection_grants: connectionGrantIds,
       last_provisioned_at: new Date().toISOString(),
       reuse_mode: "automatic"
-    }
+    },
+    guard: await guardStateForSetup(options.configDir)
   }, options.configDir);
   const job = await runCommandJob({
     type: "nanoclaw_setup",
@@ -974,6 +977,7 @@ async function nanoclawRuntimeEnvForEntry(entry: AppRegistryEntry, storage?: Arm
     source: "nanoclaw:telegram"
   }));
   Object.assign(env, nanoclawProcessEnv());
+  Object.assign(env, await armorerGuardRuntimeEnv(storage?.paths.configDir).catch(() => ({})));
   const secretKeys = recordValue(recordValue(entry.armorer_vault)?.secret_keys) || {};
   const store = new ArmorerConfigStore({ configDir: storage?.paths.configDir });
   for (const [envKey, vaultKey] of Object.entries(secretKeys)) {
@@ -981,6 +985,25 @@ async function nanoclawRuntimeEnvForEntry(entry: AppRegistryEntry, storage?: Arm
     if (value) env[String(envKey)] = value;
   }
   return env;
+}
+
+async function guardStateForSetup(configDir?: string): Promise<JsonObject> {
+  const settings = { ...defaultArmorerGuardSettings(), ...(await loadArmorerGuardSettings(configDir)) };
+  const status = await armorerGuardStatus({ configDir }).catch((error) => ({
+    available: false,
+    enabled: false,
+    binary_path: "",
+    version: "",
+    last_error: error instanceof Error ? error.message : String(error)
+  }));
+  return {
+    available: Boolean(status.available),
+    enabled: Boolean(settings.guard_enabled ?? true) && String(process.env.ARMORER_TS_GUARD_ENABLED || "").trim().toLowerCase() !== "false",
+    mcp_proxy_enabled: Boolean(settings.mcp_proxy_enabled ?? true),
+    binary_path: String(status.binary_path || settings.binary_path || process.env.ARMORER_GUARD_BIN || ""),
+    version: String(status.version || settings.version || ""),
+    last_error: String(status.last_error || settings.last_error || "")
+  };
 }
 
 function dockerClientEnv(): Record<string, string> {
