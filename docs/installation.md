@@ -34,7 +34,7 @@ armorer open
 Useful install options:
 
 ```bash
-curl -fsSL https://armorerlabs.com/install | sh -s -- --version v0.1.15
+curl -fsSL https://armorerlabs.com/install | sh -s -- --version v0.1.16
 curl -fsSL https://armorerlabs.com/install | sh -s -- --port 3018
 curl -fsSL https://armorerlabs.com/install | sh -s -- --no-start
 ```
