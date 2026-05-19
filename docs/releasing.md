@@ -3,7 +3,7 @@
 Armorer releases ship two artifacts:
 
 - Native `armorer` launchers for macOS and Linux.
-- A multi-arch OCI appliance image at `ghcr.io/armorerlabs/armorer:<version>`.
+- A multi-arch OCI appliance image at `ghcr.io/armorerlabs/armorer/appliance:<version>`.
 
 ## Source Of Truth
 

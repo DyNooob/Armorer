@@ -34,7 +34,7 @@ Usage:
 Options:
   --yes          Use safe defaults and avoid prompts.
   --version V    Launcher/image version. Defaults to stable. Use vX.Y.Z for pinned releases.
-  --image IMAGE  Container image override. Defaults to ghcr.io/armorerlabs/armorer:<version>.
+  --image IMAGE  Container image override. Defaults to ghcr.io/armorerlabs/armorer/appliance:<version>.
   --bin-dir DIR  Install the native launcher here. Defaults to ~/.local/bin.
   --port PORT    Local UI port. Defaults to 3000.
   --no-start     Install launcher only; do not start Armorer.
@@ -240,9 +240,9 @@ default_image() {
   if [ -n "$IMAGE" ]; then
     printf '%s\n' "$IMAGE"
   elif [ "$VERSION" = "latest" ]; then
-    printf '%s\n' "ghcr.io/armorerlabs/armorer:stable"
+    printf '%s\n' "ghcr.io/armorerlabs/armorer/appliance:stable"
   else
-    printf '%s\n' "ghcr.io/armorerlabs/armorer:$VERSION"
+    printf '%s\n' "ghcr.io/armorerlabs/armorer/appliance:$VERSION"
   fi
 }
 
