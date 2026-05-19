@@ -12,6 +12,7 @@ OPEN_UI="1"
 START_UI="1"
 DEV_SOURCE="0"
 PORT="${ARMORER_UI_PORT:-3000}"
+NO_PULL="${ARMORER_NO_PULL:-0}"
 
 log() {
   printf '%s\n' "$*"
@@ -37,6 +38,7 @@ Options:
   --bin-dir DIR  Install the native launcher here. Defaults to ~/.local/bin.
   --port PORT    Local UI port. Defaults to 3000.
   --no-start     Install launcher only; do not start Armorer.
+  --no-pull      Start from an existing local image without pulling.
   --no-open      Do not open the browser after setup.
   --dev          Development install from source with Node/pnpm build.
   --repo URL     Dev source repository.
@@ -72,6 +74,9 @@ while [ "$#" -gt 0 ]; do
       ;;
     --no-start)
       START_UI="0"
+      ;;
+    --no-pull)
+      NO_PULL="1"
       ;;
     --no-open)
       OPEN_UI="0"
@@ -241,6 +246,30 @@ default_image() {
   fi
 }
 
+image_exists_locally() {
+  docker image inspect "$1" >/dev/null 2>&1
+}
+
+start_appliance() {
+  image="$1"
+  if [ "$NO_PULL" = "1" ]; then
+    "$BIN_DIR/armorer" start --image "$image" --port "$PORT" --no-pull
+    return
+  fi
+
+  if "$BIN_DIR/armorer" start --image "$image" --port "$PORT"; then
+    return
+  fi
+
+  if image_exists_locally "$image"; then
+    log "Image pull failed, but $image exists locally. Retrying without pulling..."
+    "$BIN_DIR/armorer" start --image "$image" --port "$PORT" --no-pull
+    return
+  fi
+
+  fail "could not pull $image and no local copy is available"
+}
+
 install_launcher() {
   target="$OS-$ARCH"
   archive="armorer-$target.tar.gz"
@@ -363,7 +392,7 @@ main() {
   if [ "$START_UI" = "1" ]; then
     ARMORER_IMAGE_VALUE="$(default_image)"
     log "Starting Armorer appliance with $ARMORER_IMAGE_VALUE..."
-    "$BIN_DIR/armorer" start --image "$ARMORER_IMAGE_VALUE" --port "$PORT"
+    start_appliance "$ARMORER_IMAGE_VALUE"
     if [ "$OPEN_UI" = "1" ]; then
       "$BIN_DIR/armorer" open --port "$PORT" || true
     fi
