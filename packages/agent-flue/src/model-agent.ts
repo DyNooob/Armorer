@@ -25,6 +25,17 @@ import {
   gmailReadMessage,
   gmailSearchMessages,
   gmailSendMessage,
+  googleCalendarCreateEvent,
+  googleCalendarFreebusy,
+  googleCalendarListEvents,
+  googleCalendarUpdateEvent,
+  googleDriveCreateFile,
+  googleDriveExportFile,
+  googleDriveGetMetadata,
+  googleDriveSearchFiles,
+  googleSheetsAppendValues,
+  googleSheetsReadValues,
+  googleSheetsUpdateValues,
   grantArmorerVaultConnection,
   linkAgentRunJob,
   listArmorerAppSpecs,
@@ -193,6 +204,17 @@ const TOOL_NAMES = [
   "armorer_gmail_search",
   "armorer_gmail_read",
   "armorer_gmail_send",
+  "armorer_drive_search",
+  "armorer_drive_metadata",
+  "armorer_drive_export",
+  "armorer_drive_create",
+  "armorer_sheets_read",
+  "armorer_sheets_append",
+  "armorer_sheets_update",
+  "armorer_calendar_list",
+  "armorer_calendar_freebusy",
+  "armorer_calendar_create",
+  "armorer_calendar_update",
   "armorer_notion_search",
   "armorer_notion_read",
   "armorer_notion_update",
@@ -821,6 +843,119 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
           body: Type.String()
         }),
         execute: async (args) => toolJson(await gmailSendMessage(args, this.configOptions()))
+      },
+      {
+        name: "armorer_drive_search",
+        description: "Search Google Drive files through an explicitly granted Google Workspace connection.",
+        parameters: Type.Object({
+          connection_id: Type.Optional(Type.String()),
+          query: Type.Optional(Type.String()),
+          page_size: Type.Optional(Type.Number())
+        }),
+        execute: async (args) => toolJson(await googleDriveSearchFiles(args, this.configOptions()))
+      },
+      {
+        name: "armorer_drive_metadata",
+        description: "Read Google Drive file metadata through an explicitly granted Google Workspace connection.",
+        parameters: Type.Object({
+          connection_id: Type.Optional(Type.String()),
+          file_id: Type.String()
+        }),
+        execute: async (args) => toolJson(await googleDriveGetMetadata(args, this.configOptions()))
+      },
+      {
+        name: "armorer_drive_export",
+        description: "Export a Google Drive file through an explicitly granted Google Workspace connection.",
+        parameters: Type.Object({
+          connection_id: Type.Optional(Type.String()),
+          file_id: Type.String(),
+          mime_type: Type.Optional(Type.String())
+        }),
+        execute: async (args) => toolJson(await googleDriveExportFile(args, this.configOptions()))
+      },
+      {
+        name: "armorer_drive_create",
+        description: "Create Drive file metadata only through an explicit Drive write grant.",
+        parameters: Type.Object({
+          connection_id: Type.Optional(Type.String()),
+          name: Type.String(),
+          mime_type: Type.Optional(Type.String())
+        }),
+        execute: async (args) => toolJson(await googleDriveCreateFile(args, this.configOptions()))
+      },
+      {
+        name: "armorer_sheets_read",
+        description: "Read Google Sheets values through an explicitly granted Google Workspace connection.",
+        parameters: Type.Object({
+          connection_id: Type.Optional(Type.String()),
+          spreadsheet_id: Type.String(),
+          range: Type.String()
+        }),
+        execute: async (args) => toolJson(await googleSheetsReadValues(args, this.configOptions()))
+      },
+      {
+        name: "armorer_sheets_append",
+        description: "Append Google Sheets values only through an explicit Sheets write grant.",
+        parameters: Type.Object({
+          connection_id: Type.Optional(Type.String()),
+          spreadsheet_id: Type.String(),
+          range: Type.String(),
+          values: Type.Any()
+        }),
+        execute: async (args) => toolJson(await googleSheetsAppendValues(args, this.configOptions()))
+      },
+      {
+        name: "armorer_sheets_update",
+        description: "Update Google Sheets values only through an explicit Sheets write grant.",
+        parameters: Type.Object({
+          connection_id: Type.Optional(Type.String()),
+          spreadsheet_id: Type.String(),
+          range: Type.String(),
+          values: Type.Any()
+        }),
+        execute: async (args) => toolJson(await googleSheetsUpdateValues(args, this.configOptions()))
+      },
+      {
+        name: "armorer_calendar_list",
+        description: "List Google Calendar events through an explicitly granted Google Workspace connection.",
+        parameters: Type.Object({
+          connection_id: Type.Optional(Type.String()),
+          calendar_id: Type.Optional(Type.String())
+        }),
+        execute: async (args) => toolJson(await googleCalendarListEvents(args, this.configOptions()))
+      },
+      {
+        name: "armorer_calendar_freebusy",
+        description: "Check Google Calendar free/busy through an explicitly granted Google Workspace connection.",
+        parameters: Type.Object({
+          connection_id: Type.Optional(Type.String()),
+          calendar_id: Type.Optional(Type.String())
+        }),
+        execute: async (args) => toolJson(await googleCalendarFreebusy(args, this.configOptions()))
+      },
+      {
+        name: "armorer_calendar_create",
+        description: "Create a Google Calendar event only through an explicit Calendar write grant.",
+        parameters: Type.Object({
+          connection_id: Type.Optional(Type.String()),
+          calendar_id: Type.Optional(Type.String()),
+          summary: Type.String(),
+          start: Type.Optional(Type.Any()),
+          end: Type.Optional(Type.Any())
+        }),
+        execute: async (args) => toolJson(await googleCalendarCreateEvent(args, this.configOptions()))
+      },
+      {
+        name: "armorer_calendar_update",
+        description: "Update a Google Calendar event only through an explicit Calendar write grant.",
+        parameters: Type.Object({
+          connection_id: Type.Optional(Type.String()),
+          calendar_id: Type.Optional(Type.String()),
+          event_id: Type.String(),
+          event: Type.Optional(Type.Any()),
+          summary: Type.Optional(Type.String())
+        }),
+        execute: async (args) => toolJson(await googleCalendarUpdateEvent(args, this.configOptions()))
       },
       {
         name: "armorer_notion_search",
