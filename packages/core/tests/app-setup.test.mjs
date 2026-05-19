@@ -150,7 +150,9 @@ test("NanoClaw setup rejects providers Armorer cannot make runnable", async () =
 
     const storage = new ArmorerCoreStorage({ configDir });
     const before = await nanoclawSetupSummary("nanoclaw", { configDir, storage });
-    assert.deepEqual(before.options.providers, ["claude", "codex"]);
+    assert.deepEqual(before.options.providers, ["codex", "claude"]);
+    assert.equal(before.defaults.provider, "codex");
+    assert.equal(before.defaults.model, "gpt-5.5");
     assert.equal(before.options.provider_models.minimax, undefined);
 
     const applied = await applyNanoclawSetup(

@@ -106,8 +106,8 @@ const PROVIDER_KEY_MAP: Record<string, string> = {
 };
 
 export const DEFAULT_MODELS: Record<string, string> = {
-  openai: "gpt-5.5",
   "openai-codex": "gpt-5.5",
+  openai: "gpt-5.5",
   anthropic: "claude-sonnet-4-6",
   gemini: "gemini-2.5-flash",
   openrouter: "openai/gpt-5.5",
@@ -120,8 +120,8 @@ export const DEFAULT_MODELS: Record<string, string> = {
 };
 
 export const CURATED_MODELS: Record<string, string[]> = {
-  openai: ["gpt-5.5", "gpt-5.4", "gpt-5.4-mini", "gpt-5", "gpt-4.1"],
   "openai-codex": ["gpt-5.5", "gpt-5.4", "gpt-5.4-mini"],
+  openai: ["gpt-5.5", "gpt-5.4", "gpt-5.4-mini", "gpt-5", "gpt-4.1"],
   anthropic: ["claude-opus-4-6", "claude-sonnet-4-6", "claude-haiku-4-5"],
   gemini: ["gemini-3.1-pro-preview", "gemini-3-flash-preview", "gemini-2.5-pro", "gemini-2.5-flash"],
   openrouter: ["openai/gpt-5.5", "openai/gpt-5.4", "openai/gpt-5.4-mini", "google/gemini-2.5-pro"],
@@ -952,7 +952,7 @@ async function structuredSettingsPayload(
 ): Promise<JsonRecord> {
   const env = await store.loadEnv();
   const rawProvider = await store.getKey("MODEL_PROVIDER");
-  const provider = canonicalProvider(rawProvider);
+  const provider = canonicalProvider(rawProvider || "openai-codex");
   const model = (await store.getKey("Armorer_MODEL")) || (await store.getKey("ARMORER_MODEL"));
   const providerSource = "MODEL_PROVIDER" in env ? "env_file" : rawProvider ? "environment" : "";
   const modelSource = "Armorer_MODEL" in env || "ARMORER_MODEL" in env ? "env_file" : model ? "environment" : "";

@@ -74,22 +74,22 @@ const OPENCLAW_DEFAULT_MODELS: Record<string, string> = {
 };
 
 const NANOCLAW_PROVIDER_MODELS: Record<string, string[]> = {
-  claude: ["claude-sonnet-4-5-20250514", "claude-sonnet-4-6", "claude-opus-4-6"],
   codex: ["gpt-5.5", "gpt-5.4", "gpt-5.4-mini", "gpt-5"],
+  claude: ["claude-sonnet-4-5-20250514", "claude-sonnet-4-6", "claude-opus-4-6"],
   opencode: ["kimi-k2.5", "claude-sonnet-4-6"],
   minimax: ["MiniMax-M2.7"],
   ollama: ["llama3.1", "qwen2.5-coder:32b", "mistral"]
 };
 
 const NANOCLAW_DEFAULT_MODELS: Record<string, string> = {
-  claude: "claude-sonnet-4-5-20250514",
   codex: "gpt-5.5",
+  claude: "claude-sonnet-4-5-20250514",
   opencode: "kimi-k2.5",
   minimax: "MiniMax-M2.7",
   ollama: "llama3.1"
 };
 
-const NANOCLAW_ARMORER_MANAGED_PROVIDERS = new Set(["claude", "codex"]);
+const NANOCLAW_ARMORER_MANAGED_PROVIDERS = new Set(["codex", "claude"]);
 
 const NANOCLAW_PROVIDER_SECRET_ROUTES: Record<string, {
   key: string;
@@ -389,7 +389,7 @@ export async function nanoclawSetupSummary(agent: string, options: SetupOptions 
   const armorerVault = recordValue(entry.armorer_vault) || {};
   const secretKeys = recordValue(armorerVault.secret_keys) || {};
   const store = new ArmorerConfigStore(options);
-  const provider = String(env.NANOCLAW_PROVIDER || env.PROVIDER || "claude").trim().toLowerCase();
+  const provider = String(env.NANOCLAW_PROVIDER || env.PROVIDER || "codex").trim().toLowerCase();
   const managedProvider = NANOCLAW_ARMORER_MANAGED_PROVIDERS.has(provider);
   const model = String(env.NANOCLAW_MODEL || env.MODEL || NANOCLAW_DEFAULT_MODELS[provider] || "").trim();
   const credentialGateway = "armorer_vault";
@@ -481,8 +481,8 @@ export async function nanoclawSetupSummary(agent: string, options: SetupOptions 
     defaults: {
       display_name: env.NANOCLAW_DISPLAY_NAME || process.env.USER || "Operator",
       agent_name: env.NANOCLAW_AGENT_NAME || "Terminal Agent",
-      provider: managedProvider ? provider : "claude",
-      model: managedProvider ? model || NANOCLAW_DEFAULT_MODELS[provider] || "claude-sonnet-4-5-20250514" : NANOCLAW_DEFAULT_MODELS.claude,
+      provider: managedProvider ? provider : "codex",
+      model: managedProvider ? model || NANOCLAW_DEFAULT_MODELS[provider] || "gpt-5.5" : NANOCLAW_DEFAULT_MODELS.codex,
       credential_gateway: credentialGateway,
       enabled_channels: enabledChannels,
       timezone: env.TZ || process.env.TZ || "UTC",
@@ -499,7 +499,7 @@ export async function applyNanoclawSetup(agent: string, payload: JsonRecord, opt
   const { entry } = resolved;
   const displayName = String(payload.displayName || "").trim();
   if (!displayName) return { ok: false, message: "Tell NanoClaw what to call you before applying setup." };
-  const provider = String(payload.provider || "claude").trim().toLowerCase();
+  const provider = String(payload.provider || "codex").trim().toLowerCase();
   if (!NANOCLAW_ARMORER_MANAGED_PROVIDERS.has(provider)) {
     return {
       ok: false,
@@ -1246,7 +1246,7 @@ function nanoclawSyncProviderScript(provider: string, model: string, assistantNa
     "node --input-type=module <<'NODE'",
     "import { initDb } from './dist/db/connection.js';",
     "import { runMigrations } from './dist/db/migrations/index.js';",
-    `const provider = ${JSON.stringify(provider || "claude")};`,
+    `const provider = ${JSON.stringify(provider || "codex")};`,
     `const model = ${JSON.stringify(model || "")};`,
     `const assistantName = ${JSON.stringify(assistantName || "Terminal Agent")};`,
     "const db = initDb('data/v2.db');",

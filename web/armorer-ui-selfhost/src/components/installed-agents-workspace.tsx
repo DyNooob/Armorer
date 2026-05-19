@@ -555,8 +555,8 @@ function newNanoClawSetupForm(payload: NanoClawSetupPayload): NanoClawSetupForm 
   return {
     displayName: defaults.display_name || "Operator",
     agentName: defaults.agent_name || "Terminal Agent",
-    provider: defaults.provider || payload.model_config?.provider || "claude",
-    model: defaults.model || payload.model_config?.model || "claude-sonnet-4-5-20250514",
+    provider: defaults.provider || payload.model_config?.provider || "codex",
+    model: defaults.model || payload.model_config?.model || "gpt-5.5",
     providerApiKey: "",
     anthropicApiKey: "",
     anthropicBaseUrl: "",
@@ -581,7 +581,7 @@ function newNanoClawSetupForm(payload: NanoClawSetupPayload): NanoClawSetupForm 
 function automaticNanoClawSetupForm(payload: NanoClawSetupPayload): NanoClawSetupForm {
   const form = newNanoClawSetupForm(payload);
   const providerOptions = payload.options?.providers || [];
-  const configuredProvider = form.provider || payload.model_config?.provider || "claude";
+  const configuredProvider = form.provider || payload.model_config?.provider || "codex";
   const providerCredentialPresent = Boolean(payload.model_config?.provider_credential_present);
   const provider =
     providerCredentialPresent || configuredProvider === "codex"

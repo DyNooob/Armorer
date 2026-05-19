@@ -1110,7 +1110,7 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
     const channels = recordLike(summary.channels);
     const providerModels = recordLike(options.provider_models);
     const defaultModels = recordLike(options.provider_default_models);
-    const providers = setupStringArray(options.providers).length ? setupStringArray(options.providers) : ["claude", "codex"];
+    const providers = setupStringArray(options.providers).length ? setupStringArray(options.providers) : ["codex", "claude"];
     const draftChannels = setupStringArray(draft.enabledChannels || draft.enabled_channels);
     const provider = String(draft.provider || "").trim().toLowerCase();
     const model = String(draft.model || "").trim();
@@ -1398,7 +1398,7 @@ export function createModelBackedArmorerAgent(options: ModelBackedArmorerAgentOp
 
 async function resolveProviderConfig(options: ModelBackedArmorerAgentOptions, storage: ArmorerCoreStorage): Promise<ProviderConfig> {
   const store = options.configStore ?? new ArmorerConfigStore({ configDir: storage.paths.configDir });
-  const provider = String(options.provider || (await store.getKey("MODEL_PROVIDER")) || "").trim().toLowerCase();
+  const provider = String(options.provider || (await store.getKey("MODEL_PROVIDER")) || "openai-codex").trim().toLowerCase();
   const model = String(
     options.model ||
       (await store.getKey("Armorer_MODEL")) ||

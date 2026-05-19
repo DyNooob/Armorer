@@ -237,7 +237,7 @@ function latestNanoClawSetupJob(jobs: JobPayload[], alias: string) {
 
 function newNanoClawSetupForm(payload: NanoClawSetupPayload): NanoClawSetupForm {
   const defaults = payload.defaults || {};
-  const provider = defaults.provider || payload.model_config?.provider || "claude";
+  const provider = defaults.provider || payload.model_config?.provider || "codex";
   const model =
     defaults.model ||
     payload.model_config?.model ||
