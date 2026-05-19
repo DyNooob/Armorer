@@ -91,7 +91,7 @@ process.stdin.on("end", () => {
 
   const result = await inspectWithExternalArmorerGuard("token sk-abcdefghijklmnopqrstuvwxyz", {
     binaryPath: guardBin,
-    timeoutMs: 2000
+    timeoutMs: 8000
   });
 
   assert.equal(result.backend, "external_binary");

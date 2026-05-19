@@ -14,12 +14,18 @@ use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
 
+mod vault;
+
 #[tokio::main]
 async fn main() {
     let mut args = env::args().skip(1);
     match args.next().as_deref() {
         Some("health") => print_health(),
-        Some("resolve") => resolve_secret(args.next().unwrap_or_default()),
+        Some("resolve") => print_command_result(vault::resolve_secret(
+            args.next().unwrap_or_default(),
+            config_dir(),
+        )),
+        Some("vault") => print_command_result(vault::run_vault_command(args.next(), config_dir())),
         Some("serve") => {
             if let Err(error) = serve().await {
                 eprintln!("armorer-gateway serve failed: {error}");
@@ -28,48 +34,23 @@ async fn main() {
         }
         _ => {
             println!("armorer-gateway 0.1.0");
-            println!("commands: health, resolve <secret-name>, serve");
+            println!("commands: health, resolve <secret-name>, vault <operation>, serve");
         }
     }
 }
 
 fn print_health() {
-    let config_dir = config_dir();
-    let vault_path = config_dir.join("armorer-vault.json");
-    let key_path = config_dir.join("armorer-vault.key");
-    let vault_present = vault_path.exists();
-    let key_present = key_path.exists();
-    let key_len = fs::read_to_string(&key_path)
-        .map(|value| value.trim().len())
-        .unwrap_or(0);
-    println!(
-        "{}",
-        json!({
-            "ok": vault_present && key_present && key_len > 0,
-            "service": "armorer-gateway",
-            "vault_present": vault_present,
-            "key_present": key_present,
-            "key_length": key_len,
-            "mode": "observability-ready"
-        })
-    );
+    println!("{}", vault::vault_health(config_dir()));
 }
 
-fn resolve_secret(name: String) {
-    if name.trim().is_empty() {
-        eprintln!("secret name is required");
-        std::process::exit(2);
+fn print_command_result(result: Result<Value, String>) {
+    match result {
+        Ok(value) => println!("{value}"),
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
     }
-    println!(
-        "{}",
-        json!({
-            "ok": true,
-            "service": "armorer-gateway",
-            "resolved": false,
-            "name": name,
-            "mode": "metadata-only"
-        })
-    );
 }
 
 async fn serve() -> Result<(), String> {
@@ -77,14 +58,19 @@ async fn serve() -> Result<(), String> {
     fs::create_dir_all(&config_dir).map_err(|error| error.to_string())?;
     let db_path = config_dir.join("armorer.db");
     ensure_schema(&db_path).map_err(|error| error.to_string())?;
-    let state = Arc::new(GatewayState { db_path, config_dir });
+    let state = Arc::new(GatewayState {
+        db_path,
+        config_dir,
+    });
     let port = env::var("ARMORER_OBSERVABILITY_PORT")
         .or_else(|_| env::var("ARMORER_OTEL_COLLECTOR_PORT"))
         .ok()
         .and_then(|value| value.parse::<u16>().ok())
         .unwrap_or(4318);
     let host = env::var("ARMORER_OBSERVABILITY_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
-    let ip = host.parse::<IpAddr>().unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let ip = host
+        .parse::<IpAddr>()
+        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
     let addr = SocketAddr::new(ip, port);
     let app = Router::new()
         .route("/health", get(health_handler))
@@ -94,7 +80,9 @@ async fn serve() -> Result<(), String> {
         .route("/v1/armorer/events", post(event_handler))
         .route("/v1/armorer/logs", post(log_handler))
         .with_state(state);
-    let listener = TcpListener::bind(addr).await.map_err(|error| error.to_string())?;
+    let listener = TcpListener::bind(addr)
+        .await
+        .map_err(|error| error.to_string())?;
     println!(
         "{}",
         json!({
@@ -104,7 +92,9 @@ async fn serve() -> Result<(), String> {
             "listen": addr.to_string()
         })
     );
-    axum::serve(listener, app).await.map_err(|error| error.to_string())
+    axum::serve(listener, app)
+        .await
+        .map_err(|error| error.to_string())
 }
 
 #[derive(Clone)]
@@ -236,7 +226,11 @@ async fn trace_handler(
     let id = random_id();
     write_trace(&state.db_path, &id, payload)
         .map_err(|error| api_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
-    Ok(Json(ApiResponse { ok: true, id: Some(id), message: "trace recorded".to_string() }))
+    Ok(Json(ApiResponse {
+        ok: true,
+        id: Some(id),
+        message: "trace recorded".to_string(),
+    }))
 }
 
 async fn span_handler(
@@ -246,7 +240,11 @@ async fn span_handler(
     let id = random_id();
     write_span(&state.db_path, &id, payload)
         .map_err(|error| api_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
-    Ok(Json(ApiResponse { ok: true, id: Some(id), message: "span recorded".to_string() }))
+    Ok(Json(ApiResponse {
+        ok: true,
+        id: Some(id),
+        message: "span recorded".to_string(),
+    }))
 }
 
 async fn event_handler(
@@ -256,7 +254,11 @@ async fn event_handler(
     let id = random_id();
     write_event(&state.db_path, &id, payload)
         .map_err(|error| api_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
-    Ok(Json(ApiResponse { ok: true, id: Some(id), message: "event recorded".to_string() }))
+    Ok(Json(ApiResponse {
+        ok: true,
+        id: Some(id),
+        message: "event recorded".to_string(),
+    }))
 }
 
 async fn log_handler(
@@ -289,11 +291,22 @@ async fn log_handler(
     let id = random_id();
     write_event(&state.db_path, &id, event)
         .map_err(|error| api_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
-    Ok(Json(ApiResponse { ok: true, id: Some(id), message: "log recorded".to_string() }))
+    Ok(Json(ApiResponse {
+        ok: true,
+        id: Some(id),
+        message: "log recorded".to_string(),
+    }))
 }
 
 fn api_error(status: StatusCode, message: String) -> (StatusCode, Json<ApiResponse>) {
-    (status, Json(ApiResponse { ok: false, id: None, message }))
+    (
+        status,
+        Json(ApiResponse {
+            ok: false,
+            id: None,
+            message,
+        }),
+    )
 }
 
 fn open_db(path: &Path) -> rusqlite::Result<Connection> {
@@ -306,7 +319,12 @@ fn open_db(path: &Path) -> rusqlite::Result<Connection> {
     Ok(conn)
 }
 
-fn ensure_column(conn: &Connection, table: &str, column: &str, declaration: &str) -> rusqlite::Result<()> {
+fn ensure_column(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    declaration: &str,
+) -> rusqlite::Result<()> {
     let escaped_table = table.replace('"', "\"\"");
     let mut statement = conn.prepare(&format!("PRAGMA table_info(\"{escaped_table}\")"))?;
     let rows = statement.query_map([], |row| row.get::<_, String>(1))?;
@@ -315,7 +333,10 @@ fn ensure_column(conn: &Connection, table: &str, column: &str, declaration: &str
             return Ok(());
         }
     }
-    conn.execute(&format!("ALTER TABLE \"{escaped_table}\" ADD COLUMN {column} {declaration}"), [])?;
+    conn.execute(
+        &format!("ALTER TABLE \"{escaped_table}\" ADD COLUMN {column} {declaration}"),
+        [],
+    )?;
     Ok(())
 }
 
@@ -438,7 +459,8 @@ fn write_trace(path: &Path, id: &str, payload: TracePayload) -> rusqlite::Result
     let conn = open_db(path)?;
     let now = now_secs();
     let trace_id = payload.trace_id.unwrap_or_else(|| id.to_string());
-    let trace_type = sanitize_opt(payload.trace_type.or_else(|| payload.kind.clone())).unwrap_or_else(|| "session".to_string());
+    let trace_type = sanitize_opt(payload.trace_type.or_else(|| payload.kind.clone()))
+        .unwrap_or_else(|| "session".to_string());
     let started_at = payload.started_at.unwrap_or(now);
     let attributes = sanitize_json(payload.attributes.unwrap_or_else(|| json!({})));
     conn.execute(
@@ -535,7 +557,8 @@ fn write_event(path: &Path, id: &str, payload: EventPayload) -> rusqlite::Result
     let conn = open_db(path)?;
     let now = now_secs();
     let ts = payload.ts.unwrap_or(now);
-    let event_type = sanitize_opt(payload.event_type).unwrap_or_else(|| "runtime_event".to_string());
+    let event_type =
+        sanitize_opt(payload.event_type).unwrap_or_else(|| "runtime_event".to_string());
     let subtype = sanitize_opt(payload.subtype);
     let severity = sanitize_opt(payload.severity).unwrap_or_else(|| "info".to_string());
     let message = sanitize_opt(payload.message);
@@ -612,9 +635,15 @@ fn write_event(path: &Path, id: &str, payload: EventPayload) -> rusqlite::Result
 fn status_summary(path: &Path) -> rusqlite::Result<Value> {
     ensure_schema(path)?;
     let conn = open_db(path)?;
-    let traces: i64 = conn.query_row("SELECT COUNT(*) FROM observability_traces", [], |row| row.get(0))?;
-    let spans: i64 = conn.query_row("SELECT COUNT(*) FROM observability_spans", [], |row| row.get(0))?;
-    let events: i64 = conn.query_row("SELECT COUNT(*) FROM observability_events", [], |row| row.get(0))?;
+    let traces: i64 = conn.query_row("SELECT COUNT(*) FROM observability_traces", [], |row| {
+        row.get(0)
+    })?;
+    let spans: i64 = conn.query_row("SELECT COUNT(*) FROM observability_spans", [], |row| {
+        row.get(0)
+    })?;
+    let events: i64 = conn.query_row("SELECT COUNT(*) FROM observability_events", [], |row| {
+        row.get(0)
+    })?;
     let alerts: i64 = conn.query_row(
         "SELECT COUNT(*) FROM observability_events WHERE lower(severity) IN ('warn','warning','error','critical')",
         [],
