@@ -34,7 +34,7 @@ armorer open
 Useful install options:
 
 ```bash
-curl -fsSL https://armorerlabs.com/install | sh -s -- --version v0.1.14
+curl -fsSL https://armorerlabs.com/install | sh -s -- --version v0.1.15
 curl -fsSL https://armorerlabs.com/install | sh -s -- --port 3018
 curl -fsSL https://armorerlabs.com/install | sh -s -- --no-start
 ```
@@ -48,3 +48,28 @@ curl -fsSL https://armorerlabs.com/install | sh -s -- --dev
 ```
 
 That path clones the repository, enables Corepack, installs pnpm dependencies, builds the TypeScript workspace, builds the self-hosted UI, and starts the dev-style local server.
+
+Manual source setup:
+
+```bash
+git clone https://github.com/ArmorerLabs/Armorer.git
+cd Armorer
+corepack enable
+pnpm install --frozen-lockfile
+pnpm build
+pnpm test
+pnpm typecheck
+pnpm --filter armorer-ui-selfhost build
+pnpm dev -- --hostname 0.0.0.0 --port 3099
+```
+
+Open `http://127.0.0.1:3099`.
+
+The source CLI is run through the workspace wrapper:
+
+```bash
+pnpm armorer -- list
+pnpm armorer -- core status
+pnpm armorer -- install nanoclaw --yes --skip-scan
+pnpm armorer -- jobs list
+```

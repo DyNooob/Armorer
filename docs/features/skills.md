@@ -1,43 +1,29 @@
-# Skill Armory (MCP)
+# Skills And Agent Capabilities
 
-Armorer serves as a centralized manager for **Model Context Protocol (MCP)** servers, allowing you to inject "Skills" into any supported agent (like OpenClaw or Claude Desktop) effortlessly.
+Armorer keeps agent setup inside Armorer-owned flows instead of asking users to
+edit app-native configuration by hand.
 
-## The Armory
+Current setup surfaces live in:
 
-The Armory is your personal library of tool definitions. Instead of manually editing JSON config files for every agent, you define a skill once in Armorer and inject it everywhere.
+- `packages/core/src/app-setup.ts`
+- `web/armorer-ui-selfhost/src/components/agent-setup-workspace.tsx`
+- `web/armorer-ui-selfhost/src/components/nanoclaw-setup-workspace.tsx`
+- `web/armorer-ui-selfhost/src/components/openclaw-setup-workspace.tsx`
 
-### Managing Skills
+## Current Source Commands
 
-List available skills:
-```bash
-armorer skills list
-```
-
-Add a new skill:
-```bash
-armorer skills add
-```
-You will be prompted for the command (e.g., `npx`, `docker`) and arguments.
-
-## Skill Injection
-
-To add a skill to an installed agent, use the `inject` command:
+The current TypeScript CLI does not expose standalone `skills` or `inject`
+commands. Use supported setup wizards, app setup APIs, and lifecycle commands:
 
 ```bash
-armorer inject openclaw brave-search
+pnpm armorer -- list
+pnpm armorer -- install nanoclaw --yes --skip-scan
+pnpm armorer -- run nanoclaw
+pnpm armorer -- jobs list
 ```
 
-During OpenClaw chat/TUI setup, Armorer can also ask for Armory skill names and inject them directly into the final `.openclaw/openclaw.json` `mcpServers` config as part of first-run setup.
+## Release Note
 
-**How it works:**
-1.  Armorer locates the main configuration file for the agent (detected during installation).
-2.  It uses an AI Agent to analyze the file structure.
-3.  It intelligently merges the MCP server configuration into the correct section (e.g., `mcpServers` or `skills`).
-4.  It restarts the agent to apply the changes.
-
-## Default Skills
-
-Armorer comes with several default skills:
--   **filesystem**: Safe access to local directories.
--   **brave-search**: Web search capability (requires API key).
--   **git**: Git repository operations.
+If a future release reintroduces a dedicated skill injection CLI, update this
+page with the exact command output from `pnpm armorer -- --help` and add UAT
+coverage in `armorer-testing`.

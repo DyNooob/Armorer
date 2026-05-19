@@ -89,10 +89,10 @@ uv run --no-editable armorer-uat bitwarden run -- \
   uv run --extra dev --extra telegram-user --no-editable armorer-uat run --suite smoke --dry-run
 ```
 
-When testing this local Armorer checkout from the harness, pass this repository
-with `--repository /Users/daniel/Projects/Armorer` and record the current
-commit. If the checkout is dirty, state whether uncommitted changes are covered
-by the run or whether the harness may only clone committed state.
+When testing a local Armorer checkout from the harness, pass the checkout path
+with `--repository /path/to/Armorer` and record the current commit. If the
+checkout is dirty, state whether uncommitted changes are covered by the run or
+whether the harness may only clone committed state.
 
 ## Long-Running Operations
 

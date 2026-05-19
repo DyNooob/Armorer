@@ -10,9 +10,10 @@ When you configure Armorer, secrets are written through Armorer Vault by default
 
 For offline development and tests, `ARMORER_SECRET_BACKEND=local` or the equivalent programmatic option can use the legacy local vault backend explicitly.
 
-## Transmission: Docker Secrets
+## Transmission
 
-When you run `armorer run openclaw`, the key is handled as follows:
+When Armorer starts or configures a managed agent, the key is handled as
+follows:
 
 1.  **Retrieval**: Armorer fetches the key from Armorer Vault in memory.
 2.  **Injection**: It creates a temporary secret file (with `600` permissions) strictly for the Docker daemon.
@@ -29,7 +30,8 @@ When you run `armorer run openclaw`, the key is handled as follows:
 Armorer remembers your secrets so you don't have to look them up for every new agent.
 
 ### How it Works
-1.  **Auto-Detection**: During `armorer install`, if the agent requires an API key (e.g., `OPENAI_API_KEY`), Armorer checks your personal Vault.
+1.  **Auto-Detection**: During guided setup, if the agent requires an API key,
+    Armorer checks Armorer Vault.
 2.  **Auto-Fill**: If you've saved this key before, Armorer asks: *"Found existing credential. Use it?"*
 3.  **Auto-Save**: If you enter a *new* key manually, Armorer offers to save it to the secure Vault for future use.
 

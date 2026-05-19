@@ -72,25 +72,22 @@ Armorer still redacts sensitive content, stores sanitized history, and emits gua
 - `~/.armorer/otel_events/*.jsonl`
   - OTEL-derived event stream consumed by Armorer for runtime guard monitoring.
 
-## OTEL-first monitoring
+## Runtime Monitoring
 
-- OpenClaw playbook now defaults to `monitoring_mode: hybrid`.
-- In `hybrid` mode, Armorer uses OTEL as the primary listener for guard detection and auto-steer.
-- File monitoring remains active for redaction overwrite of runtime artifacts (session/log files).
-- When auto-steer is triggered, Armorer sets guard control state and injects a `source=armorer_guard` steering note into recent runtime `.jsonl` history files.
-- Armorer consumes JSONL event feeds under `~/.armorer/otel_events/` and applies guard inspection to those events.
-- File-first mode remains available by switching agent `monitoring_mode` to `file`.
+Armorer tracks installed-agent lifecycle jobs, runtime events, security audit
+events, and durable Armorer Agent run events from local state under
+`~/.armorer`.
 
-### Collector bridge
-
-Set up local OTLP/HTTP ingestion bridge:
+Source operators should use the current TypeScript CLI and UI pages for runtime
+inspection:
 
 ```bash
-armorer gateway otel setup
-armorer gateway otel status
+pnpm armorer -- core status
+pnpm armorer -- jobs list
 ```
 
-This bridge is agent-agnostic: any installed agent that emits OTLP/HTTP can send telemetry to Armorer's endpoint (`http://127.0.0.1:4318` by default).
+The self-hosted UI exposes Jobs, Runtime/Operations, Alerts, Vault, and Chat
+workstream views for the same state.
 
 ## Recommended setup
 

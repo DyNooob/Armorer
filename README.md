@@ -21,6 +21,10 @@ one place.
 
 **Run any agent. Securely. Local-first by default.**
 
+> **Experimental release candidate:** Armorer is under active development. The
+> current release train is intended for early testers who are comfortable with
+> local agent runtimes, Docker/Colima, and rapidly evolving setup flows.
+
 [Website](https://armorerlabs.com) · [Install](https://armorerlabs.com/install) · [Docs for humans](HUMANS.md) · [Issues](https://github.com/ArmorerLabs/Armorer/issues)
 
 Star [ArmorerLabs/Armorer](https://github.com/ArmorerLabs/Armorer) if you want safer local agent runtimes to exist.
@@ -35,7 +39,7 @@ Star [ArmorerLabs/Armorer](https://github.com/ArmorerLabs/Armorer) if you want s
 curl -fsSL https://armorerlabs.com/install | sh
 ```
 
-Then open the local UI and install agents like OpenClaw through Armorer.
+Then open the local UI and install supported agents through Armorer.
 
 The default installer uses the native `armorer` launcher and a pinned local
 appliance image. Users do not need Python, Node.js, pnpm, Rust, or a source
@@ -68,12 +72,21 @@ Source/development runs also need Rust/Cargo for the native Armorer gateway.
 `pnpm dev`, `pnpm start`, and `pnpm build` run a gateway preflight that uses
 the packaged gateway when available or builds `crates/armorer-gateway` locally.
 
+Start the self-hosted UI from source:
+
+```bash
+pnpm dev -- --hostname 0.0.0.0 --port 3099
+```
+
+Then open `http://127.0.0.1:3099`.
+
 Use the CLI directly from the workspace:
 
 ```bash
 pnpm armorer -- list
 pnpm armorer -- core status
 pnpm armorer -- install nanoclaw --yes --skip-scan
+pnpm armorer -- jobs list
 ```
 
 ## Use Your Agent
@@ -101,6 +114,8 @@ Do not report success until the Armorer CLI works, the UI is reachable, and runt
 - Docker sandbox orchestration for installed agents.
 - Guided setup for providers, models, credentials, channels, and skills.
 - OpenClaw and NanoClaw as first-class managed agents.
+- Armorer Agent chat runs with durable Flue-backed run state and live
+  workstream visibility.
 - Guardrails for suspicious inputs, leaked credentials, and risky actions.
 - Jobs, logs, runtime health, and setup state in one operator surface.
 

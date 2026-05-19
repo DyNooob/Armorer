@@ -37,29 +37,36 @@ corepack enable
 pnpm install --frozen-lockfile
 pnpm build
 pnpm --filter armorer-ui-selfhost build
-pnpm start
+pnpm dev -- --hostname 0.0.0.0 --port 3099
 ```
 
 Open the local UI if the browser does not open automatically:
 
 ```text
-http://127.0.0.1:3000
+http://127.0.0.1:3099
 ```
 
-## Install OpenClaw
+Use the source CLI with `pnpm armorer --`:
 
 ```bash
-armorer install openclaw --yes --skip-scan
-armorer run openclaw
+pnpm armorer -- list
+pnpm armorer -- install nanoclaw --yes --skip-scan
+pnpm armorer -- jobs list
 ```
 
-Or use the UI:
+## Install NanoClaw
+
+Use the UI:
 
 1. Open `Discover`.
-2. Install OpenClaw.
+2. Install NanoClaw.
 3. Continue through the guided setup wizard.
-4. Pick provider, model, skills, Telegram, and access mode.
+4. Pick provider, model, channels, and identity details.
 5. Apply setup and finish pairing if Telegram is enabled.
+
+Or ask Armorer Agent from the Chat page to install and set up NanoClaw. Armorer
+will show long-running work in the live workstream instead of blocking the chat
+request.
 
 ## Development
 

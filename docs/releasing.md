@@ -26,6 +26,30 @@ cargo test --workspace
 docker build -t armorer:local .
 ```
 
+Run black-box UAT from `armorer-testing` before promoting a release candidate:
+
+```bash
+uv run --extra dev --extra telegram-user --no-editable pytest
+uv run --no-editable armorer-uat doctor
+uv run --extra dev --extra telegram-user --no-editable armorer-uat run \
+  --repository /path/to/Armorer \
+  --suite agent \
+  --scenario nanoclaw-minimax \
+  --dry-run
+```
+
+For live provider, Telegram, or NanoClaw pairing scenarios, inject shared
+secrets with Bitwarden when available:
+
+```bash
+uv run --no-editable armorer-uat bitwarden doctor
+uv run --no-editable armorer-uat bitwarden run -- \
+  uv run --extra dev --extra telegram-user --no-editable armorer-uat run --suite smoke
+```
+
+Attach the UAT artifact directory and tested commit to the release notes or
+release checklist.
+
 ## Release Flow
 
 Tag releases with the root package version:
