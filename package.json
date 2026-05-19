@@ -13,7 +13,7 @@
     "native:ensure": "node scripts/ensure-native-deps.mjs",
     "armorer": "node scripts/run-armorer-cli.mjs",
     "test": "pnpm gateway:ensure && node scripts/ensure-native-deps.mjs && pnpm --filter @armorer/shared test && pnpm --filter @armorer/core test && pnpm --filter @armorer/agent-flue test",
-    "typecheck": "pnpm --filter @armorer/shared typecheck && pnpm --filter @armorer/core typecheck && pnpm --filter @armorer/agent-flue typecheck && pnpm --filter @armorer/cli typecheck"
+    "typecheck": "pnpm --filter @armorer/shared typecheck && pnpm --filter @armorer/shared build && pnpm --filter @armorer/core typecheck && pnpm --filter @armorer/agent-flue typecheck && pnpm --filter @armorer/cli typecheck"
   },
   "devDependencies": {
     "@types/node": "^25.3.0",
