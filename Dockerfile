@@ -34,6 +34,7 @@ RUN set -eux; \
     rm -rf /tmp/docker /tmp/docker.tgz
 
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json ./
+COPY scripts ./scripts
 COPY packages ./packages
 COPY catalog ./catalog
 COPY web/armorer-ui-selfhost ./web/armorer-ui-selfhost

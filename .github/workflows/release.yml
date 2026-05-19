@@ -97,7 +97,7 @@ jobs:
           version="$(node -p "require('./package.json').version")"
           mkdir -p dist-artifacts
           tar -czf "dist-artifacts/armorer-typescript-${version}.tar.gz" \
-            package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json Cargo.toml Cargo.lock catalog crates packages web/armorer-ui-selfhost
+            package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json Cargo.toml Cargo.lock catalog crates packages scripts web/armorer-ui-selfhost
 
       - name: Download launcher artifacts
         uses: actions/download-artifact@v4
