@@ -260,12 +260,19 @@ test("NanoClaw Telegram pairing restarts runtime with token before scrubbing loc
     assert.match(command, /createPairing/);
     assert.match(command, /createMessagingGroupAgent/);
     assert.match(command, /Wired Telegram/);
+    assert.match(command, /trap nanoclaw_scrub_local_secrets EXIT/);
+    assert.match(command, /Materialized NanoClaw Telegram token for startup/);
     assert.match(command, /Scrubbed local NanoClaw secret files/);
     assert.match(command, /private chat with the bot, send only this 4-digit code/);
     assert.match(command, /groups with privacy enabled, send @botname <code> instead/);
+    assert.match(command, /ARMORER_NANOCLAW_TELEGRAM_PAIRING_WAIT_MS \|\| 600000/);
+    assert.match(command, /send the exact NanoClaw code shown above/);
+    const nohupIndex = command.indexOf("nohup env TELEGRAM_BOT_TOKEN");
+    const postStartScrubIndex = command.lastIndexOf("Scrubbed local NanoClaw secret files");
     assert.ok(command.indexOf("bash setup/add-telegram.sh") < command.indexOf("nohup env TELEGRAM_BOT_TOKEN"));
-    assert.ok(command.indexOf("nohup env TELEGRAM_BOT_TOKEN") < command.indexOf("Scrubbed local NanoClaw secret files"));
-    assert.ok(command.indexOf("Scrubbed local NanoClaw secret files") < command.indexOf("createPairing"));
+    assert.ok(command.indexOf("Materialized NanoClaw Telegram token for startup") < command.indexOf("bash setup/add-telegram.sh"));
+    assert.ok(nohupIndex < postStartScrubIndex);
+    assert.ok(postStartScrubIndex < command.indexOf("createPairing"));
     assert.ok(command.indexOf("createPairing") < command.indexOf("createMessagingGroupAgent"));
   } finally {
     await sleep(100);
@@ -455,6 +462,189 @@ test("NanoClaw setup does not reuse Armorer's Telegram bot token", async () => {
 
     assert.equal(applied.ok, true);
     assert.equal(applied.armorer_vault.secret_keys.TELEGRAM_BOT_TOKEN, undefined);
+  } finally {
+    await sleep(100);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("NanoClaw aliases can own distinct Telegram bot tokens", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-nanoclaw-distinct-telegram-"));
+  try {
+    const configDir = join(root, "config");
+    const nanoOneDir = join(root, "nano-one");
+    const nanoTwoDir = join(root, "nano-two");
+    await mkdir(configDir, { recursive: true });
+    await mkdir(nanoOneDir, { recursive: true });
+    await mkdir(nanoTwoDir, { recursive: true });
+    await writeFile(
+      join(configDir, "registry.json"),
+      JSON.stringify({
+        "nano-one": {
+          name: "nano-one",
+          install_path: nanoOneDir,
+          agent_id: "nanoclaw",
+          install_type: "host-process",
+          app_config_state: {}
+        },
+        "nano-two": {
+          name: "nano-two",
+          install_path: nanoTwoDir,
+          agent_id: "nanoclaw",
+          install_type: "host-process",
+          app_config_state: {}
+        }
+      })
+    );
+
+    const storage = new ArmorerCoreStorage({ configDir });
+    const first = await applyNanoclawSetup(
+      "nano-one",
+      {
+        displayName: "Operator",
+        agentName: "Terminal Agent One",
+        provider: "codex",
+        model: "gpt-5.4",
+        enabledChannels: ["telegram"],
+        telegramBotToken: "111111:telegramTokenForNanoOneABCDE"
+      },
+      { configDir, storage, waitForCompletion: true }
+    );
+    const second = await applyNanoclawSetup(
+      "nano-two",
+      {
+        displayName: "Operator",
+        agentName: "Terminal Agent Two",
+        provider: "codex",
+        model: "gpt-5.4",
+        enabledChannels: ["telegram"],
+        telegramBotToken: "222222:telegramTokenForNanoTwoABCDE"
+      },
+      { configDir, storage, waitForCompletion: true }
+    );
+
+    assert.equal(first.ok, true);
+    assert.equal(second.ok, true);
+    assert.equal(first.armorer_vault.secret_keys.TELEGRAM_BOT_TOKEN, "NANO_ONE__TELEGRAM_BOT_TOKEN");
+    assert.equal(second.armorer_vault.secret_keys.TELEGRAM_BOT_TOKEN, "NANO_TWO__TELEGRAM_BOT_TOKEN");
+
+    const registry = await readRegistry(configDir);
+    assert.equal(registry["nano-one"].armorer_vault.secret_keys.TELEGRAM_BOT_TOKEN, "NANO_ONE__TELEGRAM_BOT_TOKEN");
+    assert.equal(registry["nano-two"].armorer_vault.secret_keys.TELEGRAM_BOT_TOKEN, "NANO_TWO__TELEGRAM_BOT_TOKEN");
+    const store = new ArmorerConfigStore({ configDir });
+    assert.equal(await store.getKey("NANO_ONE__TELEGRAM_BOT_TOKEN"), "111111:telegramTokenForNanoOneABCDE");
+    assert.equal(await store.getKey("NANO_TWO__TELEGRAM_BOT_TOKEN"), "222222:telegramTokenForNanoTwoABCDE");
+  } finally {
+    await sleep(100);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("NanoClaw setup rejects a Telegram token owned by another NanoClaw alias", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-nanoclaw-alias-telegram-conflict-"));
+  try {
+    const configDir = join(root, "config");
+    const nanoOneDir = join(root, "nano-one");
+    const nanoTwoDir = join(root, "nano-two");
+    await mkdir(configDir, { recursive: true });
+    await mkdir(nanoOneDir, { recursive: true });
+    await mkdir(nanoTwoDir, { recursive: true });
+    await writeFile(
+      join(configDir, "registry.json"),
+      JSON.stringify({
+        "nano-one": {
+          name: "nano-one",
+          install_path: nanoOneDir,
+          agent_id: "nanoclaw",
+          install_type: "host-process",
+          app_config_state: { enabled_channels: ["telegram"] },
+          vault_provider: "armorer",
+          armorer_vault: {
+            secret_keys: { TELEGRAM_BOT_TOKEN: "NANO_ONE__TELEGRAM_BOT_TOKEN" }
+          }
+        },
+        "nano-two": {
+          name: "nano-two",
+          install_path: nanoTwoDir,
+          agent_id: "nanoclaw",
+          install_type: "host-process",
+          app_config_state: {}
+        }
+      })
+    );
+    const storage = new ArmorerCoreStorage({ configDir });
+    const token = "123456:sharedTelegramTokenShouldFailABCDE";
+    const store = new ArmorerConfigStore({ configDir });
+    await store.saveToVault("NANO_ONE__TELEGRAM_BOT_TOKEN", token, {
+      description: "nano-one Telegram bot token",
+      aliases: ["TELEGRAM_BOT_TOKEN"]
+    });
+
+    const applied = await applyNanoclawSetup(
+      "nano-two",
+      {
+        displayName: "Operator",
+        agentName: "Terminal Agent Two",
+        provider: "codex",
+        model: "gpt-5.4",
+        enabledChannels: ["telegram"],
+        telegramBotToken: token
+      },
+      { configDir, storage, waitForCompletion: true }
+    );
+
+    assert.equal(applied.ok, false);
+    assert.equal(applied.conflict, "telegram_token_already_owned");
+    assert.equal(applied.owner_type, "installed_agent");
+    assert.equal(applied.owner_alias, "nano-one");
+  } finally {
+    await sleep(100);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("NanoClaw setup rejects Armorer's Telegram token when supplied explicitly", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-nanoclaw-explicit-armorer-conflict-"));
+  try {
+    const configDir = join(root, "config");
+    const installDir = join(root, "nanoclaw");
+    await mkdir(configDir, { recursive: true });
+    await mkdir(installDir, { recursive: true });
+    await writeFile(
+      join(configDir, "registry.json"),
+      JSON.stringify({
+        nanoclaw: {
+          name: "nanoclaw",
+          install_path: installDir,
+          agent_id: "nanoclaw",
+          install_type: "host-process",
+          app_config_state: {}
+        }
+      })
+    );
+
+    const storage = new ArmorerCoreStorage({ configDir });
+    const token = "123456:armorerTelegramTokenShouldFailABCDE";
+    const store = new ArmorerConfigStore({ configDir });
+    await store.setArmorerTelegramBotToken(token);
+
+    const applied = await applyNanoclawSetup(
+      "nanoclaw",
+      {
+        displayName: "Operator",
+        agentName: "Terminal Agent",
+        provider: "codex",
+        model: "gpt-5.4",
+        enabledChannels: ["telegram"],
+        telegramBotToken: token
+      },
+      { configDir, storage, waitForCompletion: true }
+    );
+
+    assert.equal(applied.ok, false);
+    assert.equal(applied.conflict, "telegram_token_already_owned");
+    assert.equal(applied.owner_type, "armorer");
+    assert.equal(applied.owner_alias, "armorer");
   } finally {
     await sleep(100);
     await rm(root, { recursive: true, force: true });

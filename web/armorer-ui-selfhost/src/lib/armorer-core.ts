@@ -369,7 +369,8 @@ export async function updateSettingsPayload(body: Record<string, unknown>) {
 
 export async function channelPairPayload(body: Record<string, unknown>) {
   if (body.channels && typeof body.channels === "object") {
-    await updateSettings({ channels: body.channels as Record<string, unknown> });
+    const updated = await updateSettings({ channels: body.channels as Record<string, unknown> });
+    if (updated.ok === false) return updated;
   }
   const payload = await startArmorerChannelPairing(String(body.channel || ""));
   ensureArmorerChannelRuntime();

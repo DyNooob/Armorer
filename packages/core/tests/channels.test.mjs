@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -113,6 +113,46 @@ test("Armorer Telegram pairing acknowledgement preserves later inbound messages"
     assert.deepEqual(acknowledgedOffsets, [11]);
   } finally {
     globalThis.fetch = originalFetch;
+    await rm(configDir, { recursive: true, force: true });
+  }
+});
+
+test("Armorer Telegram token cannot reuse an installed agent token", async () => {
+  const configDir = await mkdtemp(join(tmpdir(), "armorer-channel-token-conflict-"));
+  try {
+    const token = "123456:agentOwnedTelegramTokenABCDEFGHI";
+    await writeFile(
+      join(configDir, "registry.json"),
+      JSON.stringify({
+        "nano-one": {
+          name: "nano-one",
+          install_path: join(configDir, "nano-one"),
+          agent_id: "nanoclaw",
+          install_type: "host-process",
+          vault_provider: "armorer",
+          armorer_vault: {
+            secret_keys: { TELEGRAM_BOT_TOKEN: "NANO_ONE__TELEGRAM_BOT_TOKEN" }
+          }
+        }
+      })
+    );
+    const store = new ArmorerConfigStore({ configDir, secretBackend: "local" });
+    await store.saveToVault("NANO_ONE__TELEGRAM_BOT_TOKEN", token, {
+      description: "nano-one Telegram bot token",
+      aliases: ["TELEGRAM_BOT_TOKEN"]
+    });
+
+    const result = await updateArmorerChannels(
+      { enabled: ["telegram"], credentials: { telegram: { bot_token: token } } },
+      { configDir, secretBackend: "local" }
+    );
+
+    assert.equal(result.ok, false);
+    assert.equal(result.conflict, "telegram_token_already_owned");
+    assert.equal(result.owner_type, "installed_agent");
+    assert.equal(result.owner_alias, "nano-one");
+    assert.match(result.message, /dedicated BotFather bot/);
+  } finally {
     await rm(configDir, { recursive: true, force: true });
   }
 });
