@@ -57,7 +57,7 @@ test("NanoClaw setup stores provider credentials in Armorer Vault", async () => 
         model: "claude-sonnet-4-6",
         anthropicApiKey: "sk-ant-test"
       },
-      { configDir, storage }
+      { configDir, storage, waitForCompletion: true }
     );
     assert.equal(applied.ok, true);
     assert.equal(applied.armorer_vault.secret_keys.ANTHROPIC_API_KEY, "NANOCLAW__ANTHROPIC_API_KEY");
@@ -112,7 +112,7 @@ test("NanoClaw run injects Armorer Vault secrets without changing .env", async (
         model: "claude-sonnet-4-6",
         anthropicApiKey: "sk-ant-runtime"
       },
-      { configDir, storage: new ArmorerCoreStorage({ configDir }) }
+      { configDir, storage: new ArmorerCoreStorage({ configDir }), waitForCompletion: true }
     );
 
     const storage = new ArmorerCoreStorage({ configDir });
@@ -162,7 +162,7 @@ test("NanoClaw setup rejects providers Armorer cannot make runnable", async () =
         model: "MiniMax-M2.7",
         providerApiKey: "sk-minimax-runtime"
       },
-      { configDir, storage }
+      { configDir, storage, waitForCompletion: true }
     );
     assert.equal(applied.ok, false);
     assert.match(applied.message, /not available in Armorer-managed setup/);
@@ -194,7 +194,7 @@ test("NanoClaw Codex add-on patches OneCLI cert mounts and provider errors befor
     );
 
     const storage = new ArmorerCoreStorage({ configDir });
-    const started = await installNanoclawProviderAddon("nanoclaw", "codex", { configDir, storage });
+    const started = await installNanoclawProviderAddon("nanoclaw", "codex", { configDir, storage, waitForCompletion: true });
     assert.equal(started.ok, true);
 
     const job = await storage.readJob(started.job_id);
@@ -248,21 +248,25 @@ test("NanoClaw Telegram pairing restarts runtime with token before scrubbing loc
       aliases: ["TELEGRAM_BOT_TOKEN"]
     });
 
-    const started = await startNanoclawTelegramPairing("nanoclaw", { configDir, storage });
+    const started = await startNanoclawTelegramPairing("nanoclaw", { configDir, storage, waitForCompletion: true });
     assert.equal(started.ok, true);
+    assert.match(started.message, /private chat with the bot and send only the 4-digit code/);
 
     const job = await storage.readJob(started.job_id);
     assert.ok(job);
     const command = job.command;
     assert.match(command, /Restarting NanoClaw so Telegram credentials are loaded/);
     assert.match(command, /nohup env TELEGRAM_BOT_TOKEN=.*\$TELEGRAM_BOT_TOKEN/);
-    assert.match(command, /ARMORER_INIT_FIRST_AGENT_PROVIDER_PATCH/);
-    assert.match(command, /ensureInitFirstAgentProviderPatch\(\);/);
+    assert.match(command, /createPairing/);
+    assert.match(command, /createMessagingGroupAgent/);
+    assert.match(command, /Wired Telegram/);
     assert.match(command, /Scrubbed local NanoClaw secret files/);
+    assert.match(command, /private chat with the bot, send only this 4-digit code/);
+    assert.match(command, /groups with privacy enabled, send @botname <code> instead/);
     assert.ok(command.indexOf("bash setup/add-telegram.sh") < command.indexOf("nohup env TELEGRAM_BOT_TOKEN"));
     assert.ok(command.indexOf("nohup env TELEGRAM_BOT_TOKEN") < command.indexOf("Scrubbed local NanoClaw secret files"));
-    assert.ok(command.indexOf("Scrubbed local NanoClaw secret files") < command.indexOf("pair-telegram --intent main"));
-    assert.ok(command.indexOf("ensureInitFirstAgentProviderPatch();") < command.lastIndexOf("scripts/init-first-agent.ts"));
+    assert.ok(command.indexOf("Scrubbed local NanoClaw secret files") < command.indexOf("createPairing"));
+    assert.ok(command.indexOf("createPairing") < command.indexOf("createMessagingGroupAgent"));
   } finally {
     await sleep(100);
     await rm(root, { recursive: true, force: true });
@@ -391,7 +395,7 @@ test("NanoClaw setup automatically reuses compatible Armorer Vault credentials",
         model: "claude-sonnet-4-6",
         enabledChannels: ["telegram"]
       },
-      { configDir, storage }
+      { configDir, storage, waitForCompletion: true }
     );
 
     assert.equal(applied.ok, true);
@@ -400,6 +404,57 @@ test("NanoClaw setup automatically reuses compatible Armorer Vault credentials",
     const env = await readFile(join(installDir, ".env"), "utf8");
     assert.doesNotMatch(env, /ANTHROPIC_API_KEY=/);
     assert.doesNotMatch(env, /TELEGRAM_BOT_TOKEN=/);
+  } finally {
+    await sleep(100);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("NanoClaw setup does not reuse Armorer's Telegram bot token", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-nanoclaw-armorer-telegram-"));
+  try {
+    const configDir = join(root, "config");
+    const installDir = join(root, "nanoclaw");
+    await mkdir(configDir, { recursive: true });
+    await mkdir(installDir, { recursive: true });
+    await writeFile(
+      join(configDir, "registry.json"),
+      JSON.stringify({
+        nanoclaw: {
+          name: "nanoclaw",
+          install_path: installDir,
+          agent_id: "nanoclaw",
+          install_type: "host-process",
+          app_config_state: {}
+        }
+      })
+    );
+
+    const storage = new ArmorerCoreStorage({ configDir });
+    const store = new ArmorerConfigStore({ configDir });
+    await store.saveToVault("ARMORER_TELEGRAM_BOT_TOKEN", "123456:abcdefghijklmnopqrstuvwxyzABCDEFGHI", {
+      description: "Armorer Telegram bot token",
+      aliases: ["TELEGRAM_BOT_TOKEN"]
+    });
+
+    const before = await nanoclawSetupSummary("nanoclaw", { configDir, storage });
+    assert.equal(before.channels.options.find((channel) => channel.key === "telegram").configured, false);
+    assert.equal(before.environment.credential_reuse.telegram_key, "");
+
+    const applied = await applyNanoclawSetup(
+      "nanoclaw",
+      {
+        displayName: "Operator",
+        agentName: "Terminal Agent",
+        provider: "codex",
+        model: "gpt-5.4",
+        enabledChannels: ["telegram"]
+      },
+      { configDir, storage, waitForCompletion: true }
+    );
+
+    assert.equal(applied.ok, true);
+    assert.equal(applied.armorer_vault.secret_keys.TELEGRAM_BOT_TOKEN, undefined);
   } finally {
     await sleep(100);
     await rm(root, { recursive: true, force: true });
@@ -446,7 +501,7 @@ test("OpenClaw supports Minimax while NanoClaw hides unsupported Minimax setup",
     const openclaw = await applyOpenclawSetup(
       "openclaw",
       { provider: "minimax", model: "MiniMax-M2.7", providerApiKey: "mm-openclaw", telegramEnabled: false },
-      { configDir, storage }
+      { configDir, storage, waitForCompletion: true }
     );
     assert.equal(openclaw.ok, true);
 
@@ -459,7 +514,7 @@ test("OpenClaw supports Minimax while NanoClaw hides unsupported Minimax setup",
         model: "MiniMax-M2.7",
         providerApiKey: "mm-nanoclaw"
       },
-      { configDir, storage }
+      { configDir, storage, waitForCompletion: true }
     );
     assert.equal(nanoclaw.ok, false);
     assert.match(nanoclaw.message, /not available in Armorer-managed setup/);

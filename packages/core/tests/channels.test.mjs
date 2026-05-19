@@ -9,6 +9,7 @@ import {
   armorerChannelsSummary,
   ensureArmorerChannelRuntime,
   startArmorerChannelPairing,
+  syncArmorerChannelPairings,
   updateArmorerChannels,
   ArmorerConfigStore
 } from "../dist/index.js";
@@ -55,5 +56,63 @@ test("Armorer channel runtime reports live Telegram adapter parity", async () =>
     if (runtime.timer) clearInterval(runtime.timer);
     runtime.started = false;
     runtime.timer = null;
+  }
+});
+
+test("Armorer Telegram pairing acknowledgement preserves later inbound messages", async () => {
+  const configDir = await mkdtemp(join(tmpdir(), "armorer-channel-telegram-ack-"));
+  const originalFetch = globalThis.fetch;
+  const acknowledgedOffsets = [];
+  try {
+    const store = new ArmorerConfigStore({ configDir, secretBackend: "local" });
+    await store.setArmorerTelegramBotToken("123:abc");
+    await updateArmorerChannels({ enabled: ["telegram"] }, { configDir, secretBackend: "local" });
+    const pairing = await startArmorerChannelPairing("telegram", { configDir, secretBackend: "local" });
+    const calls = [];
+
+    globalThis.fetch = async (url, init = {}) => {
+      calls.push({ url: String(url), init });
+      const body = init && "body" in init ? JSON.parse(String(init.body || "{}")) : {};
+      if (String(url).includes("/getUpdates") && typeof body.offset === "number") {
+        acknowledgedOffsets.push(body.offset);
+        return Response.json({ ok: true, result: [] });
+      }
+      if (String(url).includes("/getUpdates")) {
+        const firstPoll = calls.filter((call) => String(call.url).includes("/getUpdates") && !JSON.parse(String(call.init.body || "{}")).offset).length === 1;
+        return Response.json({
+          ok: true,
+          result: firstPoll
+            ? [
+                {
+                  update_id: 10,
+                  message: {
+                    text: pairing.pairing.code,
+                    chat: { id: 42, type: "private", first_name: "UAT" },
+                    from: { id: 42, first_name: "UAT" }
+                  }
+                },
+                {
+                  update_id: 11,
+                  message: {
+                    text: "hello after pairing",
+                    chat: { id: 42, type: "private", first_name: "UAT" },
+                    from: { id: 42, first_name: "UAT" }
+                  }
+                }
+              ]
+            : []
+        });
+      }
+      if (String(url).includes("/sendMessage")) return Response.json({ ok: true, result: {} });
+      throw new Error(`Unexpected fetch ${url}`);
+    };
+
+    const result = await syncArmorerChannelPairings({ configDir, secretBackend: "local" });
+    assert.equal(result.ok, true);
+    assert.equal(result.consumed.length, 1);
+    assert.deepEqual(acknowledgedOffsets, [11]);
+  } finally {
+    globalThis.fetch = originalFetch;
+    await rm(configDir, { recursive: true, force: true });
   }
 });

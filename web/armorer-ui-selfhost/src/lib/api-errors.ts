@@ -43,5 +43,7 @@ function sanitizeErrorMessage(message: string): string {
   return message
     .replace(/\/Users\/[^/\s]+\/[^\s'")]+/g, "[local path]")
     .replace(/[A-Z]:\\[^\s'")]+/g, "[local path]")
+    .replace(/(api[_-]?key|token|secret|password)\s*[:=]\s*([^\s,;]+)/gi, "$1=[secret redacted]")
+    .replace(/\b(sk-[a-zA-Z0-9_-]{12,}|xox[baprs]-[a-zA-Z0-9-]{12,}|[0-9]{8,10}:[A-Za-z0-9_-]{20,})\b/g, "[secret redacted]")
     .trim();
 }

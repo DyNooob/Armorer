@@ -207,6 +207,15 @@ function extractTelegramPairingCode(job: JobPayload | null): string {
   return code;
 }
 
+function extractTelegramBotUsername(job: JobPayload | null): string {
+  for (const rawLine of job?.recent_output || []) {
+    const line = String(rawLine || "").trim();
+    if (!line.startsWith("BOT_USERNAME:")) continue;
+    return line.slice("BOT_USERNAME:".length).trim().replace(/^@+/, "");
+  }
+  return "";
+}
+
 function isTerminalJobStatus(status?: string) {
   const normalized = String(status || "").toLowerCase();
   return normalized === "completed" || normalized === "failed" || normalized === "cancelled";
@@ -550,6 +559,16 @@ export function NanoClawSetupWorkspace({ alias }: { alias: string }) {
     };
   }, [pairingJob, token]);
 
+  useEffect(() => {
+    if (!payload || !form || currentStep !== 1) return;
+    if (payload.setup.requires_setup) return;
+    const telegramChannel = payload.channels.options.find((option) => option.key === "telegram");
+    const telegramSelected = form.enabledChannels.includes("telegram");
+    if (telegramSelected && telegramChannel?.configured && !telegramChannel.paired) {
+      setCurrentStep(5);
+    }
+  }, [payload, form, currentStep]);
+
   const providerModels = useMemo(() => {
     if (!payload || !form) return [];
     return [
@@ -630,6 +649,8 @@ export function NanoClawSetupWorkspace({ alias }: { alias: string }) {
       ? "border-amber-500/20 bg-amber-500/10 text-amber-200"
       : "border-emerald-500/20 bg-emerald-500/10 text-emerald-200";
   const showContextAside = currentStep >= 3 && currentStep <= 4;
+  const telegramPairingCode = extractTelegramPairingCode(pairingJobPayload);
+  const telegramBotUsername = extractTelegramBotUsername(pairingJobPayload);
 
   const applySetup = async () => {
     setBusy(true);
@@ -690,7 +711,7 @@ export function NanoClawSetupWorkspace({ alias }: { alias: string }) {
       return;
     }
     if (pairingJobRunning) {
-      setPairingMessage("Telegram pairing is already running. Send the code shown here to your bot.");
+      setPairingMessage("Telegram pairing is already running. Open the bot DM and send only the code shown here.");
       setPairingMessageTone("warn");
       return;
     }
@@ -721,7 +742,7 @@ export function NanoClawSetupWorkspace({ alias }: { alias: string }) {
           phase: "telegram-pairing",
           message: data?.message || "Telegram pairing is running.",
         });
-        setPairingMessage(data?.message || "Telegram pairing started. Send the code shown here to your bot.");
+        setPairingMessage(data?.message || "Telegram pairing started. Open the bot DM and send only the code shown here.");
         setPairingMessageTone("good");
       }
     } catch (error) {
@@ -1381,7 +1402,7 @@ export function NanoClawSetupWorkspace({ alias }: { alias: string }) {
                   </h2>
                   <p className="mt-2 text-sm leading-7 text-zinc-400">
                     {telegramSelected
-                      ? "Pairing happens after setup. Armorer must first save the Telegram token and install the NanoClaw adapter; then NanoClaw can issue a one-time code and listen for your bot message."
+                      ? "Pairing happens after setup. Armorer saves the Telegram token and installs the NanoClaw adapter; then NanoClaw issues a one-time code. In a private chat with the bot, send only that code."
                       : "This setup does not enable Telegram, so there is no channel pairing step to complete."}
                   </p>
                 </div>
@@ -1392,7 +1413,7 @@ export function NanoClawSetupWorkspace({ alias }: { alias: string }) {
                     <div className="text-sm font-medium text-zinc-100">{telegramSelected ? "Telegram status" : "Channel status"}</div>
                     <p className="mt-2 text-sm leading-6 text-zinc-400">
                       {telegramSelected
-                        ? "Start pairing, send the displayed code to your Telegram bot, then keep this page open until NanoClaw confirms the chat."
+                        ? "Start pairing, open a private chat with the Telegram bot, send only the displayed code, then keep this page open until NanoClaw confirms the chat."
                         : "No messaging channels are selected. NanoClaw setup can finish without Telegram, Slack, or Discord credentials."}
                     </p>
                   </div>
@@ -1415,12 +1436,26 @@ export function NanoClawSetupWorkspace({ alias }: { alias: string }) {
                       View job details
                     </Link>
                   </div>
-                  {extractTelegramPairingCode(pairingJobPayload) ? (
+                  {telegramPairingCode ? (
                     <div className="mt-4 rounded-2xl border border-emerald-400/25 bg-black/30 p-4">
-                      <div className="text-xs uppercase tracking-[0.22em] text-emerald-200/70">Send this code to your bot</div>
+                      <div className="text-xs uppercase tracking-[0.22em] text-emerald-200/70">Private DM code</div>
                       <div className="mt-2 font-mono text-2xl font-semibold tracking-[0.18em] text-emerald-100">
-                        {extractTelegramPairingCode(pairingJobPayload)}
+                        {telegramPairingCode}
                       </div>
+                      <p className="mt-3 text-sm leading-6 text-emerald-100/75">
+                        Open a private chat {telegramBotUsername ? <>with <span className="font-medium text-emerald-100">@{telegramBotUsername}</span></> : "with the Telegram bot"} and send only this code.
+                        {" "}Groups with bot privacy enabled still need <span className="font-mono text-emerald-100">@{telegramBotUsername || "botname"} {telegramPairingCode}</span>.
+                      </p>
+                      {telegramBotUsername ? (
+                        <a
+                          href={`https://t.me/${encodeURIComponent(telegramBotUsername)}`}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="mt-3 inline-flex rounded-2xl border border-emerald-400/25 px-3 py-2 text-sm font-medium text-emerald-100 hover:bg-emerald-500/10"
+                        >
+                          Open @{telegramBotUsername}
+                        </a>
+                      ) : null}
                     </div>
                   ) : (
                     <p className="mt-3 text-sm leading-6 text-emerald-100/75">

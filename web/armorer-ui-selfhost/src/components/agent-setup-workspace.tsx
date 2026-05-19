@@ -17,12 +17,35 @@ type InstalledAgentsPayload = {
   agents: InstalledAgent[];
 };
 
+type SetupKind = "openclaw" | "nanoclaw" | null;
+
+function inferSetupKind(alias: string): SetupKind {
+  const normalized = alias.trim().toLowerCase();
+  if (normalized.includes("nanoclaw")) return "nanoclaw";
+  if (normalized.includes("openclaw")) return "openclaw";
+  return null;
+}
+
+async function probeSetupKind(alias: string, token: string, kind: Exclude<SetupKind, null>): Promise<boolean> {
+  const endpoint = kind === "nanoclaw" ? "/api/nanoclaw/setup" : "/api/openclaw/setup";
+  const res = await authorizedFetch(`${endpoint}?agent=${encodeURIComponent(alias)}`, { cache: "no-store" }, { token });
+  if (!res.ok) return false;
+  const data = await res.json().catch(() => null);
+  return Boolean(data && typeof data === "object" && (data as { ok?: unknown }).ok !== false);
+}
+
+async function resolveSetupKind(alias: string, token: string): Promise<SetupKind> {
+  if (await probeSetupKind(alias, token, "nanoclaw")) return "nanoclaw";
+  if (await probeSetupKind(alias, token, "openclaw")) return "openclaw";
+  return inferSetupKind(alias);
+}
+
 function panelClass() {
   return "rounded-[28px] border border-zinc-800/70 bg-[linear-gradient(180deg,rgba(24,24,27,0.82),rgba(9,9,11,0.9))] shadow-[0_18px_50px_rgba(0,0,0,0.22)]";
 }
 
 export function AgentSetupWorkspace({ alias }: { alias: string }) {
-  const [agent, setAgent] = useState<InstalledAgent | null>(null);
+  const [setupKind, setSetupKind] = useState<SetupKind>(() => inferSetupKind(alias));
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
@@ -32,12 +55,19 @@ export function AgentSetupWorkspace({ alias }: { alias: string }) {
       try {
         const token = await loadInitialUiToken();
         const res = await authorizedFetch("/api/agents/installed", { cache: "no-store" }, { token });
-        const data = (await res.json()) as InstalledAgentsPayload;
+        const data = res.ok ? (await res.json().catch(() => ({ agents: [] }))) as InstalledAgentsPayload : { agents: [] };
+        const agent = (data.agents || []).find((item) => item.alias === alias) || null;
+        const listedAgentId = String(agent?.agent_id || "").toLowerCase();
+        if (listedAgentId === "nanoclaw" || listedAgentId === "openclaw") {
+          if (!cancelled) setSetupKind(listedAgentId);
+          return;
+        }
+        const fallbackKind = await resolveSetupKind(alias, token);
         if (!cancelled) {
-          setAgent((data.agents || []).find((item) => item.alias === alias) || null);
+          setSetupKind(fallbackKind);
         }
       } catch {
-        if (!cancelled) setAgent(null);
+        if (!cancelled) setSetupKind(inferSetupKind(alias));
       } finally {
         if (!cancelled) setLoading(false);
       }
@@ -59,9 +89,8 @@ export function AgentSetupWorkspace({ alias }: { alias: string }) {
     );
   }
 
-  const agentId = String(agent?.agent_id || "").toLowerCase();
-  if (agentId === "openclaw") return <OpenClawSetupWorkspace alias={alias} />;
-  if (agentId === "nanoclaw") return <NanoClawSetupWorkspace alias={alias} />;
+  if (setupKind === "openclaw") return <OpenClawSetupWorkspace alias={alias} />;
+  if (setupKind === "nanoclaw") return <NanoClawSetupWorkspace alias={alias} />;
 
   return (
     <div className="space-y-6">

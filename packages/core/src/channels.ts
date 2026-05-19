@@ -296,7 +296,11 @@ async function syncArmorerChannelPairingsUnlocked(options: ArmorerConfigStoreOpt
       try {
         const result = await consumeTelegramPairings(token, pendingTelegram);
         inspected.push(...result.inspected);
-        if (result.matches.length && result.maxUpdateId !== null) await acknowledgeTelegramUpdates(token, result.maxUpdateId + 1);
+        const maxMatchedUpdateId = result.matches.reduce<number | null>(
+          (max, match) => Math.max(max ?? match.update_id, match.update_id),
+          null
+        );
+        if (maxMatchedUpdateId !== null) await acknowledgeTelegramUpdates(token, maxMatchedUpdateId + 1);
         const latestState = result.matches.length ? await loadChannelState(store.configDir) : null;
         for (const match of result.matches) {
           const chat = match.chat;
@@ -409,7 +413,7 @@ async function consumeTelegramPairings(
   token: string,
   pairings: ChannelPairingRecord[]
 ): Promise<{
-  matches: Array<{ pairing: ChannelPairingRecord; chat: NonNullable<TelegramUpdate["message"]>["chat"]; from: NonNullable<TelegramUpdate["message"]>["from"] }>;
+  matches: Array<{ pairing: ChannelPairingRecord; update_id: number; chat: NonNullable<TelegramUpdate["message"]>["chat"]; from: NonNullable<TelegramUpdate["message"]>["from"] }>;
   inspected: Array<{ update_id: number; chat_id: string; from_id: string; text: string; extracted_code: string }>;
   maxUpdateId: number | null;
 }> {
@@ -438,7 +442,7 @@ async function consumeTelegramPairings(
       extracted_code: extractedCode
     });
     const pairing = pairings.find((item) => extractedCode === item.code.toUpperCase());
-    if (pairing) matches.push({ pairing, chat, from: update.message?.from });
+    if (pairing) matches.push({ pairing, update_id: update.update_id, chat, from: update.message?.from });
   }
   return { matches, inspected, maxUpdateId };
 }
