@@ -36,7 +36,7 @@ const GOOGLE_CALENDAR_WRITE_SCOPE = "https://www.googleapis.com/auth/calendar.ev
 const CONNECTION_MANIFESTS: ConnectionManifest[] = [
   {
     key: "gmail",
-    name: "Gmail",
+    name: "Google Workspace",
     description: "Connect a Google account for Gmail plus approved Drive, Sheets, and Calendar tools.",
     implemented: true,
     auth_type: "oauth_user_owned",
@@ -91,7 +91,7 @@ const CONNECTION_MANIFESTS: ConnectionManifest[] = [
       refresh_token_env: "NOTION_REFRESH_TOKEN"
     }
   },
-  ...["google-calendar", "google-drive", "slack", "github", "jira", "linear"].map((key) => ({
+  ...["slack", "github", "jira", "linear"].map((key) => ({
     key,
     name: titleCase(key),
     description: `${titleCase(key)} connections are coming soon.`,

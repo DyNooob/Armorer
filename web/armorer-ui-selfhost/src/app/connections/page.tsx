@@ -147,6 +147,9 @@ type ConnectionForm = {
   clientSecret: string;
   redirectUri: string;
   includeSend: boolean;
+  includeDrive: boolean;
+  includeSheets: boolean;
+  includeCalendar: boolean;
   grantAgent: string;
   defaultForProvider: boolean;
   token: string;
@@ -171,6 +174,17 @@ const oauthFieldHelp = {
   clientSecret: "The private secret for that OAuth app. Armorer encrypts it in Vault and never shows it again after saving.",
   defaultApp: "Use this OAuth app when Armorer needs a provider default and no specific app was selected.",
   notionToken: "Paste the secret token from a Notion internal integration. Armorer encrypts it in Vault and uses it only for approved Notion tools.",
+};
+
+const googleScopes = {
+  gmailRead: "https://www.googleapis.com/auth/gmail.readonly",
+  gmailSend: "https://www.googleapis.com/auth/gmail.send",
+  driveRead: "https://www.googleapis.com/auth/drive.metadata.readonly",
+  driveWrite: "https://www.googleapis.com/auth/drive.file",
+  sheetsRead: "https://www.googleapis.com/auth/spreadsheets.readonly",
+  sheetsWrite: "https://www.googleapis.com/auth/spreadsheets",
+  calendarRead: "https://www.googleapis.com/auth/calendar.events.readonly",
+  calendarWrite: "https://www.googleapis.com/auth/calendar.events",
 };
 
 function inputClass() {
@@ -290,6 +304,9 @@ export default function ConnectionsPage() {
           clientSecret: "",
           redirectUri: `${origin}/api/vault/connections/oauth/callback`,
           includeSend: false,
+          includeDrive: false,
+          includeSheets: false,
+          includeCalendar: false,
           grantAgent: "",
           defaultForProvider: oauthClients.length === 0,
           token: "",
@@ -301,6 +318,9 @@ export default function ConnectionsPage() {
             clientSecret: forms[client.id]?.clientSecret || "",
             redirectUri: forms[client.id]?.redirectUri || client.redirect_uri || `${origin}/api/vault/connections/oauth/callback`,
             includeSend: forms[client.id]?.includeSend || false,
+            includeDrive: forms[client.id]?.includeDrive || false,
+            includeSheets: forms[client.id]?.includeSheets || false,
+            includeCalendar: forms[client.id]?.includeCalendar || false,
             grantAgent: forms[client.id]?.grantAgent || "",
             defaultForProvider: forms[client.id]?.defaultForProvider ?? Boolean(client.default_for_provider),
             token: forms[client.id]?.token || "",
@@ -557,9 +577,7 @@ export default function ConnectionsPage() {
       return;
     }
     const form = connectionForm(selectedClient.id);
-    const scopes = provider.key === "gmail" && form.includeSend
-      ? [...provider.default_scopes, ...provider.optional_scopes]
-      : provider.default_scopes;
+    const scopes = oauthScopesForConnection(provider, form);
     await runAction(`oauth-start-${selectedClient.id}`, async () => {
       const res = await authorizedFetch(
         "/api/vault/connections/oauth/start",
@@ -707,6 +725,9 @@ export default function ConnectionsPage() {
       clientSecret: "",
       redirectUri: `${origin}/api/vault/connections/oauth/callback`,
       includeSend: false,
+      includeDrive: false,
+      includeSheets: false,
+      includeCalendar: false,
       grantAgent: "",
       defaultForProvider: false,
       token: "",
@@ -1223,7 +1244,7 @@ export default function ConnectionsPage() {
 	                                    <input className={inputClass()} type="password" value={selectedForm.clientSecret} onChange={(event) => updateConnectionForm(selectedClient.id, { clientSecret: event.target.value })} placeholder="Already saved" />
 	                                  </Field>
                                 </div>
-	                                {provider.key === "gmail" ? <GmailSendScopeToggle form={selectedForm} onChange={(includeSend) => updateConnectionForm(selectedClient.id, { includeSend })} /> : null}
+	                                {provider.key === "gmail" ? <GoogleWorkspaceScopeToggles form={selectedForm} onChange={(patch) => updateConnectionForm(selectedClient.id, patch)} /> : null}
 	                                <p className="mt-3 text-xs leading-5 text-zinc-500">Renaming this app updates its tab label after you save.</p>
 	                                <div className="mt-3 flex flex-wrap items-center gap-2">
                                   <button type="button" onClick={() => void startOAuth(provider, selectedClient)} className="inline-flex h-9 items-center justify-center gap-2 rounded-lg bg-emerald-500 px-3 text-sm font-semibold text-zinc-950 hover:bg-emerald-400">
@@ -1272,6 +1293,7 @@ export default function ConnectionsPage() {
 	                                  <input className={inputClass()} type="password" value={newForm.clientSecret} onChange={(event) => updateConnectionForm(newFormKey, { clientSecret: event.target.value })} placeholder="Paste OAuth client secret" />
 	                                </Field>
                               </div>
+	                              {provider.key === "gmail" ? <GoogleWorkspaceScopeToggles form={newForm} onChange={(patch) => updateConnectionForm(newFormKey, patch)} /> : null}
 	                              <div className="flex items-start gap-2 rounded-lg border border-zinc-800 bg-zinc-950/50 p-3 text-sm text-zinc-300">
 	                                <input type="checkbox" checked={newForm.defaultForProvider} onChange={(event) => updateConnectionForm(newFormKey, { defaultForProvider: event.target.checked })} className="mt-1 h-4 w-4 rounded border-zinc-700 bg-zinc-950 accent-emerald-500" />
 	                                <span>
@@ -1329,7 +1351,7 @@ export default function ConnectionsPage() {
                                 <div className="mt-2 flex flex-wrap gap-2">
                                   {connection.scopes.map((scope) => <span key={scope} className="rounded-full bg-zinc-900 px-2 py-1 text-xs text-zinc-400">{shortScope(scope)}</span>)}
                                 </div>
-                                {provider.key === "gmail" ? <GmailPermissionStatus connection={connection} /> : null}
+                                {provider.key === "gmail" ? <GoogleWorkspacePermissionStatus connection={connection} /> : null}
                               </div>
                               <div className="flex flex-wrap gap-2">
                                 <button type="button" onClick={() => void testConnection(connection)} className="inline-flex h-9 items-center gap-2 rounded-lg border border-zinc-800 px-3 text-sm text-zinc-200 hover:border-zinc-700">
@@ -1450,7 +1472,7 @@ export default function ConnectionsPage() {
 	                                <input className={inputClass()} type="password" value={appForm.clientSecret} onChange={(event) => updateConnectionForm(client.id, { clientSecret: event.target.value })} placeholder="Already saved" />
 	                              </Field>
 	                            </div>
-	                            {provider.key === "gmail" ? <GmailSendScopeToggle form={appForm} onChange={(includeSend) => updateConnectionForm(client.id, { includeSend })} /> : null}
+	                            {provider.key === "gmail" ? <GoogleWorkspaceScopeToggles form={appForm} onChange={(patch) => updateConnectionForm(client.id, patch)} /> : null}
 	                            <div className="mt-3 flex flex-wrap items-center gap-2">
 	                              <button type="button" onClick={() => void saveOAuthClient(provider, client.id, client)} className="inline-flex h-9 items-center justify-center gap-2 rounded-lg border border-zinc-700 px-3 text-sm text-zinc-100 hover:border-emerald-500/50">
 	                                <Save className="h-4 w-4" />
@@ -1549,7 +1571,7 @@ export default function ConnectionsPage() {
 	                                    {connection.scopes.map((scope) => <span key={scope} className="rounded-full bg-zinc-900 px-2 py-1 text-xs text-zinc-400">{shortScope(scope)}</span>)}
 	                                    {connection.capabilities.map((capability) => <span key={capability} className="rounded-full border border-emerald-500/20 bg-emerald-500/10 px-2 py-1 text-xs text-emerald-100">{grantToolLabel(capability)}</span>)}
 	                                  </div>
-	                                  {provider.key === "gmail" ? <GmailPermissionStatus connection={connection} /> : null}
+	                                  {provider.key === "gmail" ? <GoogleWorkspacePermissionStatus connection={connection} /> : null}
 	                                </div>
 	                              ) : null}
 	                              {accountTab === "grants" ? (
@@ -1637,15 +1659,26 @@ export default function ConnectionsPage() {
 }
 
 function gmailHasSendScope(connection: ConnectionAccount) {
-  return connection.scopes.includes("https://www.googleapis.com/auth/gmail.send");
+  return connection.scopes.includes(googleScopes.gmailSend);
 }
 
 function grantToolOptions(provider: ConnectionProvider) {
   if (provider.key === "gmail") {
     return [
-      { tool: "gmail.search", label: "Search", description: "Find matching messages and return message IDs." },
-      { tool: "gmail.read", label: "Read", description: "Open message metadata and readable content." },
-      { tool: "gmail.send", label: "Send", description: "Send email from this Gmail account.", disabledLabel: "Reconnect Gmail with send permission first." },
+      { tool: "gmail.search", label: "Gmail search", description: "Find matching messages and return message IDs." },
+      { tool: "gmail.read", label: "Gmail read", description: "Open message metadata and readable content." },
+      { tool: "gmail.send", label: "Gmail send", description: "Send email from this Gmail account.", disabledLabel: "Reconnect Google Workspace with Gmail send permission first." },
+      { tool: "drive.search", label: "Drive search", description: "Find files in Drive.", disabledLabel: "Reconnect with Drive permission first." },
+      { tool: "drive.metadata", label: "Drive metadata", description: "Read file metadata.", disabledLabel: "Reconnect with Drive permission first." },
+      { tool: "drive.export", label: "Drive export", description: "Export readable Drive files.", disabledLabel: "Reconnect with Drive permission first." },
+      { tool: "drive.create", label: "Drive create", description: "Create files using the approved Drive scope.", disabledLabel: "Reconnect with Drive write permission first." },
+      { tool: "sheets.read", label: "Sheets read", description: "Read spreadsheet values.", disabledLabel: "Reconnect with Sheets permission first." },
+      { tool: "sheets.append", label: "Sheets append", description: "Append spreadsheet rows.", disabledLabel: "Reconnect with Sheets write permission first." },
+      { tool: "sheets.update", label: "Sheets update", description: "Update spreadsheet values.", disabledLabel: "Reconnect with Sheets write permission first." },
+      { tool: "calendar.list", label: "Calendar list", description: "List calendar events.", disabledLabel: "Reconnect with Calendar permission first." },
+      { tool: "calendar.freebusy", label: "Calendar free/busy", description: "Check calendar availability.", disabledLabel: "Reconnect with Calendar permission first." },
+      { tool: "calendar.create", label: "Calendar create", description: "Create calendar events.", disabledLabel: "Reconnect with Calendar write permission first." },
+      { tool: "calendar.update", label: "Calendar update", description: "Update calendar events.", disabledLabel: "Reconnect with Calendar write permission first." },
     ];
   }
   return provider.tools.map((tool) => ({
@@ -1657,9 +1690,20 @@ function grantToolOptions(provider: ConnectionProvider) {
 }
 
 function grantToolLabel(tool: string) {
-  if (tool === "gmail.search") return "Search";
-  if (tool === "gmail.read") return "Read";
-  if (tool === "gmail.send") return "Send";
+  if (tool === "gmail.search") return "Gmail search";
+  if (tool === "gmail.read") return "Gmail read";
+  if (tool === "gmail.send") return "Gmail send";
+  if (tool === "drive.search") return "Drive search";
+  if (tool === "drive.metadata") return "Drive metadata";
+  if (tool === "drive.export") return "Drive export";
+  if (tool === "drive.create") return "Drive create";
+  if (tool === "sheets.read") return "Sheets read";
+  if (tool === "sheets.append") return "Sheets append";
+  if (tool === "sheets.update") return "Sheets update";
+  if (tool === "calendar.list") return "Calendar list";
+  if (tool === "calendar.freebusy") return "Calendar free/busy";
+  if (tool === "calendar.create") return "Calendar create";
+  if (tool === "calendar.update") return "Calendar update";
   return tool.split(".").pop()?.replace(/^\w/, (letter) => letter.toUpperCase()) || tool;
 }
 
@@ -1675,13 +1719,19 @@ function defaultGrantTools(provider: ConnectionProvider, connection: ConnectionA
 function connectionSupportsTool(provider: ConnectionProvider, connection: ConnectionAccount, tool: string) {
   if (provider.key === "gmail") {
     if (tool === "gmail.send") return gmailHasSendScope(connection);
-    if (tool === "gmail.search" || tool === "gmail.read") return connection.scopes.includes("https://www.googleapis.com/auth/gmail.readonly");
+    if (tool === "gmail.search" || tool === "gmail.read") return connection.scopes.includes(googleScopes.gmailRead);
+    if (tool === "drive.create") return connection.scopes.includes(googleScopes.driveWrite);
+    if (tool === "drive.search" || tool === "drive.metadata" || tool === "drive.export") return hasAnyScope(connection, [googleScopes.driveRead, googleScopes.driveWrite]);
+    if (tool === "sheets.append" || tool === "sheets.update") return connection.scopes.includes(googleScopes.sheetsWrite);
+    if (tool === "sheets.read") return hasAnyScope(connection, [googleScopes.sheetsRead, googleScopes.sheetsWrite]);
+    if (tool === "calendar.create" || tool === "calendar.update") return connection.scopes.includes(googleScopes.calendarWrite);
+    if (tool === "calendar.list" || tool === "calendar.freebusy") return hasAnyScope(connection, [googleScopes.calendarRead, googleScopes.calendarWrite]);
   }
   return provider.tools.includes(tool);
 }
 
 function grantUnavailableMessage(connection: ConnectionAccount, tool: string) {
-  if (connection.provider === "gmail" && tool === "gmail.send") return "Reconnect Gmail with send permission enabled before granting send access.";
+  if (connection.provider === "gmail" && tool === "gmail.send") return "Reconnect Google Workspace with Gmail send permission enabled before granting send access.";
   return `${connection.account_label} is not authorized for ${tool}.`;
 }
 
@@ -1694,8 +1744,30 @@ function grantAccessForTools(tools: string[]) {
 function scopesForTools(provider: ConnectionProvider, connection: ConnectionAccount, tools: string[]) {
   if (provider.key !== "gmail") return connection.scopes;
   const scopes = new Set<string>();
-  if (tools.some((tool) => tool === "gmail.search" || tool === "gmail.read")) scopes.add("https://www.googleapis.com/auth/gmail.readonly");
-  if (tools.includes("gmail.send") && gmailHasSendScope(connection)) scopes.add("https://www.googleapis.com/auth/gmail.send");
+  if (tools.some((tool) => tool === "gmail.search" || tool === "gmail.read")) scopes.add(googleScopes.gmailRead);
+  if (tools.includes("gmail.send") && gmailHasSendScope(connection)) scopes.add(googleScopes.gmailSend);
+  if (tools.some((tool) => tool.startsWith("drive.")) && hasAnyScope(connection, [googleScopes.driveRead, googleScopes.driveWrite])) scopes.add(connection.scopes.includes(googleScopes.driveWrite) ? googleScopes.driveWrite : googleScopes.driveRead);
+  if (tools.some((tool) => tool.startsWith("sheets.")) && hasAnyScope(connection, [googleScopes.sheetsRead, googleScopes.sheetsWrite])) scopes.add(connection.scopes.includes(googleScopes.sheetsWrite) ? googleScopes.sheetsWrite : googleScopes.sheetsRead);
+  if (tools.some((tool) => tool.startsWith("calendar.")) && hasAnyScope(connection, [googleScopes.calendarRead, googleScopes.calendarWrite])) scopes.add(connection.scopes.includes(googleScopes.calendarWrite) ? googleScopes.calendarWrite : googleScopes.calendarRead);
+  return Array.from(scopes);
+}
+
+function oauthScopesForConnection(provider: ConnectionProvider, form: ConnectionForm) {
+  if (provider.key !== "gmail") return provider.default_scopes;
+  const scopes = new Set<string>([googleScopes.gmailRead]);
+  if (form.includeSend) scopes.add(googleScopes.gmailSend);
+  if (form.includeDrive) {
+    scopes.add(googleScopes.driveRead);
+    scopes.add(googleScopes.driveWrite);
+  }
+  if (form.includeSheets) {
+    scopes.add(googleScopes.sheetsRead);
+    scopes.add(googleScopes.sheetsWrite);
+  }
+  if (form.includeCalendar) {
+    scopes.add(googleScopes.calendarRead);
+    scopes.add(googleScopes.calendarWrite);
+  }
   return Array.from(scopes);
 }
 
@@ -1703,18 +1775,32 @@ function newOAuthClientFormKey(provider: string) {
   return `${provider}__new_oauth_app`;
 }
 
-function GmailSendScopeToggle({ form, onChange }: { form: { includeSend: boolean }; onChange: (includeSend: boolean) => void }) {
+function hasAnyScope(connection: ConnectionAccount, scopes: string[]) {
+  return scopes.some((scope) => connection.scopes.includes(scope));
+}
+
+function GoogleWorkspaceScopeToggles({ form, onChange }: { form: ConnectionForm; onChange: (patch: Partial<ConnectionForm>) => void }) {
+  const items: Array<{ key: keyof Pick<ConnectionForm, "includeSend" | "includeDrive" | "includeSheets" | "includeCalendar">; title: string; body: string }> = [
+    { key: "includeSend", title: "Gmail send", body: "Allow approved agents to send email from this account." },
+    { key: "includeDrive", title: "Google Drive", body: "Allow approved agents to search, inspect, export, and create Drive files." },
+    { key: "includeSheets", title: "Google Sheets", body: "Allow approved agents to read, append, and update spreadsheet values." },
+    { key: "includeCalendar", title: "Google Calendar", body: "Allow approved agents to list availability and create or update events." },
+  ];
   return (
     <div className="mt-3 rounded-lg border border-zinc-800 bg-zinc-900/35 p-3">
-      <label className="flex items-start gap-2 text-sm text-zinc-300">
-        <input type="checkbox" checked={form.includeSend} onChange={(event) => onChange(event.target.checked)} className="mt-1 h-4 w-4 rounded border-zinc-700 bg-zinc-950 accent-emerald-500" />
-        <span>
-          <span className="font-medium text-zinc-100">Request Gmail send permission when connecting</span>
-          <span className="mt-1 block text-xs leading-5 text-zinc-500">
-            Turn this on before adding an account. Google will show the send scope during OAuth; after that the permission test will show Send ready.
-          </span>
-        </span>
-      </label>
+      <div className="text-xs font-semibold uppercase tracking-[0.16em] text-zinc-500">Google Workspace permissions</div>
+      <p className="mt-1 text-xs leading-5 text-zinc-500">Gmail search/read is always requested. Turn on extra services before adding an account.</p>
+      <div className="mt-3 grid gap-2 md:grid-cols-2">
+        {items.map((item) => (
+          <label key={item.key} className="flex cursor-pointer items-start gap-2 rounded-lg border border-zinc-800 bg-zinc-950/50 p-3 text-sm text-zinc-300">
+            <input type="checkbox" checked={Boolean(form[item.key])} onChange={(event) => onChange({ [item.key]: event.target.checked })} className="mt-1 h-4 w-4 rounded border-zinc-700 bg-zinc-950 accent-emerald-500" />
+            <span>
+              <span className="font-medium text-zinc-100">{item.title}</span>
+              <span className="mt-1 block text-xs leading-5 text-zinc-500">{item.body}</span>
+            </span>
+          </label>
+        ))}
+      </div>
     </div>
   );
 }
@@ -1918,13 +2004,19 @@ function RuntimeRow({ label, ok, detail, warn = false }: { label: string; ok?: b
   );
 }
 
-function GmailPermissionStatus({ connection }: { connection: ConnectionAccount }) {
-  const readReady = connection.scopes.includes("https://www.googleapis.com/auth/gmail.readonly");
+function GoogleWorkspacePermissionStatus({ connection }: { connection: ConnectionAccount }) {
+  const readReady = connection.scopes.includes(googleScopes.gmailRead);
   const sendReady = gmailHasSendScope(connection);
+  const driveReady = hasAnyScope(connection, [googleScopes.driveRead, googleScopes.driveWrite]);
+  const sheetsReady = hasAnyScope(connection, [googleScopes.sheetsRead, googleScopes.sheetsWrite]);
+  const calendarReady = hasAnyScope(connection, [googleScopes.calendarRead, googleScopes.calendarWrite]);
   return (
-    <div className="mt-3 grid gap-2 sm:grid-cols-2">
-      <PermissionPill label="Read/search" ok={readReady} />
-      <PermissionPill label="Send/write" ok={sendReady} />
+    <div className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-5">
+      <PermissionPill label="Gmail read" ok={readReady} />
+      <PermissionPill label="Gmail send" ok={sendReady} />
+      <PermissionPill label="Drive" ok={driveReady} />
+      <PermissionPill label="Sheets" ok={sheetsReady} />
+      <PermissionPill label="Calendar" ok={calendarReady} />
     </div>
   );
 }
@@ -1954,13 +2046,11 @@ function BrandLogo({ provider, muted = false }: { provider: string; muted?: bool
   switch (provider) {
     case "gmail":
       return (
-        <svg viewBox="0 0 64 48" className={className} aria-hidden="true">
-          <path fill="#fff" d="M6 8h52v32a6 6 0 0 1-6 6H12a6 6 0 0 1-6-6V8Z" />
-          <path fill="#EA4335" d="M6 14.5V40a6 6 0 0 0 6 6h4V22.2L6 14.5Zm42 7.7V46h4a6 6 0 0 0 6-6V14.5L48 22.2Z" />
-          <path fill="#FBBC04" d="M6 11.5c0-3 3.5-4.7 5.9-2.9L32 24 52.1 8.6C54.5 6.8 58 8.5 58 11.5v3L32 34.4 6 14.5v-3Z" />
-          <path fill="#34A853" d="M48 22.2V46H16V22.2l16 12.2 16-12.2Z" opacity=".13" />
-          <path fill="#4285F4" d="M32 24 52.1 8.6C54.5 6.8 58 8.5 58 11.5v3L32 34.4V24Z" />
-          <path fill="#EA4335" d="M6 14.5v-3c0-3 3.5-4.7 5.9-2.9L32 24v10.4L6 14.5Z" />
+        <svg viewBox="0 0 64 64" className={className} aria-hidden="true">
+          <path fill="#4285F4" d="M32 28.5v9.7h13.7A12.9 12.9 0 0 1 32 48.1 16.1 16.1 0 0 1 17.6 39l-8 6.2A25.8 25.8 0 0 0 32 58c14.8 0 25-10.4 25-25.1 0-1.7-.2-3-.4-4.4H32Z" />
+          <path fill="#34A853" d="M17.6 39A16.1 16.1 0 0 1 17.6 25l-8-6.2a25.8 25.8 0 0 0 0 26.4l8-6.2Z" />
+          <path fill="#FBBC04" d="M32 15.9c4 0 7.5 1.4 10.3 4.1l7.7-7.7A26 26 0 0 0 9.6 18.8l8 6.2A16.1 16.1 0 0 1 32 15.9Z" />
+          <path fill="#EA4335" d="m50 12.3-7.7 7.7A14.6 14.6 0 0 0 32 15.9 16.1 16.1 0 0 0 17.6 25l-8-6.2A25.8 25.8 0 0 1 50 12.3Z" />
         </svg>
       );
     case "notion":
@@ -2037,12 +2127,12 @@ function BrandLogo({ provider, muted = false }: { provider: string; muted?: bool
 function connectionInstructions(provider: string) {
   if (provider === "gmail") {
     return {
-      summary: "Create a Google OAuth client for a desktop/web app, add this redirect URI, then connect Gmail. Start with read-only; enable send only when an agent should draft or send mail.",
+      summary: "Create one Google OAuth client, add this redirect URI, then connect a Google Workspace account. Gmail read is the base permission; Drive, Sheets, Calendar, and Gmail send are optional toggles before account authorization.",
       steps: [
-        { label: "Enable the Gmail API in Google Cloud.", href: "https://console.cloud.google.com/apis/library/gmail.googleapis.com" },
+        { label: "Enable Gmail, Drive, Sheets, and Calendar APIs in Google Cloud as needed.", href: "https://console.cloud.google.com/apis/library" },
         { label: "Configure the OAuth consent screen.", href: "https://console.cloud.google.com/apis/credentials/consent" },
         { label: "Create an OAuth client and add the redirect URI shown below.", href: "https://console.cloud.google.com/apis/credentials" },
-        { label: "Paste the client ID and client secret, save, then click Connect Gmail." },
+        { label: "Paste the client ID and client secret, choose service permissions, save, then add an account." },
       ],
     };
   }
