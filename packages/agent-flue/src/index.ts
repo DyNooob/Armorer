@@ -87,9 +87,10 @@ export {
   flueBuiltinToolNames,
   includeFlueEventsInResponse,
   ModelBackedArmorerAgent,
-  resolveArmorerModelProviderConfig
+  resolveArmorerModelProviderConfig,
+  unresolvedFailedLinkedJobId
 } from "./model-agent.js";
-export type { ResolvedArmorerModelProviderConfig } from "./model-agent.js";
+export type { LinkedJobSnapshot, ResolvedArmorerModelProviderConfig } from "./model-agent.js";
 
 export interface ArmorerFlueCliTurn {
   prompt?: unknown;

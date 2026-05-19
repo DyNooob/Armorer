@@ -62,7 +62,7 @@ import {
   verifyLlmConnection
 } from "@armorer/core";
 import type { JobObservabilityParent } from "@armorer/core";
-import type { CoreResponse, JobRecord, JsonObject, JsonValue } from "@armorer/shared";
+import type { AgentRunJobLink, CoreResponse, JobRecord, JsonObject, JsonValue } from "@armorer/shared";
 
 import type { FlueFallbackAgent, FlueHarnessTurn } from "./index.js";
 
@@ -72,6 +72,13 @@ type ProviderConfig = {
   model: string;
   apiKey: string;
   baseUrl: string;
+};
+
+export type LinkedJobSnapshot = {
+  link: AgentRunJobLink;
+  job: JobRecord;
+  status: string;
+  purpose: string;
 };
 
 export type ResolvedArmorerModelProviderConfig = Omit<ProviderConfig, "apiKey"> & {
@@ -90,7 +97,6 @@ export interface ModelBackedArmorerAgentOptions {
   maxEvents?: number;
   observabilityParent?: JobObservabilityParent;
   supervisorPollMs?: number;
-  maxRepairAttempts?: number;
 }
 
 const PROVIDER_KEY_MAP: Record<string, string> = {
@@ -408,7 +414,6 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
 
   private async monitorLinkedJobs(turn: FlueHarnessTurn, runId: string): Promise<boolean> {
     const pollMs = Math.max(500, this.options.supervisorPollMs ?? Number(process.env.ARMORER_AGENT_SUPERVISOR_POLL_MS || 1500));
-    const maxRepairAttempts = Math.max(0, this.options.maxRepairAttempts ?? Number(process.env.ARMORER_AGENT_MAX_REPAIR_ATTEMPTS || 2));
     const stuckJobMs = Math.max(0, Number(process.env.ARMORER_AGENT_STUCK_JOB_SECONDS || 10 * 60) * 1000);
     const seen = new Map<string, string>();
     const lastChangedAt = new Map<string, number>();
@@ -420,7 +425,7 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
       updateAgentRun({ configDir: this.storage.paths.configDir, runId, status: "monitoring_job", message: "Monitoring linked Armorer jobs." });
 
       let active = false;
-      let failedJobId = "";
+      const jobSnapshots: LinkedJobSnapshot[] = [];
       for (const link of links) {
         const job = await this.storage.readJob(link.job_id);
         if (!job) continue;
@@ -438,26 +443,31 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
           });
         }
         const status = String(job.status || "").toLowerCase();
+        jobSnapshots.push({
+          link,
+          job,
+          status,
+          purpose: linkedJobPurpose(link, job)
+        });
         if (["queued", "running"].includes(status)) {
           active = true;
           const unchangedForMs = Date.now() - (lastChangedAt.get(link.job_id) || Date.now());
           if (stuckJobMs > 0 && unchangedForMs >= stuckJobMs) {
             await this.terminateStuckJob(runId, job, unchangedForMs);
-            failedJobId = link.job_id;
+            jobSnapshots[jobSnapshots.length - 1] = {
+              link,
+              job: { ...job, status: "failed", phase: "failed", message: `Job was terminated after no progress for ${Math.round(unchangedForMs / 1000)}s.` },
+              status: "failed",
+              purpose: linkedJobPurpose(link, job)
+            };
           }
         }
-        if (["failed", "stale", "cancelled"].includes(status)) failedJobId = link.job_id;
       }
+      const failedJobId = unresolvedFailedLinkedJobId(jobSnapshots);
 
       if (failedJobId) {
         const attempts = Number(run?.repair_attempts || 0);
         const job = await this.storage.readJob(failedJobId);
-        if (attempts >= maxRepairAttempts) {
-          const message = `Armorer Agent stopped after ${attempts} repair attempt${attempts === 1 ? "" : "s"}. Job ${failedJobId} is ${job?.status || "failed"}.`;
-          appendAgentRunEvent({ configDir: this.storage.paths.configDir, runId, category: "final", message, payload: job ? compactJobForTool(job) : { job_id: failedJobId } });
-          updateAgentRun({ configDir: this.storage.paths.configDir, runId, status: "waiting_input", message, finalMessage: message, completed: true });
-          return true;
-        }
         const nextAttempt = attempts + 1;
         updateAgentRun({
           configDir: this.storage.paths.configDir,
@@ -1608,6 +1618,28 @@ function compactJobForTool(job: unknown): JsonObject {
       : [],
     result: compactForToolPrompt(record.result, { depth: 0, maxString: 800, maxArray: 6, maxKeys: 12 })
   };
+}
+
+export function unresolvedFailedLinkedJobId(jobs: LinkedJobSnapshot[]): string {
+  for (let index = jobs.length - 1; index >= 0; index -= 1) {
+    const current = jobs[index];
+    if (!["failed", "stale", "cancelled"].includes(current.status)) continue;
+    const superseded = jobs.slice(index + 1).some((candidate) =>
+      isCompletedLinkedJobStatus(candidate.status) && candidate.purpose === current.purpose
+    );
+    if (!superseded) return current.link.job_id;
+  }
+  return "";
+}
+
+function isCompletedLinkedJobStatus(status: string): boolean {
+  return ["completed", "done", "success", "succeeded"].includes(status);
+}
+
+function linkedJobPurpose(link: AgentRunJobLink, job: JobRecord): string {
+  const jobType = String(link.job_type || job.type || "").toLowerCase();
+  const agent = String(link.agent || "").toLowerCase();
+  return `${jobType}:${agent}`;
 }
 
 function compactObservabilityForTool(summary: unknown): JsonObject {

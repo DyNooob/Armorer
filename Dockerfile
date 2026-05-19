@@ -13,7 +13,7 @@ ENV PATH="/root/.local/bin:/root/bin:${PATH}"
 
 RUN set -eux; \
     apt-get update; \
-    apt-get install -y --no-install-recommends ca-certificates curl git; \
+    apt-get install -y --no-install-recommends ca-certificates curl git g++ make python3; \
     apt-get clean; \
     rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*
 
