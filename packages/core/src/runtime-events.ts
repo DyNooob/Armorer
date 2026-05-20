@@ -1,11 +1,9 @@
-import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { promisify } from "node:util";
+
+import Database from "better-sqlite3";
 
 import { resolveArmorerConfigDir } from "./storage.js";
-
-const execFileAsync = promisify(execFile);
 
 export interface RuntimeEventsOptions {
   configDir?: string;
@@ -53,11 +51,7 @@ export async function runtimeEventsSummary(options: RuntimeEventsOptions = {}): 
     LIMIT ${limit};
   `;
   try {
-    const { stdout } = await execFileAsync("sqlite3", ["-json", dbPath, query], {
-      timeout: 5000,
-      maxBuffer: 1024 * 1024
-    });
-    const rows = JSON.parse(stdout || "[]");
+    const rows = await sqliteRows(dbPath, query);
     const items = Array.isArray(rows)
       ? rows
           .map((row) => (row && typeof row === "object" && "event_json" in row ? (row as Record<string, unknown>).event_json : row))
@@ -69,9 +63,43 @@ export async function runtimeEventsSummary(options: RuntimeEventsOptions = {}): 
     return {
       ok: true,
       items: [],
-      message: `Runtime events database is present, but sqlite3 could not read it: ${error instanceof Error ? error.message : String(error)}`
+      message: `Runtime events database is present, but Armorer could not read its local SQLite database: ${error instanceof Error ? error.message : String(error)}`
     };
   }
+}
+
+async function sqliteRows(dbPath: string, query: string): Promise<unknown[]> {
+  let lastError: unknown = null;
+  const statement = query.trim().replace(/;+\s*$/, "");
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    let db: Database.Database | null = null;
+    try {
+      db = new Database(dbPath, { readonly: true, fileMustExist: true });
+      db.pragma("busy_timeout = 5000");
+      return db.prepare(statement).all() as unknown[];
+    } catch (error) {
+      lastError = error;
+      const message = error instanceof Error ? error.message : String(error);
+      if (!isSqliteBusyError(error, message) || attempt === 3) break;
+      await sleep(120 * (attempt + 1));
+    } finally {
+      try {
+        db?.close();
+      } catch {
+        // Preserve the original read error.
+      }
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error(String(lastError || "sqlite read failed"));
+}
+
+function isSqliteBusyError(error: unknown, message: string): boolean {
+  const code = error && typeof error === "object" && "code" in error ? String((error as { code?: unknown }).code || "") : "";
+  return code === "SQLITE_BUSY" || /database is locked|SQLITE_BUSY/i.test(message);
+}
+
+async function sleep(ms: number): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function clampInt(value: number, min: number, max: number): number {

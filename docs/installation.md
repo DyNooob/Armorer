@@ -17,7 +17,7 @@ On macOS, the installer can set up Colima with Homebrew when Docker is not alrea
 curl -fsSL https://armorerlabs.com/install | sh
 ```
 
-The installer downloads the native `armorer` launcher, pulls `ghcr.io/armorerlabs/armorer:stable`, creates persistent local storage under `~/.armorer`, starts the appliance container, and opens the local UI.
+The installer downloads the native `armorer` launcher, pulls `ghcr.io/armorerlabs/armorer/appliance:stable`, creates persistent local storage under `~/.armorer`, starts the appliance container, and opens the local UI.
 
 ## CLI
 

@@ -4,7 +4,7 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
-const DEFAULT_IMAGE: &str = "ghcr.io/armorerlabs/armorer:stable";
+const DEFAULT_IMAGE: &str = "ghcr.io/armorerlabs/armorer/appliance:stable";
 const DEFAULT_CONTAINER: &str = "armorer";
 const DEFAULT_PORT: u16 = 3000;
 
@@ -530,7 +530,7 @@ fn print_help() {
             "  version",
             "",
             "Environment:",
-            "  ARMORER_IMAGE       Container image. Defaults to ghcr.io/armorerlabs/armorer:stable.",
+            "  ARMORER_IMAGE       Container image. Defaults to ghcr.io/armorerlabs/armorer/appliance:stable.",
             "  ARMORER_UI_PORT     Host UI port. Defaults to 3000.",
             "  ARMORER_HOME        Data directory. Defaults to ~/.armorer.",
             "  ARMORER_CONTAINER   Container name. Defaults to armorer."

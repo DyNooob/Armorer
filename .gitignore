@@ -32,3 +32,7 @@ training_data/
 
 # Temporary/personal files
 cris*.json
+
+# Local/generated research artifacts
+reports/
+research/
