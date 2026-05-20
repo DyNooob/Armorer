@@ -23,6 +23,7 @@ import {
 } from "./connections.js";
 import { resolveArmorerConfigDir, writeJsonAtomic } from "./storage.js";
 import { ArmorerVaultStore, armorerVaultCustomSecretKey } from "./vault.js";
+import { readRegistry } from "./registry.js";
 
 type JsonRecord = Record<string, unknown>;
 type FetchLike = (
@@ -72,6 +73,23 @@ export interface VaultPayload {
 
 export const ARMORER_TELEGRAM_BOT_TOKEN_KEY = "ARMORER_TELEGRAM_BOT_TOKEN";
 export const LEGACY_TELEGRAM_BOT_TOKEN_KEY = "TELEGRAM_BOT_TOKEN";
+export const TELEGRAM_TOKEN_ALREADY_OWNED = "telegram_token_already_owned";
+
+export type TelegramTokenOwnerType = "armorer" | "installed_agent";
+
+export interface TelegramTokenOwner {
+  owner_type: TelegramTokenOwnerType;
+  owner_alias: string;
+  secret_key?: string;
+}
+
+export interface TelegramTokenConflict extends JsonRecord {
+  ok: false;
+  conflict: typeof TELEGRAM_TOKEN_ALREADY_OWNED;
+  owner_type: TelegramTokenOwnerType;
+  owner_alias: string;
+  message: string;
+}
 
 const PROVIDER_KEY_MAP: Record<string, string> = {
   openai: "OPENAI_API_KEY",
@@ -88,8 +106,8 @@ const PROVIDER_KEY_MAP: Record<string, string> = {
 };
 
 export const DEFAULT_MODELS: Record<string, string> = {
-  openai: "gpt-5.5",
   "openai-codex": "gpt-5.5",
+  openai: "gpt-5.5",
   anthropic: "claude-sonnet-4-6",
   gemini: "gemini-2.5-flash",
   openrouter: "openai/gpt-5.5",
@@ -102,8 +120,8 @@ export const DEFAULT_MODELS: Record<string, string> = {
 };
 
 export const CURATED_MODELS: Record<string, string[]> = {
-  openai: ["gpt-5.5", "gpt-5.4", "gpt-5.4-mini", "gpt-5", "gpt-4.1"],
   "openai-codex": ["gpt-5.5", "gpt-5.4", "gpt-5.4-mini"],
+  openai: ["gpt-5.5", "gpt-5.4", "gpt-5.4-mini", "gpt-5", "gpt-4.1"],
   anthropic: ["claude-opus-4-6", "claude-sonnet-4-6", "claude-haiku-4-5"],
   gemini: ["gemini-3.1-pro-preview", "gemini-3-flash-preview", "gemini-2.5-pro", "gemini-2.5-flash"],
   openrouter: ["openai/gpt-5.5", "openai/gpt-5.4", "openai/gpt-5.4-mini", "google/gemini-2.5-pro"],
@@ -346,6 +364,58 @@ export class ArmorerConfigStore {
   vaultProvider(): "armorer" | "local" {
     return this.secretBackend;
   }
+}
+
+export async function findTelegramTokenOwnerConflict(
+  token: string,
+  intendedOwner: TelegramTokenOwner,
+  options: ArmorerConfigStoreOptions = {}
+): Promise<TelegramTokenConflict | null> {
+  const candidate = String(token || "").trim();
+  if (!candidate) return null;
+  const store = new ArmorerConfigStore(options);
+  const owners = await listTelegramTokenOwners(store);
+  const conflict = owners.find((owner) => {
+    const sameOwner = owner.owner_type === intendedOwner.owner_type && owner.owner_alias === intendedOwner.owner_alias;
+    return !sameOwner && owner.token === candidate;
+  });
+  if (!conflict) return null;
+  const ownerName = conflict.owner_type === "armorer" ? "Armorer" : `agent '${conflict.owner_alias}'`;
+  return {
+    ok: false,
+    conflict: TELEGRAM_TOKEN_ALREADY_OWNED,
+    owner_type: conflict.owner_type,
+    owner_alias: conflict.owner_alias,
+    message: `Telegram bot tokens cannot be shared between runtimes. This token is already owned by ${ownerName}. Create a dedicated BotFather bot for each Armorer or agent runtime.`
+  };
+}
+
+async function listTelegramTokenOwners(store: ArmorerConfigStore): Promise<Array<TelegramTokenOwner & { token: string }>> {
+  const owners: Array<TelegramTokenOwner & { token: string }> = [];
+  const armorerToken = await store.getArmorerTelegramBotToken();
+  if (armorerToken) {
+    owners.push({
+      owner_type: "armorer",
+      owner_alias: "armorer",
+      secret_key: ARMORER_TELEGRAM_BOT_TOKEN_KEY,
+      token: armorerToken
+    });
+  }
+  const registry = await readRegistry(store.configDir);
+  for (const entry of Object.values(registry)) {
+    const secretKeys = recordValue(recordValue(entry.armorer_vault)?.secret_keys) || {};
+    const secretKey = String(secretKeys.TELEGRAM_BOT_TOKEN || "").trim();
+    if (!secretKey) continue;
+    const value = await store.getKey(secretKey);
+    if (!value) continue;
+    owners.push({
+      owner_type: "installed_agent",
+      owner_alias: String(entry.name || ""),
+      secret_key: secretKey,
+      token: value
+    });
+  }
+  return owners;
 }
 
 export async function settingsSummary(options: ArmorerConfigStoreOptions = {}): Promise<JsonRecord> {
@@ -711,8 +781,12 @@ export async function revokeArmorerVaultConnectionAccess(grantId: string, option
 export async function updateArmorerVaultChannels(payload: JsonRecord, options: ArmorerConfigStoreOptions = {}): Promise<JsonRecord> {
   const channels = recordValue(payload.channels) || payload;
   const telegram = recordValue(payload.telegram);
-  if (telegram) await updateSettings({ telegram }, options);
-  await updateArmorerChannels(channels, options);
+  if (telegram) {
+    const updated = await updateSettings({ telegram }, options);
+    if (updated.ok === false) return updated;
+  }
+  const channelUpdate = await updateArmorerChannels(channels, options);
+  if (channelUpdate.ok === false) return channelUpdate;
   return armorerVaultSummary(options);
 }
 
@@ -777,7 +851,10 @@ export async function updateSettings(payload: JsonRecord, options: UpdateSetting
   }
 
   const channels = recordValue(payload.channels);
-  if (channels) await updateArmorerChannels(channels, options);
+  if (channels) {
+    const channelUpdate = await updateArmorerChannels(channels, options);
+    if (channelUpdate.ok === false) return channelUpdate;
+  }
 
   const telegram = recordValue(payload.telegram);
   let telegramRestartRequired = false;
@@ -791,6 +868,8 @@ export async function updateSettings(payload: JsonRecord, options: UpdateSetting
     }
     if ("bot_token" in telegram) {
       const token = String(telegram.bot_token || "").trim();
+      const conflict = await findTelegramTokenOwnerConflict(token, { owner_type: "armorer", owner_alias: "armorer" }, options);
+      if (conflict) return conflict;
       telegramRestartRequired = telegramRestartRequired || Boolean(token && token !== previousToken);
       await store.setArmorerTelegramBotToken(token);
     }
@@ -873,7 +952,7 @@ async function structuredSettingsPayload(
 ): Promise<JsonRecord> {
   const env = await store.loadEnv();
   const rawProvider = await store.getKey("MODEL_PROVIDER");
-  const provider = canonicalProvider(rawProvider);
+  const provider = canonicalProvider(rawProvider || "openai-codex");
   const model = (await store.getKey("Armorer_MODEL")) || (await store.getKey("ARMORER_MODEL"));
   const providerSource = "MODEL_PROVIDER" in env ? "env_file" : rawProvider ? "environment" : "";
   const modelSource = "Armorer_MODEL" in env || "ARMORER_MODEL" in env ? "env_file" : model ? "environment" : "";

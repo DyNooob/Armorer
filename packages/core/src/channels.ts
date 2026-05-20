@@ -193,8 +193,8 @@ export async function armorerChannelsSummary(options: ArmorerConfigStoreOptions 
   };
 }
 
-export async function updateArmorerChannels(payload: JsonRecord, options: ArmorerConfigStoreOptions = {}): Promise<void> {
-  const { ArmorerConfigStore } = await import("./config.js");
+export async function updateArmorerChannels(payload: JsonRecord, options: ArmorerConfigStoreOptions = {}): Promise<JsonRecord> {
+  const { ArmorerConfigStore, ARMORER_TELEGRAM_BOT_TOKEN_KEY, findTelegramTokenOwnerConflict } = await import("./config.js");
   const store = new ArmorerConfigStore(options);
   const state = await loadChannelState(store.configDir);
   const enabled = Array.isArray(payload.enabled) ? payload.enabled.map(String) : state.enabled;
@@ -205,11 +205,16 @@ export async function updateArmorerChannels(payload: JsonRecord, options: Armore
     for (const field of entry.credentials) {
       if (field.key in channelValues) {
         const value = String(channelValues[field.key] || "").trim();
+        if (field.secretKey === ARMORER_TELEGRAM_BOT_TOKEN_KEY) {
+          const conflict = await findTelegramTokenOwnerConflict(value, { owner_type: "armorer", owner_alias: "armorer" }, options);
+          if (conflict) return conflict;
+        }
         if (value) await store.setKey(field.secretKey, value);
       }
     }
   }
   await saveChannelState(store.configDir, state);
+  return { ok: true };
 }
 
 export async function startArmorerChannelPairing(channel: string, options: ArmorerConfigStoreOptions = {}): Promise<JsonRecord> {
@@ -218,10 +223,15 @@ export async function startArmorerChannelPairing(channel: string, options: Armor
   if (!entry) return { ok: false, message: `Unknown channel '${normalized}'.` };
   if (!IMPLEMENTED_CHANNELS.has(entry.key)) return { ok: false, message: `${entry.name} is coming soon.` };
   if (!entry.pairable) return { ok: false, message: `${entry.name} does not use a pairing-code setup.` };
-  const { ArmorerConfigStore } = await import("./config.js");
+  const { ArmorerConfigStore, findTelegramTokenOwnerConflict } = await import("./config.js");
   const store = new ArmorerConfigStore(options);
   for (const field of entry.credentials.filter((item) => item.required)) {
     if (!(await store.getKey(field.secretKey))) return { ok: false, message: `${field.label} is required before pairing ${entry.name}.` };
+  }
+  if (normalized === "telegram") {
+    const token = await store.getArmorerTelegramBotToken();
+    const conflict = await findTelegramTokenOwnerConflict(token, { owner_type: "armorer", owner_alias: "armorer" }, options);
+    if (conflict) return conflict;
   }
   const state = await loadChannelState(store.configDir);
   const now = new Date();

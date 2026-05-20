@@ -8,6 +8,12 @@ import { armorerConnectionRuntimeEnvForAgent } from "./connections.js";
 import { codexHostAuthEnv } from "./codex-auth.js";
 import { ArmorerConfigStore } from "./config.js";
 import { ArmorerJobRunner, type CommandJobResult, type JobObservabilityParent } from "./jobs.js";
+import {
+  nanoclawMaterializeLocalSecretsScript,
+  nanoclawScrubLocalSecretsScript,
+  nanoclawShortSocketPatchScript,
+  nanoclawSocketEnv
+} from "./nanoclaw-runtime.js";
 import { compatibleManagedNodeEnv, compatibleManagedNodePreflightScript } from "./node-runtime.js";
 import { emitObservabilityEvent, ensureObservabilityGatewayRuntime, observabilityEnvForAgent } from "./observability.js";
 import { readRegistry, removeRegistryEntry, upsertRegistryEntry } from "./registry.js";
@@ -228,17 +234,33 @@ async function startUninstallJob(options: LifecycleJobOptions): Promise<CommandJ
 async function startHostProcessRunJob(app: AppRegistryEntry, options: LifecycleJobOptions, mode: string): Promise<CommandJobResult> {
   const command = options.command?.length ? shellJoin(options.command) : hostRunCommand(app);
   if (!command) throw new Error(`No host-process run command is configured for '${app.name}'.`);
+  const runtimeEnv = await runtimeEnvForApp(app, options.storage);
   const configDir = options.storage?.paths.configDir || "";
   const hostStateDir = join(configDir, "host_processes");
   const logPath = join(app.install_path, ".armorer-run.log");
   const pidPath = join(app.install_path, ".armorer-run.pid");
   const statePath = join(hostStateDir, `${app.name}.json`);
   const background = mode !== "interactive" && mode !== "foreground";
+  const nanoclaw = isNanoclawApp(app);
+  const socketEnv = nanoclaw ? nanoclawSocketEnv(app.name) : {};
+  const nanoclawBackgroundPrep = nanoclaw
+    ? [
+        nanoclawShortSocketPatchScript(),
+        `mkdir -p ${sh(dirname(socketEnv.NANOCLAW_CLI_SOCKET_PATH || ""))}`,
+        `export NANOCLAW_CLI_SOCKET_PATH=${sh(socketEnv.NANOCLAW_CLI_SOCKET_PATH || "")}`,
+        `export NANOCLAW_SOCKET_PATH=${sh(socketEnv.NANOCLAW_SOCKET_PATH || "")}`,
+        hostProcessReconcileScript(app.name, pidPath, statePath, logPath, socketEnv),
+        runtimeEnv.TELEGRAM_BOT_TOKEN ? "nanoclaw_scrub_local_secrets(){\n" + nanoclawScrubLocalSecretsScript() + "\n}\ntrap nanoclaw_scrub_local_secrets EXIT" : "",
+        runtimeEnv.TELEGRAM_BOT_TOKEN ? nanoclawMaterializeLocalSecretsScript() : "",
+        "rm -f data/circuit-breaker.json data/cli.sock data/ncl.sock \"$NANOCLAW_CLI_SOCKET_PATH\" \"$NANOCLAW_SOCKET_PATH\""
+      ].filter(Boolean)
+    : [];
   const script = background
     ? [
         "set -euo pipefail",
         `mkdir -p ${sh(hostStateDir)}`,
         `cd ${sh(app.install_path)}`,
+        ...nanoclawBackgroundPrep,
         `nohup bash -c ${sh(`exec ${command}`)} >> ${sh(logPath)} 2>&1 &`,
         "pid=$!",
         `printf '%s' "$pid" > ${sh(pidPath)}`,
@@ -250,7 +272,7 @@ async function startHostProcessRunJob(app: AppRegistryEntry, options: LifecycleJ
     type: "run_agent",
     command: ["bash", "-c", script],
     cwd: app.install_path,
-    env: await runtimeEnvForApp(app, options.storage),
+    env: runtimeEnv,
     description: `Starting ${app.name}...`,
     waitForCompletion: options.waitForCompletion,
     observability: {
@@ -268,7 +290,7 @@ async function startHostProcessRunJob(app: AppRegistryEntry, options: LifecycleJ
 async function runtimeEnvForApp(app: AppRegistryEntry, storage?: ArmorerCoreStorage): Promise<Record<string, string>> {
   const configDir = storage?.paths.configDir;
   const connectionEnv = await armorerConnectionRuntimeEnvForAgent(app.name, { configDir });
-  if (String(app.agent_id || "").toLowerCase() !== "nanoclaw") return connectionEnv;
+  if (!isNanoclawApp(app)) return connectionEnv;
   const vault = recordValue(app.armorer_vault);
   const secretKeys = recordValue(vault?.secret_keys);
   const store = new ArmorerConfigStore({ configDir });
@@ -297,6 +319,7 @@ async function runtimeEnvForApp(app: AppRegistryEntry, storage?: ArmorerCoreStor
     source: `${app.agent_id || app.name}:runtime`
   }));
   const dockerEnv = dockerClientEnv();
+  Object.assign(env, nanoclawSocketEnv(app.name));
   Object.assign(env, dockerEnv);
   Object.assign(env, codexHostAuthEnv());
   Object.assign(env, compatibleManagedNodeEnv(dockerEnv.PATH || process.env.PATH || ""));
@@ -305,6 +328,47 @@ async function runtimeEnvForApp(app: AppRegistryEntry, storage?: ArmorerCoreStor
     if (value) env[String(envKey)] = value;
   }
   return env;
+}
+
+function isNanoclawApp(app: AppRegistryEntry): boolean {
+  return String(app.agent_id || app.name || "").trim().toLowerCase() === "nanoclaw";
+}
+
+function hostProcessReconcileScript(
+  alias: string,
+  pidPath: string,
+  statePath: string,
+  logPath: string,
+  socketEnv: Record<string, string>
+): string {
+  return [
+    `pid_file=${sh(pidPath)}`,
+    `state_file=${sh(statePath)}`,
+    "recorded_pids=''",
+    "[ -f \"$pid_file\" ] && recorded_pids=\"$recorded_pids $(cat \"$pid_file\" || true)\"",
+    "[ -f \"$state_file\" ] && recorded_pids=\"$recorded_pids $(node -e \"try{console.log(JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')).pid||'')}catch{}\" \"$state_file\")\"",
+    "alive_pids=''",
+    "for candidate in $recorded_pids; do",
+    "  if [ -n \"$candidate\" ] && kill -0 \"$candidate\" 2>/dev/null; then alive_pids=\"$alive_pids $candidate\"; fi",
+    "done",
+    "alive_pids=\"$(printf '%s\\n' $alive_pids | sort -n -u | tr '\\n' ' ' | sed 's/[[:space:]]*$//')\"",
+    "alive_count=0",
+    "[ -n \"$alive_pids\" ] && alive_count=\"$(printf '%s\\n' $alive_pids | wc -l | tr -d ' ')\"",
+    "if [ \"$alive_count\" = \"1\" ]; then",
+    "  pid=\"$alive_pids\"",
+    "  printf '%s' \"$pid\" > \"$pid_file\"",
+    `  node -e ${sh("const fs=require('fs'); const p=process.argv[1]; const row={pid:Number(process.argv[2]),log_path:process.argv[3],started_at:Date.now()/1000}; fs.mkdirSync(require('path').dirname(p),{recursive:true}); fs.writeFileSync(p, JSON.stringify(row,null,2)+'\\n');")} "$state_file" "$pid" ${sh(logPath)}`,
+    `  printf '%s\\n' ${sh(`[armorer-ts] ${alias} is already running as host process.`)}`,
+    "  exit 0",
+    "fi",
+    "if [ \"$alive_count\" -gt \"1\" ]; then",
+    `  printf '%s\\n' ${sh(`[armorer-ts] Found conflicting ${alias} host processes; restarting cleanly.`)}`,
+    "  for pid in $alive_pids; do kill \"$pid\" || true; done",
+    "  sleep 2",
+    "fi",
+    "rm -f \"$pid_file\" \"$state_file\"",
+    `rm -f ${sh(socketEnv.NANOCLAW_CLI_SOCKET_PATH || "")} ${sh(socketEnv.NANOCLAW_SOCKET_PATH || "")}`
+  ].join("\n");
 }
 
 async function recordLifecycleObservability(

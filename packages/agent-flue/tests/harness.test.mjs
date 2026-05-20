@@ -14,7 +14,8 @@ import {
   createArmorerFlueHarness,
   flueBuiltinToolNames,
   includeFlueEventsInResponse,
-  resolveArmorerModelProviderConfig
+  resolveArmorerModelProviderConfig,
+  unresolvedFailedLinkedJobId
 } from "../dist/index.js";
 
 const cliEntry = new URL("../dist/index.js", import.meta.url).pathname;
@@ -180,6 +181,25 @@ test("reports deterministic Armorer Ops capabilities", async () => {
   assert.equal(response.data.tools.includes("armorer_vault_save_model_credential"), true);
   assert.equal(response.data.sandbox, "local");
   assert.equal(response.data.flue_builtin_tools.includes("bash"), true);
+});
+
+test("completed retry supersedes an earlier failed linked job", () => {
+  const jobs = [
+    {
+      link: { job_id: "failed-install", job_type: "install_agent", agent: "nanoclaw" },
+      job: { job_id: "failed-install", type: "install_agent", status: "failed" },
+      status: "failed",
+      purpose: "install_agent:nanoclaw"
+    },
+    {
+      link: { job_id: "successful-retry", job_type: "install_agent", agent: "nanoclaw" },
+      job: { job_id: "successful-retry", type: "install_agent", status: "completed" },
+      status: "completed",
+      purpose: "install_agent:nanoclaw"
+    }
+  ];
+
+  assert.equal(unresolvedFailedLinkedJobId(jobs), "");
 });
 
 test("exposes a JSON CLI boundary for the Flue harness", async () => {

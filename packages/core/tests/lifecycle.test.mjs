@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import test from "node:test";
 
-import { ArmorerCoreStorage, listInstalledAgents, readRegistry, startLifecycleJob } from "../dist/index.js";
+import { ArmorerConfigStore, ArmorerCoreStorage, listInstalledAgents, readRegistry, startLifecycleJob } from "../dist/index.js";
 
 const execFileAsync = promisify(execFile);
 process.env.ARMORER_OBSERVABILITY_AUTOSTART = "0";
@@ -148,6 +148,101 @@ test("custom host-process commands preserve arguments with spaces", async () => 
   assert.equal(await readFile(join(fixture.installRoot, "demo-command", "custom-command.txt"), "utf8"), "hello spaced world");
 });
 
+test("NanoClaw aliases get isolated socket paths, pid state, and scrubbed Telegram startup files", async () => {
+  const fixture = await makeNanoclawRuntimeFixture("scoped", ["nano-one", "nano-two"]);
+  try {
+    const first = await startLifecycleJob({
+      action: "run",
+      agent: "nano-one",
+      storage: fixture.storage,
+      waitForCompletion: true
+    });
+    const second = await startLifecycleJob({
+      action: "run",
+      agent: "nano-two",
+      storage: fixture.storage,
+      waitForCompletion: true
+    });
+
+    assert.equal(first.ok, true);
+    assert.equal(second.ok, true);
+    const firstJob = await fixture.storage.readJob(first.job_id);
+    const secondJob = await fixture.storage.readJob(second.job_id);
+    assert.match(firstJob.command, /armorer-nanoclaw-nano-one\/cli\.sock/);
+    assert.doesNotMatch(firstJob.command, /armorer-nanoclaw-nano-two\/cli\.sock/);
+    assert.match(secondJob.command, /armorer-nanoclaw-nano-two\/cli\.sock/);
+    assert.doesNotMatch(secondJob.command, /armorer-nanoclaw-nano-one\/cli\.sock/);
+    assert.match(firstJob.result.stdout_tail, /Materialized NanoClaw Telegram token for startup/);
+    assert.match(firstJob.result.stdout_tail, /Scrubbed local NanoClaw secret files/);
+    assert.doesNotMatch(firstJob.command, /telegramTokenForNanoOne/);
+
+    const firstPid = Number((await readFile(join(fixture.installDirs["nano-one"], ".armorer-run.pid"), "utf8")).trim());
+    const secondPid = Number((await readFile(join(fixture.installDirs["nano-two"], ".armorer-run.pid"), "utf8")).trim());
+    assert.ok(firstPid > 0);
+    assert.ok(secondPid > 0);
+    assert.notEqual(firstPid, secondPid);
+    const firstState = JSON.parse(await readFile(join(fixture.configDir, "host_processes", "nano-one.json"), "utf8"));
+    const secondState = JSON.parse(await readFile(join(fixture.configDir, "host_processes", "nano-two.json"), "utf8"));
+    assert.equal(firstState.pid, firstPid);
+    assert.equal(secondState.pid, secondPid);
+    assert.doesNotMatch(await readFile(join(fixture.installDirs["nano-one"], ".env"), "utf8"), /TELEGRAM_BOT_TOKEN/);
+    assert.doesNotMatch(await readFile(join(fixture.installDirs["nano-one"], "data", "env", "env"), "utf8"), /TELEGRAM_BOT_TOKEN/);
+  } finally {
+    await stopNanoclawFixture(fixture);
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test("running the same NanoClaw alias twice reuses the existing daemon", async () => {
+  const fixture = await makeNanoclawRuntimeFixture("dedupe", ["nano-one"]);
+  try {
+    const first = await startLifecycleJob({
+      action: "run",
+      agent: "nano-one",
+      storage: fixture.storage,
+      waitForCompletion: true
+    });
+    assert.equal(first.ok, true);
+    const firstPid = Number((await readFile(join(fixture.installDirs["nano-one"], ".armorer-run.pid"), "utf8")).trim());
+
+    const second = await startLifecycleJob({
+      action: "run",
+      agent: "nano-one",
+      storage: fixture.storage,
+      waitForCompletion: true
+    });
+    assert.equal(second.ok, true);
+    const secondPid = Number((await readFile(join(fixture.installDirs["nano-one"], ".armorer-run.pid"), "utf8")).trim());
+    const secondJob = await fixture.storage.readJob(second.job_id);
+
+    assert.equal(secondPid, firstPid);
+    assert.match(secondJob.result.stdout_tail, /nano-one is already running as host process/);
+  } finally {
+    await stopNanoclawFixture(fixture);
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test("NanoClaw custom commands receive the alias-scoped socket environment", async () => {
+  const fixture = await makeNanoclawRuntimeFixture("custom-socket", ["nano-one"], { withTelegram: false });
+  try {
+    const script = "require('fs').writeFileSync('socket-env.txt', process.env.NANOCLAW_CLI_SOCKET_PATH || '')";
+    const run = await startLifecycleJob({
+      action: "run",
+      agent: "nano-one",
+      command: ["node", "-e", script],
+      mode: "foreground",
+      waitForCompletion: true,
+      storage: fixture.storage
+    });
+
+    assert.equal(run.ok, true);
+    assert.match(await readFile(join(fixture.installDirs["nano-one"], "socket-env.txt"), "utf8"), /armorer-nanoclaw-nano-one\/cli\.sock$/);
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
 async function makeLifecycleFixture(name) {
   const root = await mkdtemp(join(tmpdir(), `armorer-lifecycle-${name}-`));
   const projectRoot = join(root, "project");
@@ -191,4 +286,73 @@ async function makeLifecycleFixture(name) {
     installRoot,
     storage: new ArmorerCoreStorage({ configDir, staleJobAfterSeconds: 9999 })
   };
+}
+
+async function makeNanoclawRuntimeFixture(name, aliases, options = {}) {
+  const root = await mkdtemp(join(tmpdir(), `armorer-nanoclaw-lifecycle-${name}-`));
+  const configDir = join(root, "config");
+  const storage = new ArmorerCoreStorage({ configDir, staleJobAfterSeconds: 9999 });
+  const store = new ArmorerConfigStore({ configDir });
+  const registry = {};
+  const installDirs = {};
+  await mkdir(configDir, { recursive: true });
+  for (const alias of aliases) {
+    const installDir = join(root, alias);
+    installDirs[alias] = installDir;
+    await mkdir(join(installDir, "src", "channels"), { recursive: true });
+    await mkdir(join(installDir, "src", "cli"), { recursive: true });
+    await writeFile(join(installDir, ".env"), "NANOCLAW_DISPLAY_NAME=Operator\nNANOCLAW_PROVIDER=codex\nNANOCLAW_MODEL=gpt-5.4\n");
+    await writeFile(
+      join(installDir, "src", "channels", "cli.ts"),
+      "import path from 'node:path';\nconst DATA_DIR = 'data';\nexport function socketPath() {\n  return path.join(DATA_DIR, 'cli.sock');\n}\n"
+    );
+    await writeFile(
+      join(installDir, "src", "cli", "socket-client.ts"),
+      "import path from 'node:path';\nconst DATA_DIR = 'data';\nexport const DEFAULT_SOCKET_PATH = path.join(DATA_DIR, 'ncl.sock');\n"
+    );
+
+    const secretKeys = {};
+    if (options.withTelegram !== false) {
+      const key = `${alias.toUpperCase().replace(/[^A-Z0-9]+/g, "_")}__TELEGRAM_BOT_TOKEN`;
+      secretKeys.TELEGRAM_BOT_TOKEN = key;
+      await store.saveToVault(key, alias === "nano-one" ? "111111:telegramTokenForNanoOneABCDE" : "222222:telegramTokenForNanoTwoABCDE", {
+        description: `${alias} Telegram bot token`,
+        aliases: ["TELEGRAM_BOT_TOKEN"]
+      });
+    }
+
+    registry[alias] = {
+      name: alias,
+      install_path: installDir,
+      agent_id: "nanoclaw",
+      install_type: "host-process",
+      run_commands: [
+        {
+          category: "run",
+          service: "host",
+          command: "node -e \"setInterval(() => {}, 1000)\""
+        }
+      ],
+      app_config_state: options.withTelegram === false ? {} : { enabled_channels: ["telegram"] },
+      channels_enabled: options.withTelegram === false ? [] : ["telegram"],
+      vault_provider: "armorer",
+      armorer_vault: {
+        provider: "armorer",
+        secret_keys: secretKeys
+      }
+    };
+  }
+  await writeFile(join(configDir, "registry.json"), JSON.stringify(registry));
+  return { root, configDir, storage, installDirs, aliases };
+}
+
+async function stopNanoclawFixture(fixture) {
+  for (const alias of fixture.aliases) {
+    await startLifecycleJob({
+      action: "stop",
+      agent: alias,
+      storage: fixture.storage,
+      waitForCompletion: true
+    }).catch(() => undefined);
+  }
 }

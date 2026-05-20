@@ -13,6 +13,19 @@ import {
   verifyLlmConnection
 } from "../dist/index.js";
 
+test("settings defaults to Codex as the first Armorer provider option", async () => {
+  const configDir = await mkdtemp(join(tmpdir(), "armorer-config-codex-default-"));
+  try {
+    const summary = await settingsSummary({ configDir, secretBackend: "local" });
+    const providerChoices = Object.keys(summary.sections.llm.provider_model_choices);
+    assert.equal(summary.sections.llm.provider, "openai-codex");
+    assert.equal(providerChoices[0], "openai-codex");
+    assert.equal(summary.sections.llm.provider_default_models["openai-codex"], "gpt-5.5");
+  } finally {
+    await rm(configDir, { recursive: true, force: true });
+  }
+});
+
 test("settings writes non-secrets to env and secrets to vault", async () => {
   const configDir = await mkdtemp(join(tmpdir(), "armorer-config-"));
   try {

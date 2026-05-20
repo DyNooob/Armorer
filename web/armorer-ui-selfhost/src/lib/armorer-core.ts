@@ -106,7 +106,7 @@ export async function statusPayload() {
   const agents = await listInstalledAgents(storage.paths.configDir);
   const jobs = await storage.listJobs();
   const config = new ArmorerConfigStore({ configDir: storage.paths.configDir });
-  const llmProvider = String((await config.getKey("MODEL_PROVIDER")) || process.env.MODEL_PROVIDER || "").trim().toLowerCase();
+  const llmProvider = String((await config.getKey("MODEL_PROVIDER")) || process.env.MODEL_PROVIDER || "openai-codex").trim().toLowerCase();
   const llmModel = String((await config.getKey("Armorer_MODEL")) || (await config.getKey("ARMORER_MODEL")) || process.env.ARMORER_MODEL || "").trim();
   const requiredKey = STATUS_PROVIDER_KEYS[llmProvider] || "";
   const codexAuthPresent = Boolean(
@@ -369,7 +369,8 @@ export async function updateSettingsPayload(body: Record<string, unknown>) {
 
 export async function channelPairPayload(body: Record<string, unknown>) {
   if (body.channels && typeof body.channels === "object") {
-    await updateSettings({ channels: body.channels as Record<string, unknown> });
+    const updated = await updateSettings({ channels: body.channels as Record<string, unknown> });
+    if (updated.ok === false) return updated;
   }
   const payload = await startArmorerChannelPairing(String(body.channel || ""));
   ensureArmorerChannelRuntime();
