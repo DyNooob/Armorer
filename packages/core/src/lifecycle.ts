@@ -1,12 +1,13 @@
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 
-import type { AppRegistryEntry } from "@armorer/shared";
+import type { AppRegistryEntry, JsonObject } from "@armorer/shared";
 
 import { resolveArmorerAppSpec, resolveInstallRoot, type ArmorerPlaybook, type PlaybookCommand } from "./catalog.js";
 import { armorerConnectionRuntimeEnvForAgent } from "./connections.js";
 import { codexHostAuthEnv } from "./codex-auth.js";
 import { ArmorerConfigStore } from "./config.js";
+import { armorerGuardRuntimeEnv, armorerGuardStatus, defaultArmorerGuardSettings, loadArmorerGuardSettings } from "./guard.js";
 import { ArmorerJobRunner, type CommandJobResult, type JobObservabilityParent } from "./jobs.js";
 import {
   nanoclawMaterializeLocalSecretsScript,
@@ -16,6 +17,7 @@ import {
 } from "./nanoclaw-runtime.js";
 import { compatibleManagedNodeEnv, compatibleManagedNodePreflightScript } from "./node-runtime.js";
 import { emitObservabilityEvent, ensureObservabilityGatewayRuntime, observabilityEnvForAgent } from "./observability.js";
+import { sanitizeTextForDisplay } from "./redaction.js";
 import { readRegistry, removeRegistryEntry, upsertRegistryEntry } from "./registry.js";
 import { ArmorerCoreStorage } from "./storage.js";
 
@@ -110,12 +112,12 @@ async function startInstallJob(options: LifecycleJobOptions): Promise<CommandJob
     onComplete: async (completed) => {
       await recordLifecycleObservability("install", alias, playbook.id, completed, options.storage);
       if (completed.ok) {
-        await upsertRegistryEntry(registryEntryForInstall(alias, installDir, playbook), options.storage?.paths.configDir);
+        await upsertRegistryEntry(await registryEntryForInstallWithGuard(alias, installDir, playbook, options.storage?.paths.configDir), options.storage?.paths.configDir);
       }
     }
   });
   if (result.ok && result.returncode === 0) {
-    await upsertRegistryEntry(registryEntryForInstall(alias, installDir, playbook), options.storage?.paths.configDir);
+    await upsertRegistryEntry(await registryEntryForInstallWithGuard(alias, installDir, playbook, options.storage?.paths.configDir), options.storage?.paths.configDir);
   }
   return result;
 }
@@ -232,7 +234,7 @@ async function startUninstallJob(options: LifecycleJobOptions): Promise<CommandJ
 }
 
 async function startHostProcessRunJob(app: AppRegistryEntry, options: LifecycleJobOptions, mode: string): Promise<CommandJobResult> {
-  const command = options.command?.length ? shellJoin(options.command) : hostRunCommand(app);
+  const command = options.command?.length ? shellJoin(sanitizeManagedCommandParts(app, options.command)) : hostRunCommand(app);
   if (!command) throw new Error(`No host-process run command is configured for '${app.name}'.`);
   const runtimeEnv = await runtimeEnvForApp(app, options.storage);
   const configDir = options.storage?.paths.configDir || "";
@@ -247,6 +249,7 @@ async function startHostProcessRunJob(app: AppRegistryEntry, options: LifecycleJ
     ? [
         nanoclawShortSocketPatchScript(),
         `mkdir -p ${sh(dirname(socketEnv.NANOCLAW_CLI_SOCKET_PATH || ""))}`,
+        `mkdir -p ${sh(dirname(socketEnv.NANOCLAW_SOCKET_PATH || ""))}`,
         `export NANOCLAW_CLI_SOCKET_PATH=${sh(socketEnv.NANOCLAW_CLI_SOCKET_PATH || "")}`,
         `export NANOCLAW_SOCKET_PATH=${sh(socketEnv.NANOCLAW_SOCKET_PATH || "")}`,
         hostProcessReconcileScript(app.name, pidPath, statePath, logPath, socketEnv),
@@ -265,6 +268,12 @@ async function startHostProcessRunJob(app: AppRegistryEntry, options: LifecycleJ
         "pid=$!",
         `printf '%s' "$pid" > ${sh(pidPath)}`,
         `node -e ${sh("const fs=require('fs'); const p=process.argv[1]; const row={pid:Number(process.argv[2]),log_path:process.argv[3],started_at:Date.now()/1000}; fs.writeFileSync(p, JSON.stringify(row,null,2)+'\\n');")} ${sh(statePath)} "$pid" ${sh(logPath)}`,
+        "sleep 2",
+        "if ! kill -0 \"$pid\" 2>/dev/null; then",
+        `  rm -f ${sh(pidPath)} ${sh(statePath)}`,
+        `  printf '%s\\n' ${sh(`[armorer-ts] ${app.name} exited during startup; see ${logPath}.`)} >&2`,
+        "  exit 3",
+        "fi",
         `printf '%s\\n' ${sh(`[armorer-ts] Started ${app.name} as host process.`)}`
       ].join("\n")
     : ["set -euo pipefail", `cd ${sh(app.install_path)}`, command].join("\n");
@@ -290,11 +299,12 @@ async function startHostProcessRunJob(app: AppRegistryEntry, options: LifecycleJ
 async function runtimeEnvForApp(app: AppRegistryEntry, storage?: ArmorerCoreStorage): Promise<Record<string, string>> {
   const configDir = storage?.paths.configDir;
   const connectionEnv = await armorerConnectionRuntimeEnvForAgent(app.name, { configDir });
-  if (!isNanoclawApp(app)) return connectionEnv;
+  const guardEnv = await armorerGuardRuntimeEnv(configDir).catch(() => ({}));
+  if (!isNanoclawApp(app)) return { ...connectionEnv, ...guardEnv };
   const vault = recordValue(app.armorer_vault);
   const secretKeys = recordValue(vault?.secret_keys);
   const store = new ArmorerConfigStore({ configDir });
-  const env: Record<string, string> = { ...connectionEnv };
+  const env: Record<string, string> = { ...connectionEnv, ...guardEnv };
   const appEnv = loadAppEnv(app.install_path);
   for (const key of [
     "WEBHOOK_PORT",
@@ -321,6 +331,9 @@ async function runtimeEnvForApp(app: AppRegistryEntry, storage?: ArmorerCoreStor
   const dockerEnv = dockerClientEnv();
   Object.assign(env, nanoclawSocketEnv(app.name));
   Object.assign(env, dockerEnv);
+  env.CI = "true";
+  env.COREPACK_ENABLE_DOWNLOAD_PROMPT = "0";
+  env.PNPM_CONFIG_CONFIRM_MODULES_PURGE = "false";
   Object.assign(env, codexHostAuthEnv());
   Object.assign(env, compatibleManagedNodeEnv(dockerEnv.PATH || process.env.PATH || ""));
   for (const [envKey, vaultKey] of Object.entries(secretKeys || {})) {
@@ -408,6 +421,7 @@ function dockerClientEnv(): Record<string, string> {
     }
   }
   if (!out.PATH) out.PATH = `${nodeBin}:${process.env.PATH || ""}`;
+  if (process.env.DOCKER_CONFIG) out.DOCKER_CONFIG = process.env.DOCKER_CONFIG;
   if (!out.DOCKER_HOST && process.env.DOCKER_HOST) out.DOCKER_HOST = process.env.DOCKER_HOST;
   if (!out.DOCKER_HOST && process.env.DOCKER_CONTEXT) out.DOCKER_CONTEXT = process.env.DOCKER_CONTEXT;
   return out;
@@ -415,12 +429,24 @@ function dockerClientEnv(): Record<string, string> {
 
 function installPreflightScript(playbook: ArmorerPlaybook): string[] {
   if (playbook.id !== "nanoclaw") return [];
-  return [compatibleManagedNodePreflightScript("NanoClaw")];
+  return [
+    "export CI=true",
+    "export COREPACK_ENABLE_DOWNLOAD_PROMPT=0",
+    "export PNPM_CONFIG_CONFIRM_MODULES_PURGE=false",
+    "export npm_config_confirm_modules_purge=false",
+    compatibleManagedNodePreflightScript("NanoClaw")
+  ];
 }
 
 function installEnvForPlaybook(playbook: ArmorerPlaybook): Record<string, string> | undefined {
   if (playbook.id !== "nanoclaw") return undefined;
-  return { ...compatibleManagedNodeEnv(process.env.PATH || ""), ...codexHostAuthEnv() };
+  return {
+    CI: "true",
+    COREPACK_ENABLE_DOWNLOAD_PROMPT: "0",
+    PNPM_CONFIG_CONFIRM_MODULES_PURGE: "false",
+    ...compatibleManagedNodeEnv(process.env.PATH || ""),
+    ...codexHostAuthEnv()
+  };
 }
 
 function loadAppEnv(installPath: string): Record<string, string> {
@@ -469,6 +495,32 @@ function registryEntryForInstall(alias: string, installDir: string, playbook: Ar
   };
 }
 
+async function registryEntryForInstallWithGuard(alias: string, installDir: string, playbook: ArmorerPlaybook, configDir?: string): Promise<AppRegistryEntry> {
+  return {
+    ...registryEntryForInstall(alias, installDir, playbook),
+    guard: await guardStateForRegistry(configDir) as JsonObject
+  };
+}
+
+async function guardStateForRegistry(configDir?: string): Promise<JsonObject> {
+  const settings = { ...defaultArmorerGuardSettings(), ...(await loadArmorerGuardSettings(configDir)) };
+  const status = await armorerGuardStatus({ configDir }).catch((error) => ({
+    available: false,
+    enabled: false,
+    binary_path: "",
+    version: "",
+    last_error: error instanceof Error ? error.message : String(error)
+  }));
+  return {
+    available: Boolean(status.available),
+    enabled: Boolean(settings.guard_enabled ?? true) && String(process.env.ARMORER_TS_GUARD_ENABLED || "").trim().toLowerCase() !== "false",
+    mcp_proxy_enabled: Boolean(settings.mcp_proxy_enabled ?? true),
+    binary_path: String(status.binary_path || settings.binary_path || process.env.ARMORER_GUARD_BIN || ""),
+    version: String(status.version || settings.version || ""),
+    last_error: String(status.last_error || settings.last_error || "")
+  };
+}
+
 function hostRunCommand(app: AppRegistryEntry): string {
   const commands = Array.isArray(app.run_commands) ? app.run_commands : [];
   const run = commands.find((item: Record<string, unknown>) => String(item?.category || "").toLowerCase() === "run" && String(item?.service || "").toLowerCase() === "host");
@@ -503,4 +555,11 @@ function sh(value: string): string {
 
 function shellJoin(parts: string[]): string {
   return parts.map((part) => sh(String(part))).join(" ");
+}
+
+function sanitizeManagedCommandParts(app: AppRegistryEntry, parts: string[]): string[] {
+  if (String(app.agent_id || "").toLowerCase() !== "nanoclaw") return parts;
+  const invokesChat = parts.some((part) => String(part || "").trim() === "chat");
+  if (!invokesChat) return parts;
+  return parts.map((part) => sanitizeTextForDisplay(String(part)));
 }

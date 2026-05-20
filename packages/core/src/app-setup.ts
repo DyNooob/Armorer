@@ -5,11 +5,12 @@ import { createServer } from "node:net";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
-import type { AppRegistryEntry } from "@armorer/shared";
+import type { AppRegistryEntry, JsonObject } from "@armorer/shared";
 
 import { grantArmorerVaultConnection } from "./connections.js";
 import { ArmorerConfigStore, findTelegramTokenOwnerConflict } from "./config.js";
 import { codexAuthPresent, codexHostAuthEnv } from "./codex-auth.js";
+import { armorerGuardRuntimeEnv, armorerGuardStatus, defaultArmorerGuardSettings, loadArmorerGuardSettings } from "./guard.js";
 import { runCommandJob } from "./jobs.js";
 import {
   nanoclawMaterializeLocalSecretsScript,
@@ -266,6 +267,7 @@ export async function applyOpenclawSetup(agent: string, payload: JsonRecord, opt
       source: "openclaw"
     })
   };
+  Object.assign(envWrites, await armorerGuardRuntimeEnv(options.configDir).catch(() => ({})));
   await ensureObservabilityGatewayRuntime({ configDir: options.configDir }).catch(() => undefined);
   const providerKey = OPENCLAW_PROVIDER_KEYS[provider] || "";
   const providerSecret = String(payload.providerApiKey || "").trim();
@@ -618,7 +620,8 @@ export async function applyNanoclawSetup(agent: string, payload: JsonRecord, opt
       connection_grants: connectionGrantIds,
       last_provisioned_at: new Date().toISOString(),
       reuse_mode: "automatic"
-    }
+    },
+    guard: await guardStateForSetup(options.configDir)
   }, options.configDir);
   const job = await runCommandJob({
     type: "nanoclaw_setup",
@@ -1009,6 +1012,7 @@ async function nanoclawRuntimeEnvForEntry(entry: AppRegistryEntry, storage?: Arm
   }));
   Object.assign(env, nanoclawSocketEnv(String(entry.name || "nanoclaw")));
   Object.assign(env, nanoclawProcessEnv());
+  Object.assign(env, await armorerGuardRuntimeEnv(storage?.paths.configDir).catch(() => ({})));
   const secretKeys = recordValue(recordValue(entry.armorer_vault)?.secret_keys) || {};
   const store = new ArmorerConfigStore({ configDir: storage?.paths.configDir });
   for (const [envKey, vaultKey] of Object.entries(secretKeys)) {
@@ -1016,6 +1020,25 @@ async function nanoclawRuntimeEnvForEntry(entry: AppRegistryEntry, storage?: Arm
     if (value) env[String(envKey)] = value;
   }
   return env;
+}
+
+async function guardStateForSetup(configDir?: string): Promise<JsonObject> {
+  const settings = { ...defaultArmorerGuardSettings(), ...(await loadArmorerGuardSettings(configDir)) };
+  const status = await armorerGuardStatus({ configDir }).catch((error) => ({
+    available: false,
+    enabled: false,
+    binary_path: "",
+    version: "",
+    last_error: error instanceof Error ? error.message : String(error)
+  }));
+  return {
+    available: Boolean(status.available),
+    enabled: Boolean(settings.guard_enabled ?? true) && String(process.env.ARMORER_TS_GUARD_ENABLED || "").trim().toLowerCase() !== "false",
+    mcp_proxy_enabled: Boolean(settings.mcp_proxy_enabled ?? true),
+    binary_path: String(status.binary_path || settings.binary_path || process.env.ARMORER_GUARD_BIN || ""),
+    version: String(status.version || settings.version || ""),
+    last_error: String(status.last_error || settings.last_error || "")
+  };
 }
 
 function dockerClientEnv(): Record<string, string> {
@@ -1030,6 +1053,7 @@ function dockerClientEnv(): Record<string, string> {
     }
   }
   if (!out.PATH) out.PATH = `${nodeBin}:${process.env.PATH || ""}`;
+  if (process.env.DOCKER_CONFIG) out.DOCKER_CONFIG = process.env.DOCKER_CONFIG;
   if (!out.DOCKER_HOST && process.env.DOCKER_HOST) out.DOCKER_HOST = process.env.DOCKER_HOST;
   if (!out.DOCKER_HOST && process.env.DOCKER_CONTEXT) out.DOCKER_CONTEXT = process.env.DOCKER_CONTEXT;
   return out;
@@ -1039,6 +1063,9 @@ function nanoclawProcessEnv(base: Record<string, string> = dockerClientEnv()): R
   const nodeEnv = compatibleManagedNodeEnv(base.PATH || process.env.PATH || "");
   return {
     ...base,
+    CI: "true",
+    COREPACK_ENABLE_DOWNLOAD_PROMPT: "0",
+    PNPM_CONFIG_CONFIRM_MODULES_PURGE: "false",
     ...nodeEnv,
     ...codexHostAuthEnv()
   };
@@ -1167,6 +1194,32 @@ function nanoclawProviderAddonScript(provider: string): string {
     "  }",
     "  fs.writeFileSync(path, text);",
     "}",
+    "function ensureDockerMountRealpathPatch() {",
+    "  const path = 'src/container-runner.ts';",
+    "  let text = fs.readFileSync(path, 'utf8');",
+    "  if (!text.includes('ARMORER_DOCKER_MOUNT_REALPATH_PATCH')) {",
+    "    const helper = String.raw`",
+    "// ARMORER_DOCKER_MOUNT_REALPATH_PATCH",
+    "function canonicalHostMountPath(hostPath: string): string {",
+    "  try {",
+    "    return fs.realpathSync(hostPath);",
+    "  } catch {",
+    "    return hostPath;",
+    "  }",
+    "}",
+    "`;",
+    "    const marker = '/**\\n * Sync skill symlinks in .claude-shared/skills/ to match the container.json';",
+    "    if (!text.includes(marker)) throw new Error(`Could not find buildMounts close marker in ${path}`);",
+    "    text = text.replace(marker, `${helper}\\n\\n${marker}`);",
+    "  }",
+    "  const needle = '  return mounts;\\n}\\n\\n/**\\n * Sync skill symlinks';",
+    "  const replacement = '  return mounts.map((mount) => ({ ...mount, hostPath: canonicalHostMountPath(mount.hostPath) }));\\n}\\n\\n/**\\n * Sync skill symlinks';",
+    "  if (!text.includes(replacement)) {",
+    "    if (!text.includes(needle)) throw new Error(`Could not find buildMounts return in ${path}`);",
+    "    text = text.replace(needle, replacement);",
+    "  }",
+    "  fs.writeFileSync(path, text);",
+    "}",
     "function ensureCodexHomeAuthPatch() {",
     "  const path = 'src/providers/codex.ts';",
     "  let text = fs.readFileSync(path, 'utf8');",
@@ -1218,8 +1271,10 @@ function nanoclawProviderAddonScript(provider: string): string {
     "ensureDockerCliInstall('container/Dockerfile', 'pnpm install -g \"@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}\"', 'RUN --mount=type=cache,target=/root/.cache/pnpm pnpm install -g \"@openai/codex@${CODEX_VERSION}\"');",
     "ensureCodexHomeAuthPatch();",
     "ensureOneCliCertRelocationPatch();",
+    "ensureDockerMountRealpathPatch();",
     "ensureProviderErrorVisibilityPatch();",
     "NODE",
+    nanoclawShortSocketPatchScript(),
     "corepack pnpm add -D @types/bun",
     "corepack pnpm run build",
     "corepack pnpm exec tsx setup/index.ts --step container",

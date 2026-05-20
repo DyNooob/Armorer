@@ -13,6 +13,8 @@ import {
   Waypoints,
 } from "lucide-react";
 import { writeSeenAlertsTimestamp } from "@/lib/alert-state";
+import { authorizedFetch } from "@/lib/authed-fetch";
+import { loadInitialUiToken } from "@/lib/ui-token";
 
 type AlertItem = {
   id: string;
@@ -29,6 +31,7 @@ type AlertItem = {
   input_preview: string;
   output_preview: string;
   incident_marker?: string;
+  scan_id?: string;
 };
 
 type AlertsPayload = {
@@ -165,16 +168,22 @@ function StatCard({
 export default function AlertsPage() {
   const [alerts, setAlerts] = useState<AlertsPayload | null>(null);
   const [sort, setSort] = useState<"criticality" | "time">("criticality");
+  const [feedback, setFeedback] = useState<Record<string, string>>({});
+  const [token, setToken] = useState("");
 
   useEffect(() => {
-    fetch(`/api/alerts?sort=${encodeURIComponent(sort)}`)
+    loadInitialUiToken().then(setToken).catch(() => setToken(""));
+  }, []);
+
+  useEffect(() => {
+    authorizedFetch(`/api/alerts?sort=${encodeURIComponent(sort)}`, { cache: "no-store" }, { token, onTokenChange: setToken })
       .then((r) => r.json())
       .then((payload) => {
         setAlerts(payload);
         writeSeenAlertsTimestamp(payload?.latest_alert_at);
       })
       .catch(() => setAlerts(null));
-  }, [sort]);
+  }, [sort, token]);
 
   const items = alerts?.items || [];
 
@@ -189,6 +198,28 @@ export default function AlertsPage() {
   }, [items]);
 
   const heroAlert = items[0] || null;
+
+  const sendFeedback = async (item: AlertItem, label: string, desiredAction: string) => {
+    setFeedback((current) => ({ ...current, [item.id]: "Recording feedback..." }));
+    try {
+      const res = await authorizedFetch("/api/alerts/guard-feedback", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          label,
+          desired_action: desiredAction,
+          scan_id: item.scan_id || item.incident_marker || "",
+          sanitized_excerpt: item.input_preview || item.output_preview || "",
+          reason: item.primary_flag || item.flags?.[0] || "",
+        }),
+      }, { token, onTokenChange: setToken });
+      const payload = await res.json().catch(() => ({}));
+      if (!res.ok || payload.ok === false) throw new Error(payload.message || "Could not record feedback.");
+      setFeedback((current) => ({ ...current, [item.id]: "Feedback recorded locally." }));
+    } catch (error) {
+      setFeedback((current) => ({ ...current, [item.id]: error instanceof Error ? error.message : "Could not record feedback." }));
+    }
+  };
 
   return (
     <div className="space-y-6">
@@ -431,6 +462,16 @@ export default function AlertsPage() {
                       {item.incident_marker || "No marker persisted"}
                     </div>
                   </div>
+                  <div className="rounded-[24px] border border-zinc-800/90 bg-zinc-950/60 p-5">
+                    <div className="text-[11px] uppercase tracking-[0.22em] text-zinc-500">Learning Loop</div>
+                    <div className="mt-4 grid gap-2 sm:grid-cols-2">
+                      <FeedbackButton label="False positive" onClick={() => sendFeedback(item, "false_positive", "allow")} />
+                      <FeedbackButton label="False negative" onClick={() => sendFeedback(item, "false_negative", "block")} />
+                      <FeedbackButton label="Correct block" onClick={() => sendFeedback(item, "correct_block", "block")} />
+                      <FeedbackButton label="Correct allow" onClick={() => sendFeedback(item, "correct_allow", "allow")} />
+                    </div>
+                    {feedback[item.id] ? <div className="mt-3 text-xs text-zinc-400">{feedback[item.id]}</div> : null}
+                  </div>
                 </div>
               </div>
             </article>
@@ -450,5 +491,17 @@ export default function AlertsPage() {
         ) : null}
       </section>
     </div>
+  );
+}
+
+function FeedbackButton({ label, onClick }: { label: string; onClick: () => void }) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className="rounded-lg border border-zinc-800 bg-zinc-900/70 px-3 py-2 text-left text-xs font-medium text-zinc-200 transition hover:border-emerald-500/40 hover:text-emerald-100"
+    >
+      {label}
+    </button>
   );
 }

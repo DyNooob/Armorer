@@ -7,6 +7,9 @@ import {
   ArmorerConfigStore,
   ArmorerCoreStorage,
   ArmorerJobRunner,
+  armorerGuardAlertsPayload,
+  armorerGuardFeedbackRecord,
+  ensureArmorerGuard,
   appendChatMessages,
   applyNanoclawSetup,
   applyOpenclawSetup,
@@ -325,8 +328,7 @@ function setupStateFromPayload(payload: unknown): SetupState | null {
 }
 
 export async function alertsPayload() {
-  const alerts: unknown[] = [];
-  return { ok: true, recent_alert_count: 0, alerts, items: alerts };
+  return armorerGuardAlertsPayload({ configDir: coreStorage().paths.configDir, limit: 100 });
 }
 
 export async function runtimeEventsPayload(searchParams: URLSearchParams) {
@@ -365,6 +367,35 @@ export async function updateSettingsPayload(body: Record<string, unknown>) {
   const payload = await updateSettings(body);
   ensureArmorerChannelRuntime();
   return payload;
+}
+
+export async function guardEnsurePayload() {
+  const storage = coreStorage();
+  return ensureArmorerGuard({ configDir: storage.paths.configDir });
+}
+
+export async function guardFeedbackPayload(body: Record<string, unknown>) {
+  const storage = coreStorage();
+  const label = String(body.label || "").trim();
+  const desiredAction = String(body.desired_action || body.desiredAction || "").trim();
+  if (!["false_positive", "false_negative", "correct_block", "correct_allow"].includes(label)) {
+    return { ok: false, message: "Feedback label is required." };
+  }
+  if (!["allow", "warn", "require_review", "block", "redact"].includes(desiredAction)) {
+    return { ok: false, message: "Desired action is required." };
+  }
+  const record = {
+    label,
+    desired_action: desiredAction,
+    scan_id: String(body.scan_id || "").trim(),
+    reason: String(body.reason || "").trim(),
+    sanitized_excerpt: String(body.sanitized_excerpt || body.sanitizedText || "").slice(0, 1000),
+    source: "armorer-ui-alerts",
+    can_train: false,
+    reviewed: false,
+  };
+  const output = await armorerGuardFeedbackRecord(JSON.stringify(record), { configDir: storage.paths.configDir });
+  return { ok: true, output };
 }
 
 export async function channelPairPayload(body: Record<string, unknown>) {

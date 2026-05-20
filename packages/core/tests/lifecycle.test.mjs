@@ -97,6 +97,44 @@ test("runs, stops, and uninstalls a host-process app through TypeScript", async 
   assert.equal(after["demo-two"], undefined);
 });
 
+test("creates NanoClaw short socket directories before background start", async () => {
+  const fixture = await makeLifecycleFixture("nanoclaw-socket-dir");
+  await startLifecycleJob({
+    action: "install",
+    agent: "demo",
+    alias: "nanoclaw-socket-dir",
+    storage: fixture.storage,
+    projectRoot: fixture.projectRoot
+  });
+  const registryPath = join(fixture.configDir, "registry.json");
+  const registry = JSON.parse(await readFile(registryPath, "utf8"));
+  registry["nanoclaw-socket-dir"].agent_id = "nanoclaw";
+  registry["nanoclaw-socket-dir"].run_commands = [{
+    label: "Start NanoClaw",
+    service: "host",
+    command: "node -e \"const fs=require('fs'); const path=require('path'); fs.writeFileSync('socket-dir-exists.txt', String(fs.existsSync(path.dirname(process.env.NANOCLAW_CLI_SOCKET_PATH||'')))); setInterval(() => {}, 1000)\"",
+    category: "run"
+  }];
+  await writeFile(registryPath, JSON.stringify(registry));
+
+  const run = await startLifecycleJob({
+    action: "run",
+    agent: "nanoclaw-socket-dir",
+    storage: fixture.storage,
+    projectRoot: fixture.projectRoot
+  });
+  assert.equal(run.ok, true);
+  assert.equal(await readFile(join(fixture.installRoot, "nanoclaw-socket-dir", "socket-dir-exists.txt"), "utf8"), "true");
+
+  const stop = await startLifecycleJob({
+    action: "stop",
+    agent: "nanoclaw-socket-dir",
+    storage: fixture.storage,
+    projectRoot: fixture.projectRoot
+  });
+  assert.equal(stop.ok, true);
+});
+
 test("host-process status does not report running when install path is gone", async () => {
   const root = await mkdtemp(join(tmpdir(), "armorer-lifecycle-missing-path-"));
   const configDir = join(root, "config");
@@ -241,6 +279,36 @@ test("NanoClaw custom commands receive the alias-scoped socket environment", asy
   } finally {
     await rm(fixture.root, { recursive: true, force: true });
   }
+});
+
+test("redacts credential-shaped NanoClaw chat command arguments before execution", async () => {
+  const fixture = await makeLifecycleFixture("nanoclaw-command-redaction");
+  await startLifecycleJob({
+    action: "install",
+    agent: "demo",
+    alias: "nanoclaw-redact",
+    storage: fixture.storage,
+    projectRoot: fixture.projectRoot
+  });
+  const registryPath = join(fixture.configDir, "registry.json");
+  const registry = JSON.parse(await readFile(registryPath, "utf8"));
+  registry["nanoclaw-redact"].agent_id = "nanoclaw";
+  await writeFile(registryPath, JSON.stringify(registry));
+
+  const script = "require('fs').writeFileSync('redacted-command.txt', process.argv.slice(1).join(' '))";
+  const run = await startLifecycleJob({
+    action: "run",
+    agent: "nanoclaw-redact",
+    command: ["node", "-e", script, "chat", "echo sk-test-abcdefghijklmnopqrstuvwxyz123456"],
+    mode: "foreground",
+    waitForCompletion: true,
+    storage: fixture.storage,
+    projectRoot: fixture.projectRoot
+  });
+  assert.equal(run.ok, true);
+  const observed = await readFile(join(fixture.installRoot, "nanoclaw-redact", "redacted-command.txt"), "utf8");
+  assert.match(observed, /echo \[REDACTED_OPENAI_KEY\]/);
+  assert.doesNotMatch(observed, /sk-test-abcdefghijklmnopqrstuvwxyz123456/);
 });
 
 async function makeLifecycleFixture(name) {
