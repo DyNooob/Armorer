@@ -7,20 +7,25 @@ import test from "node:test";
 
 import { ArmorerConfigStore, ArmorerCoreStorage } from "@armorer/core";
 import {
+  applyLearningProposal,
   armorerAgentToolNames,
   armorerDefaultBaseUrlFor,
   armorerFlueProviderFor,
+  createLearningProposal,
   createModelBackedArmorerAgent,
   createArmorerFlueHarness,
   flueBuiltinToolNames,
   includeFlueEventsInResponse,
+  listLearningProposals,
   resolveArmorerModelProviderConfig,
+  selectAgentMode,
+  toolNamesForAgentMode,
   unresolvedFailedLinkedJobId
 } from "../dist/index.js";
 
 const cliEntry = new URL("../dist/index.js", import.meta.url).pathname;
 
-test("runs deterministic Armorer tools through the Flue harness boundary", async () => {
+test("routes former deterministic prompts through the agent boundary", async () => {
   const root = await mkdtemp(join(tmpdir(), "armorer-flue-"));
   await mkdir(root, { recursive: true });
   await writeFile(
@@ -34,12 +39,17 @@ test("runs deterministic Armorer tools through the Flue harness boundary", async
       }
     })
   );
-  const harness = createArmorerFlueHarness({ storage: new ArmorerCoreStorage({ configDir: root }) });
+  const harness = createArmorerFlueHarness({
+    storage: new ArmorerCoreStorage({ configDir: root }),
+    fallbackAgent: {
+      run: async (turn) => ({ message: `agent handled: ${turn.prompt}` })
+    }
+  });
   const response = await harness.runTurn({
     session: { id: "s1", source: "cli", metadata: {} },
     prompt: "agents list"
   });
-  assert.equal(response.message, "Found 1 installed agent.");
+  assert.equal(response.message, "agent handled: agents list");
 });
 
 test("uses a fallback agent for non-deterministic turns", async () => {
@@ -167,20 +177,32 @@ test("resolves Manager chat MiniMax settings from Armorer config without OpenAI 
   }
 });
 
-test("reports deterministic Armorer Ops capabilities", async () => {
-  const harness = createArmorerFlueHarness({
-    fallbackAgent: {
-      run: async () => ({ message: "fallback should not run" })
-    }
-  });
-  const response = await harness.runTurn({
-    session: { id: "s1", source: "cli", metadata: {} },
-    prompt: "armorer actions"
-  });
-  assert.match(response.message, /Armorer Manager can call/);
-  assert.equal(response.data.tools.includes("armorer_vault_save_model_credential"), true);
-  assert.equal(response.data.sandbox, "local");
-  assert.equal(response.data.flue_builtin_tools.includes("bash"), true);
+test("selects Hermes-like agent modes without answering deterministically", () => {
+  const quick = selectAgentMode({ session: { id: "s1", source: "web", metadata: {} }, prompt: "jobs list" });
+  assert.equal(quick.mode, "quick");
+  assert.equal(quick.thinkingLevel, "low");
+
+  const operator = selectAgentMode({ session: { id: "s1", source: "web", metadata: {} }, prompt: "install nanoclaw" });
+  assert.equal(operator.mode, "operator");
+
+  const deep = selectAgentMode({ session: { id: "s1", source: "web", metadata: {} }, prompt: "please implement a full migration and test it end to end" });
+  assert.equal(deep.mode, "deep");
+  assert.equal(deep.thinkingLevel, "high");
+});
+
+test("narrows Armorer tools by Hermes-like mode", () => {
+  const quickTools = toolNamesForAgentMode("quick");
+  assert.equal(quickTools.has("armorer_jobs_list"), true);
+  assert.equal(quickTools.has("armorer_install_agent"), false);
+  assert.equal(quickTools.has("armorer_todo_update"), false);
+
+  const operatorTools = toolNamesForAgentMode("operator");
+  assert.equal(operatorTools.has("armorer_install_agent"), true);
+  assert.equal(operatorTools.has("armorer_vault_connection_grant"), true);
+
+  const backgroundTools = toolNamesForAgentMode("background-review");
+  assert.equal(backgroundTools.has("armorer_learning_propose_memory"), true);
+  assert.equal(backgroundTools.has("armorer_install_agent"), false);
 });
 
 test("completed retry supersedes an earlier failed linked job", () => {
@@ -218,7 +240,8 @@ test("exposes a JSON CLI boundary for the Flue harness", async () => {
   const stdout = await runCliWithInput(JSON.stringify({ prompt: "agents list", config_dir: root }));
   const parsed = JSON.parse(stdout);
   assert.equal(parsed.ok, true);
-  assert.equal(parsed.response.message, "Found 1 installed agent.");
+  assert.notEqual(parsed.response.message, "Found 1 installed agent.");
+  assert.match(String(parsed.response.status || ""), /model_unconfigured|flue_error/);
 });
 
 test("exposes a final-only JSON CLI boundary for Telegram turns", async () => {
@@ -238,8 +261,34 @@ test("exposes a final-only JSON CLI boundary for Telegram turns", async () => {
     const stdout = await runCliWithInput(JSON.stringify({ prompt: "agents list", source: "telegram", session_id: "telegram:123", config_dir: root }));
     const parsed = JSON.parse(stdout);
     assert.equal(parsed.ok, true);
-    assert.equal(parsed.response.message, "Found 1 installed agent.");
-    assert.equal(Object.hasOwn(parsed.response.data, "flue_events"), false);
+    assert.notEqual(parsed.response.message, "Found 1 installed agent.");
+    assert.match(String(parsed.response.status || ""), /model_unconfigured|flue_error/);
+    assert.equal(Object.hasOwn(parsed.response.data || {}, "flue_events"), false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("stores learning proposals and applies approved memory updates only on request", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-learning-"));
+  try {
+    const proposal = await createLearningProposal({
+      configDir: root,
+      kind: "memory",
+      title: "Remember concise replies",
+      proposal: {
+        target: "USER",
+        content: "The user prefers concise replies for simple status questions."
+      }
+    });
+    const pending = await listLearningProposals({ configDir: root, status: "pending" });
+    assert.equal(pending.length, 1);
+    assert.equal(pending[0].id, proposal.id);
+
+    const applied = await applyLearningProposal({ configDir: root, id: proposal.id });
+    assert.equal(applied.status, "applied");
+    const all = await listLearningProposals({ configDir: root, status: "all" });
+    assert.equal(all[0].status, "applied");
   } finally {
     await rm(root, { recursive: true, force: true });
   }

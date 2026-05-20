@@ -64,7 +64,42 @@ import {
 import type { JobObservabilityParent } from "@armorer/core";
 import type { AgentRunJobLink, CoreResponse, JobRecord, JsonObject, JsonValue } from "@armorer/shared";
 
+import {
+  activeArmorerRunStatus,
+  clearActiveArmorerRun,
+  interruptActiveArmorerRun,
+  latestArmorerRunSteering,
+  registerActiveArmorerRun,
+  steerActiveArmorerRun
+} from "./active-runs.js";
+import { selectAgentMode, toolNamesForAgentMode, type AgentMode, type AgentModeName, type AgentThinkingLevel } from "./agent-mode.js";
 import type { FlueFallbackAgent, FlueHarnessTurn } from "./index.js";
+import {
+  applyLearningProposal,
+  createLearningProposal,
+  dismissLearningProposal,
+  listLearningProposals,
+  loadArmorerSkills,
+  searchArmorerMemories,
+  type LearningProposal
+} from "./learning-store.js";
+
+export {
+  activeArmorerRunStatus,
+  applyLearningProposal,
+  clearActiveArmorerRun,
+  createLearningProposal,
+  dismissLearningProposal,
+  interruptActiveArmorerRun,
+  listLearningProposals,
+  loadArmorerSkills,
+  registerActiveArmorerRun,
+  searchArmorerMemories,
+  selectAgentMode,
+  steerActiveArmorerRun,
+  toolNamesForAgentMode
+};
+export type { AgentMode, AgentModeName, AgentThinkingLevel, LearningProposal };
 
 type ProviderConfig = {
   provider: string;
@@ -85,6 +120,13 @@ export type ResolvedArmorerModelProviderConfig = Omit<ProviderConfig, "apiKey"> 
   requiredKey: string;
   apiKeyPresent: boolean;
 };
+
+interface PromptContext {
+  mode: AgentMode;
+  memory: JsonObject;
+  skills: JsonObject;
+  steering: string[];
+}
 
 export interface ModelBackedArmorerAgentOptions {
   storage?: ArmorerCoreStorage;
@@ -213,6 +255,12 @@ const TOOL_NAMES = [
   "armorer_runtime_events",
   "armorer_observability_summary",
   "armorer_observability_sync",
+  "armorer_memory_search",
+  "armorer_skill_load",
+  "armorer_learning_propose_memory",
+  "armorer_learning_propose_skill",
+  "armorer_todo_list",
+  "armorer_todo_update",
   "armorer_agent_setup_summary",
   "armorer_agent_setup_workflow",
   "armorer_apply_openclaw_setup",
@@ -321,11 +369,13 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
     appendAgentRunEvent({ configDir: this.storage.paths.configDir, runId, category: "final", message: first.message, payload: first.data || {} });
   }
 
-  private async runPrompt(turn: FlueHarnessTurn, options: { runId?: string; overridePrompt?: string; recoveredInvalidEncryptedContent?: boolean } = {}): Promise<CoreResponse> {
+  private async runPrompt(turn: FlueHarnessTurn, options: { runId?: string; overridePrompt?: string; recoveredInvalidEncryptedContent?: boolean; skipBackgroundReview?: boolean } = {}): Promise<CoreResponse> {
     const config = await this.providerConfig();
     const validation = this.validateProviderConfig(config);
     if (validation) return validation;
 
+    const mode = selectAgentMode(turn, options.overridePrompt ? { mode: "deep", thinkingLevel: "high", role: "deep-operator", toolset: "deep", reason: "follow-up verification or repair prompt" } : undefined);
+    const promptContext = await this.promptContext(turn, mode, options.runId);
     const includeEventsInResponse = includeFlueEventsInResponse(turn.session.source);
     const captureEvents = includeEventsInResponse || Boolean(options.runId);
     const events: JsonObject[] = [];
@@ -336,12 +386,12 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
       payload: { prompt: turn.prompt, session_id: turn.session.id },
       env: {},
       agentConfig: {
-        systemPrompt: systemPrompt(),
+        systemPrompt: systemPrompt(mode, promptContext),
         skills: {},
-        roles: {},
+        roles: armorerRoles(),
         model: undefined,
         resolveModel,
-        thinkingLevel: "medium"
+        thinkingLevel: mode.thinkingLevel
       },
       createDefaultEnv: async () => createLocalSessionEnv({ cwd: this.cwd() }),
       createLocalEnv: async () => createLocalSessionEnv({ cwd: this.cwd() }),
@@ -358,22 +408,35 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
         model: `${config.flueProvider}/${config.model}`,
         sandbox: "local",
         cwd: this.cwd(),
-        tools: this.tools(options.runId)
+        role: mode.role,
+        thinkingLevel: mode.thinkingLevel,
+        tools: this.tools(mode, options.runId)
       });
       const session = await harness.session(safeSessionName(turn.session.id));
-      const response = await session.prompt(options.overridePrompt || userPrompt(turn));
+      const promptHandle = session.prompt(options.overridePrompt || userPrompt(turn, promptContext, options.runId), {
+        role: mode.role,
+        thinkingLevel: mode.thinkingLevel
+      });
+      if (options.runId) registerActiveArmorerRun(options.runId, promptHandle);
+      const response = await promptHandle;
+      if (options.runId) clearActiveArmorerRun(options.runId, promptHandle);
       const data: JsonObject = {
         provider: config.provider,
         flue_provider: config.flueProvider,
         model: response.model.id,
-        usage: toJson(response.usage)
+        usage: toJson(response.usage),
+        agent_mode: toJson(mode)
       };
       if (includeEventsInResponse) data.flue_events = events as unknown as JsonValue;
+      if (!options.skipBackgroundReview && shouldRunBackgroundReview(mode, turn, options)) {
+        void this.runBackgroundReview(turn, mode, response.text.trim(), options.runId).catch(() => undefined);
+      }
       return {
         message: response.text.trim() || "Armorer agent completed without a text response.",
         data
       };
     } catch (error) {
+      if (options.runId) clearActiveArmorerRun(options.runId);
       const message = error instanceof Error ? error.message : String(error);
       if (!options.recoveredInvalidEncryptedContent && isInvalidEncryptedContentError(message)) {
         const deletedSessions = deleteArmorerFlueSessionsForUserSession({
@@ -401,7 +464,8 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
       const data: JsonObject = {
         provider: config.provider,
         flue_provider: config.flueProvider,
-        model: config.model
+        model: config.model,
+        agent_mode: toJson(mode)
       };
       if (includeEventsInResponse) data.flue_events = events as unknown as JsonValue;
       return {
@@ -592,8 +656,10 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
     }
   }
 
-  private tools(runId?: string): ToolDef[] {
-    return [
+  private tools(mode: AgentMode, runId?: string): ToolDef[] {
+    const todos: JsonObject[] = [];
+    const allowed = toolNamesForAgentMode(mode.toolset);
+    const tools: ToolDef[] = [
       {
         name: "armorer_core_status",
         description: "Return Armorer TypeScript Core paths and runtime status.",
@@ -963,6 +1029,101 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
         }))
       },
       {
+        name: "armorer_memory_search",
+        description: "Search relevant Armorer memory snippets. Use this to recall user preferences, project facts, operational lessons, and prior session summaries.",
+        parameters: Type.Object({
+          query: Type.Optional(Type.String()),
+          limit: Type.Optional(Type.Number())
+        }),
+        execute: async (args) => toolJson(await searchArmorerMemories(
+          { configDir: this.storage.paths.configDir },
+          stringArg(args, "query"),
+          Math.min(optionalNumber(args, "limit") || 6, 10)
+        ))
+      },
+      {
+        name: "armorer_skill_load",
+        description: "Load relevant Armorer skills from the local Armorer skill library.",
+        parameters: Type.Object({
+          query: Type.Optional(Type.String()),
+          limit: Type.Optional(Type.Number())
+        }),
+        execute: async (args) => toolJson(await loadArmorerSkills(
+          { configDir: this.storage.paths.configDir },
+          stringArg(args, "query"),
+          Math.min(optionalNumber(args, "limit") || 4, 8)
+        ))
+      },
+      {
+        name: "armorer_learning_propose_memory",
+        description: "Create a pending memory proposal. This does not apply the memory; the user must approve it later.",
+        parameters: Type.Object({
+          target: Type.Optional(Type.String()),
+          title: Type.Optional(Type.String()),
+          content: Type.String(),
+          rationale: Type.Optional(Type.String())
+        }),
+        execute: async (args) => toolJson(await createLearningProposal({
+          configDir: this.storage.paths.configDir,
+          kind: "memory",
+          title: stringArg(args, "title") || "Memory update",
+          sessionId: undefined,
+          runId,
+          proposal: {
+            target: stringArg(args, "target") || "MEMORY",
+            content: requiredArg(args, "content"),
+            rationale: stringArg(args, "rationale")
+          }
+        }))
+      },
+      {
+        name: "armorer_learning_propose_skill",
+        description: "Create a pending skill proposal. This does not apply the skill; the user must approve it later.",
+        parameters: Type.Object({
+          name: Type.String(),
+          title: Type.Optional(Type.String()),
+          content: Type.String(),
+          rationale: Type.Optional(Type.String())
+        }),
+        execute: async (args) => toolJson(await createLearningProposal({
+          configDir: this.storage.paths.configDir,
+          kind: "skill",
+          title: stringArg(args, "title") || `Skill update: ${requiredArg(args, "name")}`,
+          sessionId: undefined,
+          runId,
+          proposal: {
+            name: requiredArg(args, "name"),
+            content: requiredArg(args, "content"),
+            rationale: stringArg(args, "rationale")
+          }
+        }))
+      },
+      {
+        name: "armorer_todo_list",
+        description: "Read the current internal todo list for this complex Armorer turn.",
+        parameters: Type.Object({}),
+        execute: async () => toolJson({ todos })
+      },
+      {
+        name: "armorer_todo_update",
+        description: "Replace the internal todo list for this complex Armorer turn. Use only for multi-step, risky, or long-running work.",
+        parameters: Type.Object({
+          todos: Type.Array(Type.Object({
+            id: Type.Optional(Type.String()),
+            content: Type.String(),
+            status: Type.String()
+          }))
+        }),
+        execute: async (args) => {
+          todos.splice(0, todos.length, ...arrayRecordArg(args, "todos").map((item, index) => ({
+            id: stringValue(item.id) || `todo-${index + 1}`,
+            content: stringValue(item.content),
+            status: stringValue(item.status) || "pending"
+          })).filter((item) => item.content));
+          return toolJson({ todos });
+        }
+      },
+      {
         name: "armorer_agent_setup_summary",
         description: "Read setup requirements and current readiness for an installed OpenClaw or NanoClaw agent. Call this immediately after installing OpenClaw or NanoClaw before attempting to run it.",
         parameters: Type.Object({ agent: Type.String() }),
@@ -1033,6 +1194,59 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
         }
       }
     ];
+    return tools.filter((tool) => allowed.has(tool.name));
+  }
+
+  private async promptContext(turn: FlueHarnessTurn, mode: AgentMode, runId?: string): Promise<PromptContext> {
+    const query = [turn.prompt, mode.reason].join("\n");
+    const [memory, skills] = await Promise.all([
+      searchArmorerMemories({ configDir: this.storage.paths.configDir }, query, mode.mode === "quick" ? 3 : 6).catch(() => ({ memories: [] })),
+      loadArmorerSkills({ configDir: this.storage.paths.configDir }, query, mode.mode === "quick" ? 2 : 4).catch(() => ({ skills: [] }))
+    ]);
+    return {
+      mode,
+      memory,
+      skills,
+      steering: latestArmorerRunSteering(runId)
+    };
+  }
+
+  private async runBackgroundReview(turn: FlueHarnessTurn, parentMode: AgentMode, answer: string, runId?: string): Promise<void> {
+    const config = await this.providerConfig();
+    const mode = selectAgentMode({ ...turn, session: { ...turn.session, metadata: { ...turn.session.metadata, agentMode: "background-review" } } });
+    const promptContext = await this.promptContext(turn, mode, runId);
+    this.configureFlueProvider(config);
+    const context = createFlueContext({
+      id: "armorer-background-review",
+      runId: `review_${Date.now().toString(36)}`,
+      payload: { session_id: turn.session.id, run_id: runId || "" },
+      env: {},
+      agentConfig: {
+        systemPrompt: systemPrompt(mode, promptContext),
+        skills: {},
+        roles: armorerRoles(),
+        model: undefined,
+        resolveModel,
+        thinkingLevel: "low"
+      },
+      createDefaultEnv: async () => createLocalSessionEnv({ cwd: this.cwd() }),
+      createLocalEnv: async () => createLocalSessionEnv({ cwd: this.cwd() }),
+      defaultStore: createArmorerFlueSessionStore(this.storage.paths.configDir) as unknown as SessionStore
+    });
+    const harness = await context.init({
+      name: "armorer-background-review",
+      model: `${config.flueProvider}/${config.model}`,
+      sandbox: "local",
+      cwd: this.cwd(),
+      role: mode.role,
+      thinkingLevel: "low",
+      tools: this.tools(mode, runId)
+    });
+    const session = await harness.session(`${safeSessionName(turn.session.id)}_background_review`);
+    await session.prompt(backgroundReviewPrompt(turn, parentMode, answer), {
+      role: mode.role,
+      thinkingLevel: "low"
+    });
   }
 
   private configOptions(): { configDir: string } {
@@ -1489,9 +1703,51 @@ function lifecycleTool(
   };
 }
 
-function systemPrompt(): string {
+function armorerRoles(): Record<string, { name: string; description: string; instructions: string; thinkingLevel: AgentThinkingLevel }> {
+  return {
+    "quick-answer": {
+      name: "quick-answer",
+      description: "Fast Hermes-style Armorer responder for simple read-only turns.",
+      instructions: "Answer directly and concisely. Use only the narrow read-only Armorer tools when live state is needed. Do not create todos for quick turns.",
+      thinkingLevel: "low"
+    },
+    operator: {
+      name: "operator",
+      description: "Armorer lifecycle and configuration operator.",
+      instructions: "Use Armorer tools for lifecycle, setup, config, vault, jobs, and channel work. Verify concrete state before saying the task is complete.",
+      thinkingLevel: "medium"
+    },
+    researcher: {
+      name: "researcher",
+      description: "Investigation and synthesis role for Armorer diagnostics and codebase research.",
+      instructions: "Gather evidence first, keep searches narrow, use todos for multi-step investigation, and synthesize the answer from concrete findings.",
+      thinkingLevel: "medium"
+    },
+    "deep-operator": {
+      name: "deep-operator",
+      description: "Deep agentic Armorer operator for complex multi-step tasks.",
+      instructions: "Use todos, delegate with Flue task when work can be isolated, perform verification, and keep the user informed through concrete outcomes.",
+      thinkingLevel: "high"
+    },
+    "background-review": {
+      name: "background-review",
+      description: "Proposal-only memory and skill reviewer.",
+      instructions: "Review the completed turn for reusable preferences, project facts, or operational procedures. You may only search memory/skills and create pending proposals. Do not apply proposals or call lifecycle/shell tools.",
+      thinkingLevel: "low"
+    }
+  };
+}
+
+function systemPrompt(mode: AgentMode, context: PromptContext): string {
+  const memory = compactForPrompt(context.memory, 6000);
+  const skills = compactForPrompt(context.skills, 6000);
+  const steering = context.steering.length ? `\nRecent user steering for this run:\n${context.steering.map((item) => `- ${item}`).join("\n")}` : "";
   return [
     "You are the Armorer agent, running inside the real Flue SDK.",
+    "You are Hermes-like: every natural-language chat turn is handled through this agent loop, including simple status-style questions.",
+    "Be fast when the request is easy. Be deep only when the request actually needs depth.",
+    "Prefer genuinely useful, concise answers over ceremonial analysis.",
+    `Current agent mode: ${mode.mode} (${mode.reason}). Role: ${mode.role}. Thinking level: ${mode.thinkingLevel}.`,
     "Operate Armorer through the provided tools and verify state before claiming success.",
     "Prefer Armorer lifecycle/tools for install, run, stop, uninstall, status, setup, jobs, vault, and channel operations.",
     "For install_agent UI intents, the user has authorized starting the selected install job; use armorer_install_agent, then inspect the tracked job before continuing.",
@@ -1514,19 +1770,54 @@ function systemPrompt(): string {
     "For Vault connections such as Gmail and Notion, list readiness first, request explicit grants before use or injection, and never broaden scopes beyond what the user approved.",
     "When configuring installed agents, inject only connection grants explicitly approved for that agent; do not reuse all connected accounts automatically.",
     "You also have Flue local sandbox tools for repository and host diagnostics: read, write, edit, bash, grep, glob, and task.",
+    "Use Flue task for bounded delegation when a complex request has independent research, diagnosis, log review, or test-planning subwork.",
+    "Use armorer_todo_update only for complex work with multiple steps, external verification, long-running jobs, or meaningful risk.",
+    "Use armorer_memory_search and armorer_skill_load when reusable context could improve the answer. Do not dump memory or skills into the response.",
+    "Persistent learning is proposal-only. Only background-review mode may propose memory or skill updates, and proposals must wait for user approval.",
     "Use shell/file tools when structured Armorer state is not enough: inspect installed agent directories, compose files, env templates, host-process logs, docker ps, docker compose ps, and docker logs.",
     "Keep local file searches narrow. Never run grep/glob over node_modules, .git, dist, build output, or the whole repository when an Armorer setup/status tool can answer the question.",
     "For debugging and post-mortems, gather evidence first, cite concrete files/commands/jobs/log lines, then apply the smallest repair and verify it.",
     "Do not run destructive shell commands or delete user data unless the user clearly requested that action.",
     "Never print secret values; report credential presence/readiness instead.",
     "For long-running operations, start the tracked job, report the job id/status, and explain what verification is still pending.",
-    "Keep answers concise and concrete."
+    "Keep answers concise and concrete.",
+    memory ? `Relevant Armorer memory:\n${memory}` : "Relevant Armorer memory: none loaded.",
+    skills ? `Relevant Armorer skills:\n${skills}` : "Relevant Armorer skills: none loaded.",
+    steering
   ].join("\n");
 }
 
-function userPrompt(turn: FlueHarnessTurn): string {
+function userPrompt(turn: FlueHarnessTurn, context: PromptContext, runId?: string): string {
   const hints = installWorkflowHints(turn);
-  return [`Session: ${turn.session.id}`, `Source: ${turn.session.source}`, ...hints, "User request:", turn.prompt].join("\n");
+  return [
+    `Session: ${turn.session.id}`,
+    `Source: ${turn.session.source}`,
+    runId ? `Run: ${runId}` : "",
+    `Agent mode: ${context.mode.mode}`,
+    ...hints,
+    "User request:",
+    turn.prompt
+  ].filter(Boolean).join("\n");
+}
+
+function backgroundReviewPrompt(turn: FlueHarnessTurn, parentMode: AgentMode, answer: string): string {
+  return [
+    "Review this completed Armorer turn for reusable learning.",
+    "Create a pending memory proposal only if the turn revealed a stable user preference, project fact, operational lesson, or session summary worth remembering.",
+    "Create a pending skill proposal only if the turn revealed a reusable Armorer procedure.",
+    "If there is nothing durable to learn, respond with a short no-op message and do not call proposal tools.",
+    `Parent mode: ${parentMode.mode}`,
+    "User request:",
+    truncateString(turn.prompt, 3000),
+    "Armorer answer:",
+    truncateString(answer, 3000)
+  ].join("\n\n");
+}
+
+function shouldRunBackgroundReview(mode: AgentMode, turn: FlueHarnessTurn, options: { overridePrompt?: string }): boolean {
+  if (mode.mode === "quick" || mode.mode === "background-review" || options.overridePrompt) return false;
+  const prompt = String(turn.prompt || "");
+  return prompt.length > 180 || ["operator", "research", "deep"].includes(mode.mode);
 }
 
 function installWorkflowHints(turn: FlueHarnessTurn): string[] {
@@ -1577,6 +1868,14 @@ function optionalNumber(args: Record<string, unknown>, name: string): number | u
 function recordArg(args: Record<string, unknown>, name: string): JsonObject {
   const value = args[name];
   return value && typeof value === "object" && !Array.isArray(value) ? value as JsonObject : {};
+}
+
+function arrayRecordArg(args: Record<string, unknown>, name: string): JsonObject[] {
+  const value = args[name];
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter((item) => item && typeof item === "object" && !Array.isArray(item))
+    .map((item) => item as JsonObject);
 }
 
 function toJson(value: unknown): JsonObject {
@@ -1723,6 +2022,12 @@ function compactForToolPrompt(value: unknown, options: { depth: number; maxStrin
     return out as JsonObject;
   }
   return String(value);
+}
+
+function compactForPrompt(value: unknown, max = 4000): string {
+  const compacted = compactForToolPrompt(value, { depth: 0, maxString: 900, maxArray: 8, maxKeys: 16 });
+  const text = JSON.stringify(compacted, null, 2);
+  return truncateString(text, max);
 }
 
 function recordLike(value: unknown): Record<string, unknown> {
