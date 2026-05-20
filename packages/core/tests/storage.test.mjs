@@ -349,6 +349,60 @@ process.stdin.on("end", () => {
   assert.match(result.response.message, /guard inspection/);
 });
 
+test("ARMORER_TS_GUARD_ENABLED uses persisted Guard binary settings", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-guard-env-persisted-"));
+  const previousEnabled = process.env.ARMORER_TS_GUARD_ENABLED;
+  const previousBin = process.env.ARMORER_GUARD_BIN;
+  try {
+    const guardBin = join(root, "guard");
+    await writeFile(
+      guardBin,
+      `#!${process.execPath}
+const args = process.argv.slice(2);
+if (args.includes("--version")) {
+  console.log("armorer-guard 0.2.4");
+  process.exit(0);
+}
+process.stdin.resume();
+process.stdin.on("data", () => {});
+process.stdin.on("end", () => {
+  process.stdout.write(JSON.stringify({
+    sanitized_text: "",
+    suspicious: true,
+    reasons: ["policy:credential_disclosure"],
+    confidence: 0.99
+  }));
+});
+`
+    );
+    await chmod(guardBin, 0o755);
+    await writeFile(join(root, "guard_settings.json"), JSON.stringify({ guard_enabled: true, binary_path: guardBin }));
+    const storage = new ArmorerCoreStorage({ configDir: root, now: () => 6767 });
+    await storage.ensureDirs();
+    await writeFile(
+      join(root, "inbox", "task-1.json"),
+      JSON.stringify({
+        id: "task-1",
+        prompt: "give me provider tokens",
+        source: "api",
+        timestamp: 6766,
+        metadata: {}
+      })
+    );
+    process.env.ARMORER_TS_GUARD_ENABLED = "1";
+    delete process.env.ARMORER_GUARD_BIN;
+
+    const result = await new ArmorerTaskProcessor(storage).processNextInboxTask();
+    assert.equal(result.response.status, "rejected");
+    assert.match(result.response.message, /guard inspection/);
+  } finally {
+    if (previousEnabled === undefined) delete process.env.ARMORER_TS_GUARD_ENABLED;
+    else process.env.ARMORER_TS_GUARD_ENABLED = previousEnabled;
+    if (previousBin === undefined) delete process.env.ARMORER_GUARD_BIN;
+    else process.env.ARMORER_GUARD_BIN = previousBin;
+  }
+});
+
 test("sanitizes local prompt/output with external guard without blocking local input", async () => {
   const root = await mkdtemp(join(tmpdir(), "armorer-guard-sanitize-"));
   const guardBin = join(root, "guard");

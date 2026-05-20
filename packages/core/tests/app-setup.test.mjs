@@ -85,7 +85,7 @@ test("NanoClaw run injects Armorer Vault secrets without changing .env", async (
     await mkdir(configDir, { recursive: true });
     await mkdir(installDir, { recursive: true });
     await writeFile(join(installDir, ".env"), "NANOCLAW_DISPLAY_NAME=Operator\n");
-    const runCommand = `node -e "require('fs').writeFileSync('runtime-env.json', JSON.stringify({ key: process.env.ANTHROPIC_API_KEY || '' }))"`;
+    const runCommand = `node -e "require('fs').writeFileSync('runtime-env.json', JSON.stringify({ key: process.env.ANTHROPIC_API_KEY || '', cliSocket: process.env.NANOCLAW_CLI_SOCKET_PATH || '', nclSocket: process.env.NANOCLAW_SOCKET_PATH || '', ci: process.env.CI || '', corepackPrompt: process.env.COREPACK_ENABLE_DOWNLOAD_PROMPT || '', pnpmPurge: process.env.PNPM_CONFIG_CONFIRM_MODULES_PURGE || '' }))"`;
     await writeFile(
       join(configDir, "registry.json"),
       JSON.stringify({
@@ -120,6 +120,11 @@ test("NanoClaw run injects Armorer Vault secrets without changing .env", async (
     assert.equal(run.ok, true);
     const runtime = JSON.parse(await readFile(join(installDir, "runtime-env.json"), "utf8"));
     assert.equal(runtime.key, "sk-ant-runtime");
+    assert.match(runtime.cliSocket, /armorer-nanoclaw-nanoclaw/);
+    assert.match(runtime.nclSocket, /armorer-nanoclaw-nanoclaw/);
+    assert.equal(runtime.ci, "true");
+    assert.equal(runtime.corepackPrompt, "0");
+    assert.equal(runtime.pnpmPurge, "false");
     const env = await readFile(join(installDir, ".env"), "utf8");
     assert.doesNotMatch(env, /sk-ant-runtime/);
   } finally {
@@ -206,11 +211,17 @@ test("NanoClaw Codex add-on patches OneCLI cert mounts and provider errors befor
     assert.match(command, /ctx\.hostEnv\.CODEX_HOME/);
     assert.match(command, /parseOneCliCertVolumeSpec/);
     assert.match(command, /relocateOneCliCertMounts\(args\);/);
+    assert.match(command, /ARMORER_DOCKER_MOUNT_REALPATH_PATCH/);
+    assert.match(command, /canonicalHostMountPath/);
     assert.match(command, /ARMORER_PROVIDER_ERROR_VISIBILITY_PATCH/);
     assert.match(command, /dispatchProviderError\(event, routing\);/);
+    assert.match(command, /NANOCLAW_CLI_SOCKET_PATH/);
+    assert.match(command, /scripts\/chat\.ts/);
     assert.ok(command.indexOf("ensureOneCliCertRelocationPatch();") < command.indexOf("corepack pnpm run build"));
+    assert.ok(command.indexOf("ensureDockerMountRealpathPatch();") < command.indexOf("corepack pnpm run build"));
     assert.ok(command.indexOf("ensureCodexHomeAuthPatch();") < command.indexOf("corepack pnpm run build"));
     assert.ok(command.indexOf("ensureProviderErrorVisibilityPatch();") < command.indexOf("corepack pnpm run build"));
+    assert.ok(command.indexOf("NANOCLAW_CLI_SOCKET_PATH") < command.indexOf("corepack pnpm run build"));
   } finally {
     await sleep(100);
     await rm(root, { recursive: true, force: true });

@@ -231,11 +231,10 @@ export class ArmorerTaskProcessor {
 }
 
 function loadDefaultGuardConfig(): TaskProcessorOptions["guard"] | undefined {
-  const enabled = truthy(process.env.ARMORER_TS_GUARD_ENABLED || "") || Boolean(process.env.ARMORER_GUARD_BIN);
-  if (!enabled) return undefined;
+  if (!process.env.ARMORER_GUARD_BIN) return undefined;
   return {
     enabled: true,
-    binaryPath: process.env.ARMORER_GUARD_BIN || undefined,
+    binaryPath: process.env.ARMORER_GUARD_BIN,
     blockRemoteInput: process.env.ARMORER_TS_GUARD_BLOCK_REMOTE_INPUT
       ? truthy(process.env.ARMORER_TS_GUARD_BLOCK_REMOTE_INPUT)
       : true

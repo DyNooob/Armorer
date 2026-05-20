@@ -13,6 +13,8 @@ import {
   Waypoints,
 } from "lucide-react";
 import { writeSeenAlertsTimestamp } from "@/lib/alert-state";
+import { authorizedFetch } from "@/lib/authed-fetch";
+import { loadInitialUiToken } from "@/lib/ui-token";
 
 type AlertItem = {
   id: string;
@@ -167,16 +169,21 @@ export default function AlertsPage() {
   const [alerts, setAlerts] = useState<AlertsPayload | null>(null);
   const [sort, setSort] = useState<"criticality" | "time">("criticality");
   const [feedback, setFeedback] = useState<Record<string, string>>({});
+  const [token, setToken] = useState("");
 
   useEffect(() => {
-    fetch(`/api/alerts?sort=${encodeURIComponent(sort)}`)
+    loadInitialUiToken().then(setToken).catch(() => setToken(""));
+  }, []);
+
+  useEffect(() => {
+    authorizedFetch(`/api/alerts?sort=${encodeURIComponent(sort)}`, { cache: "no-store" }, { token, onTokenChange: setToken })
       .then((r) => r.json())
       .then((payload) => {
         setAlerts(payload);
         writeSeenAlertsTimestamp(payload?.latest_alert_at);
       })
       .catch(() => setAlerts(null));
-  }, [sort]);
+  }, [sort, token]);
 
   const items = alerts?.items || [];
 
@@ -195,7 +202,7 @@ export default function AlertsPage() {
   const sendFeedback = async (item: AlertItem, label: string, desiredAction: string) => {
     setFeedback((current) => ({ ...current, [item.id]: "Recording feedback..." }));
     try {
-      const res = await fetch("/api/alerts/guard-feedback", {
+      const res = await authorizedFetch("/api/alerts/guard-feedback", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
@@ -205,7 +212,7 @@ export default function AlertsPage() {
           sanitized_excerpt: item.input_preview || item.output_preview || "",
           reason: item.primary_flag || item.flags?.[0] || "",
         }),
-      });
+      }, { token, onTokenChange: setToken });
       const payload = await res.json().catch(() => ({}));
       if (!res.ok || payload.ok === false) throw new Error(payload.message || "Could not record feedback.");
       setFeedback((current) => ({ ...current, [item.id]: "Feedback recorded locally." }));

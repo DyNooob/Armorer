@@ -1,4 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
 import type { AppRegistryEntry, JsonObject } from "@armorer/shared";
@@ -11,6 +12,7 @@ import { armorerGuardRuntimeEnv, armorerGuardStatus, defaultArmorerGuardSettings
 import { ArmorerJobRunner, type CommandJobResult, type JobObservabilityParent } from "./jobs.js";
 import { compatibleManagedNodeEnv, compatibleManagedNodePreflightScript } from "./node-runtime.js";
 import { emitObservabilityEvent, ensureObservabilityGatewayRuntime, observabilityEnvForAgent } from "./observability.js";
+import { sanitizeTextForDisplay } from "./redaction.js";
 import { readRegistry, removeRegistryEntry, upsertRegistryEntry } from "./registry.js";
 import { ArmorerCoreStorage } from "./storage.js";
 
@@ -227,7 +229,7 @@ async function startUninstallJob(options: LifecycleJobOptions): Promise<CommandJ
 }
 
 async function startHostProcessRunJob(app: AppRegistryEntry, options: LifecycleJobOptions, mode: string): Promise<CommandJobResult> {
-  const command = options.command?.length ? shellJoin(options.command) : hostRunCommand(app);
+  const command = options.command?.length ? shellJoin(sanitizeManagedCommandParts(app, options.command)) : hostRunCommand(app);
   if (!command) throw new Error(`No host-process run command is configured for '${app.name}'.`);
   const configDir = options.storage?.paths.configDir || "";
   const hostStateDir = join(configDir, "host_processes");
@@ -240,10 +242,24 @@ async function startHostProcessRunJob(app: AppRegistryEntry, options: LifecycleJ
         "set -euo pipefail",
         `mkdir -p ${sh(hostStateDir)}`,
         `cd ${sh(app.install_path)}`,
+        String(app.agent_id || "").toLowerCase() === "nanoclaw"
+          ? [
+              "for socket_path in \"${NANOCLAW_CLI_SOCKET_PATH:-}\" \"${NANOCLAW_SOCKET_PATH:-}\"; do",
+              "  if [ -n \"$socket_path\" ]; then mkdir -p \"$(dirname \"$socket_path\")\"; fi",
+              "done",
+              "rm -f data/circuit-breaker.json data/cli.sock data/ncl.sock \"${NANOCLAW_CLI_SOCKET_PATH:-}\" \"${NANOCLAW_SOCKET_PATH:-}\""
+            ].join("\n")
+          : "true",
         `nohup bash -c ${sh(`exec ${command}`)} >> ${sh(logPath)} 2>&1 &`,
         "pid=$!",
         `printf '%s' "$pid" > ${sh(pidPath)}`,
         `node -e ${sh("const fs=require('fs'); const p=process.argv[1]; const row={pid:Number(process.argv[2]),log_path:process.argv[3],started_at:Date.now()/1000}; fs.writeFileSync(p, JSON.stringify(row,null,2)+'\\n');")} ${sh(statePath)} "$pid" ${sh(logPath)}`,
+        "sleep 2",
+        "if ! kill -0 \"$pid\" 2>/dev/null; then",
+        `  rm -f ${sh(pidPath)} ${sh(statePath)}`,
+        `  printf '%s\\n' ${sh(`[armorer-ts] ${app.name} exited during startup; see ${logPath}.`)} >&2`,
+        "  exit 3",
+        "fi",
         `printf '%s\\n' ${sh(`[armorer-ts] Started ${app.name} as host process.`)}`
       ].join("\n")
     : ["set -euo pipefail", `cd ${sh(app.install_path)}`, command].join("\n");
@@ -298,8 +314,12 @@ async function runtimeEnvForApp(app: AppRegistryEntry, storage?: ArmorerCoreStor
     agentAlias: app.name,
     source: `${app.agent_id || app.name}:runtime`
   }));
+  Object.assign(env, nanoclawSocketRuntimeEnv(app.name));
   const dockerEnv = dockerClientEnv();
   Object.assign(env, dockerEnv);
+  env.CI = "true";
+  env.COREPACK_ENABLE_DOWNLOAD_PROMPT = "0";
+  env.PNPM_CONFIG_CONFIRM_MODULES_PURGE = "false";
   Object.assign(env, codexHostAuthEnv());
   Object.assign(env, compatibleManagedNodeEnv(dockerEnv.PATH || process.env.PATH || ""));
   for (const [envKey, vaultKey] of Object.entries(secretKeys || {})) {
@@ -346,19 +366,40 @@ function dockerClientEnv(): Record<string, string> {
     }
   }
   if (!out.PATH) out.PATH = `${nodeBin}:${process.env.PATH || ""}`;
+  if (process.env.DOCKER_CONFIG) out.DOCKER_CONFIG = process.env.DOCKER_CONFIG;
   if (!out.DOCKER_HOST && process.env.DOCKER_HOST) out.DOCKER_HOST = process.env.DOCKER_HOST;
   if (!out.DOCKER_HOST && process.env.DOCKER_CONTEXT) out.DOCKER_CONTEXT = process.env.DOCKER_CONTEXT;
   return out;
 }
 
+function nanoclawSocketRuntimeEnv(alias: string): Record<string, string> {
+  const socketDir = join(tmpdir(), `armorer-nanoclaw-${String(alias || "nanoclaw").replace(/[^a-zA-Z0-9_.-]+/g, "-")}`);
+  return {
+    NANOCLAW_CLI_SOCKET_PATH: join(socketDir, "cli.sock"),
+    NANOCLAW_SOCKET_PATH: join(socketDir, "ncl.sock")
+  };
+}
+
 function installPreflightScript(playbook: ArmorerPlaybook): string[] {
   if (playbook.id !== "nanoclaw") return [];
-  return [compatibleManagedNodePreflightScript("NanoClaw")];
+  return [
+    "export CI=true",
+    "export COREPACK_ENABLE_DOWNLOAD_PROMPT=0",
+    "export PNPM_CONFIG_CONFIRM_MODULES_PURGE=false",
+    "export npm_config_confirm_modules_purge=false",
+    compatibleManagedNodePreflightScript("NanoClaw")
+  ];
 }
 
 function installEnvForPlaybook(playbook: ArmorerPlaybook): Record<string, string> | undefined {
   if (playbook.id !== "nanoclaw") return undefined;
-  return { ...compatibleManagedNodeEnv(process.env.PATH || ""), ...codexHostAuthEnv() };
+  return {
+    CI: "true",
+    COREPACK_ENABLE_DOWNLOAD_PROMPT: "0",
+    PNPM_CONFIG_CONFIRM_MODULES_PURGE: "false",
+    ...compatibleManagedNodeEnv(process.env.PATH || ""),
+    ...codexHostAuthEnv()
+  };
 }
 
 function loadAppEnv(installPath: string): Record<string, string> {
@@ -467,4 +508,11 @@ function sh(value: string): string {
 
 function shellJoin(parts: string[]): string {
   return parts.map((part) => sh(String(part))).join(" ");
+}
+
+function sanitizeManagedCommandParts(app: AppRegistryEntry, parts: string[]): string[] {
+  if (String(app.agent_id || "").toLowerCase() !== "nanoclaw") return parts;
+  const invokesChat = parts.some((part) => String(part || "").trim() === "chat");
+  if (!invokesChat) return parts;
+  return parts.map((part) => sanitizeTextForDisplay(String(part)));
 }

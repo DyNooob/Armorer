@@ -976,6 +976,7 @@ async function nanoclawRuntimeEnvForEntry(entry: AppRegistryEntry, storage?: Arm
     agentAlias: String(entry.name || "nanoclaw"),
     source: "nanoclaw:telegram"
   }));
+  Object.assign(env, nanoclawSocketRuntimeEnv(String(entry.name || "nanoclaw")));
   Object.assign(env, nanoclawProcessEnv());
   Object.assign(env, await armorerGuardRuntimeEnv(storage?.paths.configDir).catch(() => ({})));
   const secretKeys = recordValue(recordValue(entry.armorer_vault)?.secret_keys) || {};
@@ -1018,15 +1019,27 @@ function dockerClientEnv(): Record<string, string> {
     }
   }
   if (!out.PATH) out.PATH = `${nodeBin}:${process.env.PATH || ""}`;
+  if (process.env.DOCKER_CONFIG) out.DOCKER_CONFIG = process.env.DOCKER_CONFIG;
   if (!out.DOCKER_HOST && process.env.DOCKER_HOST) out.DOCKER_HOST = process.env.DOCKER_HOST;
   if (!out.DOCKER_HOST && process.env.DOCKER_CONTEXT) out.DOCKER_CONTEXT = process.env.DOCKER_CONTEXT;
   return out;
+}
+
+function nanoclawSocketRuntimeEnv(alias: string): Record<string, string> {
+  const socketDir = join(tmpdir(), `armorer-nanoclaw-${String(alias || "nanoclaw").replace(/[^a-zA-Z0-9_.-]+/g, "-")}`);
+  return {
+    NANOCLAW_CLI_SOCKET_PATH: join(socketDir, "cli.sock"),
+    NANOCLAW_SOCKET_PATH: join(socketDir, "ncl.sock")
+  };
 }
 
 function nanoclawProcessEnv(base: Record<string, string> = dockerClientEnv()): Record<string, string> {
   const nodeEnv = compatibleManagedNodeEnv(base.PATH || process.env.PATH || "");
   return {
     ...base,
+    CI: "true",
+    COREPACK_ENABLE_DOWNLOAD_PROMPT: "0",
+    PNPM_CONFIG_CONFIRM_MODULES_PURGE: "false",
     ...nodeEnv,
     ...codexHostAuthEnv()
   };
@@ -1155,6 +1168,32 @@ function nanoclawProviderAddonScript(provider: string): string {
     "  }",
     "  fs.writeFileSync(path, text);",
     "}",
+    "function ensureDockerMountRealpathPatch() {",
+    "  const path = 'src/container-runner.ts';",
+    "  let text = fs.readFileSync(path, 'utf8');",
+    "  if (!text.includes('ARMORER_DOCKER_MOUNT_REALPATH_PATCH')) {",
+    "    const helper = String.raw`",
+    "// ARMORER_DOCKER_MOUNT_REALPATH_PATCH",
+    "function canonicalHostMountPath(hostPath: string): string {",
+    "  try {",
+    "    return fs.realpathSync(hostPath);",
+    "  } catch {",
+    "    return hostPath;",
+    "  }",
+    "}",
+    "`;",
+    "    const marker = '/**\\n * Sync skill symlinks in .claude-shared/skills/ to match the container.json';",
+    "    if (!text.includes(marker)) throw new Error(`Could not find buildMounts close marker in ${path}`);",
+    "    text = text.replace(marker, `${helper}\\n\\n${marker}`);",
+    "  }",
+    "  const needle = '  return mounts;\\n}\\n\\n/**\\n * Sync skill symlinks';",
+    "  const replacement = '  return mounts.map((mount) => ({ ...mount, hostPath: canonicalHostMountPath(mount.hostPath) }));\\n}\\n\\n/**\\n * Sync skill symlinks';",
+    "  if (!text.includes(replacement)) {",
+    "    if (!text.includes(needle)) throw new Error(`Could not find buildMounts return in ${path}`);",
+    "    text = text.replace(needle, replacement);",
+    "  }",
+    "  fs.writeFileSync(path, text);",
+    "}",
     "function ensureCodexHomeAuthPatch() {",
     "  const path = 'src/providers/codex.ts';",
     "  let text = fs.readFileSync(path, 'utf8');",
@@ -1206,8 +1245,10 @@ function nanoclawProviderAddonScript(provider: string): string {
     "ensureDockerCliInstall('container/Dockerfile', 'pnpm install -g \"@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}\"', 'RUN --mount=type=cache,target=/root/.cache/pnpm pnpm install -g \"@openai/codex@${CODEX_VERSION}\"');",
     "ensureCodexHomeAuthPatch();",
     "ensureOneCliCertRelocationPatch();",
+    "ensureDockerMountRealpathPatch();",
     "ensureProviderErrorVisibilityPatch();",
     "NODE",
+    nanoclawShortSocketPatchScript(),
     "corepack pnpm add -D @types/bun",
     "corepack pnpm run build",
     "corepack pnpm exec tsx setup/index.ts --step container",
@@ -1370,6 +1411,7 @@ function nanoclawShortSocketPatchScript(): string {
     "  fs.writeFileSync(path, text.replace(needle, replacement));",
     "}",
     "replaceOnce('src/channels/cli.ts', \"return path.join(DATA_DIR, 'cli.sock');\", \"return process.env.NANOCLAW_CLI_SOCKET_PATH || path.join(DATA_DIR, 'cli.sock');\");",
+    "replaceOnce('scripts/chat.ts', \"return path.join(DATA_DIR, 'cli.sock');\", \"return process.env.NANOCLAW_CLI_SOCKET_PATH || path.join(DATA_DIR, 'cli.sock');\");",
     "replaceOnce('src/cli/socket-client.ts', \"export const DEFAULT_SOCKET_PATH = path.join(DATA_DIR, 'ncl.sock');\", \"export const DEFAULT_SOCKET_PATH = process.env.NANOCLAW_SOCKET_PATH || path.join(DATA_DIR, 'ncl.sock');\");",
     "console.log('[armorer] Patched NanoClaw socket paths to support short Armorer runtime sockets.');",
     "NODE"
