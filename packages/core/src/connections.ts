@@ -24,19 +24,51 @@ type ConnectionManifest = {
   };
 };
 
+const GOOGLE_GMAIL_READ_SCOPE = "https://www.googleapis.com/auth/gmail.readonly";
+const GOOGLE_GMAIL_SEND_SCOPE = "https://www.googleapis.com/auth/gmail.send";
+const GOOGLE_DRIVE_READ_SCOPE = "https://www.googleapis.com/auth/drive.metadata.readonly";
+const GOOGLE_DRIVE_WRITE_SCOPE = "https://www.googleapis.com/auth/drive.file";
+const GOOGLE_SHEETS_READ_SCOPE = "https://www.googleapis.com/auth/spreadsheets.readonly";
+const GOOGLE_SHEETS_WRITE_SCOPE = "https://www.googleapis.com/auth/spreadsheets";
+const GOOGLE_CALENDAR_READ_SCOPE = "https://www.googleapis.com/auth/calendar.events.readonly";
+const GOOGLE_CALENDAR_WRITE_SCOPE = "https://www.googleapis.com/auth/calendar.events";
+
 const CONNECTION_MANIFESTS: ConnectionManifest[] = [
   {
     key: "gmail",
-    name: "Gmail",
-    description: "Connect a Gmail account for message search, reading, and approved sending.",
+    name: "Google Workspace",
+    description: "Connect a Google account for Gmail plus approved Drive, Sheets, and Calendar tools.",
     implemented: true,
     auth_type: "oauth_user_owned",
     authorization_url: "https://accounts.google.com/o/oauth2/v2/auth",
     token_url: "https://oauth2.googleapis.com/token",
-    default_scopes: ["https://www.googleapis.com/auth/gmail.readonly"],
-    optional_scopes: ["https://www.googleapis.com/auth/gmail.send"],
-    capabilities: ["gmail.read", "gmail.send"],
-    tools: ["gmail.search", "gmail.read", "gmail.send"],
+    default_scopes: [GOOGLE_GMAIL_READ_SCOPE],
+    optional_scopes: [
+      GOOGLE_GMAIL_SEND_SCOPE,
+      GOOGLE_DRIVE_READ_SCOPE,
+      GOOGLE_DRIVE_WRITE_SCOPE,
+      GOOGLE_SHEETS_READ_SCOPE,
+      GOOGLE_SHEETS_WRITE_SCOPE,
+      GOOGLE_CALENDAR_READ_SCOPE,
+      GOOGLE_CALENDAR_WRITE_SCOPE
+    ],
+    capabilities: ["gmail.read", "gmail.send", "drive.read", "drive.write", "sheets.read", "sheets.write", "calendar.read", "calendar.write"],
+    tools: [
+      "gmail.search",
+      "gmail.read",
+      "gmail.send",
+      "drive.search",
+      "drive.metadata",
+      "drive.export",
+      "drive.create",
+      "sheets.read",
+      "sheets.append",
+      "sheets.update",
+      "calendar.list",
+      "calendar.freebusy",
+      "calendar.create",
+      "calendar.update"
+    ],
     injection: {
       env_prefix: "GMAIL",
       token_env: "GMAIL_ACCESS_TOKEN",
@@ -59,7 +91,7 @@ const CONNECTION_MANIFESTS: ConnectionManifest[] = [
       refresh_token_env: "NOTION_REFRESH_TOKEN"
     }
   },
-  ...["google-calendar", "google-drive", "slack", "github", "jira", "linear"].map((key) => ({
+  ...["slack", "github", "jira", "linear"].map((key) => ({
     key,
     name: titleCase(key),
     description: `${titleCase(key)} connections are coming soon.`,
@@ -220,7 +252,7 @@ export async function startArmorerConnectionOAuth(payload: JsonRecord, options: 
     expires_at: new Date(now + 10 * 60 * 1000).toISOString()
   };
   await store.save(vault);
-  const url = new URL(manifest.authorization_url);
+  const url = new URL(authorizationUrlForManifest(manifest));
   url.searchParams.set("client_id", client.client_id);
   url.searchParams.set("redirect_uri", client.redirect_uri);
   url.searchParams.set("response_type", "code");
@@ -229,6 +261,7 @@ export async function startArmorerConnectionOAuth(payload: JsonRecord, options: 
     url.searchParams.set("scope", scopes.join(" "));
     url.searchParams.set("access_type", "offline");
     url.searchParams.set("prompt", "consent");
+    url.searchParams.set("include_granted_scopes", "true");
   }
   if (provider === "notion") url.searchParams.set("owner", "user");
   return {
@@ -484,7 +517,7 @@ export async function gmailSearchMessages(payload: JsonRecord, options: ArmorerC
   const { connection, token, grant } = await grantedConnection(payload, "gmail", "gmail.search", options);
   const query = String(payload.query || "").trim();
   const maxResults = Math.min(Math.max(Number(payload.max_results || payload.maxResults || 10) || 10, 1), 25);
-  const url = new URL("https://gmail.googleapis.com/gmail/v1/users/me/messages");
+  const url = googleApiUrl("/gmail/v1/users/me/messages");
   if (query) url.searchParams.set("q", query);
   url.searchParams.set("maxResults", String(maxResults));
   const response = await fetchJson(url.toString(), { headers: bearerHeaders(token) });
@@ -495,7 +528,7 @@ export async function gmailReadMessage(payload: JsonRecord, options: ArmorerConf
   const { connection, token, grant } = await grantedConnection(payload, "gmail", "gmail.read", options);
   const messageId = String(payload.message_id || payload.messageId || "").trim();
   if (!messageId) return { ok: false, message: "message_id is required." };
-  const url = new URL(`https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(messageId)}`);
+  const url = googleApiUrl(`/gmail/v1/users/me/messages/${encodeURIComponent(messageId)}`);
   url.searchParams.set("format", "metadata");
   const response = await fetchJson(url.toString(), { headers: bearerHeaders(token) });
   return { ok: true, connection: sanitizeConnection(connection, [grant]), message: response };
@@ -503,13 +536,13 @@ export async function gmailReadMessage(payload: JsonRecord, options: ArmorerConf
 
 export async function gmailSendMessage(payload: JsonRecord, options: ArmorerConfigStoreOptions = {}): Promise<JsonRecord> {
   const { connection, token, grant } = await grantedConnection(payload, "gmail", "gmail.send", options);
-  if (!grant.scopes.includes("https://www.googleapis.com/auth/gmail.send")) return { ok: false, message: "This grant does not include gmail.send scope." };
+  if (!grant.scopes.includes(GOOGLE_GMAIL_SEND_SCOPE)) return { ok: false, message: "This grant does not include gmail.send scope." };
   const to = String(payload.to || "").trim();
   const subject = String(payload.subject || "").trim();
   const body = String(payload.body || "").trim();
   if (!to || !subject || !body) return { ok: false, message: "to, subject, and body are required." };
   const raw = Buffer.from(`To: ${to}\r\nSubject: ${subject}\r\nContent-Type: text/plain; charset=\"UTF-8\"\r\n\r\n${body}`).toString("base64url");
-  const response = await fetchJson("https://gmail.googleapis.com/gmail/v1/users/me/messages/send", {
+  const response = await fetchJson(googleApiUrl("/gmail/v1/users/me/messages/send").toString(), {
     method: "POST",
     headers: { ...bearerHeaders(token), "content-type": "application/json" },
     body: JSON.stringify({ raw })
@@ -517,10 +550,139 @@ export async function gmailSendMessage(payload: JsonRecord, options: ArmorerConf
   return { ok: true, connection: sanitizeConnection(connection, [grant]), result: response };
 }
 
+export async function googleDriveSearchFiles(payload: JsonRecord, options: ArmorerConfigStoreOptions = {}): Promise<JsonRecord> {
+  const { connection, token, grant } = await grantedConnection(payload, "gmail", "drive.search", options);
+  const query = String(payload.query || "").trim();
+  const pageSize = Math.min(Math.max(Number(payload.page_size || payload.pageSize || 10) || 10, 1), 50);
+  const url = googleApiUrl("/drive/v3/files");
+  if (query) url.searchParams.set("q", query);
+  url.searchParams.set("pageSize", String(pageSize));
+  url.searchParams.set("fields", "files(id,name,mimeType,modifiedTime,webViewLink)");
+  const response = await fetchJson(url.toString(), { headers: bearerHeaders(token) });
+  return { ok: true, connection: sanitizeConnection(connection, [grant]), result: response };
+}
+
+export async function googleDriveGetMetadata(payload: JsonRecord, options: ArmorerConfigStoreOptions = {}): Promise<JsonRecord> {
+  const { connection, token, grant } = await grantedConnection(payload, "gmail", "drive.metadata", options);
+  const fileId = requiredString(payload.file_id || payload.fileId, "file_id");
+  const url = googleApiUrl(`/drive/v3/files/${encodeURIComponent(fileId)}`);
+  url.searchParams.set("fields", "id,name,mimeType,modifiedTime,webViewLink");
+  const response = await fetchJson(url.toString(), { headers: bearerHeaders(token) });
+  return { ok: true, connection: sanitizeConnection(connection, [grant]), file: response };
+}
+
+export async function googleDriveExportFile(payload: JsonRecord, options: ArmorerConfigStoreOptions = {}): Promise<JsonRecord> {
+  const { connection, token, grant } = await grantedConnection(payload, "gmail", "drive.export", options);
+  const fileId = requiredString(payload.file_id || payload.fileId, "file_id");
+  const mimeType = String(payload.mime_type || payload.mimeType || "text/plain").trim();
+  const url = googleApiUrl(`/drive/v3/files/${encodeURIComponent(fileId)}/export`);
+  url.searchParams.set("mimeType", mimeType);
+  const response = await fetchJson(url.toString(), { headers: bearerHeaders(token) });
+  return { ok: true, connection: sanitizeConnection(connection, [grant]), export: response };
+}
+
+export async function googleDriveCreateFile(payload: JsonRecord, options: ArmorerConfigStoreOptions = {}): Promise<JsonRecord> {
+  const { connection, token, grant } = await grantedConnection(payload, "gmail", "drive.create", options);
+  if (!grant.scopes.includes(GOOGLE_DRIVE_WRITE_SCOPE)) return { ok: false, message: "This grant does not include Google Drive write scope." };
+  const name = requiredString(payload.name, "name");
+  const mimeType = String(payload.mime_type || payload.mimeType || "text/plain").trim();
+  const response = await fetchJson(googleApiUrl("/drive/v3/files").toString(), {
+    method: "POST",
+    headers: { ...bearerHeaders(token), "content-type": "application/json" },
+    body: JSON.stringify({ name, mimeType })
+  });
+  return { ok: true, connection: sanitizeConnection(connection, [grant]), file: response };
+}
+
+export async function googleSheetsReadValues(payload: JsonRecord, options: ArmorerConfigStoreOptions = {}): Promise<JsonRecord> {
+  const { connection, token, grant } = await grantedConnection(payload, "gmail", "sheets.read", options);
+  const spreadsheetId = requiredString(payload.spreadsheet_id || payload.spreadsheetId, "spreadsheet_id");
+  const range = requiredString(payload.range, "range");
+  const response = await fetchJson(googleApiUrl(`/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(range)}`).toString(), { headers: bearerHeaders(token) });
+  return { ok: true, connection: sanitizeConnection(connection, [grant]), values: response };
+}
+
+export async function googleSheetsAppendValues(payload: JsonRecord, options: ArmorerConfigStoreOptions = {}): Promise<JsonRecord> {
+  const { connection, token, grant } = await grantedConnection(payload, "gmail", "sheets.append", options);
+  if (!grant.scopes.includes(GOOGLE_SHEETS_WRITE_SCOPE)) return { ok: false, message: "This grant does not include Google Sheets write scope." };
+  const spreadsheetId = requiredString(payload.spreadsheet_id || payload.spreadsheetId, "spreadsheet_id");
+  const range = requiredString(payload.range, "range");
+  const values = Array.isArray(payload.values) ? payload.values : [];
+  const url = googleApiUrl(`/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(range)}:append`);
+  url.searchParams.set("valueInputOption", "USER_ENTERED");
+  const response = await fetchJson(url.toString(), {
+    method: "POST",
+    headers: { ...bearerHeaders(token), "content-type": "application/json" },
+    body: JSON.stringify({ values })
+  });
+  return { ok: true, connection: sanitizeConnection(connection, [grant]), result: response };
+}
+
+export async function googleSheetsUpdateValues(payload: JsonRecord, options: ArmorerConfigStoreOptions = {}): Promise<JsonRecord> {
+  const { connection, token, grant } = await grantedConnection(payload, "gmail", "sheets.update", options);
+  if (!grant.scopes.includes(GOOGLE_SHEETS_WRITE_SCOPE)) return { ok: false, message: "This grant does not include Google Sheets write scope." };
+  const spreadsheetId = requiredString(payload.spreadsheet_id || payload.spreadsheetId, "spreadsheet_id");
+  const range = requiredString(payload.range, "range");
+  const values = Array.isArray(payload.values) ? payload.values : [];
+  const url = googleApiUrl(`/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(range)}`);
+  url.searchParams.set("valueInputOption", "USER_ENTERED");
+  const response = await fetchJson(url.toString(), {
+    method: "PUT",
+    headers: { ...bearerHeaders(token), "content-type": "application/json" },
+    body: JSON.stringify({ values })
+  });
+  return { ok: true, connection: sanitizeConnection(connection, [grant]), result: response };
+}
+
+export async function googleCalendarListEvents(payload: JsonRecord, options: ArmorerConfigStoreOptions = {}): Promise<JsonRecord> {
+  const { connection, token, grant } = await grantedConnection(payload, "gmail", "calendar.list", options);
+  const calendarId = String(payload.calendar_id || payload.calendarId || "primary").trim();
+  const url = googleApiUrl(`/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events`);
+  const response = await fetchJson(url.toString(), { headers: bearerHeaders(token) });
+  return { ok: true, connection: sanitizeConnection(connection, [grant]), events: response };
+}
+
+export async function googleCalendarFreebusy(payload: JsonRecord, options: ArmorerConfigStoreOptions = {}): Promise<JsonRecord> {
+  const { connection, token, grant } = await grantedConnection(payload, "gmail", "calendar.freebusy", options);
+  const calendarId = String(payload.calendar_id || payload.calendarId || "primary").trim();
+  const response = await fetchJson(googleApiUrl("/calendar/v3/freeBusy").toString(), {
+    method: "POST",
+    headers: { ...bearerHeaders(token), "content-type": "application/json" },
+    body: JSON.stringify({ items: [{ id: calendarId }] })
+  });
+  return { ok: true, connection: sanitizeConnection(connection, [grant]), freebusy: response };
+}
+
+export async function googleCalendarCreateEvent(payload: JsonRecord, options: ArmorerConfigStoreOptions = {}): Promise<JsonRecord> {
+  const { connection, token, grant } = await grantedConnection(payload, "gmail", "calendar.create", options);
+  if (!grant.scopes.includes(GOOGLE_CALENDAR_WRITE_SCOPE)) return { ok: false, message: "This grant does not include Google Calendar write scope." };
+  const calendarId = String(payload.calendar_id || payload.calendarId || "primary").trim();
+  const summary = requiredString(payload.summary, "summary");
+  const response = await fetchJson(googleApiUrl(`/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events`).toString(), {
+    method: "POST",
+    headers: { ...bearerHeaders(token), "content-type": "application/json" },
+    body: JSON.stringify({ summary, start: recordValue(payload.start) || {}, end: recordValue(payload.end) || {} })
+  });
+  return { ok: true, connection: sanitizeConnection(connection, [grant]), event: response };
+}
+
+export async function googleCalendarUpdateEvent(payload: JsonRecord, options: ArmorerConfigStoreOptions = {}): Promise<JsonRecord> {
+  const { connection, token, grant } = await grantedConnection(payload, "gmail", "calendar.update", options);
+  if (!grant.scopes.includes(GOOGLE_CALENDAR_WRITE_SCOPE)) return { ok: false, message: "This grant does not include Google Calendar write scope." };
+  const calendarId = String(payload.calendar_id || payload.calendarId || "primary").trim();
+  const eventId = requiredString(payload.event_id || payload.eventId, "event_id");
+  const response = await fetchJson(googleApiUrl(`/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events/${encodeURIComponent(eventId)}`).toString(), {
+    method: "PATCH",
+    headers: { ...bearerHeaders(token), "content-type": "application/json" },
+    body: JSON.stringify(recordValue(payload.event) || { summary: String(payload.summary || "").trim() })
+  });
+  return { ok: true, connection: sanitizeConnection(connection, [grant]), event: response };
+}
+
 export async function notionSearch(payload: JsonRecord, options: ArmorerConfigStoreOptions = {}): Promise<JsonRecord> {
   const { connection, token, grant } = await grantedConnection(payload, "notion", "notion.search", options);
   const query = String(payload.query || "").trim();
-  const response = await fetchJson("https://api.notion.com/v1/search", {
+  const response = await fetchJson(notionApiUrl("/v1/search").toString(), {
     method: "POST",
     headers: notionHeaders(token),
     body: JSON.stringify(query ? { query, page_size: 10 } : { page_size: 10 })
@@ -532,7 +694,7 @@ export async function notionReadPage(payload: JsonRecord, options: ArmorerConfig
   const { connection, token, grant } = await grantedConnection(payload, "notion", "notion.read", options);
   const pageId = String(payload.page_id || payload.pageId || "").trim();
   if (!pageId) return { ok: false, message: "page_id is required." };
-  const response = await fetchJson(`https://api.notion.com/v1/pages/${encodeURIComponent(pageId)}`, { headers: notionHeaders(token) });
+  const response = await fetchJson(notionApiUrl(`/v1/pages/${encodeURIComponent(pageId)}`).toString(), { headers: notionHeaders(token) });
   return { ok: true, connection: sanitizeConnection(connection, [grant]), page: response };
 }
 
@@ -544,7 +706,7 @@ export async function notionUpdatePage(payload: JsonRecord, options: ArmorerConf
   const pageId = String(payload.page_id || payload.pageId || "").trim();
   const properties = recordValue(payload.properties) || {};
   if (!pageId || !Object.keys(properties).length) return { ok: false, message: "page_id and properties are required." };
-  const response = await fetchJson(`https://api.notion.com/v1/pages/${encodeURIComponent(pageId)}`, {
+  const response = await fetchJson(notionApiUrl(`/v1/pages/${encodeURIComponent(pageId)}`).toString(), {
     method: "PATCH",
     headers: notionHeaders(token),
     body: JSON.stringify({ properties })
@@ -608,7 +770,7 @@ async function refreshGoogleToken(store: ArmorerVaultStore, connection: VaultCon
     client_id: client.client_id,
     client_secret: clientSecret
   });
-  const token = await fetchJson("https://oauth2.googleapis.com/token", {
+  const token = await fetchJson(googleTokenUrl().toString(), {
     method: "POST",
     headers: { "content-type": "application/x-www-form-urlencoded" },
     body: body.toString()
@@ -635,7 +797,7 @@ async function exchangeOAuthCode(manifest: ConnectionManifest, client: VaultConn
     body.set("client_id", client.client_id);
     body.set("client_secret", clientSecret);
   }
-  const response = await fetchJson(manifest.token_url, { method: "POST", headers, body: body.toString() });
+  const response = await fetchJson(tokenUrlForManifest(manifest), { method: "POST", headers, body: body.toString() });
   const accessToken = String(response.access_token || "");
   if (!accessToken) throw new Error(`${manifest.name} did not return an access token.`);
   const refreshToken = String(response.refresh_token || "");
@@ -650,12 +812,12 @@ async function exchangeOAuthCode(manifest: ConnectionManifest, client: VaultConn
 
 async function accountMetadata(manifest: ConnectionManifest, token: string): Promise<{ account_id: string; account_label: string; capabilities: string[]; metadata: JsonRecord }> {
   if (manifest.key === "gmail") {
-    const profile = await fetchJson("https://gmail.googleapis.com/gmail/v1/users/me/profile", { headers: bearerHeaders(token) });
+    const profile = await fetchJson(googleApiUrl("/gmail/v1/users/me/profile").toString(), { headers: bearerHeaders(token) });
     const email = String(profile.emailAddress || "Gmail account");
     return { account_id: email, account_label: email, capabilities: manifest.capabilities, metadata: { email, messages_total: profile.messagesTotal || null } };
   }
   if (manifest.key === "notion") {
-    const bot = recordValue(await fetchJson("https://api.notion.com/v1/users/me", { headers: notionHeaders(token) }).catch(() => ({}))) || {};
+    const bot = recordValue(await fetchJson(notionApiUrl("/v1/users/me").toString(), { headers: notionHeaders(token) }).catch(() => ({}))) || {};
     const botDetails = recordValue(bot.bot) || {};
     const owner = recordValue(botDetails.owner) || {};
     const workspace = String(bot.workspace_name || bot.name || "Notion workspace");
@@ -668,23 +830,29 @@ async function accountMetadata(manifest: ConnectionManifest, token: string): Pro
 async function providerHealth(manifest: ConnectionManifest, token: string, connection?: VaultConnectionAccount): Promise<JsonRecord> {
   try {
     if (manifest.key === "gmail") {
-      const profile = await fetchJson("https://gmail.googleapis.com/gmail/v1/users/me/profile", { headers: bearerHeaders(token) });
+      const profile = await fetchJson(googleApiUrl("/gmail/v1/users/me/profile").toString(), { headers: bearerHeaders(token) });
       const scopes = connection?.scopes || [];
       return {
         ok: true,
         checked_at: new Date().toISOString(),
         account: String(profile.emailAddress || ""),
         permissions: {
-          read: scopes.includes("https://www.googleapis.com/auth/gmail.readonly"),
-          send: scopes.includes("https://www.googleapis.com/auth/gmail.send")
+          read: scopes.includes(GOOGLE_GMAIL_READ_SCOPE),
+          send: scopes.includes(GOOGLE_GMAIL_SEND_SCOPE),
+          drive_read: hasAnyScope(scopes, [GOOGLE_DRIVE_READ_SCOPE, GOOGLE_DRIVE_WRITE_SCOPE]),
+          drive_write: scopes.includes(GOOGLE_DRIVE_WRITE_SCOPE),
+          sheets_read: hasAnyScope(scopes, [GOOGLE_SHEETS_READ_SCOPE, GOOGLE_SHEETS_WRITE_SCOPE]),
+          sheets_write: scopes.includes(GOOGLE_SHEETS_WRITE_SCOPE),
+          calendar_read: hasAnyScope(scopes, [GOOGLE_CALENDAR_READ_SCOPE, GOOGLE_CALENDAR_WRITE_SCOPE]),
+          calendar_write: scopes.includes(GOOGLE_CALENDAR_WRITE_SCOPE)
         },
-        message: scopes.includes("https://www.googleapis.com/auth/gmail.send")
+        message: scopes.includes(GOOGLE_GMAIL_SEND_SCOPE)
           ? "Gmail read and send permissions are available."
           : "Gmail is healthy but connected read-only. Reconnect with send permission to allow sending."
       };
     }
     if (manifest.key === "notion") {
-      const user = await fetchJson("https://api.notion.com/v1/users/me", { headers: notionHeaders(token) });
+      const user = await fetchJson(notionApiUrl("/v1/users/me").toString(), { headers: notionHeaders(token) });
       return { ok: true, checked_at: new Date().toISOString(), account: String(user.name || user.id || "") };
     }
     return { ok: false, checked_at: new Date().toISOString(), message: "No health check implemented." };
@@ -762,8 +930,14 @@ function defaultToolsForAccess(manifest: ConnectionManifest, access: string): st
 
 function connectionSupportsTool(connection: VaultConnectionAccount, tool: string): boolean {
   if (connection.provider === "gmail") {
-    if (tool === "gmail.send") return connection.scopes.includes("https://www.googleapis.com/auth/gmail.send");
-    if (tool === "gmail.search" || tool === "gmail.read") return connection.scopes.includes("https://www.googleapis.com/auth/gmail.readonly");
+    if (tool === "gmail.send") return connection.scopes.includes(GOOGLE_GMAIL_SEND_SCOPE);
+    if (tool === "gmail.search" || tool === "gmail.read") return connection.scopes.includes(GOOGLE_GMAIL_READ_SCOPE);
+    if (tool === "drive.create") return connection.scopes.includes(GOOGLE_DRIVE_WRITE_SCOPE);
+    if (tool === "drive.search" || tool === "drive.metadata" || tool === "drive.export") return hasAnyScope(connection.scopes, [GOOGLE_DRIVE_READ_SCOPE, GOOGLE_DRIVE_WRITE_SCOPE]);
+    if (tool === "sheets.append" || tool === "sheets.update") return connection.scopes.includes(GOOGLE_SHEETS_WRITE_SCOPE);
+    if (tool === "sheets.read") return hasAnyScope(connection.scopes, [GOOGLE_SHEETS_READ_SCOPE, GOOGLE_SHEETS_WRITE_SCOPE]);
+    if (tool === "calendar.create" || tool === "calendar.update") return connection.scopes.includes(GOOGLE_CALENDAR_WRITE_SCOPE);
+    if (tool === "calendar.list" || tool === "calendar.freebusy") return hasAnyScope(connection.scopes, [GOOGLE_CALENDAR_READ_SCOPE, GOOGLE_CALENDAR_WRITE_SCOPE]);
   }
   return true;
 }
@@ -778,11 +952,21 @@ function unavailableConnectionToolMessage(connection: VaultConnectionAccount, to
 function connectionCapabilities(manifest: ConnectionManifest, scopes: string[], fallback: string[] = []): string[] {
   if (manifest.key === "gmail") {
     const capabilities = [];
-    if (scopes.includes("https://www.googleapis.com/auth/gmail.readonly")) capabilities.push("gmail.read");
-    if (scopes.includes("https://www.googleapis.com/auth/gmail.send")) capabilities.push("gmail.send");
+    if (scopes.includes(GOOGLE_GMAIL_READ_SCOPE)) capabilities.push("gmail.read");
+    if (scopes.includes(GOOGLE_GMAIL_SEND_SCOPE)) capabilities.push("gmail.send");
+    if (hasAnyScope(scopes, [GOOGLE_DRIVE_READ_SCOPE, GOOGLE_DRIVE_WRITE_SCOPE])) capabilities.push("drive.read");
+    if (scopes.includes(GOOGLE_DRIVE_WRITE_SCOPE)) capabilities.push("drive.write");
+    if (hasAnyScope(scopes, [GOOGLE_SHEETS_READ_SCOPE, GOOGLE_SHEETS_WRITE_SCOPE])) capabilities.push("sheets.read");
+    if (scopes.includes(GOOGLE_SHEETS_WRITE_SCOPE)) capabilities.push("sheets.write");
+    if (hasAnyScope(scopes, [GOOGLE_CALENDAR_READ_SCOPE, GOOGLE_CALENDAR_WRITE_SCOPE])) capabilities.push("calendar.read");
+    if (scopes.includes(GOOGLE_CALENDAR_WRITE_SCOPE)) capabilities.push("calendar.write");
     return capabilities;
   }
   return fallback.length ? fallback : manifest.capabilities;
+}
+
+function hasAnyScope(scopes: string[], expected: string[]): boolean {
+  return expected.some((scope) => scopes.includes(scope));
 }
 
 function implementedManifest(provider: string): ConnectionManifest | null {
@@ -793,6 +977,42 @@ function defaultOAuthClientForProvider(clients: Record<string, VaultConnectionOA
   const providerClients = Object.values(clients).filter((client) => client.provider === provider);
   if (providerClients.length === 1) return providerClients[0];
   return providerClients.find((client) => client.default_for_provider) || null;
+}
+
+function authorizationUrlForManifest(manifest: ConnectionManifest): string {
+  if (manifest.key === "gmail") return googleAuthorizationUrl().toString();
+  return String(manifest.authorization_url || "");
+}
+
+function tokenUrlForManifest(manifest: ConnectionManifest): string {
+  if (manifest.key === "gmail") return googleTokenUrl().toString();
+  return String(manifest.token_url || "");
+}
+
+function googleAuthorizationUrl(): URL {
+  const base = String(process.env.ARMORER_GOOGLE_OAUTH_BASE_URL || "").trim();
+  return base ? providerUrl(base, "/o/oauth2/v2/auth") : new URL("https://accounts.google.com/o/oauth2/v2/auth");
+}
+
+function googleTokenUrl(): URL {
+  const base = String(process.env.ARMORER_GOOGLE_OAUTH_BASE_URL || "").trim();
+  return base ? providerUrl(base, "/token") : new URL("https://oauth2.googleapis.com/token");
+}
+
+function googleApiUrl(path: string): URL {
+  const base = String(process.env.ARMORER_GOOGLE_API_BASE_URL || "").trim() || (String(path || "").startsWith("/gmail/") ? "https://gmail.googleapis.com" : "https://www.googleapis.com");
+  return providerUrl(base, path);
+}
+
+function notionApiUrl(path: string): URL {
+  const base = String(process.env.ARMORER_NOTION_API_BASE_URL || "").trim() || "https://api.notion.com";
+  return providerUrl(base, path);
+}
+
+function providerUrl(base: string, path: string): URL {
+  const normalizedBase = String(base || "").replace(/\/+$/g, "");
+  const normalizedPath = `/${String(path || "").replace(/^\/+/g, "")}`;
+  return new URL(`${normalizedBase}${normalizedPath}`);
 }
 
 function normalizeProvider(value: unknown): string {
@@ -822,6 +1042,12 @@ function titleCase(value: string): string {
 function stringArray(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
   return value.map((entry) => String(entry || "").trim()).filter(Boolean);
+}
+
+function requiredString(value: unknown, name: string): string {
+  const normalized = String(value || "").trim();
+  if (!normalized) throw new Error(`${name} is required.`);
+  return normalized;
 }
 
 function recordValue(value: unknown): JsonRecord | null {

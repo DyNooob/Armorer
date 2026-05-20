@@ -13,6 +13,9 @@
     "native:ensure": "node scripts/ensure-native-deps.mjs",
     "armorer": "node scripts/run-armorer-cli.mjs",
     "test": "pnpm gateway:ensure && node scripts/ensure-native-deps.mjs && pnpm --filter @armorer/shared test && pnpm --filter @armorer/core test && pnpm --filter @armorer/agent-flue test",
+    "test:connections": "pnpm --filter @armorer/shared build && pnpm --filter @armorer/core build && pnpm --filter @armorer/agent-flue build && node scripts/run-managed-command.mjs node --test packages/core/tests/connections.test.mjs packages/core/tests/connections.integration.test.mjs",
+    "test:connections:ui": "pnpm --filter @armorer/shared build && pnpm --filter @armorer/core build && pnpm --filter @armorer/agent-flue build && node scripts/test-connections-ui.mjs",
+    "test:integration": "pnpm test:connections && pnpm test:connections:ui",
     "typecheck": "pnpm --filter @armorer/shared typecheck && pnpm --filter @armorer/shared build && pnpm --filter @armorer/core typecheck && pnpm --filter @armorer/agent-flue typecheck && pnpm --filter @armorer/cli typecheck"
   },
   "devDependencies": {
