@@ -6,9 +6,16 @@ description = "Armorer local gateway for vault health and runtime observability 
 license = "UNLICENSED"
 
 [dependencies]
+aes-gcm = "0.10"
 axum = "0.7"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+rand = "0.8"
 regex = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal"] }
+
+[dev-dependencies]
+tempfile = "3"

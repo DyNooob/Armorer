@@ -43,6 +43,9 @@ jobs:
       - name: Test
         run: pnpm test
 
+      - name: Test gateway packaging preflight
+        run: pnpm gateway:test
+
       - name: Typecheck
         run: pnpm typecheck
 

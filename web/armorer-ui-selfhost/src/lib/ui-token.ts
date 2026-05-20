@@ -3,6 +3,10 @@ export const UI_TOKEN_OVERRIDE_KEY = "armorer.uiToken.manualOverride";
 export const UI_TOKEN_EVENT = "armorer:ui-token-change";
 export const ACCESS_NOT_REQUIRED_TOKEN = "__armorer_access_not_required__";
 
+const UI_TOKEN_COOKIE = "armorer_ui_token";
+const UI_TOKEN_OVERRIDE_COOKIE = "armorer_ui_token_manual";
+const COOKIE_MAX_AGE_SECONDS = 60 * 60 * 24 * 30;
+
 type PersistUiTokenOptions = {
   manual?: boolean;
 };
@@ -21,6 +25,8 @@ function emitUiTokenChange(token: string): void {
 }
 
 function readStoredUiToken(): string {
+  const cookieToken = readCookie(UI_TOKEN_COOKIE);
+  if (cookieToken) return cookieToken;
   try {
     return localStorage.getItem(UI_TOKEN_KEY) || "";
   } catch {
@@ -29,6 +35,7 @@ function readStoredUiToken(): string {
 }
 
 function readManualOverrideFlag(): boolean {
+  if (readCookie(UI_TOKEN_OVERRIDE_COOKIE) === "1") return true;
   try {
     return localStorage.getItem(UI_TOKEN_OVERRIDE_KEY) === "1";
   } catch {
@@ -75,6 +82,7 @@ export async function refreshUiTokenFromBootstrap(): Promise<string> {
 
 export function persistUiToken(token: string, options?: PersistUiTokenOptions): void {
   const normalized = String(token || "").trim();
+  writeCookie(UI_TOKEN_COOKIE, normalized);
   try {
     if (normalized) {
       localStorage.setItem(UI_TOKEN_KEY, normalized);
@@ -89,10 +97,17 @@ export function persistUiToken(token: string, options?: PersistUiTokenOptions): 
   } catch {
     // Ignore storage errors and keep the in-memory value.
   }
+  if (options?.manual) {
+    writeCookie(UI_TOKEN_OVERRIDE_COOKIE, "1");
+  } else {
+    clearCookie(UI_TOKEN_OVERRIDE_COOKIE);
+  }
   emitUiTokenChange(normalized);
 }
 
 export function clearPersistedUiToken(): void {
+  clearCookie(UI_TOKEN_COOKIE);
+  clearCookie(UI_TOKEN_OVERRIDE_COOKIE);
   try {
     localStorage.removeItem(UI_TOKEN_KEY);
     localStorage.removeItem(UI_TOKEN_OVERRIDE_KEY);
@@ -104,4 +119,41 @@ export function clearPersistedUiToken(): void {
 
 export function isSyntheticUiToken(token: string): boolean {
   return token === ACCESS_NOT_REQUIRED_TOKEN;
+}
+
+function readCookie(name: string): string {
+  if (typeof document === "undefined") return "";
+  try {
+    const prefix = `${encodeURIComponent(name)}=`;
+    const match = document.cookie
+      .split(";")
+      .map((part) => part.trim())
+      .find((part) => part.startsWith(prefix));
+    if (!match) return "";
+    return decodeURIComponent(match.slice(prefix.length));
+  } catch {
+    return "";
+  }
+}
+
+function writeCookie(name: string, value: string): void {
+  if (typeof document === "undefined") return;
+  if (!value) {
+    clearCookie(name);
+    return;
+  }
+  try {
+    document.cookie = `${encodeURIComponent(name)}=${encodeURIComponent(value)}; Path=/; Max-Age=${COOKIE_MAX_AGE_SECONDS}; SameSite=Lax`;
+  } catch {
+    // Some embedded browsers expose cookies as read-only. Local storage remains the primary path.
+  }
+}
+
+function clearCookie(name: string): void {
+  if (typeof document === "undefined") return;
+  try {
+    document.cookie = `${encodeURIComponent(name)}=; Path=/; Max-Age=0; SameSite=Lax`;
+  } catch {
+    // Ignore cookie cleanup failures; local storage cleanup still happens.
+  }
 }

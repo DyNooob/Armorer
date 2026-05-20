@@ -9,10 +9,11 @@
     "dev": "node scripts/run-armorer-ui.mjs dev",
     "start": "node scripts/run-armorer-ui.mjs start",
     "gateway:ensure": "node scripts/ensure-gateway.mjs",
+    "gateway:test": "node scripts/test-ensure-gateway.mjs",
     "native:ensure": "node scripts/ensure-native-deps.mjs",
     "armorer": "node scripts/run-armorer-cli.mjs",
-    "test": "node scripts/ensure-native-deps.mjs && pnpm --filter @armorer/shared test && pnpm --filter @armorer/core test && pnpm --filter @armorer/agent-flue test",
-    "typecheck": "pnpm --filter @armorer/shared typecheck && pnpm --filter @armorer/core typecheck && pnpm --filter @armorer/agent-flue typecheck && pnpm --filter @armorer/cli typecheck"
+    "test": "pnpm gateway:ensure && node scripts/ensure-native-deps.mjs && pnpm --filter @armorer/shared test && pnpm --filter @armorer/core test && pnpm --filter @armorer/agent-flue test",
+    "typecheck": "pnpm --filter @armorer/shared typecheck && pnpm --filter @armorer/shared build && pnpm --filter @armorer/core typecheck && pnpm --filter @armorer/agent-flue typecheck && pnpm --filter @armorer/cli typecheck"
   },
   "devDependencies": {
     "@types/node": "^25.3.0",

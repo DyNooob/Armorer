@@ -20,6 +20,14 @@ const ensure = spawnSync(nodePath, [resolve(root, "scripts/ensure-native-deps.mj
 });
 if (ensure.status !== 0) process.exit(ensure.status ?? 1);
 
+const gateway = spawnSync("pnpm", ["gateway:ensure"], {
+  cwd: root,
+  env,
+  stdio: "inherit",
+  shell: process.platform === "win32",
+});
+if (gateway.status !== 0) process.exit(gateway.status ?? 1);
+
 const result = spawnSync(
   nodePath,
   [resolve(root, "packages/cli/dist/index.js"), ...process.argv.slice(2)],

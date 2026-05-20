@@ -3,14 +3,14 @@ import { existsSync, openSync, readFileSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join } from "node:path";
 
 import type { JsonValue } from "@armorer/shared";
 import Database from "better-sqlite3";
 
 import { sanitizeJsonForDisplay } from "./redaction.js";
 import { resolveArmorerConfigDir } from "./storage.js";
+import { armorerGatewayBinaryPath } from "./vault.js";
 
 export interface ObservabilityEnvOptions {
   configDir?: string;
@@ -622,13 +622,6 @@ function emptyMetrics(): Record<string, unknown> {
     active_sources: [],
     agents: []
   };
-}
-
-function armorerGatewayBinaryPath(): string {
-  const explicit = String(process.env.ARMORER_GATEWAY_BIN || "").trim();
-  if (explicit) return explicit;
-  const current = dirname(fileURLToPath(import.meta.url));
-  return resolve(current, "..", "..", "..", "target", "debug", process.platform === "win32" ? "armorer-gateway.exe" : "armorer-gateway");
 }
 
 async function resolveGatewayPort(): Promise<number> {

@@ -3,9 +3,8 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join } from "node:path";
 import { promisify } from "node:util";
-import { fileURLToPath } from "node:url";
 
 import { armorerChannelsSummary, startArmorerChannelPairing, unpairArmorerChannel, updateArmorerChannels } from "./channels.js";
 import { ensureObservabilityGatewayRuntime } from "./observability.js";
@@ -22,8 +21,8 @@ import {
   upsertArmorerConnectionToken
 } from "./connections.js";
 import { resolveArmorerConfigDir, writeJsonAtomic } from "./storage.js";
-import { ArmorerVaultStore, armorerVaultCustomSecretKey } from "./vault.js";
 import { readRegistry } from "./registry.js";
+import { ArmorerVaultStore, armorerGatewayBinaryPath, armorerVaultCustomSecretKey } from "./vault.js";
 
 type JsonRecord = Record<string, unknown>;
 type FetchLike = (
@@ -171,22 +170,6 @@ function codexAuthSource(): string {
   if (String(process.env.CODEX_ACCESS_TOKEN || "").trim()) return "CODEX_ACCESS_TOKEN";
   if (String(process.env.OPENAI_API_KEY || "").trim()) return "OPENAI_API_KEY";
   return "";
-}
-
-function repoRoot(): string {
-  return resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
-}
-
-function armorerGatewayBinaryPath(): string {
-  const configured = String(process.env.ARMORER_GATEWAY_BIN || "").trim();
-  if (configured) return configured;
-  const binaryName = process.platform === "win32" ? "armorer-gateway.exe" : "armorer-gateway";
-  const candidates = [
-    join("/usr/local/bin", binaryName),
-    join(repoRoot(), "target", "debug", binaryName),
-    join(repoRoot(), "target", "release", binaryName)
-  ];
-  return candidates.find((candidate) => existsSync(candidate)) || candidates[0];
 }
 
 export class ArmorerConfigStore {
