@@ -10,6 +10,7 @@ import { ArmorerConfigStore } from "./config.js";
 import { armorerGuardRuntimeEnv, armorerGuardStatus, defaultArmorerGuardSettings, loadArmorerGuardSettings } from "./guard.js";
 import { ArmorerJobRunner, type CommandJobResult, type JobObservabilityParent } from "./jobs.js";
 import {
+  nanoclawManagedRuntimeScript,
   nanoclawMaterializeLocalSecretsScript,
   nanoclawScrubLocalSecretsScript,
   nanoclawShortSocketPatchScript,
@@ -244,18 +245,20 @@ async function startHostProcessRunJob(app: AppRegistryEntry, options: LifecycleJ
   const statePath = join(hostStateDir, `${app.name}.json`);
   const background = mode !== "interactive" && mode !== "foreground";
   const nanoclaw = isNanoclawApp(app);
-  const socketEnv = nanoclaw ? nanoclawSocketEnv(app.name) : {};
   const nanoclawBackgroundPrep = nanoclaw
     ? [
         nanoclawShortSocketPatchScript(),
-        `mkdir -p ${sh(dirname(socketEnv.NANOCLAW_CLI_SOCKET_PATH || ""))}`,
-        `mkdir -p ${sh(dirname(socketEnv.NANOCLAW_SOCKET_PATH || ""))}`,
-        `export NANOCLAW_CLI_SOCKET_PATH=${sh(socketEnv.NANOCLAW_CLI_SOCKET_PATH || "")}`,
-        `export NANOCLAW_SOCKET_PATH=${sh(socketEnv.NANOCLAW_SOCKET_PATH || "")}`,
-        hostProcessReconcileScript(app.name, pidPath, statePath, logPath, socketEnv),
         runtimeEnv.TELEGRAM_BOT_TOKEN ? "nanoclaw_scrub_local_secrets(){\n" + nanoclawScrubLocalSecretsScript() + "\n}\ntrap nanoclaw_scrub_local_secrets EXIT" : "",
         runtimeEnv.TELEGRAM_BOT_TOKEN ? nanoclawMaterializeLocalSecretsScript() : "",
-        "rm -f data/circuit-breaker.json data/cli.sock data/ncl.sock \"$NANOCLAW_CLI_SOCKET_PATH\" \"$NANOCLAW_SOCKET_PATH\""
+        nanoclawManagedRuntimeScript({
+          alias: app.name,
+          hostStateDir,
+          pidPath,
+          statePath,
+          logPath,
+          command,
+          forceRestart: false
+        })
       ].filter(Boolean)
     : [];
   const script = background
@@ -263,18 +266,21 @@ async function startHostProcessRunJob(app: AppRegistryEntry, options: LifecycleJ
         "set -euo pipefail",
         `mkdir -p ${sh(hostStateDir)}`,
         `cd ${sh(app.install_path)}`,
-        ...nanoclawBackgroundPrep,
-        `nohup bash -c ${sh(`exec ${command}`)} >> ${sh(logPath)} 2>&1 &`,
-        "pid=$!",
-        `printf '%s' "$pid" > ${sh(pidPath)}`,
-        `node -e ${sh("const fs=require('fs'); const p=process.argv[1]; const row={pid:Number(process.argv[2]),log_path:process.argv[3],started_at:Date.now()/1000}; fs.writeFileSync(p, JSON.stringify(row,null,2)+'\\n');")} ${sh(statePath)} "$pid" ${sh(logPath)}`,
-        "sleep 2",
-        "if ! kill -0 \"$pid\" 2>/dev/null; then",
-        `  rm -f ${sh(pidPath)} ${sh(statePath)}`,
-        `  printf '%s\\n' ${sh(`[armorer-ts] ${app.name} exited during startup; see ${logPath}.`)} >&2`,
-        "  exit 3",
-        "fi",
-        `printf '%s\\n' ${sh(`[armorer-ts] Started ${app.name} as host process.`)}`
+        ...(nanoclaw
+          ? nanoclawBackgroundPrep
+          : [
+              `nohup bash -c ${sh(`exec ${command}`)} >> ${sh(logPath)} 2>&1 &`,
+              "pid=$!",
+              `printf '%s' "$pid" > ${sh(pidPath)}`,
+              `node -e ${sh("const fs=require('fs'); const p=process.argv[1]; const row={pid:Number(process.argv[2]),log_path:process.argv[3],started_at:Date.now()/1000}; fs.writeFileSync(p, JSON.stringify(row,null,2)+'\\n');")} ${sh(statePath)} "$pid" ${sh(logPath)}`,
+              "sleep 2",
+              "if ! kill -0 \"$pid\" 2>/dev/null; then",
+              `  rm -f ${sh(pidPath)} ${sh(statePath)}`,
+              `  printf '%s\\n' ${sh(`[armorer-ts] ${app.name} exited during startup; see ${logPath}.`)} >&2`,
+              "  exit 3",
+              "fi",
+              `printf '%s\\n' ${sh(`[armorer-ts] Started ${app.name} as host process.`)}`
+            ])
       ].join("\n")
     : ["set -euo pipefail", `cd ${sh(app.install_path)}`, command].join("\n");
   return new ArmorerJobRunner(options.storage).runCommandJob({
@@ -345,43 +351,6 @@ async function runtimeEnvForApp(app: AppRegistryEntry, storage?: ArmorerCoreStor
 
 function isNanoclawApp(app: AppRegistryEntry): boolean {
   return String(app.agent_id || app.name || "").trim().toLowerCase() === "nanoclaw";
-}
-
-function hostProcessReconcileScript(
-  alias: string,
-  pidPath: string,
-  statePath: string,
-  logPath: string,
-  socketEnv: Record<string, string>
-): string {
-  return [
-    `pid_file=${sh(pidPath)}`,
-    `state_file=${sh(statePath)}`,
-    "recorded_pids=''",
-    "[ -f \"$pid_file\" ] && recorded_pids=\"$recorded_pids $(cat \"$pid_file\" || true)\"",
-    "[ -f \"$state_file\" ] && recorded_pids=\"$recorded_pids $(node -e \"try{console.log(JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')).pid||'')}catch{}\" \"$state_file\")\"",
-    "alive_pids=''",
-    "for candidate in $recorded_pids; do",
-    "  if [ -n \"$candidate\" ] && kill -0 \"$candidate\" 2>/dev/null; then alive_pids=\"$alive_pids $candidate\"; fi",
-    "done",
-    "alive_pids=\"$(printf '%s\\n' $alive_pids | sort -n -u | tr '\\n' ' ' | sed 's/[[:space:]]*$//')\"",
-    "alive_count=0",
-    "[ -n \"$alive_pids\" ] && alive_count=\"$(printf '%s\\n' $alive_pids | wc -l | tr -d ' ')\"",
-    "if [ \"$alive_count\" = \"1\" ]; then",
-    "  pid=\"$alive_pids\"",
-    "  printf '%s' \"$pid\" > \"$pid_file\"",
-    `  node -e ${sh("const fs=require('fs'); const p=process.argv[1]; const row={pid:Number(process.argv[2]),log_path:process.argv[3],started_at:Date.now()/1000}; fs.mkdirSync(require('path').dirname(p),{recursive:true}); fs.writeFileSync(p, JSON.stringify(row,null,2)+'\\n');")} "$state_file" "$pid" ${sh(logPath)}`,
-    `  printf '%s\\n' ${sh(`[armorer-ts] ${alias} is already running as host process.`)}`,
-    "  exit 0",
-    "fi",
-    "if [ \"$alive_count\" -gt \"1\" ]; then",
-    `  printf '%s\\n' ${sh(`[armorer-ts] Found conflicting ${alias} host processes; restarting cleanly.`)}`,
-    "  for pid in $alive_pids; do kill \"$pid\" || true; done",
-    "  sleep 2",
-    "fi",
-    "rm -f \"$pid_file\" \"$state_file\"",
-    `rm -f ${sh(socketEnv.NANOCLAW_CLI_SOCKET_PATH || "")} ${sh(socketEnv.NANOCLAW_SOCKET_PATH || "")}`
-  ].join("\n");
 }
 
 async function recordLifecycleObservability(

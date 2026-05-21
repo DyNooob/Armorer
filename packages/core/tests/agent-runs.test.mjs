@@ -28,6 +28,49 @@ test("agent run SQLite migrations are idempotent", async () => {
   }
 });
 
+test("agent run prompts redact sensitive setup values before persistence", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-agent-run-prompt-redaction-"));
+  try {
+    const prompt = [
+      "Sensitive input supplied for Telegram token.",
+      "Use it only for the requested credential or setup tool call.",
+      "Never repeat or print this value in the response, logs, review summary, or tool output.",
+      "Sensitive value: 123456789:ABCdefGHIjklMNOpqrstUVwxYZ",
+      "",
+      "Current user message:",
+      "Sensitive value provided for: Telegram token"
+    ].join("\n");
+    const run = createAgentRun({ configDir: root, surface: "manager", sessionId: "s1", prompt });
+    const loaded = readAgentRun(run.run_id, { configDir: root });
+
+    assert.match(loaded.prompt, /Sensitive value: \[REDACTED_SECRET_VALUE\]/);
+    assert.doesNotMatch(loaded.prompt, /123456789:ABCdefGHIjklMNOpqrstUVwxYZ/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("agent run text redaction covers camelCase secret labels", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-agent-run-camel-redaction-"));
+  try {
+    const run = createAgentRun({ configDir: root, surface: "manager", sessionId: "s1", prompt: "review" });
+    updateAgentRun({
+      configDir: root,
+      runId: run.run_id,
+      status: "completed",
+      message: "telegramBotToken: plain-test-token",
+      finalMessage: "providerApiKey=plain-provider-key",
+      completed: true
+    });
+    const loaded = readAgentRun(run.run_id, { configDir: root });
+
+    assert.equal(loaded.message, "telegramBotToken:[REDACTED_SECRET_VALUE]");
+    assert.equal(loaded.final_message, "providerApiKey=[REDACTED_SECRET_VALUE]");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("agent run store links jobs and returns ordered event deltas", async () => {
   const root = await mkdtemp(join(tmpdir(), "armorer-agent-run-events-"));
   try {

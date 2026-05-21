@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { spawn } from "node:child_process";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+
+import Database from "better-sqlite3";
 
 import {
   ArmorerConfigStore,
@@ -13,7 +17,8 @@ import {
   nanoclawSetupSummary,
   readRegistry,
   startNanoclawTelegramPairing,
-  startLifecycleJob
+  startLifecycleJob,
+  writeRegistry
 } from "../dist/index.js";
 import {
   parseOneCliCertVolumeSpec,
@@ -61,6 +66,14 @@ test("NanoClaw setup stores provider credentials in Armorer Vault", async () => 
     );
     assert.equal(applied.ok, true);
     assert.equal(applied.armorer_vault.secret_keys.ANTHROPIC_API_KEY, "NANOCLAW__ANTHROPIC_API_KEY");
+    const setupJob = await storage.readJob(applied.job_id);
+    assert.ok(setupJob);
+    assert.match(setupJob.command, /armorer_wait_nanoclaw_socket/);
+    assert.match(setupJob.command, /node dist\/index\.js/);
+    assert.match(setupJob.command, /\.armorer-run\.pid/);
+    assert.match(setupJob.command, /host_processes\/nanoclaw\.json/);
+    assert.match(setupJob.command, /NanoClaw setup verification complete; daemon is running/);
+    assert.match(setupJob.command, /NanoClaw daemon did not open CLI socket/);
 
     const env = await readFile(join(installDir, ".env"), "utf8");
     assert.doesNotMatch(env, /ANTHROPIC_API_KEY=/);
@@ -180,6 +193,139 @@ test("NanoClaw setup rejects providers Armorer cannot make runnable", async () =
   }
 });
 
+test("NanoClaw setup reuses an active setup job for duplicate applies", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-nanoclaw-active-setup-dedupe-"));
+  try {
+    const configDir = join(root, "config");
+    const installDir = join(root, "nanoclaw");
+    await mkdir(configDir, { recursive: true });
+    await mkdir(installDir, { recursive: true });
+    await writeFile(
+      join(configDir, "registry.json"),
+      JSON.stringify({
+        nanoclaw: {
+          name: "nanoclaw",
+          install_path: installDir,
+          agent_id: "nanoclaw",
+          install_type: "host-process",
+          app_config_state: {}
+        }
+      })
+    );
+
+    const storage = new ArmorerCoreStorage({ configDir });
+    await storage.writeJob({
+      job_id: "running-nanoclaw-setup",
+      type: "nanoclaw_setup",
+      status: "running",
+      phase: "running",
+      message: "NanoClaw setup is running.",
+      cwd: installDir,
+      started_at: Date.now() / 1000,
+      recent_output: []
+    });
+
+    const applied = await applyNanoclawSetup(
+      "nanoclaw",
+      {
+        displayName: "Operator",
+        agentName: "Terminal Agent",
+        provider: "codex",
+        model: "gpt-5.4-mini"
+      },
+      { configDir, storage }
+    );
+
+    assert.equal(applied.ok, true);
+    assert.equal(applied.reused_existing_job, true);
+    assert.equal(applied.job_id, "running-nanoclaw-setup");
+    await assert.rejects(readFile(join(installDir, ".env"), "utf8"));
+  } finally {
+    await sleep(100);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("NanoClaw setup skips a completed same-config setup without explicit new secrets", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-nanoclaw-completed-setup-dedupe-"));
+  try {
+    const configDir = join(root, "config");
+    const installDir = join(root, "nanoclaw");
+    const webhookPort = "43123";
+    const setupSignature = testNanoclawSetupSignature({
+      agent: "nanoclaw",
+      displayName: "Operator",
+      agentName: "Terminal Agent",
+      provider: "codex",
+      model: "gpt-5.4-mini",
+      onecliUrl: "http://127.0.0.1:10254",
+      timezone: "UTC",
+      webhookPort,
+      enabledChannels: [],
+      secretKeys: [],
+      connectionGrantIds: []
+    });
+    await mkdir(configDir, { recursive: true });
+    await mkdir(installDir, { recursive: true });
+    await writeRegistry({
+      nanoclaw: {
+        name: "nanoclaw",
+        install_path: installDir,
+        agent_id: "nanoclaw",
+        install_type: "host-process",
+        app_config_state: {
+          primary_provider: "codex",
+          default_model: "gpt-5.4-mini",
+          enabled_channels: [],
+          nanoclaw_setup_signature: setupSignature,
+          nanoclaw_setup_status: "completed",
+          nanoclaw_setup_job_id: "completed-nanoclaw-setup"
+        },
+        armorer_vault: {
+          provider: "armorer",
+          secret_keys: {},
+          connection_grants: []
+        }
+      }
+    }, configDir);
+
+    const storage = new ArmorerCoreStorage({ configDir });
+    await storage.writeJob({
+      job_id: "completed-nanoclaw-setup",
+      type: "nanoclaw_setup",
+      status: "completed",
+      phase: "done",
+      message: "Job completed successfully.",
+      cwd: installDir,
+      started_at: Date.now() / 1000,
+      recent_output: [],
+      returncode: 0
+    });
+
+    const applied = await applyNanoclawSetup(
+      "nanoclaw",
+      {
+        displayName: "Operator",
+        agentName: "Terminal Agent",
+        provider: "codex",
+        model: "gpt-5.4-mini",
+        webhookPort
+      },
+      { configDir, storage }
+    );
+
+    assert.equal(applied.ok, true);
+    assert.equal(applied.reused_existing_job, true);
+    assert.equal(applied.already_configured, true);
+    assert.equal(applied.job_id, "completed-nanoclaw-setup");
+    assert.equal((await storage.listJobs()).length, 1);
+    await assert.rejects(readFile(join(installDir, ".env"), "utf8"));
+  } finally {
+    await sleep(100);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("NanoClaw Codex add-on patches OneCLI cert mounts and provider errors before build", async () => {
   const root = await mkdtemp(join(tmpdir(), "armorer-nanoclaw-codex-addon-"));
   try {
@@ -230,6 +376,52 @@ test("NanoClaw Codex add-on patches OneCLI cert mounts and provider errors befor
   }
 });
 
+test("NanoClaw Codex add-on patches buildMounts across upstream layout shifts", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-nanoclaw-codex-buildmounts-"));
+  try {
+    const configDir = join(root, "config");
+    const installDir = join(root, "nanoclaw");
+    await mkdir(configDir, { recursive: true });
+    await mkdir(installDir, { recursive: true });
+    await writeFile(
+      join(configDir, "registry.json"),
+      JSON.stringify({
+        nanoclaw: {
+          name: "nanoclaw",
+          install_path: installDir,
+          agent_id: "nanoclaw",
+          install_type: "host-process",
+          app_config_state: {}
+        }
+      })
+    );
+
+    const storage = new ArmorerCoreStorage({ configDir });
+    const started = await installNanoclawProviderAddon("nanoclaw", "codex", { configDir, storage, waitForCompletion: true });
+    assert.equal(started.ok, true);
+    const job = await storage.readJob(started.job_id);
+    assert.ok(job);
+    const patchScript = extractNanoclawProviderAddonNodePatch(job.command);
+
+    const oldLayoutDir = join(root, "old-layout");
+    await writeNanoclawProviderAddonFixture(oldLayoutDir, oldBuildMountsLayout());
+    await runNodePatchScript(oldLayoutDir, patchScript);
+    let patched = await readFile(join(oldLayoutDir, "src", "container-runner.ts"), "utf8");
+    assert.match(patched, /ARMORER_DOCKER_MOUNT_REALPATH_PATCH/);
+    assert.match(patched, /return mounts\.map\(\(mount\) => \(\{ \.\.\.mount, hostPath: canonicalHostMountPath\(mount\.hostPath\) \}\)\);/);
+
+    const shiftedLayoutDir = join(root, "shifted-layout");
+    await writeNanoclawProviderAddonFixture(shiftedLayoutDir, shiftedBuildMountsLayout());
+    await runNodePatchScript(shiftedLayoutDir, patchScript);
+    patched = await readFile(join(shiftedLayoutDir, "src", "container-runner.ts"), "utf8");
+    assert.match(patched, /ARMORER_DOCKER_MOUNT_REALPATH_PATCH/);
+    assert.match(patched, /return mounts\.map\(\(mount\) => \(\{ \.\.\.mount, hostPath: canonicalHostMountPath\(mount\.hostPath\) \}\)\);/);
+  } finally {
+    await sleep(100);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("NanoClaw Telegram pairing restarts runtime with token before scrubbing local files", async () => {
   const root = await mkdtemp(join(tmpdir(), "armorer-nanoclaw-telegram-pair-"));
   try {
@@ -269,9 +461,17 @@ test("NanoClaw Telegram pairing restarts runtime with token before scrubbing loc
     assert.ok(job);
     const command = job.command;
     assert.match(command, /Restarting NanoClaw so Telegram credentials are loaded/);
-    assert.match(command, /nohup env TELEGRAM_BOT_TOKEN=.*\$TELEGRAM_BOT_TOKEN/);
+    assert.match(command, /armorer_wait_nanoclaw_socket/);
+    assert.match(command, /nohup bash -c 'exec node dist\/index\.js'/);
+    assert.match(command, /NanoClaw daemon did not open CLI socket/);
     assert.match(command, /createPairing/);
     assert.match(command, /createMessagingGroupAgent/);
+    assert.match(command, /upsertUser/);
+    assert.match(command, /getUserRoles/);
+    assert.match(command, /grantRole/);
+    assert.match(command, /hasAnyOwner/);
+    assert.match(command, /addMember/);
+    assert.match(command, /sender_scope: 'known'/);
     assert.match(command, /Wired Telegram/);
     assert.match(command, /trap nanoclaw_scrub_local_secrets EXIT/);
     assert.match(command, /Materialized NanoClaw Telegram token for startup/);
@@ -280,13 +480,301 @@ test("NanoClaw Telegram pairing restarts runtime with token before scrubbing loc
     assert.match(command, /groups with privacy enabled, send @botname <code> instead/);
     assert.match(command, /ARMORER_NANOCLAW_TELEGRAM_PAIRING_WAIT_MS \|\| 600000/);
     assert.match(command, /send the exact NanoClaw code shown above/);
-    const nohupIndex = command.indexOf("nohup env TELEGRAM_BOT_TOKEN");
+    const nohupIndex = command.indexOf("nohup bash -c 'exec node dist/index.js'");
     const postStartScrubIndex = command.lastIndexOf("Scrubbed local NanoClaw secret files");
-    assert.ok(command.indexOf("bash setup/add-telegram.sh") < command.indexOf("nohup env TELEGRAM_BOT_TOKEN"));
+    assert.ok(command.indexOf("bash setup/add-telegram.sh") < command.indexOf("nohup bash -c 'exec node dist/index.js'"));
     assert.ok(command.indexOf("Materialized NanoClaw Telegram token for startup") < command.indexOf("bash setup/add-telegram.sh"));
     assert.ok(nohupIndex < postStartScrubIndex);
     assert.ok(postStartScrubIndex < command.indexOf("createPairing"));
     assert.ok(command.indexOf("createPairing") < command.indexOf("createMessagingGroupAgent"));
+  } finally {
+    await sleep(100);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("NanoClaw Telegram pairing reuses an active pairing job", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-nanoclaw-telegram-active-dedupe-"));
+  try {
+    const configDir = join(root, "config");
+    const installDir = join(root, "nanoclaw");
+    await mkdir(configDir, { recursive: true });
+    await mkdir(installDir, { recursive: true });
+    await writeFile(
+      join(configDir, "registry.json"),
+      JSON.stringify({
+        nanoclaw: {
+          name: "nanoclaw",
+          install_path: installDir,
+          agent_id: "nanoclaw",
+          install_type: "host-process",
+          app_config_state: { enabled_channels: ["telegram"] }
+        }
+      })
+    );
+
+    const storage = new ArmorerCoreStorage({ configDir });
+    await storage.writeJob({
+      job_id: "running-telegram-pairing",
+      type: "nanoclaw_telegram_pairing",
+      status: "running",
+      phase: "running",
+      message: "Waiting for Telegram pairing.",
+      cwd: installDir,
+      started_at: Date.now() / 1000,
+      recent_output: [
+        "BOT_USERNAME: armorerbot",
+        "=== NANOCLAW SETUP: PAIR_TELEGRAM_CODE ===",
+        "CODE: 2473",
+        "=== END ==="
+      ]
+    });
+
+    const started = await startNanoclawTelegramPairing("nanoclaw", { configDir, storage });
+    assert.equal(started.ok, true);
+    assert.equal(started.reused_existing_job, true);
+    assert.equal(started.waiting_for_user, true);
+    assert.equal(started.job_id, "running-telegram-pairing");
+    assert.equal(started.pairing_code, "2473");
+    assert.equal(started.bot_username, "armorerbot");
+    assert.equal((await storage.listJobs()).length, 1);
+  } finally {
+    await sleep(100);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("NanoClaw Telegram pairing reuses an existing pending code without starting a job", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-nanoclaw-telegram-pending-dedupe-"));
+  try {
+    const configDir = join(root, "config");
+    const installDir = join(root, "nanoclaw");
+    await mkdir(configDir, { recursive: true });
+    await mkdir(join(installDir, "data"), { recursive: true });
+    await writeFile(
+      join(configDir, "registry.json"),
+      JSON.stringify({
+        nanoclaw: {
+          name: "nanoclaw",
+          install_path: installDir,
+          agent_id: "nanoclaw",
+          install_type: "host-process",
+          app_config_state: { enabled_channels: ["telegram"] }
+        }
+      })
+    );
+    await writeFile(
+      join(installDir, "data", "telegram-pairings.json"),
+      JSON.stringify({ pairings: [{ code: "1122", intent: "main", status: "pending", createdAt: "2026-05-21T00:00:00.000Z" }] })
+    );
+
+    const storage = new ArmorerCoreStorage({ configDir });
+    const started = await startNanoclawTelegramPairing("nanoclaw", { configDir, storage });
+    assert.equal(started.ok, true);
+    assert.equal(started.waiting_for_user, true);
+    assert.equal(started.pairing_code, "1122");
+    assert.equal(started.job_status, "pending");
+    assert.equal((await storage.listJobs()).length, 0);
+  } finally {
+    await sleep(100);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("NanoClaw Telegram pairing returns paired when authorization is ready", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-nanoclaw-telegram-already-paired-"));
+  try {
+    const configDir = join(root, "config");
+    const installDir = join(root, "nanoclaw");
+    const dataDir = join(installDir, "data");
+    await mkdir(configDir, { recursive: true });
+    await mkdir(dataDir, { recursive: true });
+    await writeFile(
+      join(configDir, "registry.json"),
+      JSON.stringify({
+        nanoclaw: {
+          name: "nanoclaw",
+          install_path: installDir,
+          agent_id: "nanoclaw",
+          install_type: "host-process",
+          app_config_state: { enabled_channels: ["telegram"] }
+        }
+      })
+    );
+    await writeFile(
+      join(dataDir, "telegram-pairings.json"),
+      JSON.stringify({
+        pairings: [
+          {
+            code: "7788",
+            intent: "main",
+            status: "consumed",
+            consumed: { platformId: "telegram:42", isGroup: false, consumedAt: "2026-05-21T00:00:00.000Z" }
+          }
+        ]
+      })
+    );
+    const db = new Database(join(dataDir, "v2.db"));
+    try {
+      createNanoclawRepairSchema(db);
+      db.prepare("INSERT INTO users (id, kind, display_name, created_at) VALUES (?, ?, ?, ?)").run("telegram:42", "telegram", "Operator", "2026-05-21T00:00:00.000Z");
+      db.prepare("INSERT INTO agent_groups (id, name, folder, agent_provider, created_at) VALUES (?, ?, ?, ?, ?)").run("ag-1", "Terminal Agent", "telegram-with-operator", "codex", "2026-05-21T00:00:00.000Z");
+      db.prepare("INSERT INTO messaging_groups (id, channel_type, platform_id, name, is_group, unknown_sender_policy, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)").run("mg-1", "telegram", "telegram:42", "Operator", 0, "request_approval", "2026-05-21T00:00:00.000Z");
+      db.prepare("INSERT INTO messaging_group_agents (id, messaging_group_id, agent_group_id, session_mode, priority, created_at, sender_scope) VALUES (?, ?, ?, ?, ?, ?, ?)").run("mga-1", "mg-1", "ag-1", "shared", 0, "2026-05-21T00:00:00.000Z", "known");
+      db.prepare("INSERT INTO user_roles (user_id, role, agent_group_id, granted_by, granted_at) VALUES (?, ?, ?, ?, ?)").run("telegram:42", "owner", null, "armorer", "2026-05-21T00:00:00.000Z");
+      db.prepare("INSERT INTO agent_group_members (user_id, agent_group_id, added_by, added_at) VALUES (?, ?, ?, ?)").run("telegram:42", "ag-1", "armorer", "2026-05-21T00:00:00.000Z");
+    } finally {
+      db.close();
+    }
+
+    const storage = new ArmorerCoreStorage({ configDir });
+    const started = await startNanoclawTelegramPairing("nanoclaw", { configDir, storage });
+    assert.equal(started.ok, true);
+    assert.equal(started.paired, true);
+    assert.equal(started.paired_groups, 1);
+    assert.equal((await storage.listJobs()).length, 0);
+  } finally {
+    await sleep(100);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("NanoClaw Telegram pairing jobs are scoped to each alias", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-nanoclaw-telegram-alias-dedupe-"));
+  try {
+    const configDir = join(root, "config");
+    const nanoOneDir = join(root, "nano-one");
+    const nanoTwoDir = join(root, "nano-two");
+    await mkdir(configDir, { recursive: true });
+    await mkdir(nanoOneDir, { recursive: true });
+    await mkdir(join(nanoTwoDir, "data"), { recursive: true });
+    await writeFile(
+      join(configDir, "registry.json"),
+      JSON.stringify({
+        "nano-one": {
+          name: "nano-one",
+          install_path: nanoOneDir,
+          agent_id: "nanoclaw",
+          install_type: "host-process",
+          app_config_state: { enabled_channels: ["telegram"] }
+        },
+        "nano-two": {
+          name: "nano-two",
+          install_path: nanoTwoDir,
+          agent_id: "nanoclaw",
+          install_type: "host-process",
+          app_config_state: { enabled_channels: ["telegram"] }
+        }
+      })
+    );
+    await writeFile(
+      join(nanoTwoDir, "data", "telegram-pairings.json"),
+      JSON.stringify({ pairings: [{ code: "3344", intent: "main", status: "pending", createdAt: "2026-05-21T00:00:00.000Z" }] })
+    );
+    const storage = new ArmorerCoreStorage({ configDir });
+    await storage.writeJob({
+      job_id: "nano-one-pairing",
+      type: "nanoclaw_telegram_pairing",
+      status: "running",
+      phase: "running",
+      message: "Waiting for nano-one.",
+      cwd: nanoOneDir,
+      started_at: Date.now() / 1000,
+      recent_output: ["CODE: 9999"]
+    });
+
+    const started = await startNanoclawTelegramPairing("nano-two", { configDir, storage });
+    assert.equal(started.ok, true);
+    assert.equal(started.waiting_for_user, true);
+    assert.equal(started.pairing_code, "3344");
+    assert.notEqual(started.job_id, "nano-one-pairing");
+    assert.equal((await storage.listJobs()).length, 1);
+  } finally {
+    await sleep(100);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("NanoClaw already-paired Telegram repair seeds paired user authorization", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-nanoclaw-telegram-repair-"));
+  try {
+    const configDir = join(root, "config");
+    const installDir = join(root, "nanoclaw");
+    const dataDir = join(installDir, "data");
+    await mkdir(configDir, { recursive: true });
+    await mkdir(dataDir, { recursive: true });
+    await writeFile(
+      join(dataDir, "telegram-pairings.json"),
+      JSON.stringify({
+        pairings: [
+          {
+            code: "2852",
+            intent: "main",
+            status: "consumed",
+            consumed: {
+              platformId: "telegram:8773027794",
+              isGroup: false,
+              name: "Armorer",
+              consumedAt: "2026-05-20T20:12:20.386Z"
+            }
+          }
+        ]
+      })
+    );
+    await writeNanoclawRepairFixture(installDir);
+    const dbPath = join(dataDir, "v2.db");
+    const db = new Database(dbPath);
+    try {
+      createNanoclawRepairSchema(db);
+      db.prepare("INSERT INTO agent_groups (id, name, folder, agent_provider, created_at) VALUES (?, ?, ?, ?, ?)").run(
+        "ag-1",
+        "Terminal Agent",
+        "cli-with-daniel",
+        "codex",
+        "2026-05-20T19:38:11.806Z"
+      );
+      db.prepare("INSERT INTO messaging_groups (id, channel_type, platform_id, name, is_group, unknown_sender_policy, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)").run(
+        "mg-telegram",
+        "telegram",
+        "telegram:8773027794",
+        null,
+        0,
+        "request_approval",
+        "2026-05-20T20:07:45.028Z"
+      );
+    } finally {
+      db.close();
+    }
+    await writeFile(
+      join(configDir, "registry.json"),
+      JSON.stringify({
+        nanoclaw: {
+          name: "nanoclaw",
+          install_path: installDir,
+          agent_id: "nanoclaw",
+          install_type: "host-process",
+          app_config_state: { enabled_channels: ["telegram"] }
+        }
+      })
+    );
+
+    const storage = new ArmorerCoreStorage({ configDir });
+    const repaired = await startNanoclawTelegramPairing("nanoclaw", { configDir, storage, waitForCompletion: true });
+    assert.equal(repaired.ok, true);
+    assert.equal(repaired.authorization_repair_started, true);
+    assert.equal(repaired.authorization_repair_reason, "missing_member");
+    const repairJob = await storage.readJob(repaired.job_id);
+    assert.equal(repairJob?.status, "completed", repairJob?.result?.stdout_tail || repairJob?.message);
+
+    const after = new Database(dbPath, { readonly: true, fileMustExist: true });
+    try {
+      assert.ok(after.prepare("SELECT 1 FROM users WHERE id = ? AND kind = ? LIMIT 1").get("telegram:8773027794", "telegram"));
+      assert.ok(after.prepare("SELECT 1 FROM user_roles WHERE user_id = ? AND role = 'owner' AND agent_group_id IS NULL LIMIT 1").get("telegram:8773027794"));
+      assert.ok(after.prepare("SELECT 1 FROM agent_group_members WHERE user_id = ? AND agent_group_id = ? LIMIT 1").get("telegram:8773027794", "ag-1"));
+      assert.ok(after.prepare("SELECT 1 FROM messaging_group_agents WHERE messaging_group_id = ? AND agent_group_id = ? AND sender_scope = 'known' LIMIT 1").get("mg-telegram", "ag-1"));
+    } finally {
+      after.close();
+    }
   } finally {
     await sleep(100);
     await rm(root, { recursive: true, force: true });
@@ -825,6 +1313,349 @@ test("NanoClaw setup rejects custom provider secrets without a managed provider 
     await rm(root, { recursive: true, force: true });
   }
 });
+
+function extractNanoclawProviderAddonNodePatch(command) {
+  const startMarker = "node --input-type=module <<'NODE'";
+  const start = command.indexOf(startMarker);
+  assert.notEqual(start, -1);
+  let contentStart = start + startMarker.length;
+  if (command.startsWith("\\n", contentStart)) contentStart += 2;
+  else if (command.startsWith("\n", contentStart)) contentStart += 1;
+  let end = command.indexOf("\\nNODE", contentStart);
+  if (end === -1) end = command.indexOf("\nNODE", contentStart);
+  assert.notEqual(end, -1);
+  return decodeShellEscapedNewlines(command.slice(contentStart, end));
+}
+
+function decodeShellEscapedNewlines(value) {
+  let out = "";
+  for (let index = 0; index < value.length; index += 1) {
+    const char = value[index];
+    if (char !== "\\") {
+      out += char;
+      continue;
+    }
+    let slashCount = 1;
+    while (value[index + slashCount] === "\\") slashCount += 1;
+    const next = value[index + slashCount];
+    if (next === "n") {
+      out += "\\".repeat(Math.floor(slashCount / 2));
+      out += slashCount % 2 === 1 ? "\n" : "n";
+      index += slashCount;
+      continue;
+    }
+    if (next === '"') {
+      out += "\\".repeat(Math.floor(slashCount / 2));
+      out += slashCount % 2 === 1 ? '"' : '\\"';
+      index += slashCount;
+      continue;
+    }
+    out += "\\".repeat(Math.ceil(slashCount / 2));
+    index += slashCount - 1;
+  }
+  return out;
+}
+
+function testNanoclawSetupSignature(value) {
+  return `sha256:${createHash("sha256").update(stableJson(value)).digest("hex")}`;
+}
+
+function stableJson(value) {
+  if (Array.isArray(value)) return `[${value.map((item) => stableJson(item)).join(",")}]`;
+  if (value && typeof value === "object") {
+    return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${stableJson(value[key])}`).join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+
+async function writeNanoclawProviderAddonFixture(installDir, containerRunnerSource) {
+  await mkdir(join(installDir, "src", "providers"), { recursive: true });
+  await mkdir(join(installDir, "container", "agent-runner", "src", "providers"), { recursive: true });
+  await mkdir(join(installDir, "container", "agent-runner", "src"), { recursive: true });
+  await mkdir(join(installDir, "container"), { recursive: true });
+  await writeFile(join(installDir, "src", "container-runner.ts"), containerRunnerSource);
+  await writeFile(join(installDir, "src", "providers", "index.ts"), "");
+  await writeFile(join(installDir, "container", "agent-runner", "src", "providers", "index.ts"), "");
+  await writeFile(
+    join(installDir, "src", "providers", "codex.ts"),
+    [
+      "import fs from 'node:fs';",
+      "import path from 'node:path';",
+      "export function setup(ctx, codexDir) {",
+      "  const hostHome = ctx.hostEnv.HOME;",
+      "  if (hostHome) {",
+      "    const hostAuth = path.join(hostHome, '.codex', 'auth.json');",
+      "    if (fs.existsSync(hostAuth)) {",
+      "      fs.copyFileSync(hostAuth, path.join(codexDir, 'auth.json'));",
+      "    }",
+      "  }",
+      "}",
+      ""
+    ].join("\n")
+  );
+  await writeFile(
+    join(installDir, "container", "Dockerfile"),
+    [
+      "ARG CLAUDE_CODE_VERSION=2.1.128",
+      "RUN --mount=type=cache,target=/root/.cache/pnpm pnpm install -g \"@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}\"",
+      ""
+    ].join("\n")
+  );
+  await writeFile(
+    join(installDir, "container", "agent-runner", "src", "poll-loop.ts"),
+    [
+      "type ProviderEvent = { type: string; retryable?: boolean; classification?: string; message: string };",
+      "type RoutingContext = { inReplyTo?: string; platformId?: string; channelType?: string; threadId?: string };",
+      "function generateId() { return 'id'; }",
+      "function writeMessageOut(_value: unknown) {}",
+      "function markCompleted(_ids: unknown[]) {}",
+      "function handleEvent(event: ProviderEvent, _routing: RoutingContext): void {",
+      "  const routing = _routing;",
+      "  const initialBatchIds = [];",
+      "  const query = { abort() {}, end() {} };",
+      "  try {",
+      "    while (true) {",
+      "      if (event.type === 'message') {",
+      "        if (false) {",
+      "        }",
+      "      } else if (event.type === 'result') {",
+      "        if (true) {",
+      "        }",
+      "      }",
+      "    }",
+      "  } finally {",
+      "  }",
+      "}",
+      ""
+    ].join("\n")
+  );
+}
+
+function oldBuildMountsLayout() {
+  return [
+    "import fs from 'node:fs';",
+    "import path from 'node:path';",
+    "const DATA_DIR = '/tmp/nanoclaw-data';",
+    "const log = { info() {} };",
+    "const onecli = { applyContainerConfig: async () => true };",
+    "export async function buildMounts() {",
+    "  const mounts = [];",
+    "  return mounts;",
+    "}",
+    "",
+    "/**",
+    " * Sync skill symlinks in .claude-shared/skills/ to match the container.json",
+    " */",
+    "async function syncSkillSymlinks() {}",
+    "async function buildContainerArgs(agentIdentifier: string) {",
+    "  const args = [];",
+    "  const onecliApplied = await onecli.applyContainerConfig(args, { addHostMapping: false, agent: agentIdentifier });",
+    "  if (!onecliApplied) {",
+    "    throw new Error('OneCLI gateway not applied \u2014 refusing to spawn container without credentials');",
+    "  }",
+    "  return args;",
+    "}",
+    ""
+  ].join("\n");
+}
+
+function shiftedBuildMountsLayout() {
+  return [
+    "import fs from 'node:fs';",
+    "import path from 'node:path';",
+    "const DATA_DIR = '/tmp/nanoclaw-data';",
+    "const log = { info() {} };",
+    "const onecli = { applyContainerConfig: async () => true };",
+    "function buildMounts(config: unknown) {",
+    "  const mounts = [];",
+    "  if (config) {",
+    "    mounts.push({ hostPath: String(config), containerPath: '/tmp' });",
+    "  }",
+    "",
+    "  return mounts;",
+    "}",
+    "",
+    "const afterBuildMounts = true;",
+    "async function buildContainerArgs(agentIdentifier: string) {",
+    "  const args = [];",
+    "  const onecliApplied = await onecli.applyContainerConfig(args, { addHostMapping: false, agent: agentIdentifier });",
+    "  if (!onecliApplied) {",
+    "    throw new Error('OneCLI gateway not applied \u2014 refusing to spawn container without credentials');",
+    "  }",
+    "  return args;",
+    "}",
+    ""
+  ].join("\n");
+}
+
+function runNodePatchScript(cwd, script) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ["--input-type=module"], { cwd, stdio: ["pipe", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk) => {
+      stdout += chunk.toString();
+    });
+    child.stderr.on("data", (chunk) => {
+      stderr += chunk.toString();
+    });
+    child.on("error", reject);
+    child.on("close", (code) => {
+      if (code === 0) resolve({ stdout, stderr });
+      else reject(new Error(stderr || stdout || `patch script exited with ${code}`));
+    });
+    child.stdin.end(script);
+  });
+}
+
+async function writeNanoclawRepairFixture(installDir) {
+  await mkdir(join(installDir, "dist", "db", "migrations"), { recursive: true });
+  await mkdir(join(installDir, "dist", "modules", "permissions", "db"), { recursive: true });
+  await symlink(join(process.cwd(), "node_modules"), join(installDir, "node_modules"), "dir");
+  await writeFile(join(installDir, "dist", "config.js"), "export const DATA_DIR = new URL('../data/', import.meta.url).pathname;\n");
+  await writeFile(
+    join(installDir, "dist", "db", "connection.js"),
+    [
+      "import Database from 'better-sqlite3';",
+      "let current = null;",
+      "export function initDb(path) { current = new Database(path); return current; }",
+      "export function getDb() {",
+      "  if (!current) current = new Database(new URL('../../data/v2.db', import.meta.url).pathname);",
+      "  return current;",
+      "}",
+      ""
+    ].join("\n")
+  );
+  await writeFile(
+    join(installDir, "dist", "db", "migrations", "index.js"),
+    [
+      "export function runMigrations(db) {",
+      "  db.exec(`",
+      nanoclawRepairSchemaSql().replace(/`/g, "\\`"),
+      "  `);",
+      "}",
+      ""
+    ].join("\n")
+  );
+  await writeFile(
+    join(installDir, "dist", "db", "agent-groups.js"),
+    [
+      "import { getDb } from './connection.js';",
+      "export function getAllAgentGroups() {",
+      "  return getDb().prepare('SELECT * FROM agent_groups ORDER BY created_at').all();",
+      "}",
+      ""
+    ].join("\n")
+  );
+  await writeFile(
+    join(installDir, "dist", "db", "messaging-groups.js"),
+    [
+      "import { getDb } from './connection.js';",
+      "export function getMessagingGroupByPlatform(channelType, platformId) {",
+      "  return getDb().prepare('SELECT * FROM messaging_groups WHERE channel_type = ? AND platform_id = ? LIMIT 1').get(channelType, platformId);",
+      "}",
+      "export function getMessagingGroupAgentByPair(messagingGroupId, agentGroupId) {",
+      "  return getDb().prepare('SELECT * FROM messaging_group_agents WHERE messaging_group_id = ? AND agent_group_id = ? LIMIT 1').get(messagingGroupId, agentGroupId);",
+      "}",
+      "export function createMessagingGroupAgent(row) {",
+      "  getDb().prepare(`INSERT INTO messaging_group_agents (id, messaging_group_id, agent_group_id, session_mode, priority, created_at, engage_mode, engage_pattern, sender_scope, ignored_message_policy) VALUES (@id, @messaging_group_id, @agent_group_id, @session_mode, @priority, @created_at, @engage_mode, @engage_pattern, @sender_scope, @ignored_message_policy)`).run(row);",
+      "}",
+      ""
+    ].join("\n")
+  );
+  await writeFile(
+    join(installDir, "dist", "modules", "permissions", "db", "agent-group-members.js"),
+    [
+      "import { getDb } from '../../../db/connection.js';",
+      "export function addMember(row) {",
+      "  getDb().prepare('INSERT OR IGNORE INTO agent_group_members (user_id, agent_group_id, added_by, added_at) VALUES (@user_id, @agent_group_id, @added_by, @added_at)').run(row);",
+      "}",
+      ""
+    ].join("\n")
+  );
+  await writeFile(
+    join(installDir, "dist", "modules", "permissions", "db", "user-roles.js"),
+    [
+      "import { getDb } from '../../../db/connection.js';",
+      "export function getUserRoles(userId) { return getDb().prepare('SELECT * FROM user_roles WHERE user_id = ?').all(userId); }",
+      "export function grantRole(row) {",
+      "  getDb().prepare('INSERT INTO user_roles (user_id, role, agent_group_id, granted_by, granted_at) VALUES (@user_id, @role, @agent_group_id, @granted_by, @granted_at)').run(row);",
+      "}",
+      "export function hasAnyOwner() { return Boolean(getDb().prepare(\"SELECT 1 FROM user_roles WHERE role = 'owner' AND agent_group_id IS NULL LIMIT 1\").get()); }",
+      ""
+    ].join("\n")
+  );
+  await writeFile(
+    join(installDir, "dist", "modules", "permissions", "db", "users.js"),
+    [
+      "import { getDb } from '../../../db/connection.js';",
+      "export function upsertUser(row) {",
+      "  getDb().prepare('INSERT INTO users (id, kind, display_name, created_at) VALUES (@id, @kind, @display_name, @created_at) ON CONFLICT(id) DO UPDATE SET display_name = excluded.display_name').run(row);",
+      "}",
+      ""
+    ].join("\n")
+  );
+}
+
+function createNanoclawRepairSchema(db) {
+  db.exec(nanoclawRepairSchemaSql());
+}
+
+function nanoclawRepairSchemaSql() {
+  return `
+    CREATE TABLE IF NOT EXISTS users (
+      id TEXT PRIMARY KEY,
+      kind TEXT NOT NULL,
+      display_name TEXT,
+      created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS agent_groups (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      folder TEXT NOT NULL UNIQUE,
+      agent_provider TEXT,
+      created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS messaging_groups (
+      id TEXT PRIMARY KEY,
+      channel_type TEXT NOT NULL,
+      platform_id TEXT NOT NULL,
+      name TEXT,
+      is_group INTEGER DEFAULT 0,
+      unknown_sender_policy TEXT NOT NULL DEFAULT 'strict',
+      created_at TEXT NOT NULL,
+      UNIQUE(channel_type, platform_id)
+    );
+    CREATE TABLE IF NOT EXISTS messaging_group_agents (
+      id TEXT PRIMARY KEY,
+      messaging_group_id TEXT NOT NULL,
+      agent_group_id TEXT NOT NULL,
+      session_mode TEXT DEFAULT 'shared',
+      priority INTEGER DEFAULT 0,
+      created_at TEXT NOT NULL,
+      engage_mode TEXT,
+      engage_pattern TEXT,
+      sender_scope TEXT,
+      ignored_message_policy TEXT,
+      UNIQUE(messaging_group_id, agent_group_id)
+    );
+    CREATE TABLE IF NOT EXISTS user_roles (
+      user_id TEXT NOT NULL,
+      role TEXT NOT NULL,
+      agent_group_id TEXT,
+      granted_by TEXT,
+      granted_at TEXT NOT NULL,
+      PRIMARY KEY (user_id, role, agent_group_id)
+    );
+    CREATE TABLE IF NOT EXISTS agent_group_members (
+      user_id TEXT NOT NULL,
+      agent_group_id TEXT NOT NULL,
+      added_by TEXT,
+      added_at TEXT NOT NULL,
+      PRIMARY KEY (user_id, agent_group_id)
+    );
+  `;
+}
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));

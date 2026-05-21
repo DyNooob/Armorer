@@ -112,7 +112,7 @@ test("creates NanoClaw short socket directories before background start", async 
   registry["nanoclaw-socket-dir"].run_commands = [{
     label: "Start NanoClaw",
     service: "host",
-    command: "node -e \"const fs=require('fs'); const path=require('path'); fs.writeFileSync('socket-dir-exists.txt', String(fs.existsSync(path.dirname(process.env.NANOCLAW_CLI_SOCKET_PATH||'')))); setInterval(() => {}, 1000)\"",
+    command: nanoclawSocketServerCommand("fs.writeFileSync('socket-dir-exists.txt', String(fs.existsSync(path.dirname(sock))));"),
     category: "run"
   }];
   await writeFile(registryPath, JSON.stringify(registry));
@@ -398,7 +398,7 @@ async function makeNanoclawRuntimeFixture(name, aliases, options = {}) {
         {
           category: "run",
           service: "host",
-          command: "node -e \"setInterval(() => {}, 1000)\""
+          command: nanoclawSocketServerCommand()
         }
       ],
       app_config_state: options.withTelegram === false ? {} : { enabled_channels: ["telegram"] },
@@ -423,4 +423,22 @@ async function stopNanoclawFixture(fixture) {
       waitForCompletion: true
     }).catch(() => undefined);
   }
+}
+
+function nanoclawSocketServerCommand(extra = "") {
+  const code = [
+    "const fs=require('fs');",
+    "const net=require('net');",
+    "const path=require('path');",
+    "const sock=process.env.NANOCLAW_CLI_SOCKET_PATH;",
+    "if(!sock) throw new Error('NANOCLAW_CLI_SOCKET_PATH is required');",
+    "fs.mkdirSync(path.dirname(sock),{recursive:true});",
+    "try{fs.unlinkSync(sock)}catch{}",
+    extra,
+    "const server=net.createServer((socket)=>socket.end());",
+    "server.listen(sock);",
+    "process.on('SIGTERM',()=>server.close(()=>process.exit(0)));",
+    "setInterval(()=>{},1000);"
+  ].filter(Boolean).join("");
+  return `node -e ${JSON.stringify(code)}`;
 }

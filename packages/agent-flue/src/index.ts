@@ -87,6 +87,8 @@ export {
   flueBuiltinToolNames,
   includeFlueEventsInResponse,
   ModelBackedArmorerAgent,
+  nanoclawTelegramPairingWaitMessage,
+  nanoclawTelegramPairingWaitingForUser,
   resolveArmorerModelProviderConfig,
   unresolvedFailedLinkedJobId
 } from "./model-agent.js";

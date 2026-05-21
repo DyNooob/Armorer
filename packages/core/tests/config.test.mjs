@@ -18,9 +18,16 @@ test("settings defaults to Codex as the first Armorer provider option", async ()
   try {
     const summary = await settingsSummary({ configDir, secretBackend: "local" });
     const providerChoices = Object.keys(summary.sections.llm.provider_model_choices);
+    const env = await readFile(join(configDir, ".env"), "utf8");
     assert.equal(summary.sections.llm.provider, "openai-codex");
+    assert.equal(summary.sections.llm.provider_persisted, true);
+    assert.equal(summary.sections.llm.model, "gpt-5.5");
+    assert.equal(summary.sections.llm.model_persisted, true);
     assert.equal(providerChoices[0], "openai-codex");
     assert.equal(summary.sections.llm.provider_default_models["openai-codex"], "gpt-5.5");
+    assert.match(env, /MODEL_PROVIDER=openai-codex/);
+    assert.match(env, /Armorer_MODEL=gpt-5\.5/);
+    assert.match(env, /ARMORER_MODEL=gpt-5\.5/);
   } finally {
     await rm(configDir, { recursive: true, force: true });
   }

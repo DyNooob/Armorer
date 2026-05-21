@@ -85,7 +85,7 @@ export function createAgentRun(input: CreateAgentRunInput): AgentRunRecord {
     run_id: runId,
     surface: input.surface,
     session_id: input.sessionId,
-    prompt: input.prompt,
+    prompt: sanitizeTextForDisplay(input.prompt),
     status: "queued",
     message: "Queued.",
     repair_attempts: 0,

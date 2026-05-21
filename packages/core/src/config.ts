@@ -199,6 +199,24 @@ export class ArmorerConfigStore {
     if (!existsSync(this.envPath)) await writeFile(this.envPath, "# Armorer Configuration\n", "utf8");
     if (!existsSync(this.vaultPath)) await writeJsonAtomic(this.vaultPath, emptyVault());
     await this.armorerVault.ensureFiles();
+    await this.ensureDefaultModelSettings();
+  }
+
+  private async ensureDefaultModelSettings(): Promise<void> {
+    const env = parseEnv(await readFile(this.envPath, "utf8"));
+    let changed = false;
+    if (!env.MODEL_PROVIDER && !process.env.MODEL_PROVIDER) {
+      env.MODEL_PROVIDER = "openai-codex";
+      changed = true;
+    }
+    const provider = canonicalProvider(env.MODEL_PROVIDER || process.env.MODEL_PROVIDER || "openai-codex");
+    const defaultModel = DEFAULT_MODELS[provider] || DEFAULT_MODELS["openai-codex"];
+    if (!env.Armorer_MODEL && !env.ARMORER_MODEL && !process.env.Armorer_MODEL && !process.env.ARMORER_MODEL) {
+      env.Armorer_MODEL = defaultModel;
+      env.ARMORER_MODEL = defaultModel;
+      changed = true;
+    }
+    if (changed) await writeEnvFile(this.envPath, env);
   }
 
   async loadEnv(): Promise<Record<string, string>> {
@@ -1054,6 +1072,11 @@ function parseEnv(contents: string): Record<string, string> {
     values[key.trim()] = rest.join("=").trim();
   }
   return values;
+}
+
+async function writeEnvFile(path: string, values: Record<string, string>): Promise<void> {
+  const lines = Object.entries(values).map(([key, value]) => `${key}=${value}`);
+  await writeTextAtomic(path, `${lines.join("\n")}${lines.length ? "\n" : ""}`);
 }
 
 function normalizeVault(raw: unknown): VaultPayload {

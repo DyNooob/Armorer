@@ -1,5 +1,5 @@
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 function safeAlias(value: string): string {
   return String(value || "nanoclaw").replace(/[^a-zA-Z0-9_.-]+/g, "-");
@@ -15,6 +15,127 @@ export function nanoclawSocketEnv(alias: string): Record<string, string> {
     NANOCLAW_CLI_SOCKET_PATH: join(socketDir, "cli.sock"),
     NANOCLAW_SOCKET_PATH: join(socketDir, "ncl.sock")
   };
+}
+
+export interface NanoclawManagedRuntimeScriptOptions {
+  alias: string;
+  hostStateDir: string;
+  pidPath: string;
+  statePath: string;
+  logPath: string;
+  command?: string;
+  forceRestart?: boolean;
+  readinessTimeoutMs?: number;
+  restartMessage?: string;
+  alreadyRunningMessage?: string;
+  startedMessage?: string;
+  exitedMessage?: string;
+}
+
+export function nanoclawManagedRuntimeScript(options: NanoclawManagedRuntimeScriptOptions): string {
+  const socketEnv = nanoclawSocketEnv(options.alias);
+  const command = options.command || "node dist/index.js";
+  const timeoutMs = Number.isFinite(options.readinessTimeoutMs) ? Math.max(1000, Number(options.readinessTimeoutMs)) : 15000;
+  const restartMessage = options.restartMessage || `[armorer-ts] Found existing ${options.alias} host process; restarting cleanly.`;
+  const alreadyRunningMessage = options.alreadyRunningMessage || `[armorer-ts] ${options.alias} is already running as host process.`;
+  const startedMessage = options.startedMessage || `[armorer-ts] Started ${options.alias} as host process.`;
+  const exitedMessage = options.exitedMessage || `[armorer-ts] ${options.alias} exited during startup; see ${options.logPath}.`;
+  return [
+    `mkdir -p ${sh(options.hostStateDir)}`,
+    `mkdir -p ${sh(dirname(socketEnv.NANOCLAW_CLI_SOCKET_PATH || ""))}`,
+    `mkdir -p ${sh(dirname(socketEnv.NANOCLAW_SOCKET_PATH || ""))}`,
+    `export NANOCLAW_CLI_SOCKET_PATH=${sh(socketEnv.NANOCLAW_CLI_SOCKET_PATH || "")}`,
+    `export NANOCLAW_SOCKET_PATH=${sh(socketEnv.NANOCLAW_SOCKET_PATH || "")}`,
+    "armorer_wait_nanoclaw_socket(){",
+    "node --input-type=commonjs - \"$pid\" \"$NANOCLAW_CLI_SOCKET_PATH\" \"$log_file\" " + sh(String(timeoutMs)) + " <<'NODE'",
+    "const fs = require('node:fs');",
+    "const net = require('node:net');",
+    "const [pidRaw, socketPath, logPath, timeoutRaw] = process.argv.slice(2);",
+    "const pid = Number(pidRaw);",
+    "const timeoutMs = Number(timeoutRaw || 15000);",
+    "const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));",
+    "function alive() {",
+    "  if (!Number.isFinite(pid) || pid <= 0) return false;",
+    "  try { process.kill(pid, 0); return true; } catch { return false; }",
+    "}",
+    "function canConnect() {",
+    "  return new Promise((resolve) => {",
+    "    const socket = net.connect(socketPath);",
+    "    let settled = false;",
+    "    function finish(ok) {",
+    "      if (settled) return;",
+    "      settled = true;",
+    "      socket.destroy();",
+    "      resolve(ok);",
+    "    }",
+    "    socket.setTimeout(300);",
+    "    socket.on('connect', () => finish(true));",
+    "    socket.on('error', () => finish(false));",
+    "    socket.on('timeout', () => finish(false));",
+    "  });",
+    "}",
+    "async function main() {",
+    "const deadline = Date.now() + timeoutMs;",
+    "while (Date.now() < deadline) {",
+    "  if (!alive()) {",
+    "    console.error(`[armorer] NanoClaw runtime exited before the CLI socket was ready. Check ${logPath}.`);",
+    "    process.exit(3);",
+    "  }",
+    "  if (fs.existsSync(socketPath) && await canConnect()) process.exit(0);",
+    "  await sleep(250);",
+    "}",
+    "  console.error(`[armorer] NanoClaw daemon did not open CLI socket at ${socketPath}; see ${logPath}.`);",
+    "  process.exit(4);",
+    "}",
+    "main().catch((err) => {",
+    "  console.error(err);",
+    "  process.exit(1);",
+    "});",
+    "NODE",
+    "}",
+    "armorer_start_nanoclaw_runtime(){",
+    `  pid_file=${sh(options.pidPath)}`,
+    `  state_file=${sh(options.statePath)}`,
+    `  log_file=${sh(options.logPath)}`,
+    "  recorded_pids=''",
+    "  [ -f \"$pid_file\" ] && recorded_pids=\"$recorded_pids $(cat \"$pid_file\" || true)\"",
+    "  [ -f \"$state_file\" ] && recorded_pids=\"$recorded_pids $(node -e \"try{console.log(JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')).pid||'')}catch{}\" \"$state_file\")\"",
+    "  alive_pids=''",
+    "  for candidate in $recorded_pids; do",
+    "    if [ -n \"$candidate\" ] && kill -0 \"$candidate\" 2>/dev/null; then alive_pids=\"$alive_pids $candidate\"; fi",
+    "  done",
+    "  alive_pids=\"$(printf '%s\\n' $alive_pids | sort -n -u | tr '\\n' ' ' | sed 's/[[:space:]]*$//')\"",
+    "  alive_count=0",
+    "  [ -n \"$alive_pids\" ] && alive_count=\"$(printf '%s\\n' $alive_pids | wc -w | tr -d ' ')\"",
+    options.forceRestart ? "" : "  if [ \"$alive_count\" = \"1\" ]; then",
+    options.forceRestart ? "" : "    pid=\"$alive_pids\"",
+    options.forceRestart ? "" : "    printf '%s' \"$pid\" > \"$pid_file\"",
+    options.forceRestart ? "" : `    node -e ${sh("const fs=require('fs'); const p=process.argv[1]; const row={pid:Number(process.argv[2]),log_path:process.argv[3],started_at:Date.now()/1000}; fs.mkdirSync(require('path').dirname(p),{recursive:true}); fs.writeFileSync(p, JSON.stringify(row,null,2)+'\\n');")} "$state_file" "$pid" "$log_file"`,
+    options.forceRestart ? "" : `    printf '%s\\n' ${sh(alreadyRunningMessage)}`,
+    options.forceRestart ? "" : "    armorer_wait_nanoclaw_socket",
+    options.forceRestart ? "" : "    return 0",
+    options.forceRestart ? "" : "  fi",
+    "  if [ \"$alive_count\" -gt \"0\" ]; then",
+    `    printf '%s\\n' ${sh(restartMessage)}`,
+    "    for pid in $alive_pids; do kill \"$pid\" || true; done",
+    "    sleep 2",
+    "  fi",
+    "  rm -f \"$pid_file\" \"$state_file\"",
+    "  rm -f data/circuit-breaker.json data/cli.sock data/ncl.sock \"$NANOCLAW_CLI_SOCKET_PATH\" \"$NANOCLAW_SOCKET_PATH\"",
+    `  nohup bash -c ${sh(`exec ${command}`)} >> "$log_file" 2>&1 &`,
+    "  pid=$!",
+    "  printf '%s' \"$pid\" > \"$pid_file\"",
+    `  node -e ${sh("const fs=require('fs'); const p=process.argv[1]; const row={pid:Number(process.argv[2]),log_path:process.argv[3],started_at:Date.now()/1000}; fs.mkdirSync(require('path').dirname(p),{recursive:true}); fs.writeFileSync(p, JSON.stringify(row,null,2)+'\\n');")} "$state_file" "$pid" "$log_file"`,
+    "  if ! kill -0 \"$pid\" 2>/dev/null; then",
+    "    rm -f \"$pid_file\" \"$state_file\"",
+    `    printf '%s\\n' ${sh(exitedMessage)} >&2`,
+    "    exit 3",
+    "  fi",
+    "  armorer_wait_nanoclaw_socket",
+    `  printf '%s\\n' ${sh(startedMessage)}`,
+    "}",
+    "armorer_start_nanoclaw_runtime"
+  ].filter(Boolean).join("\n");
 }
 
 export function nanoclawShortSocketPatchScript(): string {
@@ -85,4 +206,8 @@ export function nanoclawScrubLocalSecretsScript(): string {
     "console.log('[armorer] Scrubbed local NanoClaw secret files; runtime secrets stay in Armorer Vault.');",
     "NODE"
   ].join("\n");
+}
+
+function sh(value: string): string {
+  return `'${String(value).replace(/'/g, `'\\''`)}'`;
 }

@@ -344,14 +344,59 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
   }
 
   private async runPrompt(turn: FlueHarnessTurn, options: { runId?: string; overridePrompt?: string; recoveredInvalidEncryptedContent?: boolean } = {}): Promise<CoreResponse> {
+    const startedAt = Date.now();
     const config = await this.providerConfig();
+    const cwd = this.cwd();
+    const sessionName = safeSessionName(turn.session.id);
+    this.appendAgentRunDebugEvent(options.runId, "Resolved Flue provider config.", {
+      stage: "provider_config_resolved",
+      ...transportDebugContext({
+        runId: options.runId,
+        turn,
+        config,
+        cwd,
+        startedAt,
+        eventsLength: 0
+      })
+    });
     const validation = this.validateProviderConfig(config);
-    if (validation) return validation;
+    if (validation) {
+      this.appendAgentRunDebugEvent(options.runId, "Flue provider config failed validation.", {
+        stage: "provider_config_validation_failed",
+        validation_status: validation.status || "",
+        validation_message: validation.message || "",
+        ...transportDebugContext({
+          runId: options.runId,
+          turn,
+          config,
+          cwd,
+          startedAt,
+          eventsLength: 0
+        })
+      });
+      return validation;
+    }
+
+    const setupContinuation = await this.continueSetupWorkflowFromUiAction(turn, options.runId);
+    if (setupContinuation) return setupContinuation;
+    const setupStart = await this.startSetupWorkflowFromPrompt(turn, options.runId);
+    if (setupStart) return setupStart;
 
     const includeEventsInResponse = includeFlueEventsInResponse(turn.session.source);
     const captureEvents = includeEventsInResponse || Boolean(options.runId);
     const events: JsonObject[] = [];
     this.configureFlueProvider(config);
+    this.appendAgentRunDebugEvent(options.runId, "Configured Flue provider.", {
+      stage: "flue_provider_configured",
+      ...transportDebugContext({
+        runId: options.runId,
+        turn,
+        config,
+        cwd,
+        startedAt,
+        eventsLength: events.length
+      })
+    });
     const context = createFlueContext({
       id: "armorer",
       runId: `run_${Date.now().toString(36)}`,
@@ -369,21 +414,93 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
       createLocalEnv: async () => createLocalSessionEnv({ cwd: this.cwd() }),
       defaultStore: createArmorerFlueSessionStore(this.storage.paths.configDir) as unknown as SessionStore
     });
+    this.appendAgentRunDebugEvent(options.runId, "Created Flue context.", {
+      stage: "flue_context_created",
+      ...transportDebugContext({
+        runId: options.runId,
+        turn,
+        config,
+        cwd,
+        startedAt,
+        eventsLength: events.length
+      })
+    });
     context.subscribeEvent((event) => {
       if (captureEvents && events.length < (this.options.maxEvents ?? 50)) events.push(toSanitizedJsonObject(event));
       if (options.runId) this.recordFlueEvent(options.runId, event);
     });
 
     try {
+      this.appendAgentRunDebugEvent(options.runId, "Initializing Flue harness.", {
+        stage: "flue_harness_init_started",
+        ...transportDebugContext({
+          runId: options.runId,
+          turn,
+          config,
+          cwd,
+          startedAt,
+          eventsLength: events.length
+        })
+      });
       const harness = await context.init({
         name: "armorer",
         model: `${config.flueProvider}/${config.model}`,
         sandbox: "local",
-        cwd: this.cwd(),
-        tools: this.tools(options.runId)
+        cwd,
+        tools: this.tools(options.runId, turn)
       });
-      const session = await harness.session(safeSessionName(turn.session.id));
+      this.appendAgentRunDebugEvent(options.runId, "Initialized Flue harness.", {
+        stage: "flue_harness_initialized",
+        ...transportDebugContext({
+          runId: options.runId,
+          turn,
+          config,
+          cwd,
+          startedAt,
+          eventsLength: events.length
+        })
+      });
+      const session = await harness.session(sessionName);
+      this.appendAgentRunDebugEvent(options.runId, "Opened Flue session.", {
+        stage: "flue_session_opened",
+        flue_session_name: sessionName,
+        ...transportDebugContext({
+          runId: options.runId,
+          turn,
+          config,
+          cwd,
+          startedAt,
+          eventsLength: events.length
+        })
+      });
+      this.appendAgentRunDebugEvent(options.runId, "Sending prompt to Flue session.", {
+        stage: "flue_prompt_send_started",
+        flue_session_name: sessionName,
+        override_prompt: Boolean(options.overridePrompt),
+        ...transportDebugContext({
+          runId: options.runId,
+          turn,
+          config,
+          cwd,
+          startedAt,
+          eventsLength: events.length
+        })
+      });
       const response = await session.prompt(options.overridePrompt || userPrompt(turn));
+      this.appendAgentRunDebugEvent(options.runId, "Flue prompt completed.", {
+        stage: "flue_prompt_completed",
+        flue_session_name: sessionName,
+        response_model: response.model.id,
+        usage: toJson(response.usage),
+        ...transportDebugContext({
+          runId: options.runId,
+          turn,
+          config,
+          cwd,
+          startedAt,
+          eventsLength: events.length
+        })
+      });
       const data: JsonObject = {
         provider: config.provider,
         flue_provider: config.flueProvider,
@@ -397,6 +514,38 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
       };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
+      const linkedJobs = options.runId ? (readAgentRun(options.runId, { configDir: this.storage.paths.configDir })?.jobs || []) : [];
+      const errorPayload: JsonObject = {
+        stage: "flue_prompt_failed",
+        flue_session_name: sessionName,
+        error: errorDebugPayload(error),
+        linked_job_count: linkedJobs.length,
+        linked_jobs_present: linkedJobs.length > 0,
+        linked_jobs: linkedJobs.slice(0, 5).map((link) => ({
+          job_id: link.job_id,
+          job_type: link.job_type || "",
+          agent: link.agent || "",
+          status: link.status || ""
+        })),
+        ...transportDebugContext({
+          runId: options.runId,
+          turn,
+          config,
+          cwd,
+          startedAt,
+          eventsLength: events.length
+        })
+      };
+      this.appendAgentRunDebugEvent(options.runId, "Flue prompt failed.", errorPayload);
+      if (options.runId) {
+        appendAgentRunEvent({
+          configDir: this.storage.paths.configDir,
+          runId: options.runId,
+          category: "transport_error",
+          message: transportErrorMessage(message),
+          payload: errorPayload as JsonValue
+        });
+      }
       if (!options.recoveredInvalidEncryptedContent && isInvalidEncryptedContentError(message)) {
         const deletedSessions = deleteArmorerFlueSessionsForUserSession({
           configDir: this.storage.paths.configDir,
@@ -432,6 +581,130 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
         data
       };
     }
+  }
+
+  private async startSetupWorkflowFromPrompt(turn: FlueHarnessTurn, runId?: string): Promise<CoreResponse | null> {
+    const requestedAgent = setupAgentFromPrompt(turn);
+    if (!requestedAgent) return null;
+    const agent = requestedAgent === "openclaw" ? "openclaw" : "nanoclaw";
+    this.appendAgentRunDebugEvent(runId, "Starting setup workflow from deterministic prompt path.", {
+      stage: "setup_workflow_prompt_start",
+      agent
+    });
+
+    let details = await getInstalledAgentDetails(agent, this.storage.paths.configDir);
+    if (!details) {
+      const install = await startLifecycleJob({
+        action: "install",
+        agent,
+        alias: agent,
+        yes: true,
+        skipScan: true,
+        waitForCompletion: true,
+        storage: this.storage,
+        projectRoot: this.cwd(),
+        observabilityParent: this.options.observabilityParent
+          ? { ...this.options.observabilityParent, emitLinkSpan: false }
+          : undefined
+      });
+      const installText = this.toolResult({ ...install, job_type: "install_agent", agent }, runId);
+      this.appendSyntheticToolResult(runId, "armorer_install_agent", installText);
+      if (install.ok === false || install.returncode !== 0) {
+        return {
+          status: "install_failed",
+          message: stringValue(recordLike(install).message) || `${agent} install failed.`,
+          data: toSanitizedJsonObject(install)
+        };
+      }
+      details = await getInstalledAgentDetails(agent, this.storage.paths.configDir);
+    }
+
+    const summary = await this.setupSummary(agent);
+    this.appendSyntheticToolResult(runId, "armorer_agent_setup_summary", summary);
+    const workflow = await this.setupWorkflow(agent, {});
+    this.appendSyntheticToolResult(runId, "armorer_agent_setup_workflow", workflow);
+    return {
+      message: setupWorkflowResponseMessage(workflow),
+      data: toSanitizedJsonObject({ setup: summary, workflow })
+    };
+  }
+
+  private async continueSetupWorkflowFromUiAction(turn: FlueHarnessTurn, runId?: string): Promise<CoreResponse | null> {
+    const intent = recordLike(turn.session.metadata);
+    if (stringValue(intent.type) !== "setup_workflow_action") return null;
+    const agent = stringValue(intent.agent) || "nanoclaw";
+    const nextAction = stringValue(intent.next_action);
+    const selectedValue = stringValue(intent.selected_value);
+    const selectedLabel = stringValue(intent.selected_label);
+    const confirmed = intent.confirmed === true || selectedValue === "confirm" || setupReviewConfirmationPresent(turn.prompt);
+    const draft = setupDraftAfterUiAction({
+      nextAction,
+      draft: recordLike(intent.draft),
+      selectedValue,
+      selectedLabel,
+      confirmed,
+      prompt: turn.prompt
+    });
+    this.appendAgentRunDebugEvent(runId, "Continuing setup workflow from structured UI action.", {
+      stage: "setup_workflow_ui_action",
+      agent,
+      next_action: nextAction,
+      selected_value: selectedValue,
+      confirmed,
+      draft
+    });
+
+    const workflow = await this.setupWorkflow(agent, draft, confirmed);
+    this.appendSyntheticToolResult(runId, "armorer_agent_setup_workflow", workflow);
+    if (workflow.apply_allowed === true) {
+      const details = await getInstalledAgentDetails(agent, this.storage.paths.configDir);
+      const agentId = stringValue(details?.agent_id).toLowerCase();
+      const payload = toJson(recordLike(workflow.payload));
+      const result = await this.applySetupWorkflow(agentId, agent, payload);
+      const resultText = this.toolResult(result, runId);
+      this.appendSyntheticToolResult(runId, agentId === "openclaw" ? "armorer_apply_openclaw_setup" : "armorer_apply_nanoclaw_setup", resultText);
+      return {
+        status: recordLike(result).ok === false ? "setup_failed" : undefined,
+        message: stringValue(recordLike(result).message) || setupWorkflowResponseMessage(workflow),
+        data: toSanitizedJsonObject(result)
+      };
+    }
+
+    return {
+      message: setupWorkflowResponseMessage(workflow),
+      data: toSanitizedJsonObject({ workflow })
+    };
+  }
+
+  private appendAgentRunDebugEvent(runId: string | undefined, message: string, payload: JsonObject): void {
+    if (!runId) return;
+    appendAgentRunEvent({
+      configDir: this.storage.paths.configDir,
+      runId,
+      category: "debug",
+      message,
+      payload
+    });
+  }
+
+  private appendSyntheticToolResult(runId: string | undefined, toolName: string, value: unknown): void {
+    if (!runId) return;
+    const text = typeof value === "string" ? value : toolJson(value);
+    appendAgentRunEvent({
+      configDir: this.storage.paths.configDir,
+      runId,
+      category: "tool_result",
+      message: `${toolName} finished.`,
+      payload: {
+        type: "tool_call",
+        toolName,
+        isError: false,
+        result: {
+          content: [{ type: "text", text }],
+          details: { customTool: toolName }
+        }
+      }
+    });
   }
 
   private async monitorLinkedJobs(turn: FlueHarnessTurn, runId: string): Promise<boolean> {
@@ -486,6 +759,21 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
         }
       }
       const failedJobId = unresolvedFailedLinkedJobId(jobSnapshots);
+      const waitingForUser = jobSnapshots.find((snapshot) =>
+        ["queued", "running"].includes(snapshot.status) && nanoclawTelegramPairingWaitingForUser(snapshot.job)
+      );
+      if (waitingForUser) {
+        const message = nanoclawTelegramPairingWaitMessage(waitingForUser.job);
+        updateAgentRun({ configDir: this.storage.paths.configDir, runId, status: "waiting_for_user", message, finalMessage: message, completed: true });
+        appendAgentRunEvent({
+          configDir: this.storage.paths.configDir,
+          runId,
+          category: "final",
+          message,
+          payload: compactJobForTool(waitingForUser.job)
+        });
+        return true;
+      }
 
       if (failedJobId) {
         const attempts = Number(run?.repair_attempts || 0);
@@ -588,9 +876,9 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
   private recordFlueEvent(runId: string, event: FlueEvent): void {
     const record = toSanitizedJsonObject(event);
     const type = String(record.type || "");
-    const category = flueEventCategory(type);
+    const category = flueEventCategory(record);
     const message = flueEventMessage(record);
-    if (!category || (!message && !["tool_start", "tool_result"].includes(category))) return;
+    if (!category || (!message && !["tool_start", "tool_result", "transport_error"].includes(category))) return;
     appendAgentRunEvent({
       configDir: this.storage.paths.configDir,
       runId,
@@ -614,7 +902,7 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
     }
   }
 
-  private tools(runId?: string): ToolDef[] {
+  private tools(runId?: string, turn?: FlueHarnessTurn): ToolDef[] {
     return [
       {
         name: "armorer_core_status",
@@ -1111,7 +1399,10 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
           draft: Type.Optional(Type.Any()),
           user_confirmed_review: Type.Optional(Type.Boolean())
         }),
-        execute: async (args) => toolJson(await this.setupWorkflow(requiredArg(args, "agent"), recordArg(args, "draft"), booleanArg(args, "user_confirmed_review", false)))
+        execute: async (args) => {
+          const confirmed = booleanArg(args, "user_confirmed_review", false) && setupReviewConfirmationPresent(turn?.prompt || "");
+          return toolJson(await this.setupWorkflow(requiredArg(args, "agent"), recordArg(args, "draft"), confirmed));
+        }
       },
       {
         name: "armorer_apply_openclaw_setup",
@@ -1146,6 +1437,13 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
         parameters: Type.Object({ agent: Type.String(), payload: Type.Any() }),
         execute: async (args) => {
           const agent = requiredArg(args, "agent");
+          if (!setupReviewConfirmationPresent(turn?.prompt || "")) {
+            return toolJson({
+              ok: false,
+              next_action: "review_required",
+              message: "Present the NanoClaw setup review and wait for explicit user confirmation before applying setup."
+            });
+          }
           return this.toolResult(await applyNanoclawSetup(agent, recordArg(args, "payload"), this.setupOptions()), runId);
         }
       },
@@ -1202,6 +1500,12 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
     return { configDir: this.storage.paths.configDir, storage: this.storage };
   }
 
+  private async applySetupWorkflow(agentId: string, agent: string, payload: JsonObject): Promise<unknown> {
+    if (agentId === "nanoclaw") return applyNanoclawSetup(agent, payload, this.setupOptions());
+    if (agentId === "openclaw") return applyOpenclawSetup(agent, payload, this.setupOptions());
+    return { ok: false, message: `${agent || "Agent"} does not have an Armorer-managed apply setup action.` };
+  }
+
   private async setupSummary(agent: string): Promise<JsonObject> {
     const details = await getInstalledAgentDetails(agent, this.storage.paths.configDir);
     if (!details) return { ok: false, message: `Agent '${agent}' is not installed.` };
@@ -1256,9 +1560,23 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
     const existingModel = stringValue(modelConfig.model);
     const existingComplete = setup.requires_setup === false;
     const reconfigure = draft.reconfigure === true || String(draft.mode || "").toLowerCase() === "reconfigure";
+    const keepExisting = draft.keepExisting === true || draft.keep_existing === true;
     const environment = recordLike(summary.environment);
     const credentialReuse = recordLike(environment.credential_reuse);
     const channelOptions = Array.isArray(channels.options) ? channels.options.map((entry) => recordLike(entry)) : [];
+
+    if (existingComplete && keepExisting && !provider) {
+      return {
+        ok: true,
+        agent,
+        agent_id: agentId,
+        next_action: "complete",
+        apply_allowed: false,
+        message: `Keeping the existing NanoClaw setup: ${existingProvider || "current provider"} / ${existingModel || "current model"}.`,
+        detected: existingSetupForWorkflow(summary),
+        summary
+      };
+    }
 
     if (existingComplete && !reconfigure && !provider) {
       return {
@@ -1351,6 +1669,11 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
       };
     }
 
+    const selectedSetupDraft = {
+      provider,
+      model,
+      credential_mode: credentialMode || (credentialProvided ? "provided" : "reuse")
+    };
     const channelsWereProvided = Object.hasOwn(draft, "enabledChannels") || Object.hasOwn(draft, "enabled_channels");
     if (!channelsWereProvided) {
       const choices = channelOptions.map((row) => {
@@ -1371,7 +1694,7 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
           { title: "No channels yet", value: "none", description: "Finish CLI/local setup first." },
           ...choices
         ],
-        selected: { provider, model, credential_mode: credentialMode || (credentialProvided ? "provided" : "reuse") },
+        selected: selectedSetupDraft,
         summary
       };
     }
@@ -1401,7 +1724,7 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
               { title: "Enter Telegram bot token", value: "enter", description: "Paste the BotFather token in the next message." },
               { title: "Choose channels again", value: "change_channels", description: "Go back to channel selection." }
             ],
-        selected: { provider, model, enabled_channels: draftChannels },
+        selected: { ...selectedSetupDraft, enabled_channels: draftChannels },
         telegram_token_present: telegramReady,
         summary
       };
@@ -1419,7 +1742,7 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
           { title: stringValue(defaults.display_name) || "Use system username", value: stringValue(defaults.display_name) || "Operator", description: "Use the detected local display name." },
           { title: "Enter another name", value: "custom", description: "Type a different display name." }
         ],
-        selected: { provider, model, enabled_channels: draftChannels },
+        selected: { ...selectedSetupDraft, enabled_channels: draftChannels },
         summary
       };
     }
@@ -1437,7 +1760,7 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
           { title: detectedTimezone, value: detectedTimezone, description: "Use the detected local timezone." },
           { title: "UTC", value: "UTC", description: "Use UTC." }
         ],
-        selected: { provider, model, display_name: displayName, enabled_channels: draftChannels },
+        selected: { ...selectedSetupDraft, display_name: displayName, enabled_channels: draftChannels },
         summary
       };
     }
@@ -1460,6 +1783,7 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
         apply_allowed: false,
         question: "Review NanoClaw setup before Armorer applies it.",
         review: payload,
+        selected: { ...selectedSetupDraft, display_name: displayName, enabled_channels: draftChannels, timezone },
         choices: [
           { title: "Apply setup", value: "confirm", description: "Save this setup, run verification, then continue." },
           { title: "Change something", value: "edit", description: "Adjust provider, model, credential, channels, identity, or timezone." }
@@ -1664,6 +1988,124 @@ function userPrompt(turn: FlueHarnessTurn): string {
   return [`Session: ${turn.session.id}`, `Source: ${turn.session.source}`, ...hints, "User request:", turn.prompt].join("\n");
 }
 
+function setupReviewConfirmationPresent(prompt: string): boolean {
+  const current = currentUserMessage(prompt).toLowerCase();
+  return /\bui (?:setup )?confirmation:\s*yes\b/.test(current)
+    || /^(yes|y|confirm|confirmed|apply|apply setup|looks good|go ahead|do it)\b/.test(current.trim());
+}
+
+function currentUserMessage(prompt: string): string {
+  const marker = "Current user message:";
+  const index = prompt.lastIndexOf(marker);
+  return index >= 0 ? prompt.slice(index + marker.length).trim() : prompt.trim();
+}
+
+function setupAgentFromPrompt(turn: FlueHarnessTurn): string {
+  const metadata = recordLike(turn.session.metadata);
+  if (stringValue(metadata.type) === "setup_workflow_action") return "";
+  const current = currentUserMessage(turn.prompt).toLowerCase();
+  const match = /\b(?:install|set\s*up|setup|configure)\s+(?:the\s+)?(nanoclaw|openclaw)\b/i.exec(current);
+  return stringValue(match?.[1]).toLowerCase();
+}
+
+function setupDraftAfterUiAction(input: {
+  nextAction: string;
+  draft: Record<string, unknown>;
+  selectedValue: string;
+  selectedLabel: string;
+  confirmed: boolean;
+  prompt: string;
+}): JsonObject {
+  const next: Record<string, unknown> = { ...input.draft };
+  const action = input.nextAction.trim().toLowerCase();
+  const value = input.selectedValue.trim();
+  const label = input.selectedLabel.trim();
+  const secret = sensitiveValueFromPrompt(input.prompt);
+
+  if (action === "review_existing_setup") {
+    if (value === "reconfigure") next.reconfigure = true;
+    if (value === "keep") next.keepExisting = true;
+    return toJson(next);
+  }
+  if (action === "choose_provider") {
+    next.provider = value || label.toLowerCase();
+    delete next.model;
+    delete next.credentialMode;
+    delete next.credential_mode;
+    return toJson(next);
+  }
+  if (action === "choose_model") {
+    next.model = value || label;
+    return toJson(next);
+  }
+  if (action === "choose_credential_mode") {
+    if (value === "change_provider") {
+      return {};
+    }
+    if (secret) {
+      next.providerApiKey = secret;
+      next.credentialSupplied = true;
+      next.credentialMode = "provided";
+      return toJson(next);
+    }
+    next.credentialMode = value || "reuse";
+    return toJson(next);
+  }
+  if (action === "choose_channels") {
+    next.enabledChannels = !value || value === "none" ? [] : [value];
+    return toJson(next);
+  }
+  if (action === "choose_telegram_token") {
+    if (value === "change_channels") {
+      delete next.enabledChannels;
+      delete next.enabled_channels;
+      return toJson(next);
+    }
+    if (secret) {
+      next.telegramBotToken = secret;
+      next.telegramTokenProvided = true;
+    } else {
+      next.telegramTokenMode = value || "reuse";
+    }
+    return toJson(next);
+  }
+  if (action === "choose_identity") {
+    if (value && value !== "custom") next.displayName = value;
+    return toJson(next);
+  }
+  if (action === "choose_timezone") {
+    next.timezone = value || label || "UTC";
+    return toJson(next);
+  }
+  if (action === "review") {
+    if (!input.confirmed && value === "edit") return {};
+    return toJson(next);
+  }
+  return toJson(next);
+}
+
+function sensitiveValueFromPrompt(prompt: string): string {
+  const match = /Sensitive value:\s*([\s\S]+?)(?:\n\n|$)/i.exec(prompt);
+  return String(match?.[1] || "").trim();
+}
+
+function setupWorkflowResponseMessage(workflow: unknown): string {
+  const record = recordLike(workflow);
+  const question = stringValue(record.question) || stringValue(record.message) || "Continue setup.";
+  const choices = Array.isArray(record.choices)
+    ? record.choices.map((choice) => {
+        const row = recordLike(choice);
+        return stringValue(row.title || row.label || row.value || choice);
+      }).filter(Boolean)
+    : [];
+  const review = recordLike(record.review);
+  if (Object.keys(review).length) {
+    const lines = Object.entries(review).map(([key, value]) => `- ${key}: ${Array.isArray(value) ? value.join(", ") || "none" : stringValue(value) || "none"}`);
+    return [`${question}`, "", ...lines, choices.length ? "\nChoices:" : "", ...choices.map((choice) => `- ${choice}`)].filter(Boolean).join("\n");
+  }
+  return [question, choices.length ? "\nChoices:" : "", ...choices.map((choice) => `- ${choice}`)].filter(Boolean).join("\n");
+}
+
 function installWorkflowHints(turn: FlueHarnessTurn): string[] {
   const metadata = recordLike(turn.session.metadata);
   const prompt = String(turn.prompt || "");
@@ -1777,6 +2219,47 @@ function linkedJobPurpose(link: AgentRunJobLink, job: JobRecord): string {
   return `${jobType}:${agent}`;
 }
 
+export function nanoclawTelegramPairingWaitingForUser(job: JobRecord): boolean {
+  return String(job.type || "") === "nanoclaw_telegram_pairing" && Boolean(nanoclawTelegramPairingCode(job));
+}
+
+export function nanoclawTelegramPairingWaitMessage(job: JobRecord): string {
+  const code = nanoclawTelegramPairingCode(job);
+  const username = nanoclawTelegramBotUsername(job);
+  const target = username ? `@${username}` : "the Telegram bot";
+  return [
+    "NanoClaw Telegram setup is waiting for you.",
+    "",
+    `Send this code to ${target} in a private chat:`,
+    "",
+    code,
+    "",
+    "After you send the code, NanoClaw should finish pairing automatically."
+  ].join("\n");
+}
+
+function nanoclawTelegramPairingCode(job: JobRecord): string {
+  let inCodeBlock = false;
+  for (const rawLine of job.recent_output || []) {
+    const line = String(rawLine || "").trim();
+    if (line === "=== NANOCLAW SETUP: PAIR_TELEGRAM_CODE ===") {
+      inCodeBlock = true;
+      continue;
+    }
+    if (inCodeBlock && line.startsWith("CODE:")) return line.slice("CODE:".length).trim();
+    if (inCodeBlock && line === "=== END ===") inCodeBlock = false;
+  }
+  return "";
+}
+
+function nanoclawTelegramBotUsername(job: JobRecord): string {
+  for (const rawLine of job.recent_output || []) {
+    const line = String(rawLine || "").trim();
+    if (line.startsWith("BOT_USERNAME:")) return line.slice("BOT_USERNAME:".length).trim().replace(/^@+/, "");
+  }
+  return "";
+}
+
 function compactObservabilityForTool(summary: unknown): JsonObject {
   const record = recordLike(summary);
   const traces = Array.isArray(record.traces) ? record.traces.map(compactTraceForTool).slice(0, 12) : [];
@@ -1876,11 +2359,58 @@ function truncateString(value: string, max: number): string {
   return value.length > max ? `${value.slice(0, Math.max(0, max - 24))}... [${value.length - max} more chars]` : value;
 }
 
+function errorDebugPayload(error: unknown): JsonObject {
+  if (error instanceof Error) {
+    return {
+      name: error.name,
+      message: truncateString(error.message, 1200),
+      stack_head: truncateString(String(error.stack || "").split("\n").slice(0, 8).join("\n"), 2400)
+    };
+  }
+  return {
+    name: typeof error,
+    message: truncateString(String(error), 1200),
+    stack_head: ""
+  };
+}
+
+function transportDebugContext(input: {
+  runId?: string;
+  turn: FlueHarnessTurn;
+  config: ProviderConfig;
+  cwd: string;
+  startedAt: number;
+  eventsLength: number;
+}): JsonObject {
+  return {
+    run_id: input.runId || "",
+    session_id: input.turn.session.id,
+    session_source: input.turn.session.source,
+    surface: stringValue(recordLike(input.turn.session.metadata).surface),
+    provider: input.config.provider,
+    flue_provider: input.config.flueProvider,
+    model: input.config.model,
+    base_url_present: Boolean(input.config.baseUrl),
+    api_key_present: Boolean(input.config.apiKey),
+    cwd: input.cwd,
+    pid: process.pid,
+    node_version: process.version,
+    elapsed_ms: Date.now() - input.startedAt,
+    captured_flue_event_count: input.eventsLength
+  };
+}
+
+function transportErrorMessage(message: string): string {
+  return `Flue transport failed: ${truncateString(message, 500)}`;
+}
+
 function isInvalidEncryptedContentError(message: string): boolean {
   return /invalid_encrypted_content|encrypted content could not be decrypted or parsed/i.test(message);
 }
 
-function flueEventCategory(type: string): string {
+function flueEventCategory(record: Record<string, unknown>): string {
+  const type = stringValue(record.type);
+  if (isFlueDiagnosticError(record)) return "transport_error";
   if (type === "text_delta") return "assistant_text";
   if (type === "thinking_start" || type === "thinking_delta" || type === "thinking_end") return "thinking";
   if (type === "tool_start") return "tool_start";
@@ -1904,7 +2434,22 @@ function flueEventMessage(record: Record<string, unknown>): string {
   if (type === "operation") return `${stringValue(record.operationKind)} ${record.isError ? "failed" : "finished"}.`;
   if (type === "turn") return record.isError ? "Model turn failed." : "Model turn finished.";
   if (type === "log") return stringValue(record.message);
+  if (type === "run_end" && record.isError) return `Flue run failed${flueEventErrorMessage(record) ? `: ${flueEventErrorMessage(record)}` : "."}`;
   return "";
+}
+
+function isFlueDiagnosticError(record: Record<string, unknown>): boolean {
+  const type = stringValue(record.type);
+  if (type === "log") return stringValue(record.level).toLowerCase() === "error";
+  return ["turn", "operation", "run_end"].includes(type) && Boolean(record.isError);
+}
+
+function flueEventErrorMessage(record: Record<string, unknown>): string {
+  const error = record.error;
+  if (error instanceof Error) return truncateString(error.message, 500);
+  if (typeof error === "string") return truncateString(error, 500);
+  const errorRecord = recordLike(error);
+  return truncateString(stringValue(errorRecord.message || errorRecord.error || errorRecord.code), 500);
 }
 
 function repairPrompt(jobId: string, job: JsonObject): string {

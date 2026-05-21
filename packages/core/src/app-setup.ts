@@ -1,11 +1,12 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
-import type { AppRegistryEntry, JsonObject } from "@armorer/shared";
+import type { AppRegistryEntry, JobRecord, JsonObject } from "@armorer/shared";
+import Database from "better-sqlite3";
 
 import { grantArmorerVaultConnection } from "./connections.js";
 import { ArmorerConfigStore, findTelegramTokenOwnerConflict } from "./config.js";
@@ -13,6 +14,7 @@ import { codexAuthPresent, codexHostAuthEnv } from "./codex-auth.js";
 import { armorerGuardRuntimeEnv, armorerGuardStatus, defaultArmorerGuardSettings, loadArmorerGuardSettings } from "./guard.js";
 import { runCommandJob } from "./jobs.js";
 import {
+  nanoclawManagedRuntimeScript,
   nanoclawMaterializeLocalSecretsScript,
   nanoclawScrubLocalSecretsScript,
   nanoclawShortSocketPatchScript,
@@ -499,6 +501,12 @@ export async function applyNanoclawSetup(agent: string, payload: JsonRecord, opt
   const resolved = await resolveInstalledApp(agent, "nanoclaw", options.configDir);
   if (!resolved.ok) return resolved;
   const { entry } = resolved;
+  const storage = options.storage || new ArmorerCoreStorage({ configDir: options.configDir });
+  const resolvedConfigDir = options.configDir || storage.paths.configDir;
+  const activeJob = await activeNanoclawSetupJob(storage, resolved.installDir);
+  if (activeJob) {
+    return nanoclawSetupJobReuseResponse(agent, activeJob, "NanoClaw setup is already running. Armorer is tracking the existing verification/runtime-start job instead of starting another duplicate setup.");
+  }
   const displayName = String(payload.displayName || "").trim();
   if (!displayName) return { ok: false, message: "Tell NanoClaw what to call you before applying setup." };
   const provider = String(payload.provider || "codex").trim().toLowerCase();
@@ -541,13 +549,12 @@ export async function applyNanoclawSetup(agent: string, payload: JsonRecord, opt
     TZ: String(payload.timezone || "UTC").trim(),
     WEBHOOK_PORT: String(await resolveNanoclawWebhookPort(resolved.installDir, payload.webhookPort)),
     ...observabilityEnvForAgent({
-      configDir: options.configDir,
+      configDir: resolvedConfigDir,
       agentId: "nanoclaw",
       agentAlias: agent,
       source: "nanoclaw"
     })
   };
-  await ensureObservabilityGatewayRuntime({ configDir: options.configDir }).catch(() => undefined);
   if (provider === "codex") envWrites.CODEX_MODEL = model;
   const channelSecretPayloadKeys = {
     telegramBotToken: "TELEGRAM_BOT_TOKEN",
@@ -595,7 +602,38 @@ export async function applyNanoclawSetup(agent: string, payload: JsonRecord, opt
     const conflict = await findTelegramTokenOwnerConflict(token, { owner_type: "installed_agent", owner_alias: agent }, setupConfigOptions(options));
     if (conflict) return conflict;
   }
+  const setupSignatureBase = {
+    agent,
+    displayName,
+    agentName: envWrites.NANOCLAW_AGENT_NAME,
+    provider,
+    model,
+    onecliUrl: envWrites.ONECLI_URL,
+    timezone: envWrites.TZ,
+    webhookPort: envWrites.WEBHOOK_PORT,
+    enabledChannels: [...enabledChannels].sort(),
+    secretKeys: Object.keys(nextSecretKeys).sort()
+  };
+  const requestedConnectionGrants = nanoclawSetupConnectionGrantsRequested(payload);
+  const explicitSecrets = nanoclawSetupExplicitSecretsRequested(payload, providerSecrets);
+  const currentConnectionGrantIds = stringArray(currentVault.connection_grants).sort();
+  const completedSignature = nanoclawSetupSignature({
+    ...setupSignatureBase,
+    connectionGrantIds: currentConnectionGrantIds
+  });
+  const currentState = recordValue(entry.app_config_state) || {};
+  if (!requestedConnectionGrants && !explicitSecrets && currentState.nanoclaw_setup_signature === completedSignature && currentState.nanoclaw_setup_status === "completed") {
+    const completedJob = await completedNanoclawSetupJob(storage, resolved.installDir, String(currentState.nanoclaw_setup_job_id || ""));
+    if (completedJob) {
+      return nanoclawSetupJobReuseResponse(agent, completedJob, "NanoClaw is already configured with this setup. Armorer reused the last successful verification job instead of running setup again.", true);
+    }
+  }
+  await ensureObservabilityGatewayRuntime({ configDir: resolvedConfigDir }).catch(() => undefined);
   const connectionGrantIds = await applyConnectionGrantsForAgent(agent, payload, options, stringArray(currentVault.connection_grants));
+  const setupSignature = nanoclawSetupSignature({
+    ...setupSignatureBase,
+    connectionGrantIds
+  });
   await mergeEnvFile(join(resolved.installDir, ".env"), envWrites, [
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
@@ -604,14 +642,18 @@ export async function applyNanoclawSetup(agent: string, payload: JsonRecord, opt
     "MINIMAX_API_KEY",
     ...Object.values(channelSecretPayloadKeys)
   ]);
-  await updateRegistryEntry(agent, {
+  const updatedEntry: AppRegistryEntry = {
     ...entry,
+    name: String(entry.name || agent),
+    install_path: resolved.installDir,
     channels_enabled: enabledChannels,
     app_config_state: {
       ...(recordValue(entry.app_config_state) || {}),
       primary_provider: provider,
       default_model: model,
-      enabled_channels: enabledChannels
+      enabled_channels: enabledChannels,
+      nanoclaw_setup_signature: setupSignature,
+      nanoclaw_setup_status: "running"
     },
     vault_provider: "armorer",
     armorer_vault: {
@@ -621,8 +663,15 @@ export async function applyNanoclawSetup(agent: string, payload: JsonRecord, opt
       last_provisioned_at: new Date().toISOString(),
       reuse_mode: "automatic"
     },
-    guard: await guardStateForSetup(options.configDir)
-  }, options.configDir);
+    guard: await guardStateForSetup(resolvedConfigDir)
+  };
+  await updateRegistryEntry(agent, updatedEntry, resolvedConfigDir);
+  const configDir = resolvedConfigDir || "";
+  const hostStateDir = configDir ? join(configDir, "host_processes") : join(resolved.installDir, ".armorer");
+  const hostStatePath = join(hostStateDir, `${agent}.json`);
+  const logPath = join(resolved.installDir, ".armorer-run.log");
+  const pidPath = join(resolved.installDir, ".armorer-run.pid");
+  const setupRuntimeEnv = await nanoclawRuntimeEnvForEntry(updatedEntry, storage, resolvedConfigDir);
   const job = await runCommandJob({
     type: "nanoclaw_setup",
     command: ["bash", "-lc", [
@@ -633,13 +682,28 @@ export async function applyNanoclawSetup(agent: string, payload: JsonRecord, opt
       provider === "codex" ? "printf '%s\\n' '[armorer] Container image prepared by Codex provider add-on.'" : nanoclawEnsureContainerScript(),
       nanoclawEnsureCliAgentScript(displayName, envWrites.NANOCLAW_AGENT_NAME),
       nanoclawSyncProviderScript(provider, model, envWrites.NANOCLAW_AGENT_NAME),
-      "printf '%s\\n' '[armorer] NanoClaw setup verification complete.'"
+      nanoclawShortSocketPatchScript(),
+      "corepack pnpm run build",
+      nanoclawManagedRuntimeScript({
+        alias: agent,
+        hostStateDir,
+        pidPath,
+        statePath: hostStatePath,
+        logPath,
+        command: "node dist/index.js",
+        forceRestart: true,
+        restartMessage: "[armorer] Restarting NanoClaw so setup changes are loaded.",
+        startedMessage: "[armorer] NanoClaw daemon is running and the CLI socket is reachable.",
+        exitedMessage: "[armorer] NanoClaw runtime exited during setup startup. Check .armorer-run.log."
+      }),
+      "printf '%s\\n' '[armorer] NanoClaw setup verification complete; daemon is running.'"
     ].join("\n")],
     cwd: resolved.installDir,
     description: "Applying NanoClaw TypeScript setup.",
-    env: nanoclawProcessEnv(),
-    storage: options.storage,
+    env: setupRuntimeEnv,
+    storage,
     waitForCompletion: options.waitForCompletion ?? false,
+    onComplete: (result) => finalizeNanoclawSetupJob(agent, resolvedConfigDir, setupSignature, result),
     observability: {
       traceType: "managed_app_setup",
       agentId: "nanoclaw",
@@ -650,7 +714,7 @@ export async function applyNanoclawSetup(agent: string, payload: JsonRecord, opt
   });
   return {
     ok: true,
-    message: "NanoClaw setup started. Armorer stored provider credentials in Armorer Vault and opened a tracked verification job.",
+    message: "NanoClaw setup started. Armorer stored provider credentials in Armorer Vault and opened a tracked verification/runtime-start job.",
     job_id: job.job_id,
     agent,
     armorer_vault: {
@@ -659,7 +723,7 @@ export async function applyNanoclawSetup(agent: string, payload: JsonRecord, opt
       connection_grants: connectionGrantIds,
       reuse_mode: "automatic"
     },
-    steps: ["environment", "model-config", "secrets", "verification"]
+    steps: ["environment", "model-config", "secrets", "verification", "runtime"]
   };
 }
 
@@ -690,8 +754,48 @@ export async function installNanoclawProviderAddon(agent: string, provider: stri
 export async function startNanoclawTelegramPairing(agent: string, options: SetupOptions = {}): Promise<JsonRecord> {
   const resolved = await resolveInstalledApp(agent, "nanoclaw", options.configDir);
   if (!resolved.ok) return resolved;
+  const storage = options.storage || new ArmorerCoreStorage({ configDir: options.configDir });
+  const resolvedConfigDir = options.configDir || storage.paths.configDir;
+  const activePairingJob = await activeNanoclawJobForInstall(storage, resolved.installDir, ["nanoclaw_telegram_pairing", "nanoclaw_telegram_pairing_repair"]);
+  const pendingPairing = await nanoclawTelegramPendingPairing(resolved.installDir);
   const pairingStatus = await nanoclawTelegramPairingStatus(resolved.installDir);
   if (pairingStatus.paired) {
+    const authorization = await nanoclawTelegramAuthorizationStatus(resolved.installDir);
+    if (authorization.needs_repair) {
+      if (activePairingJob) {
+        return nanoclawTelegramPairingReuseResponse(agent, activePairingJob, pendingPairing, "NanoClaw Telegram is paired and Armorer is already repairing its authorization wiring.", {
+          paired: true,
+          paired_groups: pairingStatus.paired_groups,
+          authorization_repair_started: true,
+          authorization_repair_reason: authorization.reason
+        });
+      }
+      const job = await runCommandJob({
+        type: "nanoclaw_telegram_pairing_repair",
+        command: ["bash", "-c", ["set -euo pipefail", nanoclawWaitAndWireTelegramPairingScript()].join("\n")],
+        cwd: resolved.installDir,
+        description: "Repairing NanoClaw Telegram paired-user authorization.",
+        storage,
+        waitForCompletion: options.waitForCompletion ?? false,
+        observability: {
+          traceType: "managed_app_setup",
+          agentId: "nanoclaw",
+          agentAlias: agent,
+          source: "armorer-setup",
+          name: `Repair NanoClaw Telegram authorization for ${agent}`
+        }
+      });
+      return {
+        ok: true,
+        message: "NanoClaw Telegram is paired; repairing paired-user authorization.",
+        job_id: job.job_id,
+        agent,
+        paired: true,
+        paired_groups: pairingStatus.paired_groups,
+        authorization_repair_started: true,
+        authorization_repair_reason: authorization.reason
+      };
+    }
     return {
       ok: true,
       message: "NanoClaw Telegram is already paired.",
@@ -700,8 +804,15 @@ export async function startNanoclawTelegramPairing(agent: string, options: Setup
       paired_groups: pairingStatus.paired_groups
     };
   }
+  if (activePairingJob) {
+    return nanoclawTelegramPairingReuseResponse(agent, activePairingJob, pendingPairing, "NanoClaw Telegram pairing is already running. Armorer is reusing the existing pairing job instead of starting another one.");
+  }
+  if (pendingPairing) {
+    const latestPairingJob = await latestNanoclawJobForInstall(storage, resolved.installDir, ["nanoclaw_telegram_pairing", "nanoclaw_telegram_pairing_repair"]);
+    return nanoclawTelegramPendingResponse(agent, pendingPairing, "NanoClaw Telegram pairing is waiting for you to send the existing code to the bot.", latestPairingJob || undefined);
+  }
   const env = await loadEnvFile(join(resolved.installDir, ".env"));
-  const runtimeEnv = await nanoclawRuntimeEnvForEntry(resolved.entry, options.storage);
+  const runtimeEnv = await nanoclawRuntimeEnvForEntry(resolved.entry, storage, resolvedConfigDir);
   const telegramToken = runtimeEnv.TELEGRAM_BOT_TOKEN || env.TELEGRAM_BOT_TOKEN || "";
   if (!telegramToken) return { ok: false, message: "Save a Telegram bot token in NanoClaw setup before starting pairing." };
   const conflict = await findTelegramTokenOwnerConflict(telegramToken, { owner_type: "installed_agent", owner_alias: agent }, setupConfigOptions(options));
@@ -711,12 +822,11 @@ export async function startNanoclawTelegramPairing(agent: string, options: Setup
       WEBHOOK_PORT: String(await resolveNanoclawWebhookPort(resolved.installDir, env.WEBHOOK_PORT))
     });
   }
-  const configDir = options.configDir || options.storage?.paths.configDir || "";
+  const configDir = resolvedConfigDir || "";
   const hostStateDir = configDir ? join(configDir, "host_processes") : join(resolved.installDir, ".armorer");
   const hostStatePath = join(hostStateDir, `${agent}.json`);
   const logPath = join(resolved.installDir, ".armorer-run.log");
   const pidPath = join(resolved.installDir, ".armorer-run.pid");
-  const socketEnv = nanoclawSocketEnv(agent);
   const script = [
     "set -euo pipefail",
     "read_env(){ node -e \"const fs=require('fs'); const key=process.argv[1]; const raw=fs.existsSync('.env')?fs.readFileSync('.env','utf8'):''; const m=raw.match(new RegExp('^'+key+'=(.*)$','m')); if(m) console.log(m[1].trim())\" \"$1\"; }",
@@ -742,32 +852,18 @@ export async function startNanoclawTelegramPairing(agent: string, options: Setup
     "bash setup/add-telegram.sh",
     nanoclawShortSocketPatchScript(),
     "corepack pnpm run build",
-    `mkdir -p ${sh(hostStateDir)}`,
-    `mkdir -p ${sh(dirname(socketEnv.NANOCLAW_CLI_SOCKET_PATH))}`,
-    `export NANOCLAW_CLI_SOCKET_PATH=${sh(socketEnv.NANOCLAW_CLI_SOCKET_PATH)}`,
-    `export NANOCLAW_SOCKET_PATH=${sh(socketEnv.NANOCLAW_SOCKET_PATH)}`,
-    `pid_file=${sh(pidPath)}`,
-    `state_file=${sh(hostStatePath)}`,
-    "pid=''",
-    "[ -f \"$pid_file\" ] && pid=\"$(cat \"$pid_file\" || true)\"",
-    "state_pid=''",
-    "[ -f \"$state_file\" ] && state_pid=\"$(node -e \"try{console.log(JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')).pid||'')}catch{}\" \"$state_file\")\"",
-    "for candidate in \"$pid\" \"$state_pid\"; do",
-    "  if [ -n \"$candidate\" ] && kill -0 \"$candidate\" 2>/dev/null; then",
-    "  printf '%s\\n' '[armorer] Restarting NanoClaw so Telegram credentials are loaded.'",
-    "    kill \"$candidate\" || true",
-    "  fi",
-    "done",
-    "if [ -n \"$pid$state_pid\" ]; then",
-    "  sleep 2",
-    "fi",
-    "rm -f data/circuit-breaker.json data/cli.sock data/ncl.sock \"$NANOCLAW_CLI_SOCKET_PATH\" \"$NANOCLAW_SOCKET_PATH\"",
-    `nohup env TELEGRAM_BOT_TOKEN="$TELEGRAM_BOT_TOKEN" WEBHOOK_PORT="$WEBHOOK_PORT" ONECLI_URL="$ONECLI_URL" NANOCLAW_PROVIDER="$NANOCLAW_PROVIDER" PROVIDER="$PROVIDER" NANOCLAW_MODEL="$NANOCLAW_MODEL" MODEL="$MODEL" CODEX_MODEL="$CODEX_MODEL" NANOCLAW_CLI_SOCKET_PATH="$NANOCLAW_CLI_SOCKET_PATH" NANOCLAW_SOCKET_PATH="$NANOCLAW_SOCKET_PATH" ARMORER_OBSERVABILITY_ENDPOINT="$ARMORER_OBSERVABILITY_ENDPOINT" ARMORER_AGENT_ID="$ARMORER_AGENT_ID" ARMORER_AGENT_ALIAS="$ARMORER_AGENT_ALIAS" ARMORER_SESSION_ID="$ARMORER_SESSION_ID" ARMORER_TRACE_SOURCE="$ARMORER_TRACE_SOURCE" node dist/index.js >> ${sh(logPath)} 2>&1 &`,
-    "pid=$!",
-    "printf '%s' \"$pid\" > \"$pid_file\"",
-    `node -e ${sh("const fs=require('fs'); const p=process.argv[1]; const row={pid:Number(process.argv[2]),log_path:process.argv[3],started_at:Date.now()/1000}; fs.mkdirSync(require('path').dirname(p),{recursive:true}); fs.writeFileSync(p, JSON.stringify(row,null,2)+'\\n');")} ${sh(hostStatePath)} "$pid" ${sh(logPath)}`,
-    "sleep 5",
-    "if ! kill -0 \"$pid\" 2>/dev/null; then printf '%s\\n' '[armorer] NanoClaw runtime exited before Telegram pairing could start. Check .armorer-run.log.' >&2; exit 3; fi",
+    nanoclawManagedRuntimeScript({
+      alias: agent,
+      hostStateDir,
+      pidPath,
+      statePath: hostStatePath,
+      logPath,
+      command: "node dist/index.js",
+      forceRestart: true,
+      restartMessage: "[armorer] Restarting NanoClaw so Telegram credentials are loaded.",
+      startedMessage: "[armorer] NanoClaw daemon is running and the CLI socket is reachable.",
+      exitedMessage: "[armorer] NanoClaw runtime exited before Telegram pairing could start. Check .armorer-run.log."
+    }),
     nanoclawScrubLocalSecretsScript(),
     nanoclawCreateTelegramPairingCodeScript("main"),
     nanoclawWaitAndWireTelegramPairingScript(),
@@ -779,7 +875,7 @@ export async function startNanoclawTelegramPairing(agent: string, options: Setup
     cwd: resolved.installDir,
     description: "Starting NanoClaw Telegram pairing with the native NanoClaw adapter.",
     env: runtimeEnv,
-    storage: options.storage,
+    storage,
     waitForCompletion: options.waitForCompletion ?? false,
     observability: {
       traceType: "managed_app_setup",
@@ -789,7 +885,7 @@ export async function startNanoclawTelegramPairing(agent: string, options: Setup
       name: `Start NanoClaw Telegram pairing for ${agent}`
     }
   });
-  return { ok: true, message: "NanoClaw Telegram pairing is starting asynchronously. Open a private chat with the bot and send only the 4-digit code shown in the job output.", job_id: job.job_id, agent, runtime_started: true };
+  return { ok: true, message: "NanoClaw Telegram pairing is starting asynchronously. Open a private chat with the bot and send only the 4-digit code shown in the job output.", job_id: job.job_id, agent, runtime_started: true, waiting_for_user: false, paired: false };
 }
 
 async function resolveNanoclawWebhookPort(installDir: string, preferred?: unknown): Promise<number> {
@@ -836,6 +932,160 @@ async function updateRegistryEntry(alias: string, entry: AppRegistryEntry, confi
   await writeRegistry(registry, configDir);
 }
 
+async function activeNanoclawSetupJob(storage: ArmorerCoreStorage, installDir: string): Promise<JobRecord | null> {
+  return activeNanoclawJobForInstall(storage, installDir, ["nanoclaw_setup"]);
+}
+
+async function completedNanoclawSetupJob(storage: ArmorerCoreStorage, installDir: string, jobId: string): Promise<JobRecord | null> {
+  const job = jobId ? await storage.readJob(jobId) : null;
+  if (job && isNanoclawSetupJobForInstall(job, installDir) && String(job.status).toLowerCase() === "completed") return job;
+  return latestNanoclawSetupJob(storage, installDir, (candidate) => String(candidate.status).toLowerCase() === "completed");
+}
+
+async function latestNanoclawSetupJob(storage: ArmorerCoreStorage, installDir: string, predicate: (job: JobRecord) => boolean): Promise<JobRecord | null> {
+  const jobs = await storage.listJobs().catch(() => []);
+  const candidates = jobs
+    .filter((job) => isNanoclawSetupJobForInstall(job, installDir) && predicate(job))
+    .sort((a, b) => Number(b.updated_at || b.started_at || 0) - Number(a.updated_at || a.started_at || 0));
+  return candidates[0] || null;
+}
+
+function isNanoclawSetupJobForInstall(job: JobRecord, installDir: string): boolean {
+  return String(job.type || "") === "nanoclaw_setup" && resolve(String(job.cwd || "")) === resolve(installDir);
+}
+
+async function activeNanoclawJobForInstall(storage: ArmorerCoreStorage, installDir: string, types: string[]): Promise<JobRecord | null> {
+  return latestNanoclawJobForInstall(storage, installDir, types, (job) => ["queued", "running"].includes(String(job.status).toLowerCase()));
+}
+
+async function latestNanoclawJobForInstall(storage: ArmorerCoreStorage, installDir: string, types: string[], predicate: (job: JobRecord) => boolean = () => true): Promise<JobRecord | null> {
+  const wanted = new Set(types.map((type) => String(type || "").toLowerCase()));
+  const jobs = await storage.listJobs().catch(() => []);
+  const candidates = jobs
+    .filter((job) => wanted.has(String(job.type || "").toLowerCase()) && resolve(String(job.cwd || "")) === resolve(installDir) && predicate(job))
+    .sort((a, b) => Number(b.updated_at || b.started_at || 0) - Number(a.updated_at || a.started_at || 0));
+  return candidates[0] || null;
+}
+
+function nanoclawSetupJobReuseResponse(agent: string, job: JobRecord, message: string, alreadyConfigured = false): JsonRecord {
+  return {
+    ok: true,
+    message,
+    job_id: job.job_id,
+    agent,
+    reused_existing_job: true,
+    already_configured: alreadyConfigured,
+    job_status: job.status,
+    job_phase: job.phase,
+    steps: ["environment", "model-config", "secrets", "verification", "runtime"]
+  };
+}
+
+function nanoclawTelegramPairingReuseResponse(agent: string, job: JobRecord, pending: JsonRecord | null, message: string, extra: JsonRecord = {}): JsonRecord {
+  const outputState = nanoclawTelegramPairingStateFromJob(job);
+  const pairingCode = stringValue(pending?.code) || stringValue(outputState.pairing_code);
+  return {
+    ok: true,
+    message,
+    job_id: job.job_id,
+    agent,
+    reused_existing_job: true,
+    waiting_for_user: Boolean(pairingCode) && String(job.type || "") === "nanoclaw_telegram_pairing",
+    pairing_code: pairingCode,
+    bot_username: stringValue(outputState.bot_username),
+    paired: false,
+    job_status: job.status,
+    job_phase: job.phase,
+    ...extra
+  };
+}
+
+function nanoclawTelegramPendingResponse(agent: string, pending: JsonRecord, message: string, job?: JobRecord): JsonRecord {
+  const outputState = job ? nanoclawTelegramPairingStateFromJob(job) : {};
+  return {
+    ok: true,
+    message,
+    job_id: job?.job_id,
+    agent,
+    reused_existing_job: Boolean(job),
+    waiting_for_user: true,
+    pairing_code: stringValue(pending.code),
+    bot_username: stringValue(outputState.bot_username),
+    paired: false,
+    job_status: job?.status || "pending",
+    job_phase: job?.phase || "waiting_for_user"
+  };
+}
+
+function nanoclawTelegramPairingStateFromJob(job: JobRecord): JsonRecord {
+  let inCodeBlock = false;
+  let pairingCode = "";
+  let botUsername = "";
+  for (const rawLine of job.recent_output || []) {
+    const line = String(rawLine || "").trim();
+    if (line === "=== NANOCLAW SETUP: PAIR_TELEGRAM_CODE ===") {
+      inCodeBlock = true;
+      continue;
+    }
+    if (inCodeBlock && line.startsWith("CODE:")) {
+      pairingCode = line.slice("CODE:".length).trim();
+      continue;
+    }
+    if (inCodeBlock && line === "=== END ===") inCodeBlock = false;
+    if (line.startsWith("BOT_USERNAME:")) botUsername = line.slice("BOT_USERNAME:".length).trim().replace(/^@+/, "");
+  }
+  return { pairing_code: pairingCode, bot_username: botUsername };
+}
+
+function nanoclawSetupExplicitSecretsRequested(payload: JsonRecord, providerSecrets: JsonRecord[]): boolean {
+  if (providerSecrets.length > 0) return true;
+  return [
+    "telegramBotToken",
+    "slackBotToken",
+    "slackSigningSecret",
+    "discordBotToken",
+    "discordApplicationId",
+    "discordPublicKey"
+  ].some((key) => String(payload[key] || "").trim());
+}
+
+function nanoclawSetupConnectionGrantsRequested(payload: JsonRecord): boolean {
+  return (Array.isArray(payload.connectionGrants) && payload.connectionGrants.length > 0)
+    || (Array.isArray(payload.connection_grants) && payload.connection_grants.length > 0);
+}
+
+function nanoclawSetupSignature(value: JsonRecord): string {
+  return `sha256:${createHash("sha256").update(stableJson(value)).digest("hex")}`;
+}
+
+function stableJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map((item) => stableJson(item)).join(",")}]`;
+  if (value && typeof value === "object") {
+    const record = value as JsonRecord;
+    return `{${Object.keys(record).sort().map((key) => `${JSON.stringify(key)}:${stableJson(record[key])}`).join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+
+async function finalizeNanoclawSetupJob(agent: string, configDir: string | undefined, setupSignature: string, result: { job_id: string; ok: boolean; returncode: number | null }): Promise<void> {
+  const registry = await readRegistry(configDir);
+  const entry = registry[agent];
+  if (!entry) return;
+  const state = recordValue(entry.app_config_state) || {};
+  if (state.nanoclaw_setup_signature !== setupSignature) return;
+  registry[agent] = {
+    ...entry,
+    app_config_state: {
+      ...state,
+      nanoclaw_setup_job_id: result.job_id,
+      nanoclaw_setup_status: result.ok ? "completed" : "failed",
+      nanoclaw_setup_returncode: result.returncode,
+      nanoclaw_setup_completed_at: new Date().toISOString()
+    }
+  };
+  await writeRegistry(registry, configDir);
+}
+
 async function loadEnvFile(path: string): Promise<Record<string, string>> {
   if (!existsSync(path)) return {};
   const out: Record<string, string> = {};
@@ -865,6 +1115,10 @@ function recordValue(value: unknown): JsonRecord | null {
 function stringArray(value: unknown, fallback: string[] = []): string[] {
   const raw = Array.isArray(value) ? value : fallback;
   return [...new Set(raw.map((item) => String(item || "").trim()).filter(Boolean))];
+}
+
+function stringValue(value: unknown): string {
+  return typeof value === "string" || typeof value === "number" || typeof value === "boolean" ? String(value).trim() : "";
 }
 
 function scopedKey(scope: string, key: string): string {
@@ -912,6 +1166,84 @@ async function nanoclawTelegramPairingStatus(installDir: string): Promise<{ pair
       .filter(Boolean)
   );
   return { paired: consumed.length > 0, paired_groups: platformIds.size || consumed.length };
+}
+
+async function nanoclawTelegramPendingPairing(installDir: string): Promise<JsonRecord | null> {
+  const store = await readJsonIfExists(join(installDir, "data", "telegram-pairings.json"));
+  const pairings = Array.isArray(store.pairings) ? store.pairings : [];
+  for (const item of [...pairings].reverse()) {
+    const record = recordValue(item);
+    if (!record) continue;
+    if (String(record.status || "").toLowerCase() !== "pending") continue;
+    const code = String(record.code || "").trim();
+    if (!code) continue;
+    return { ...record, code };
+  }
+  return null;
+}
+
+async function nanoclawTelegramAuthorizationStatus(installDir: string): Promise<{ needs_repair: boolean; reason: string }> {
+  const consumed = await latestNanoclawConsumedTelegramPairing(installDir);
+  if (!consumed) return { needs_repair: false, reason: "not_paired" };
+  const platformId = String(consumed.platformId || "").trim();
+  const userId = nanoclawTelegramPairedUserId(consumed);
+  if (!platformId || !userId) return { needs_repair: true, reason: "missing_paired_user" };
+  const dbPath = join(installDir, "data", "v2.db");
+  if (!existsSync(dbPath)) return { needs_repair: true, reason: "missing_database" };
+  let db: Database.Database | null = null;
+  try {
+    db = new Database(dbPath, { readonly: true, fileMustExist: true });
+    const requiredTables = ["agent_groups", "messaging_groups", "messaging_group_agents", "agent_group_members", "user_roles", "users"];
+    for (const table of requiredTables) {
+      if (!sqliteTableExists(db, table)) return { needs_repair: true, reason: `missing_${table}` };
+    }
+    const group = db
+      .prepare("SELECT id FROM messaging_groups WHERE channel_type = ? AND platform_id = ? LIMIT 1")
+      .get("telegram", platformId) as { id?: string } | undefined;
+    const agentGroup = db
+      .prepare("SELECT id FROM agent_groups ORDER BY created_at LIMIT 1")
+      .get() as { id?: string } | undefined;
+    if (!group?.id || !agentGroup?.id) return { needs_repair: true, reason: "missing_group_wiring_target" };
+    const member = db
+      .prepare("SELECT 1 FROM agent_group_members WHERE user_id = ? AND agent_group_id = ? LIMIT 1")
+      .get(userId, agentGroup.id);
+    const owner = db.prepare("SELECT 1 FROM user_roles WHERE role = 'owner' AND agent_group_id IS NULL LIMIT 1").get();
+    const wiring = db
+      .prepare("SELECT 1 FROM messaging_group_agents WHERE messaging_group_id = ? AND agent_group_id = ? LIMIT 1")
+      .get(group.id, agentGroup.id);
+    if (!member) return { needs_repair: true, reason: "missing_member" };
+    if (!owner) return { needs_repair: true, reason: "missing_owner" };
+    if (!wiring) return { needs_repair: true, reason: "missing_wiring" };
+    return { needs_repair: false, reason: "ready" };
+  } catch {
+    return { needs_repair: true, reason: "database_unreadable" };
+  } finally {
+    db?.close();
+  }
+}
+
+async function latestNanoclawConsumedTelegramPairing(installDir: string): Promise<JsonRecord | null> {
+  const store = await readJsonIfExists(join(installDir, "data", "telegram-pairings.json"));
+  const pairings = Array.isArray(store.pairings) ? store.pairings : [];
+  for (const item of [...pairings].reverse()) {
+    const record = recordValue(item);
+    if (!record) continue;
+    if (String(record?.status || "").toLowerCase() !== "consumed") continue;
+    const consumed = recordValue(record.consumed);
+    if (consumed?.platformId) return consumed;
+  }
+  return null;
+}
+
+function nanoclawTelegramPairedUserId(consumed: JsonRecord): string {
+  const adminUserId = String(consumed.adminUserId || "").trim();
+  if (adminUserId) return adminUserId.startsWith("telegram:") ? adminUserId : `telegram:${adminUserId}`;
+  const platformId = String(consumed.platformId || "").trim();
+  return consumed.isGroup ? "" : platformId;
+}
+
+function sqliteTableExists(db: Database.Database, table: string): boolean {
+  return Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1").get(table));
 }
 
 function splitList(value: unknown): string[] {
@@ -984,9 +1316,10 @@ function nanoclawProviderSecretsFromPayload(provider: string, payload: JsonRecor
   }];
 }
 
-async function nanoclawRuntimeEnvForEntry(entry: AppRegistryEntry, storage?: ArmorerCoreStorage): Promise<Record<string, string>> {
+async function nanoclawRuntimeEnvForEntry(entry: AppRegistryEntry, storage?: ArmorerCoreStorage, configDir?: string): Promise<Record<string, string>> {
   const env: Record<string, string> = {};
   const installDir = resolve(String(entry.install_path || ""));
+  const resolvedConfigDir = storage?.paths.configDir || configDir;
   const appEnv = await loadEnvFile(join(installDir, ".env"));
   for (const key of [
     "WEBHOOK_PORT",
@@ -1012,9 +1345,9 @@ async function nanoclawRuntimeEnvForEntry(entry: AppRegistryEntry, storage?: Arm
   }));
   Object.assign(env, nanoclawSocketEnv(String(entry.name || "nanoclaw")));
   Object.assign(env, nanoclawProcessEnv());
-  Object.assign(env, await armorerGuardRuntimeEnv(storage?.paths.configDir).catch(() => ({})));
+  Object.assign(env, await armorerGuardRuntimeEnv(resolvedConfigDir).catch(() => ({})));
   const secretKeys = recordValue(recordValue(entry.armorer_vault)?.secret_keys) || {};
-  const store = new ArmorerConfigStore({ configDir: storage?.paths.configDir });
+  const store = new ArmorerConfigStore({ configDir: resolvedConfigDir });
   for (const [envKey, vaultKey] of Object.entries(secretKeys)) {
     const value = await store.getKey(String(vaultKey || ""));
     if (value) env[String(envKey)] = value;
@@ -1194,9 +1527,31 @@ function nanoclawProviderAddonScript(provider: string): string {
     "  }",
     "  fs.writeFileSync(path, text);",
     "}",
+    "function findFunctionRange(text, name) {",
+    "  const pattern = new RegExp(`(?:export\\\\s+)?(?:async\\\\s+)?function\\\\s+${name}\\\\s*\\\\(`);",
+    "  const match = pattern.exec(text);",
+    "  if (!match) throw new Error(`Could not find function ${name}`);",
+    "  const start = match.index;",
+    "  const open = text.indexOf('{', start);",
+    "  if (open < 0) throw new Error(`Could not find opening brace for function ${name}`);",
+    "  let depth = 0;",
+    "  for (let index = open; index < text.length; index += 1) {",
+    "    const char = text[index];",
+    "    if (char === '{') depth += 1;",
+    "    if (char === '}') {",
+    "      depth -= 1;",
+    "      if (depth === 0) return { start, bodyStart: open + 1, end: index + 1 };",
+    "    }",
+    "  }",
+    "  throw new Error(`Could not find closing brace for function ${name}`);",
+    "}",
+    "function previewSource(text, range) {",
+    "  return text.slice(range.start, Math.min(range.end, range.start + 1600));",
+    "}",
     "function ensureDockerMountRealpathPatch() {",
     "  const path = 'src/container-runner.ts';",
     "  let text = fs.readFileSync(path, 'utf8');",
+    "  let range = findFunctionRange(text, 'buildMounts');",
     "  if (!text.includes('ARMORER_DOCKER_MOUNT_REALPATH_PATCH')) {",
     "    const helper = String.raw`",
     "// ARMORER_DOCKER_MOUNT_REALPATH_PATCH",
@@ -1208,15 +1563,17 @@ function nanoclawProviderAddonScript(provider: string): string {
     "  }",
     "}",
     "`;",
-    "    const marker = '/**\\n * Sync skill symlinks in .claude-shared/skills/ to match the container.json';",
-    "    if (!text.includes(marker)) throw new Error(`Could not find buildMounts close marker in ${path}`);",
-    "    text = text.replace(marker, `${helper}\\n\\n${marker}`);",
+    "    text = `${text.slice(0, range.end)}\\n\\n${helper}${text.slice(range.end)}`;",
     "  }",
-    "  const needle = '  return mounts;\\n}\\n\\n/**\\n * Sync skill symlinks';",
-    "  const replacement = '  return mounts.map((mount) => ({ ...mount, hostPath: canonicalHostMountPath(mount.hostPath) }));\\n}\\n\\n/**\\n * Sync skill symlinks';",
-    "  if (!text.includes(replacement)) {",
-    "    if (!text.includes(needle)) throw new Error(`Could not find buildMounts return in ${path}`);",
-    "    text = text.replace(needle, replacement);",
+    "  range = findFunctionRange(text, 'buildMounts');",
+    "  const replacement = 'return mounts.map((mount) => ({ ...mount, hostPath: canonicalHostMountPath(mount.hostPath) }));';",
+    "  const functionText = text.slice(range.start, range.end);",
+    "  if (!functionText.includes(replacement)) {",
+    "    const matches = [...functionText.matchAll(/return\\s+mounts\\s*;/g)];",
+    "    if (!matches.length) throw new Error(`Could not find buildMounts return in ${path}. Nearby buildMounts source:\\n${previewSource(text, range)}`);",
+    "    const match = matches[matches.length - 1];",
+    "    const index = range.start + (match.index || 0);",
+    "    text = `${text.slice(0, index)}${replacement}${text.slice(index + match[0].length)}`;",
     "  }",
     "  fs.writeFileSync(path, text);",
     "}",
@@ -1423,10 +1780,20 @@ function nanoclawCreateTelegramPairingCodeScript(intent: string): string {
     "const storePath = path.join(DATA_DIR, 'telegram-pairings.json');",
     "const store = fs.existsSync(storePath) ? JSON.parse(fs.readFileSync(storePath, 'utf8')) : { pairings: [] };",
     "const existing = Array.isArray(store.pairings) ? store.pairings.find((item) => item?.status === 'consumed' && item?.consumed?.platformId) : null;",
+    "const pending = Array.isArray(store.pairings) ? [...store.pairings].reverse().find((item) => item?.status === 'pending' && item?.code) : null;",
     "if (existing) {",
     "  console.log('=== NANOCLAW SETUP: PAIR_TELEGRAM ===');",
     "  console.log('STATUS: already-paired');",
     "  console.log(`PLATFORM_ID: ${existing.consumed.platformId}`);",
+    "  console.log('=== END ===');",
+    "  process.exit(0);",
+    "}",
+    "if (pending) {",
+    "  console.log('=== NANOCLAW SETUP: PAIR_TELEGRAM_CODE ===');",
+    "  console.log(`CODE: ${pending.code}`);",
+    "  console.log('REASON: existing-pending');",
+    "  console.log('ASYNC: true');",
+    "  console.log('INSTRUCTION: In a private chat with the bot, send only this 4-digit code. In groups with privacy enabled, send @botname <code> instead.');",
     "  console.log('=== END ===');",
     "  process.exit(0);",
     "}",
@@ -1451,6 +1818,9 @@ function nanoclawWaitAndWireTelegramPairingScript(): string {
     "import { runMigrations } from './dist/db/migrations/index.js';",
     "import { getAllAgentGroups } from './dist/db/agent-groups.js';",
     "import { createMessagingGroupAgent, getMessagingGroupAgentByPair, getMessagingGroupByPlatform } from './dist/db/messaging-groups.js';",
+    "import { addMember } from './dist/modules/permissions/db/agent-group-members.js';",
+    "import { getUserRoles, grantRole, hasAnyOwner } from './dist/modules/permissions/db/user-roles.js';",
+    "import { upsertUser } from './dist/modules/permissions/db/users.js';",
     "const storePath = path.join(DATA_DIR, 'telegram-pairings.json');",
     "const waitMs = Math.max(60000, Number(process.env.ARMORER_NANOCLAW_TELEGRAM_PAIRING_WAIT_MS || 600000));",
     "const deadline = Date.now() + waitMs;",
@@ -1473,6 +1843,24 @@ function nanoclawWaitAndWireTelegramPairingScript(): string {
     "  console.log('[armorer] Telegram paired, but NanoClaw agent group wiring is not ready yet.');",
     "  process.exit(0);",
     "}",
+    "function telegramUserId(raw) {",
+    "  const value = String(raw || '').trim();",
+    "  if (!value) return '';",
+    "  return value.startsWith('telegram:') ? value : `telegram:${value}`;",
+    "}",
+    "const paired = consumed.consumed || {};",
+    "const userId = telegramUserId(paired.adminUserId) || (paired.isGroup ? '' : String(paired.platformId || '').trim());",
+    "if (!userId) {",
+    "  console.log('[armorer] Telegram paired, but NanoClaw could not resolve the paired user identity yet.');",
+    "  process.exit(0);",
+    "}",
+    "const displayName = String(paired.name || process.env.NANOCLAW_DISPLAY_NAME || process.env.USER || 'Telegram user');",
+    "upsertUser({ id: userId, kind: 'telegram', display_name: displayName, created_at: new Date().toISOString() });",
+    "const existingRoles = getUserRoles(userId);",
+    "if (!hasAnyOwner() && !existingRoles.some((role) => role.role === 'owner' && role.agent_group_id === null)) {",
+    "  grantRole({ user_id: userId, role: 'owner', agent_group_id: null, granted_by: null, granted_at: new Date().toISOString() });",
+    "}",
+    "addMember({ user_id: userId, agent_group_id: agentGroup.id, added_by: null, added_at: new Date().toISOString() });",
     "if (!getMessagingGroupAgentByPair(group.id, agentGroup.id)) {",
     "  createMessagingGroupAgent({",
     "    id: `mga-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,",
@@ -1487,7 +1875,7 @@ function nanoclawWaitAndWireTelegramPairingScript(): string {
     "    created_at: new Date().toISOString(),",
     "  });",
     "}",
-    "console.log(`[armorer] Wired Telegram ${group.platform_id} to NanoClaw agent group ${agentGroup.id}.`);",
+    "console.log(`[armorer] Wired Telegram ${group.platform_id} to NanoClaw agent group ${agentGroup.id} for ${userId}.`);",
     "NODE"
   ].join("\n");
 }

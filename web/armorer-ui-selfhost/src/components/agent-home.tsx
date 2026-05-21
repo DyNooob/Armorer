@@ -68,7 +68,7 @@ type UiAction = {
   run_id?: string;
   message?: string;
   prompt?: string;
-  options?: string[];
+  options?: Array<string | { title?: string; label?: string; value?: string; description?: string }>;
   choices?: Array<string | { title?: string; label?: string; value?: string; description?: string }>;
   sensitive?: boolean;
   title?: string;
@@ -77,12 +77,23 @@ type UiAction = {
   items?: Array<{ label?: string; value?: string; status?: string }>;
   confirmLabel?: string;
   cancelLabel?: string;
+  setupAgent?: string;
+  setupNextAction?: string;
+  setupDraft?: Record<string, unknown>;
+};
+
+type UiActionChoice = {
+  key: string;
+  label: string;
+  value: string;
+  description?: string;
 };
 
 type ChatIntent = {
   type: string;
   agent?: string;
   alias?: string;
+  [key: string]: unknown;
 };
 
 type SendManagerPromptOptions = {
@@ -570,11 +581,111 @@ function actionMessage(action: UiAction | null): string {
   return String(action?.message || action?.prompt || "Provide input");
 }
 
-function actionChoices(action: UiAction | null): string[] {
-  const options = action?.options || action?.choices || [];
-  return options
-    .map((entry) => typeof entry === "string" ? entry : String(entry.value || entry.label || entry.title || "").trim())
-    .filter(Boolean);
+function choiceKey(label: string, value: string, index: number): string {
+  const source = `${label}\u0000${value}`;
+  let hash = 0;
+  for (let i = 0; i < source.length; i += 1) {
+    hash = ((hash << 5) - hash + source.charCodeAt(i)) | 0;
+  }
+  return `choice-${index}-${Math.abs(hash).toString(36)}`;
+}
+
+function actionChoices(action: UiAction | null): UiActionChoice[] {
+  const options = action?.options?.length ? action.options : action?.choices || [];
+  const seen = new Set<string>();
+  const choices: UiActionChoice[] = [];
+
+  options.forEach((entry, index) => {
+    const label = typeof entry === "string"
+      ? entry.trim()
+      : String(entry.title || entry.label || entry.value || "").trim();
+    const value = typeof entry === "string"
+      ? entry.trim()
+      : String(entry.value || entry.label || entry.title || "").trim();
+    const description = typeof entry === "string" ? "" : String(entry.description || "").trim();
+    if (!label || !value) return;
+
+    const dedupeKey = `${label}\u0000${value}`;
+    if (seen.has(dedupeKey)) return;
+    seen.add(dedupeKey);
+    choices.push({
+      key: choiceKey(label, value, index),
+      label,
+      value,
+      ...(description ? { description } : {}),
+    });
+  });
+
+  return choices;
+}
+
+function parseMaybeJsonObject(value: unknown): Record<string, unknown> {
+  if (value && typeof value === "object" && !Array.isArray(value)) return value as Record<string, unknown>;
+  if (typeof value !== "string") return {};
+  try {
+    const parsed = JSON.parse(value);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {};
+  } catch {
+    return {};
+  }
+}
+
+function setupWorkflowDraft(workflow: Record<string, unknown>): Record<string, unknown> {
+  const selected = parseMaybeJsonObject(workflow.selected);
+  const review = parseMaybeJsonObject(workflow.review);
+  if (Object.keys(selected).length) return selected;
+  return review;
+}
+
+function toolResultText(event: AgentRunEventPayload): string {
+  const payload = event.payload && typeof event.payload === "object" ? event.payload : {};
+  const result = payload.result && typeof payload.result === "object" ? payload.result as Record<string, unknown> : {};
+  const content = Array.isArray(result.content) ? result.content : [];
+  const firstText = content
+    .map((entry) => entry && typeof entry === "object" ? String((entry as Record<string, unknown>).text || "") : "")
+    .find((text) => text.trim());
+  return firstText || "";
+}
+
+function setupWorkflowActionFromRunEvent(event: AgentRunEventPayload): UiAction | null {
+  if (String(event.category || "") !== "tool_result") return null;
+  const payload = event.payload && typeof event.payload === "object" ? event.payload : {};
+  const toolName = String(payload.toolName || payload.tool_name || "").trim();
+  if (toolName !== "armorer_agent_setup_workflow") return null;
+
+  const workflow = parseMaybeJsonObject(toolResultText(event));
+  if (!workflow.ok || workflow.apply_allowed === true) return null;
+  const question = String(workflow.question || "").trim();
+  if (!question) return null;
+  const choices: NonNullable<UiAction["choices"]> = Array.isArray(workflow.choices)
+    ? workflow.choices as NonNullable<UiAction["choices"]>
+    : [];
+  const nextAction = String(workflow.next_action || "").trim().toLowerCase();
+  const setupAgent = String(workflow.agent || "").trim();
+  const setupDraft = setupWorkflowDraft(workflow);
+  const setupFields = {
+    ...(setupAgent ? { setupAgent } : {}),
+    ...(nextAction ? { setupNextAction: nextAction } : {}),
+    setupDraft,
+  };
+
+  if (nextAction === "review") {
+    return {
+      type: "setup_review",
+      prompt: question,
+      summary: "Review these values before Armorer applies setup.",
+      review: parseMaybeJsonObject(workflow.review),
+      choices,
+      ...setupFields,
+    };
+  }
+
+  return {
+    type: choices.length ? "select" : "text_input",
+    prompt: question,
+    choices,
+    ...setupFields,
+  };
 }
 
 function providerFromNanoClawPrompt(text: string): string {
@@ -742,6 +853,8 @@ function agentRunProgressLine(event: AgentRunEventPayload): string {
   const status = String(payload.status || result.status || "").trim().toLowerCase();
   const isError = Boolean(payload.isError || result.error || result.ok === false);
 
+  if (category === "transport_error") return message || "Flue transport failed.";
+  if (category === "debug") return agentRunDebugLine(event);
   if (category === "tool_start") return toolStartLine(toolName);
   if (category === "tool_result") {
     if (isError) return `${humanToolName(toolName)} needs attention.`;
@@ -767,6 +880,23 @@ function agentRunProgressLine(event: AgentRunEventPayload): string {
     return "";
   }
   return "";
+}
+
+function agentRunDebugLine(event: AgentRunEventPayload): string {
+  const payload = event.payload && typeof event.payload === "object" ? event.payload : {};
+  const stage = String(payload.stage || "").trim();
+  const message = String(event.message || "").trim();
+  if (!stage) return message ? `Debug: ${message}` : "Recorded debug details.";
+  return `Debug: ${stage.replace(/_/g, " ")}.`;
+}
+
+function agentRunDiagnosticDetail(event: AgentRunEventPayload): string {
+  const message = String(event.message || "").trim();
+  const payload = event.payload && typeof event.payload === "object" ? event.payload : {};
+  const json = JSON.stringify(payload, null, 2);
+  const body = json.length > 6000 ? `${json.slice(0, 6000)}\n... truncated` : json;
+  if (!body || body === "{}") return message;
+  return `${message || "Diagnostic event"}\n\n\`\`\`json\n${body}\n\`\`\``;
 }
 
 function agentRunThinkingLine(event: AgentRunEventPayload): string {
@@ -1045,12 +1175,17 @@ export function AgentHome() {
     const target = targetSessionId.trim();
     const text = assistantText.trim();
     if (!target || !text || !/\bnanoclaw\b/i.test(text)) return;
-    if (!/\b(provider|model|model id|channel|telegram|slack|discord|credential|api key|secret|token|timezone|time zone)\b/i.test(text)) return;
+    if (!/\b(provider|model|model id|channel|telegram|slack|discord|credential|api key|secret|token|timezone|time zone|review|apply setup|applies it)\b/i.test(text)) return;
     try {
       const res = await authorizedFetch("/api/nanoclaw/setup?agent=nanoclaw", { cache: "no-store" }, { token, onTokenChange: setToken });
       const setup = await res.json().catch(() => null) as NanoClawSetupPayload | null;
       const action = guidedNanoClawSetupAction(text, setup);
-      if (action) setManagerSessionAction(target, action);
+      if (action) {
+        setManagerPendingActions((current) => {
+          if (current[target]?.setupNextAction) return current;
+          return { ...current, [target]: action };
+        });
+      }
     } catch {}
   };
 
@@ -1628,11 +1763,11 @@ export function AgentHome() {
     };
     activeRunWatchers.current.set(id, stop);
 
-    const appendProgress = (text: string) => {
+    const appendProgress = (text: string, detail?: string) => {
       const clean = text.replace(/\s+/g, " ").trim();
       if (!clean || clean === lastProgressLine) return;
       lastProgressLine = clean;
-      updateWorkstream(clean);
+      updateWorkstream(clean, false, detail);
     };
     const updateAssistantStream = (text: string) => {
       const clean = text.trim();
@@ -1645,10 +1780,11 @@ export function AgentHome() {
         return next;
       });
     };
-    const updateWorkstream = (line: string, done = false) => {
+    const updateWorkstream = (line: string, done = false, detail?: string) => {
       const clean = line.replace(/\s+/g, " ").trim();
       if (!clean) return;
-      if (!workstreamDetails.includes(clean)) workstreamDetails = [...workstreamDetails, clean].slice(-12);
+      const detailText = (detail || clean).trim();
+      if (detailText && !workstreamDetails.includes(detailText)) workstreamDetails = [...workstreamDetails, detailText].slice(-12);
       const details = workstreamDetails.join("\n");
       updateManagerSessionMessages(targetSessionId, (messages) => {
         const index = messages.findIndex((message) => message.streamId === workstreamStreamId);
@@ -1691,6 +1827,10 @@ export function AgentHome() {
       }
       flushBuffers();
       const progress = agentRunProgressLine(event);
+      if (category === "transport_error" || category === "debug") {
+        if (progress) appendProgress(progress, agentRunDiagnosticDetail(event));
+        return;
+      }
       if (category === "final") {
         const runtimeNotice = codexSessionRuntimeNotice(message);
         if (runtimeNotice) {
@@ -1699,9 +1839,15 @@ export function AgentHome() {
           return;
         }
         updateWorkstream("Finished.", true);
-        assistantTextSoFar = message;
-        updateAssistantStream(message);
+        if (!assistantTextSoFar.trim() || message.length > assistantTextSoFar.trim().length) {
+          assistantTextSoFar = message;
+          updateAssistantStream(message);
+        }
         void maybeOfferNanoClawSetupChoices(targetSessionId, message);
+      } else if (category === "tool_result") {
+        const setupAction = setupWorkflowActionFromRunEvent(event);
+        if (setupAction) setManagerSessionAction(targetSessionId, setupAction);
+        if (progress) appendProgress(progress);
       } else if (progress) {
         appendProgress(progress);
       }
@@ -2137,18 +2283,44 @@ export function AgentHome() {
               actionLabel={actionLabel}
               actionPrompt={actionPrompt}
               actionOptions={actionOptions}
-              onSelect={(option) => {
+              onSelect={(choice) => {
                 setManagerSessionAction(sessionIdRef.current || sessionId, null);
-                void sendManagerPrompt(`UI selection: ${option}`);
+                void sendManagerPrompt(`UI setup selection: ${choice.label}`, {
+                  displayText: `UI selection: ${choice.label}`,
+                  intent: {
+                    type: "setup_workflow_action",
+                    agent: pendingAction.setupAgent || "nanoclaw",
+                    next_action: pendingAction.setupNextAction || "",
+                    selected_value: choice.value,
+                    selected_label: choice.label,
+                    draft: pendingAction.setupDraft || {},
+                  },
+                });
               }}
               onConfirm={(accepted) => {
                 setManagerSessionAction(sessionIdRef.current || sessionId, null);
-                void sendManagerPrompt(`UI confirmation: ${accepted ? "yes" : "no"}`);
+                void sendManagerPrompt(`UI setup confirmation: ${accepted ? "yes" : "no"}`, {
+                  displayText: `UI confirmation: ${accepted ? "yes" : "no"}`,
+                  intent: {
+                    type: "setup_workflow_action",
+                    agent: pendingAction.setupAgent || "nanoclaw",
+                    next_action: pendingAction.setupNextAction || "",
+                    confirmed: accepted,
+                    draft: pendingAction.setupDraft || pendingAction.review || {},
+                  },
+                });
               }}
               onSecretSubmit={(value) => {
                 setManagerSessionAction(sessionIdRef.current || sessionId, null);
                 void sendManagerPrompt(`Sensitive value provided for: ${actionPrompt}`, {
                   displayText: `${actionPrompt}\n[secret provided]`,
+                  intent: {
+                    type: "setup_workflow_action",
+                    agent: pendingAction.setupAgent || "nanoclaw",
+                    next_action: pendingAction.setupNextAction || "",
+                    selected_value: "secret",
+                    draft: pendingAction.setupDraft || {},
+                  },
                   sensitiveInput: { label: actionPrompt, value },
                 });
               }}
@@ -3299,8 +3471,8 @@ function PendingActionPanel({
   action: UiAction;
   actionLabel: string;
   actionPrompt: string;
-  actionOptions: string[];
-  onSelect: (option: string) => void;
+  actionOptions: UiActionChoice[];
+  onSelect: (choice: UiActionChoice) => void;
   onConfirm: (accepted: boolean) => void;
   onSecretSubmit: (value: string) => void;
 }) {
@@ -3338,9 +3510,10 @@ function PendingActionPanel({
       ) : null}
       {isChoice ? (
         <div className="mt-4 flex flex-wrap gap-2">
-          {actionOptions.map((option) => (
-            <button key={option} type="button" onClick={() => onSelect(option)} className="rounded-full bg-emerald-200 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-100">
-              {option}
+          {actionOptions.map((choice) => (
+            <button key={choice.key} type="button" onClick={() => onSelect(choice)} className="rounded-2xl bg-emerald-200 px-4 py-2 text-left text-xs font-semibold text-zinc-950 hover:bg-emerald-100">
+              <span className="block">{choice.label}</span>
+              {choice.description ? <span className="mt-1 block max-w-64 text-[11px] font-medium leading-4 text-zinc-700">{choice.description}</span> : null}
             </button>
           ))}
         </div>
@@ -3348,10 +3521,10 @@ function PendingActionPanel({
       {actionLabel === "confirm" || isSetupReview ? (
         <div className="mt-4 flex flex-wrap gap-2">
           <button type="button" onClick={() => onConfirm(true)} className="rounded-full bg-emerald-200 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-100">
-            Confirm
+            {isSetupReview ? actionOptions[0]?.label || "Apply setup" : "Confirm"}
           </button>
           <button type="button" onClick={() => onConfirm(false)} className="rounded-full border border-zinc-700 px-4 py-2 text-xs font-semibold text-zinc-100 hover:bg-zinc-900">
-            Not yet
+            {isSetupReview ? actionOptions[1]?.label || "Change something" : "Not yet"}
           </button>
         </div>
       ) : null}
