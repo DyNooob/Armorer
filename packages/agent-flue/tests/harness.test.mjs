@@ -320,6 +320,25 @@ test("completed retry supersedes an earlier failed linked job", () => {
   assert.equal(unresolvedFailedLinkedJobId(jobs), "");
 });
 
+test("failed runtime job is not superseded by completed setup job", () => {
+  const jobs = [
+    {
+      link: { job_id: "failed-run", job_type: "run_agent", agent: "nanoclaw" },
+      job: { job_id: "failed-run", type: "run_agent", status: "failed" },
+      status: "failed",
+      purpose: "run_agent:nanoclaw"
+    },
+    {
+      link: { job_id: "completed-setup", job_type: "nanoclaw_setup", agent: "nanoclaw" },
+      job: { job_id: "completed-setup", type: "nanoclaw_setup", status: "completed" },
+      status: "completed",
+      purpose: "nanoclaw_setup:nanoclaw"
+    }
+  ];
+
+  assert.equal(unresolvedFailedLinkedJobId(jobs), "failed-run");
+});
+
 test("NanoClaw Telegram pairing code is treated as waiting for user", () => {
   const job = {
     job_id: "pairing",

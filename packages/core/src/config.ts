@@ -78,6 +78,7 @@ export interface VaultPayload {
 
 export const ARMORER_TELEGRAM_BOT_TOKEN_KEY = "ARMORER_TELEGRAM_BOT_TOKEN";
 export const LEGACY_TELEGRAM_BOT_TOKEN_KEY = "TELEGRAM_BOT_TOKEN";
+export const ARMORER_RECOVERY_ENABLED_KEY = "ARMORER_RECOVERY_ENABLED";
 export const TELEGRAM_TOKEN_ALREADY_OWNED = "telegram_token_already_owned";
 
 export type TelegramTokenOwnerType = "armorer" | "installed_agent";
@@ -214,6 +215,10 @@ export class ArmorerConfigStore {
     if (!env.Armorer_MODEL && !env.ARMORER_MODEL && !process.env.Armorer_MODEL && !process.env.ARMORER_MODEL) {
       env.Armorer_MODEL = defaultModel;
       env.ARMORER_MODEL = defaultModel;
+      changed = true;
+    }
+    if (!env[ARMORER_RECOVERY_ENABLED_KEY] && process.env[ARMORER_RECOVERY_ENABLED_KEY] === undefined) {
+      env[ARMORER_RECOVERY_ENABLED_KEY] = "1";
       changed = true;
     }
     if (changed) await writeEnvFile(this.envPath, env);
@@ -1335,6 +1340,10 @@ function boolSetting(value: unknown, defaultValue = false): boolean {
   if (value === undefined || value === null || value === "") return defaultValue;
   if (typeof value === "boolean") return value;
   return !["0", "false", "off", "no", ""].includes(String(value).trim().toLowerCase());
+}
+
+export function armorerRecoveryEnabled(value = process.env[ARMORER_RECOVERY_ENABLED_KEY]): boolean {
+  return boolSetting(value ?? "1", true);
 }
 
 function splitList(value: unknown): string[] {

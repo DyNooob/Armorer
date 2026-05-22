@@ -12,7 +12,7 @@ import {
   Sparkles,
   Waypoints,
 } from "lucide-react";
-import { writeSeenAlertsTimestamp } from "@/lib/alert-state";
+import { writeSeenAlertsTimestamp, writeSeenRecoveryAlertsTimestamp } from "@/lib/alert-state";
 import { authorizedFetch } from "@/lib/authed-fetch";
 import { loadInitialUiToken } from "@/lib/ui-token";
 
@@ -167,6 +167,7 @@ function StatCard({
 
 export default function AlertsPage() {
   const [alerts, setAlerts] = useState<AlertsPayload | null>(null);
+  const [activeTab, setActiveTab] = useState<"guard" | "recovery">("guard");
   const [sort, setSort] = useState<"criticality" | "time">("criticality");
   const [feedback, setFeedback] = useState<Record<string, string>>({});
   const [token, setToken] = useState("");
@@ -176,14 +177,16 @@ export default function AlertsPage() {
   }, []);
 
   useEffect(() => {
-    authorizedFetch(`/api/alerts?sort=${encodeURIComponent(sort)}`, { cache: "no-store" }, { token, onTokenChange: setToken })
+    const path = activeTab === "recovery" ? "/api/alerts/recovery" : `/api/alerts?sort=${encodeURIComponent(sort)}`;
+    authorizedFetch(path, { cache: "no-store" }, { token, onTokenChange: setToken })
       .then((r) => r.json())
       .then((payload) => {
         setAlerts(payload);
-        writeSeenAlertsTimestamp(payload?.latest_alert_at);
+        if (activeTab === "recovery") writeSeenRecoveryAlertsTimestamp(payload?.latest_alert_at);
+        else writeSeenAlertsTimestamp(payload?.latest_alert_at);
       })
       .catch(() => setAlerts(null));
-  }, [sort, token]);
+  }, [activeTab, sort, token]);
 
   const items = alerts?.items || [];
 
@@ -242,6 +245,22 @@ export default function AlertsPage() {
             <p className="mt-4 max-w-3xl text-[15px] leading-8 text-zinc-300">
               Review the most important incidents first, see where Armorer intervened, and follow alerts from detection to disposition.
             </p>
+            <div className="mt-5 flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={() => setActiveTab("guard")}
+                className={`rounded-lg border px-3 py-2 text-sm font-medium transition ${activeTab === "guard" ? "border-red-500/30 bg-red-500/10 text-red-100" : "border-zinc-800 bg-zinc-900/70 text-zinc-300 hover:border-zinc-700"}`}
+              >
+                Guard
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab("recovery")}
+                className={`rounded-lg border px-3 py-2 text-sm font-medium transition ${activeTab === "recovery" ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-100" : "border-zinc-800 bg-zinc-900/70 text-zinc-300 hover:border-zinc-700"}`}
+              >
+                Recovery
+              </button>
+            </div>
             <div className="mt-6 grid gap-3 md:grid-cols-2 xl:grid-cols-4">
               <StatCard
                 label="Open incidents"
@@ -323,7 +342,7 @@ export default function AlertsPage() {
       <section className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <div className="text-[11px] uppercase tracking-[0.24em] text-zinc-500">Queue view</div>
-          <h2 className="mt-2 text-2xl font-semibold tracking-tight text-zinc-50">Incident stream</h2>
+          <h2 className="mt-2 text-2xl font-semibold tracking-tight text-zinc-50">{activeTab === "recovery" ? "Recovery stream" : "Incident stream"}</h2>
           <p className="mt-1 text-sm leading-7 text-zinc-400">
             Sorted for either operator urgency or clean chronological playback.
           </p>
@@ -462,6 +481,7 @@ export default function AlertsPage() {
                       {item.incident_marker || "No marker persisted"}
                     </div>
                   </div>
+                  {activeTab === "guard" ? (
                   <div className="rounded-[24px] border border-zinc-800/90 bg-zinc-950/60 p-5">
                     <div className="text-[11px] uppercase tracking-[0.22em] text-zinc-500">Learning Loop</div>
                     <div className="mt-4 grid gap-2 sm:grid-cols-2">
@@ -472,6 +492,7 @@ export default function AlertsPage() {
                     </div>
                     {feedback[item.id] ? <div className="mt-3 text-xs text-zinc-400">{feedback[item.id]}</div> : null}
                   </div>
+                  ) : null}
                 </div>
               </div>
             </article>

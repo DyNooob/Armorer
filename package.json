@@ -11,6 +11,8 @@
     "gateway:ensure": "node scripts/ensure-gateway.mjs",
     "gateway:test": "node scripts/test-ensure-gateway.mjs",
     "native:ensure": "node scripts/ensure-native-deps.mjs",
+    "managed-node:install": "node scripts/install-managed-node.mjs",
+    "postinstall": "node scripts/install-managed-node.mjs --quiet",
     "armorer": "node scripts/run-armorer-cli.mjs",
     "test": "pnpm gateway:ensure && node scripts/ensure-native-deps.mjs && pnpm --filter @armorer/shared test && pnpm --filter @armorer/core test && pnpm --filter @armorer/agent-flue test",
     "test:connections": "pnpm --filter @armorer/shared build && pnpm --filter @armorer/core build && pnpm --filter @armorer/agent-flue build && node scripts/run-managed-command.mjs node --test packages/core/tests/connections.test.mjs packages/core/tests/connections.integration.test.mjs",
@@ -24,7 +26,8 @@
   },
   "pnpm": {
     "overrides": {
-      "next>postcss": "8.5.12"
+      "next>postcss": "8.5.12",
+      "qs": "6.15.2"
     },
     "onlyBuiltDependencies": [
       "better-sqlite3"

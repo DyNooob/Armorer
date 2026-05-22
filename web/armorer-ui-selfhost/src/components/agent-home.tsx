@@ -33,6 +33,7 @@ import {
 import { isTerminalAgentRunStatus } from "@armorer/shared";
 import { authorizedFetch } from "@/lib/authed-fetch";
 import { CodexLoginCard } from "@/components/codex-login-card";
+import { RecoveryCapsule, type RecoveryChain } from "@/components/chat/RecoveryCapsule";
 import { loadInitialUiToken } from "@/lib/ui-token";
 
 const CHAT_SESSION_KEY = "armorer.chatSessionId";
@@ -58,9 +59,11 @@ type ChatMessage = {
   role: "user" | "assistant" | "system";
   text: string;
   streamId?: string;
-  kind?: "thinking" | "workstream";
+  kind?: "thinking" | "workstream" | "recovery";
   details?: string;
   done?: boolean;
+  recoveryRunId?: string;
+  recoveryChain?: RecoveryChain;
 };
 
 type UiAction = {
@@ -120,6 +123,7 @@ type ChatResponse = {
   ui_action?: UiAction;
   status?: string;
   data?: { run_id?: string };
+  recovery_chain?: RecoveryChain;
   runtime?: {
     node?: string;
     exec_path?: string;
@@ -1745,11 +1749,18 @@ export function AgentHome() {
     const history = originSessionId === sessionIdRef.current
       ? managerMessagesRef.current
       : managerSessionsRef.current.find((entry) => entry.id === originSessionId)?.messages || [];
+    const recoveryRunId = typeof crypto !== "undefined" && "randomUUID" in crypto
+      ? crypto.randomUUID()
+      : `recovery-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
 
     setManagerSessionBusy(originSessionId, true);
     forceNextScrollRef.current = true;
     if (options.appendUserMessage !== false) {
-      updateManagerSessionMessages(originSessionId, (messages) => [...messages, { role: "user", text: displayText }], { forceScroll: true });
+      updateManagerSessionMessages(originSessionId, (messages) => [
+        ...messages,
+        { role: "user", text: displayText },
+        { role: "system", kind: "recovery", text: "", recoveryRunId, streamId: `recovery:${recoveryRunId}` },
+      ], { forceScroll: true });
     }
     setManagerPrompt("");
     revealContextAfterUserMessage();
@@ -1763,6 +1774,7 @@ export function AgentHome() {
           displayText,
           surface: "manager",
           sessionId: originSessionId,
+          runId: recoveryRunId,
           history: redactedHistory(history),
           ...(options.intent ? { intent: options.intent } : {}),
           ...(options.sensitiveInput ? { sensitiveInput: options.sensitiveInput } : {}),
@@ -1781,6 +1793,15 @@ export function AgentHome() {
         return;
       }
       const runId = String(data?.ui_action?.run_id || data?.data?.run_id || "").trim();
+      if (data?.recovery_chain?.triggered) {
+        updateManagerSessionMessages(originSessionId, (messages) => {
+          const index = messages.findIndex((message) => message.streamId === `recovery:${recoveryRunId}`);
+          if (index === -1) return [...messages, { role: "system", kind: "recovery", text: "", recoveryRunId, recoveryChain: data.recovery_chain }];
+          const next = [...messages];
+          next[index] = { ...next[index], recoveryChain: data.recovery_chain };
+          return next;
+        }, { persist: false });
+      }
       if (runId) {
         setManagerSessionAction(originSessionId, null);
         watchManagerRun(runId, originSessionId);
@@ -3256,6 +3277,7 @@ function MarkdownMessage({ text, darkText = false }: { text: string; darkText?: 
 }
 
 function MessageEvent({ message, speaker }: { message: ChatMessage; speaker: string }) {
+  if (message.kind === "recovery") return <RecoveryCapsule runId={message.recoveryRunId || ""} initialChain={message.recoveryChain} />;
   if (message.kind === "workstream") return <WorkstreamDisclosure message={message} />;
   if (message.kind === "thinking") return <ThinkingDisclosure message={message} />;
   if (message.role === "system") return <SystemDisclosure message={message} />;

@@ -226,6 +226,32 @@ export function armorerVaultCustomSecretKey(name: string): string {
   return `ARMORER_CUSTOM_${normalized}_SECRET`;
 }
 
+export async function vaultReadRescueCredential(ref: string, options: ArmorerVaultOptions = {}): Promise<string> {
+  const parsed = parseRescueCredentialRef(ref);
+  const store = new ArmorerVaultStore(options);
+  return store.getSecret(parsed.key);
+}
+
+function parseRescueCredentialRef(ref: string): { key: string } {
+  const raw = String(ref || "").trim();
+  if (!raw.startsWith("armorer-vault://")) throw new Error("Rescue credentials must use armorer-vault:// refs.");
+  const path = raw.slice("armorer-vault://".length).replace(/^\/+/, "");
+  const parts = path.split("/").map((part) => part.trim()).filter(Boolean);
+  if (parts[0] !== "rescue" || parts.length !== 2) {
+    throw new Error("Rescue credential refs must be scoped as armorer-vault://rescue/<provider>.");
+  }
+  const forbidden = new Set(["subagent", "subagents", "installed_agent", "installed-agent", "agent", "agents", "nanoclaw", "openclaw"]);
+  if (parts.some((part) => forbidden.has(part.toLowerCase()))) {
+    throw new Error("Rescue credentials cannot be scoped under a subagent or installed-agent path.");
+  }
+  const normalized = parts[1]
+    .toUpperCase()
+    .replace(/[^A-Z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+  if (!normalized) throw new Error("Rescue credential provider is required.");
+  return { key: `ARMORER_RESCUE_${normalized}_SECRET` };
+}
+
 function repoRoot(): string {
   return resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
 }

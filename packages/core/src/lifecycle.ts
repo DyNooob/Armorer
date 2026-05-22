@@ -14,6 +14,7 @@ import {
   nanoclawManagedRuntimeScript,
   nanoclawMaterializeLocalSecretsScript,
   nanoclawScrubLocalSecretsScript,
+  nanoclawShortSocketPatchAndBuildScript,
   nanoclawShortSocketPatchScript,
   nanoclawSocketEnv
 } from "./nanoclaw-runtime.js";
@@ -246,9 +247,10 @@ async function startHostProcessRunJob(app: AppRegistryEntry, options: LifecycleJ
   const statePath = join(hostStateDir, `${app.name}.json`);
   const background = mode !== "interactive" && mode !== "foreground";
   const nanoclaw = isNanoclawApp(app);
+  const nanoclawRunsCompiledDist = /\bdist\/index\.js\b/.test(command);
   const nanoclawBackgroundPrep = nanoclaw
     ? [
-        nanoclawShortSocketPatchScript(),
+        nanoclawRunsCompiledDist ? nanoclawShortSocketPatchAndBuildScript() : nanoclawShortSocketPatchScript(),
         runtimeEnv.TELEGRAM_BOT_TOKEN ? "nanoclaw_scrub_local_secrets(){\n" + nanoclawScrubLocalSecretsScript() + "\n}\ntrap nanoclaw_scrub_local_secrets EXIT" : "",
         runtimeEnv.TELEGRAM_BOT_TOKEN ? nanoclawMaterializeLocalSecretsScript() : "",
         nanoclawManagedRuntimeScript({
@@ -258,6 +260,7 @@ async function startHostProcessRunJob(app: AppRegistryEntry, options: LifecycleJ
           statePath,
           logPath,
           command,
+          nativeModules: ["better-sqlite3"],
           forceRestart: false
         })
       ].filter(Boolean)

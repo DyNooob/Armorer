@@ -13,7 +13,8 @@
   "dependencies": {
     "@armorer/shared": "workspace:*",
     "better-sqlite3": "^12.10.0",
-    "yaml": "^2.9.0"
+    "yaml": "^2.9.0",
+    "zod": "^4.4.3"
   },
   "devDependencies": {
     "@types/better-sqlite3": "^7.6.13"

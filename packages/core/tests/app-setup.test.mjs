@@ -69,7 +69,9 @@ test("NanoClaw setup stores provider credentials in Armorer Vault", async () => 
     const setupJob = await storage.readJob(applied.job_id);
     assert.ok(setupJob);
     assert.match(setupJob.command, /armorer_wait_nanoclaw_socket/);
-    assert.match(setupJob.command, /node dist\/index\.js/);
+    assert.match(setupJob.command, /ARMORER_NANOCLAW_NODE_RESOLVED.*node.*dist\/index\.js/);
+    assert.match(setupJob.command, /armorer_verify_native/);
+    assert.match(setupJob.command, /\$_armorer_node.*require.*better-sqlite3/);
     assert.match(setupJob.command, /\.armorer-run\.pid/);
     assert.match(setupJob.command, /host_processes\/nanoclaw\.json/);
     assert.match(setupJob.command, /NanoClaw setup verification complete; daemon is running/);
@@ -512,7 +514,9 @@ test("NanoClaw Telegram pairing restarts runtime with token before scrubbing loc
     const command = job.command;
     assert.match(command, /Restarting NanoClaw so Telegram credentials are loaded/);
     assert.match(command, /armorer_wait_nanoclaw_socket/);
-    assert.match(command, /nohup bash -c 'exec node dist\/index\.js'/);
+    assert.match(command, /ARMORER_NANOCLAW_NODE_RESOLVED.*node.*dist\/index\.js/);
+    assert.match(command, /armorer_verify_native/);
+    assert.match(command, /\$_armorer_node.*require.*better-sqlite3/);
     assert.match(command, /NanoClaw daemon did not open CLI socket/);
     assert.match(command, /createPairing/);
     assert.match(command, /createMessagingGroupAgent/);
@@ -530,11 +534,12 @@ test("NanoClaw Telegram pairing restarts runtime with token before scrubbing loc
     assert.match(command, /groups with privacy enabled, send @botname <code> instead/);
     assert.match(command, /ARMORER_NANOCLAW_TELEGRAM_PAIRING_WAIT_MS \|\| 600000/);
     assert.match(command, /send the exact NanoClaw code shown above/);
-    const nohupIndex = command.indexOf("nohup bash -c 'exec node dist/index.js'");
+    const spawnIndex = command.indexOf("const child = spawn(command");
     const postStartScrubIndex = command.lastIndexOf("Scrubbed local NanoClaw secret files");
-    assert.ok(command.indexOf("bash setup/add-telegram.sh") < command.indexOf("nohup bash -c 'exec node dist/index.js'"));
+    assert.ok(spawnIndex > -1, "detached daemon spawn not found in command");
+    assert.ok(command.indexOf("bash setup/add-telegram.sh") < spawnIndex);
     assert.ok(command.indexOf("Materialized NanoClaw Telegram token for startup") < command.indexOf("bash setup/add-telegram.sh"));
-    assert.ok(nohupIndex < postStartScrubIndex);
+    assert.ok(spawnIndex < postStartScrubIndex);
     assert.ok(postStartScrubIndex < command.indexOf("createPairing"));
     assert.ok(command.indexOf("createPairing") < command.indexOf("createMessagingGroupAgent"));
   } finally {
@@ -1365,8 +1370,11 @@ test("NanoClaw setup rejects custom provider secrets without a managed provider 
 });
 
 function extractNanoclawProviderAddonNodePatch(command) {
-  const startMarker = "node --input-type=module <<'NODE'";
-  const start = command.indexOf(startMarker);
+  const contentMarker = "ensureDockerMountRealpathPatch();";
+  const contentIndex = command.indexOf(contentMarker);
+  assert.notEqual(contentIndex, -1);
+  const startMarker = "<<'NODE'";
+  const start = command.lastIndexOf(startMarker, contentIndex);
   assert.notEqual(start, -1);
   let contentStart = start + startMarker.length;
   if (command.startsWith("\\n", contentStart)) contentStart += 2;
@@ -1561,7 +1569,7 @@ function runNodePatchScript(cwd, script) {
 async function writeNanoclawRepairFixture(installDir) {
   await mkdir(join(installDir, "dist", "db", "migrations"), { recursive: true });
   await mkdir(join(installDir, "dist", "modules", "permissions", "db"), { recursive: true });
-  await symlink(join(process.cwd(), "node_modules"), join(installDir, "node_modules"), "dir");
+  await symlink(join(process.cwd(), "packages", "core", "node_modules"), join(installDir, "node_modules"), "dir");
   await writeFile(join(installDir, "dist", "config.js"), "export const DATA_DIR = new URL('../data/', import.meta.url).pathname;\n");
   await writeFile(
     join(installDir, "dist", "db", "connection.js"),

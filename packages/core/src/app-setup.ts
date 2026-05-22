@@ -18,7 +18,7 @@ import {
   nanoclawManagedRuntimeScript,
   nanoclawMaterializeLocalSecretsScript,
   nanoclawScrubLocalSecretsScript,
-  nanoclawShortSocketPatchScript,
+  nanoclawShortSocketPatchAndBuildScript,
   nanoclawSocketEnv
 } from "./nanoclaw-runtime.js";
 import { compatibleManagedNodeEnv } from "./node-runtime.js";
@@ -684,8 +684,7 @@ export async function applyNanoclawSetup(agent: string, payload: JsonRecord, opt
       provider === "codex" ? "printf '%s\\n' '[armorer] Container image prepared by Codex provider add-on.'" : nanoclawEnsureContainerScript(),
       nanoclawEnsureCliAgentScript(displayName, envWrites.NANOCLAW_AGENT_NAME),
       nanoclawSyncProviderScript(provider, model, envWrites.NANOCLAW_AGENT_NAME),
-      nanoclawShortSocketPatchScript(),
-      "corepack pnpm run build",
+      nanoclawShortSocketPatchAndBuildScript(),
       nanoclawManagedRuntimeScript({
         alias: agent,
         hostStateDir,
@@ -693,6 +692,7 @@ export async function applyNanoclawSetup(agent: string, payload: JsonRecord, opt
         statePath: hostStatePath,
         logPath,
         command: "node dist/index.js",
+        nativeModules: ["better-sqlite3"],
         forceRestart: true,
         restartMessage: "[armorer] Restarting NanoClaw so setup changes are loaded.",
         startedMessage: "[armorer] NanoClaw daemon is running and the CLI socket is reachable.",
@@ -777,6 +777,7 @@ export async function startNanoclawTelegramPairing(agent: string, options: Setup
         command: ["bash", "-c", ["set -euo pipefail", nanoclawWaitAndWireTelegramPairingScript()].join("\n")],
         cwd: resolved.installDir,
         description: "Repairing NanoClaw Telegram paired-user authorization.",
+        env: nanoclawProcessEnv(),
         storage,
         waitForCompletion: options.waitForCompletion ?? false,
         observability: {
@@ -852,8 +853,7 @@ export async function startNanoclawTelegramPairing(agent: string, options: Setup
     "trap nanoclaw_scrub_local_secrets EXIT",
     nanoclawMaterializeLocalSecretsScript(),
     "bash setup/add-telegram.sh",
-    nanoclawShortSocketPatchScript(),
-    "corepack pnpm run build",
+    nanoclawShortSocketPatchAndBuildScript(),
     nanoclawManagedRuntimeScript({
       alias: agent,
       hostStateDir,
@@ -861,6 +861,7 @@ export async function startNanoclawTelegramPairing(agent: string, options: Setup
       statePath: hostStatePath,
       logPath,
       command: "node dist/index.js",
+      nativeModules: ["better-sqlite3"],
       forceRestart: true,
       restartMessage: "[armorer] Restarting NanoClaw so Telegram credentials are loaded.",
       startedMessage: "[armorer] NanoClaw daemon is running and the CLI socket is reachable.",
@@ -1497,7 +1498,7 @@ function nanoclawProviderAddonScript(provider: string): string {
     "  printf '%s\\n' \"[armorer] Downloading Bun runtime archive for Docker build: $ARMORER_NANOCLAW_BUN_ARCHIVE\"",
     "  curl -fL --retry 4 --retry-all-errors --connect-timeout 20 --max-time 180 -o \"container/$ARMORER_NANOCLAW_BUN_ARCHIVE\" \"https://github.com/oven-sh/bun/releases/latest/download/$ARMORER_NANOCLAW_BUN_ARCHIVE\"",
     "fi",
-    "node --input-type=module <<'NODE'",
+    '"${ARMORER_NANOCLAW_NODE_RESOLVED:-node}" --input-type=module <<\'NODE\'',
     "import fs from 'node:fs';",
     "function ensureLine(path, line) {",
     "  const text = fs.existsSync(path) ? fs.readFileSync(path, 'utf8') : '';",
@@ -1712,9 +1713,9 @@ function nanoclawProviderAddonScript(provider: string): string {
     "ensureDockerMountRealpathPatch();",
     "ensureProviderErrorVisibilityPatch();",
     "NODE",
-    nanoclawShortSocketPatchScript(),
     "corepack pnpm add -D @types/bun",
     "corepack pnpm rebuild better-sqlite3",
+    nanoclawShortSocketPatchAndBuildScript(),
     "corepack pnpm run build",
     "corepack pnpm exec tsx setup/index.ts --step container",
     "printf '%s\\n' '[armorer] NanoClaw Codex provider add-on installed.'"
@@ -1726,7 +1727,8 @@ function nanoclawDockerShellExports(): string {
   const nodeBin = dirname(nodePath).replace(/"/g, "\\\"");
   return [
     "export DOCKER_BUILDKIT=1",
-    `export PATH="/opt/homebrew/bin:/opt/homebrew/sbin:${nodeBin}:$PATH"`,
+    `export PATH="${nodeBin}:/opt/homebrew/bin:/opt/homebrew/sbin:$PATH"`,
+    "hash -r 2>/dev/null || true",
     "if [ \"$(uname -s)\" = \"Darwin\" ] && [ -S \"$HOME/.colima/default/docker.sock\" ]; then",
     "  export DOCKER_CONTEXT=\"\"",
     "  export DOCKER_HOST=\"unix://$HOME/.colima/default/docker.sock\"",
@@ -1892,7 +1894,7 @@ function nanoclawCreateTelegramPairingCodeScript(intent: string): string {
 
 function nanoclawWaitAndWireTelegramPairingScript(): string {
   return [
-    "node --input-type=module <<'NODE'",
+    '"${ARMORER_NANOCLAW_NODE_RESOLVED:-node}" --input-type=module <<\'NODE\'',
     "import path from 'node:path';",
     "import fs from 'node:fs';",
     "import { DATA_DIR } from './dist/config.js';",

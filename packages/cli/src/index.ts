@@ -13,6 +13,7 @@ import {
   ensureArmorerGuard,
   jobsListResponse,
   readRegistry,
+  simulateRecoveryFromFile,
   startLifecycleJob
 } from "@armorer/core";
 import { ARMORER_CONTRACT_VERSION } from "@armorer/shared";
@@ -101,6 +102,17 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
     const response = await jobsListResponse(storage);
     const jobs = listData(response.data, "jobs");
     process.stdout.write(JSON.stringify({ ok: true, count: jobs.length, jobs }, null, 2) + "\n");
+    return;
+  }
+  if (command === "recovery" && subcommand === "simulate") {
+    const signalPath = stringArg(argv, "--signal") || argv[2] || "";
+    if (!signalPath) {
+      process.stderr.write("Usage: armorer recovery simulate --signal <fixture.json>\n");
+      process.exitCode = 2;
+      return;
+    }
+    const result = await simulateRecoveryFromFile(signalPath, { storage });
+    process.stdout.write(JSON.stringify({ ok: result.recovered, recovery: result }, null, 2) + "\n");
     return;
   }
   if (command === "inbox" && (subcommand === "list" || !subcommand)) {
@@ -234,6 +246,7 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
       "  guard feedback-export [--reviewed-only]",
       "  list",
       "  jobs list",
+      "  recovery simulate --signal <fixture.json>",
       "  inbox list",
       "  agents list",
       "  agents get <alias>",

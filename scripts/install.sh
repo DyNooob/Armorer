@@ -304,17 +304,39 @@ ensure_git() {
 }
 
 ensure_node() {
-  if have node && have corepack; then
+  # We need *some* Node to bootstrap the managed-node installer.
+  # Any version is fine here; the installer will download pinned Node 22.
+  if have node; then
     return 0
   fi
   if [ "$OS" = "darwin" ]; then
     ensure_homebrew
-    log "Installing Node.js for the local Armorer development UI..."
+    log "Installing Node.js (bootstrap only; Armorer will manage its own pinned runtime)..."
     brew install node
-    have node && have corepack || fail "Node.js install did not put node/corepack on PATH"
+    have node || fail "Node.js install did not put node on PATH"
     return 0
   fi
-  fail "Node.js 22+ with corepack is required for --dev. Install Node.js, then rerun this installer."
+  fail "Node.js is required to bootstrap the Armorer installer. Install any Node.js version, then rerun."
+}
+
+ensure_managed_node() {
+  ensure_node
+  log "Ensuring Armorer managed Node runtime..."
+  node "$INSTALL_DIR/scripts/install-managed-node.mjs"
+  managed_node_path="$(node "$INSTALL_DIR/scripts/install-managed-node.mjs" --print-path 2>/dev/null || true)"
+  if [ -n "$managed_node_path" ] && [ -x "$managed_node_path" ]; then
+    export ARMORER_MANAGED_NODE="$managed_node_path"
+    log "Armorer managed Node ready: $managed_node_path"
+  else
+    log "Warning: managed Node install succeeded but binary not found; falling back to system Node."
+  fi
+  # Ensure corepack is available (from managed Node or system Node).
+  if ! have corepack; then
+    if [ -n "$managed_node_path" ]; then
+      "$(dirname "$managed_node_path")/corepack" enable 2>/dev/null || true
+    fi
+    have corepack || log "Warning: corepack not found; pnpm may not be available."
+  fi
 }
 
 ensure_rust() {
@@ -350,7 +372,7 @@ dev_install() {
   log "Installing Armorer from source for development..."
   ensure_git
   ensure_runtime
-  ensure_node
+  ensure_managed_node
   ensure_rust
   sync_source
 

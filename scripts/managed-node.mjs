@@ -1,10 +1,32 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, delimiter, dirname, join, resolve } from "node:path";
 
 export const MANAGED_NODE_MIN_MAJOR = 20;
 export const MANAGED_NODE_MAX_MAJOR = 24;
+
+// Path to Armorer's shared config that records the installed managed Node.
+const ARMORER_CONFIG_PATH = join(
+  process.env.ARMORER_HOME || join(homedir(), ".armorer"),
+  "config.json"
+);
+
+function readArmorerConfig() {
+  try {
+    if (!existsSync(ARMORER_CONFIG_PATH)) return {};
+    return JSON.parse(readFileSync(ARMORER_CONFIG_PATH, "utf8")) || {};
+  } catch {
+    return {};
+  }
+}
+
+function configManagedNodePath() {
+  const envOverride = String(process.env.ARMORER_MANAGED_NODE || "").trim();
+  if (envOverride) return envOverride; // env always wins
+  const config = readArmorerConfig();
+  return String(config.managed_node_path || "").trim();
+}
 
 const NODE_EXE = process.platform === "win32" ? "node.exe" : "node";
 
@@ -21,8 +43,9 @@ export function resolveManagedNodeBinary(options = {}) {
   const env = options.env || process.env;
   const currentExecPath = options.currentExecPath || process.execPath;
   const currentVersion = options.currentVersion || process.version;
-  const override = String(env.ARMORER_MANAGED_NODE || "").trim();
 
+  // 1. Explicit ARMORER_MANAGED_NODE env var (highest priority).
+  const override = String(env.ARMORER_MANAGED_NODE || "").trim();
   if (override) {
     const resolved = resolve(override);
     const checked = checkNodeBinary(resolved, options);
@@ -35,11 +58,21 @@ export function resolveManagedNodeBinary(options = {}) {
     return { ok: true, nodePath: resolved, version: checked.version, source: "ARMORER_MANAGED_NODE" };
   }
 
+  // 2. Armorer's own bundled/installed managed Node (written by install-managed-node.mjs).
+  const configPath = configManagedNodePath();
+  if (configPath) {
+    const resolved = resolve(configPath);
+    const checked = checkNodeBinary(resolved, options);
+    if (checked.ok) return { ok: true, nodePath: resolved, version: checked.version, source: "armorer-config" };
+  }
+
+  // 3. Current runtime if it's a compatible major.
   const currentMajor = parseNodeMajor(currentVersion);
   if (isManagedNodeMajor(currentMajor)) {
     return { ok: true, nodePath: resolve(currentExecPath), version: currentVersion, source: "current" };
   }
 
+  // 4. Discovery walk (PATH, NVM, FNM, Volta, etc.).
   const seen = new Set();
   for (const candidate of nodeCandidates(options)) {
     const resolved = resolve(candidate);
@@ -51,7 +84,7 @@ export function resolveManagedNodeBinary(options = {}) {
 
   return {
     ok: false,
-    error: `Armorer requires Node.js ${MANAGED_NODE_MIN_MAJOR}-${MANAGED_NODE_MAX_MAJOR} for host native dependencies. Current runtime is ${currentVersion}. Set ARMORER_MANAGED_NODE to a compatible node binary.`
+    error: `Armorer requires Node.js ${MANAGED_NODE_MIN_MAJOR}-${MANAGED_NODE_MAX_MAJOR} for host native dependencies. Current runtime is ${currentVersion}. Run 'pnpm managed-node:install' to install a compatible Node, or set ARMORER_MANAGED_NODE to a compatible binary.`
   };
 }
 

@@ -26,6 +26,7 @@ export * from "./observability.js";
 export * from "./processor.js";
 export * from "./registry.js";
 export * from "./redaction.js";
+export * from "./recovery/index.js";
 export * from "./runtime-events.js";
 export * from "./runtime.js";
 export * from "./security.js";

@@ -7,6 +7,7 @@ import {
   ArmorerConfigStore,
   ArmorerCoreStorage,
   ArmorerJobRunner,
+  armorerRecoveryEnabled,
   armorerGuardAlertsPayload,
   armorerGuardFeedbackRecord,
   ensureArmorerGuard,
@@ -40,7 +41,10 @@ import {
   openclawSetupSummary,
   latestIncompleteAgentRunForSession,
   readAgentRun,
+  recoveryAlertsPayload as coreRecoveryAlertsPayload,
+  recoveryEventsForRun,
   recordTrainingTrace,
+  getRecoveryOrchestrator,
   listAgentRunEvents,
   listChatSessions,
   listArmorerAppSpecs,
@@ -70,6 +74,7 @@ import {
   upsertChatSession,
   updateSettings,
   verifyLlmConnection,
+  runWithRecovery,
 } from "@armorer/core";
 import type { JsonObject } from "@armorer/shared";
 
@@ -430,6 +435,10 @@ function setupStateFromPayload(payload: unknown): SetupState | null {
 
 export async function alertsPayload() {
   return armorerGuardAlertsPayload({ configDir: coreStorage().paths.configDir, limit: 100 });
+}
+
+export async function recoveryAlertsPayload() {
+  return coreRecoveryAlertsPayload({ configDir: coreStorage().paths.configDir, limit: 100 });
 }
 
 export async function runtimeEventsPayload(searchParams: URLSearchParams) {
@@ -960,6 +969,7 @@ export async function chatPayload(body: Record<string, unknown>) {
   const redactedEffectivePrompt = redactLikelySecrets(effectivePrompt, secret?.value || "");
   const traceId = stableTraceId("armorer-chat", surface, sessionId, String(startedAt));
   const rootSpanId = stableTraceId(traceId, "agent-turn");
+  const recoveryRunId = String(body.runId || body.run_id || stableTraceId("recovery", sessionId, String(startedAt))).trim();
   const { armorerAgentToolNames, createArmorerFlueHarness } = await import("@armorer/agent-flue");
   const harness = createArmorerFlueHarness({
     storage,
@@ -971,14 +981,32 @@ export async function chatPayload(body: Record<string, unknown>) {
       emitLinkSpan: false,
     },
   });
-  const response = await harness.startRun({
+  const sessionMetadata = JSON.parse(JSON.stringify({
+    ...(recordValue(body.intent) || {}),
+    surface,
+    recovery_run_id: recoveryRunId
+  }));
+  const startRun = () => harness.startRun({
     session: {
       id: sessionId,
       source: "web",
-      metadata: JSON.parse(JSON.stringify({ ...(recordValue(body.intent) || {}), surface })),
+      metadata: sessionMetadata,
     },
     prompt: effectivePrompt,
   });
+  const response = armorerRecoveryEnabled()
+    ? await runWithRecovery(
+        getRecoveryOrchestrator({ storage }),
+        recoveryRunId,
+        "nanoclaw",
+        startRun,
+        {
+          alias: "nanoclaw",
+          source: "chatPayload",
+          metadata: { surface, session_id: sessionId }
+        }
+      )
+    : await startRun();
   const message = redactLikelySecrets(String(response.message || "").trim(), secret?.value || "");
   const safeResponse = redactUnknown({
     ...response,
@@ -1086,9 +1114,21 @@ export async function chatPayload(body: Record<string, unknown>) {
     ],
     metadata: JSON.parse(JSON.stringify(recordValue(body.intent) || {})),
   });
+  const recoveryEvents = armorerRecoveryEnabled()
+    ? await recoveryEventsForRun(recoveryRunId, storage.paths.configDir).catch(() => [])
+    : [];
+  const recoveryChain = recoveryEvents.length
+    ? {
+        triggered: true,
+        run_id: recoveryRunId,
+        events: recoveryEvents,
+        finalStatus: recoveryEvents[recoveryEvents.length - 1]?.status || "observed",
+      }
+    : undefined;
   return {
     ok: true,
     task_id: `ts-chat:${sessionId}`,
+    ...(recoveryChain ? { recovery_chain: recoveryChain } : {}),
     ...safeResponse,
   };
 }

@@ -1,5 +1,6 @@
-import { execFile } from "node:child_process";
-import { existsSync } from "node:fs";
+import { execFile, spawnSync } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
+import { delimiter, dirname, relative, resolve as resolvePath } from "node:path";
 import { promisify } from "node:util";
 
 import { configureProvider } from "@flue/sdk/app";
@@ -27,7 +28,9 @@ import {
   ensureArmorerGuard,
   ensureArmorerChannelRuntime,
   fetchProviderModels,
+  failureSignalFromSource,
   getInstalledAgentDetails,
+  getRecoveryOrchestrator,
   installNanoclawProviderAddon,
   gmailReadMessage,
   gmailSearchMessages,
@@ -238,6 +241,8 @@ const TOOL_NAMES = [
   "armorer_jobs_get",
   "armorer_job_wait",
   "armorer_job_diagnose_context",
+  "armorer_app_runtime_log",
+  "armorer_rebuild_native_deps",
   "armorer_agents_list",
   "armorer_agents_get",
   "armorer_supported_agents",
@@ -741,8 +746,13 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
   private async monitorLinkedJobs(turn: FlueHarnessTurn, runId: string): Promise<boolean> {
     const pollMs = Math.max(500, this.options.supervisorPollMs ?? Number(process.env.ARMORER_AGENT_SUPERVISOR_POLL_MS || 1500));
     const stuckJobMs = Math.max(0, Number(process.env.ARMORER_AGENT_STUCK_JOB_SECONDS || 10 * 60) * 1000);
+    // Cap consecutive repair attempts per failed job to prevent infinite loops.
+    // When repairs are vacuous (no new job started), escalate to the user.
+    const maxRepairsPerJob = Math.max(1, Number(process.env.ARMORER_AGENT_MAX_REPAIRS_PER_JOB || 3));
     const seen = new Map<string, string>();
     const lastChangedAt = new Map<string, number>();
+    let consecutiveRepairsForSameJob = 0;
+    let lastRepairedJobId = "";
 
     while (true) {
       const run = readAgentRun(runId, { configDir: this.storage.paths.configDir });
@@ -807,9 +817,32 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
       }
 
       if (failedJobId) {
+        // Track consecutive repair attempts for the same failed job.
+        if (failedJobId === lastRepairedJobId) {
+          consecutiveRepairsForSameJob++;
+        } else {
+          consecutiveRepairsForSameJob = 1;
+          lastRepairedJobId = failedJobId;
+        }
+
         const attempts = Number(run?.repair_attempts || 0);
         const job = await this.storage.readJob(failedJobId);
         const nextAttempt = attempts + 1;
+
+        const deterministicRecovery = await this.recoverLinkedJobFailure(turn, runId, failedJobId, job, jobSnapshots);
+        if (deterministicRecovery) {
+          await sleep(pollMs);
+          continue;
+        }
+
+        // Escalate to the user when repairs have not converged.
+        if (consecutiveRepairsForSameJob > maxRepairsPerJob) {
+          const message = `Repair for job ${failedJobId} did not converge after ${maxRepairsPerJob} attempt(s). The agent needs user input to continue. Check armorer_app_runtime_log for the affected app and review the diagnosis above.`;
+          updateAgentRun({ configDir: this.storage.paths.configDir, runId, status: "needs_user", message, finalMessage: message, completed: true });
+          appendAgentRunEvent({ configDir: this.storage.paths.configDir, runId, category: "final", message, payload: job ? compactJobForTool(job) : { job_id: failedJobId } });
+          return true;
+        }
+
         updateAgentRun({
           configDir: this.storage.paths.configDir,
           runId,
@@ -824,11 +857,22 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
           message: `Repair attempt ${nextAttempt} for job ${failedJobId}.`,
           payload: job ? compactJobForTool(job) : { job_id: failedJobId }
         });
+
+        const jobCountBefore = run?.jobs?.length ?? 0;
         const repair = await this.runPrompt(turn, {
           runId,
-          overridePrompt: repairPrompt(failedJobId, job ? compactJobForTool(job) : { job_id: failedJobId })
+          overridePrompt: repairPrompt(failedJobId, job ? compactJobForTool(job) : { job_id: failedJobId }, consecutiveRepairsForSameJob, maxRepairsPerJob)
         });
         appendAgentRunEvent({ configDir: this.storage.paths.configDir, runId, category: "diagnosis", message: repair.message, payload: repair.data || {} });
+
+        // If the repair was vacuous (no new job started), count it immediately
+        // toward the cap so we don't wait another full loop iteration.
+        const runAfterRepair = readAgentRun(runId, { configDir: this.storage.paths.configDir });
+        const jobCountAfter = runAfterRepair?.jobs?.length ?? 0;
+        if (jobCountAfter <= jobCountBefore) {
+          consecutiveRepairsForSameJob = Math.max(consecutiveRepairsForSameJob, maxRepairsPerJob);
+        }
+
         await sleep(pollMs);
         continue;
       }
@@ -855,14 +899,31 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
         }
         const refreshed = readAgentRun(runId, { configDir: this.storage.paths.configDir });
         let hasActiveAfterVerify = false;
+        const terminalSnapshots: LinkedJobSnapshot[] = [];
         for (const link of refreshed?.jobs || []) {
           const job = await this.storage.readJob(link.job_id);
           const status = String(job?.status || link.status || "").toLowerCase();
           if (["queued", "running"].includes(status)) hasActiveAfterVerify = true;
+          if (job) {
+            terminalSnapshots.push({
+              link,
+              job,
+              status,
+              purpose: linkedJobPurpose(link, job)
+            });
+          }
         }
         if (hasActiveAfterVerify) {
           await sleep(pollMs);
           continue;
+        }
+        const unresolvedFailure = unresolvedFailedLinkedJobId(terminalSnapshots);
+        if (unresolvedFailure) {
+          const job = await this.storage.readJob(unresolvedFailure);
+          const message = `Linked Armorer job ${unresolvedFailure} failed and was not superseded by a successful retry. ${job?.message || verify.message}`;
+          updateAgentRun({ configDir: this.storage.paths.configDir, runId, status: "failed", message, finalMessage: message, completed: true });
+          appendAgentRunEvent({ configDir: this.storage.paths.configDir, runId, category: "final", message, payload: job ? compactJobForTool(job) : { job_id: unresolvedFailure } });
+          return true;
         }
         updateAgentRun({ configDir: this.storage.paths.configDir, runId, status: "completed", message: verify.message, finalMessage: verify.message, completed: true });
         appendAgentRunEvent({ configDir: this.storage.paths.configDir, runId, category: "final", message: verify.message, payload: verify.data || {} });
@@ -871,6 +932,54 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
 
       await sleep(pollMs);
     }
+  }
+
+  private async recoverLinkedJobFailure(
+    turn: FlueHarnessTurn,
+    runId: string,
+    failedJobId: string,
+    job: JobRecord | null,
+    snapshots: LinkedJobSnapshot[]
+  ): Promise<boolean> {
+    if (!job) return false;
+    const link = snapshots.find((snapshot) => snapshot.link.job_id === failedJobId)?.link;
+    const alias = stringValue(link?.agent || job.observability_parent?.initiator_session_id || "");
+    const subagent = alias || inferSubagentFromJob(job);
+    if (!subagent) return false;
+    const recoveryRunId = stringValue(turn.session.metadata?.recovery_run_id || turn.session.metadata?.recoveryRunId || runId);
+    const signal = failureSignalFromSource(job, {
+      runId: recoveryRunId,
+      subagent,
+      alias: alias || subagent,
+      source: "agent_flue_linked_job",
+      metadata: {
+        armorer_run_id: runId,
+        session_id: turn.session.id,
+        job_id: failedJobId,
+        job_type: job.type
+      }
+    });
+    const result = await getRecoveryOrchestrator({ storage: this.storage }).interceptFailure(signal);
+    if (!result.recovered) return false;
+    appendAgentRunEvent({
+      configDir: this.storage.paths.configDir,
+      runId,
+      category: "repair_attempt",
+      message: `Self-healing recovery completed for job ${failedJobId}.`,
+      payload: {
+        recovery_run_id: recoveryRunId,
+        failure_class: result.failureClass || "",
+        strategy_id: result.strategyId || "",
+        event_count: result.events.length
+      }
+    });
+    updateAgentRun({
+      configDir: this.storage.paths.configDir,
+      runId,
+      status: "monitoring_job",
+      message: "Self-healing recovery completed; monitoring the repaired runtime."
+    });
+    return true;
   }
 
   private async terminateStuckJob(runId: string, job: JobRecord, unchangedForMs: number): Promise<void> {
@@ -985,7 +1094,7 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
       },
       {
         name: "armorer_job_diagnose_context",
-        description: "Return compact diagnostic context for an Armorer job, including recent output and likely next inspection targets.",
+        description: "Return compact diagnostic context for an Armorer job, including recent output and likely next inspection targets. For host-process app jobs, automatically includes the last 50 lines of the runtime log.",
         parameters: Type.Object({ job_id: Type.String() }),
         execute: async (args) => {
           const jobId = requiredArg(args, "job_id");
@@ -999,10 +1108,107 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
           }
           if (/terminated: 15|sigterm|returncode.*143|\\b143\\b/.test(lower)) hints.push("check whether caller timeout or process supervisor killed the command");
           if (/circuit breaker|cli\\.sock|ncl\\.sock/.test(lower)) hints.push("check NanoClaw data/circuit-breaker.json and runtime socket files");
+          if (/before the cli socket|exits before opening|armorer-run\.log/.test(lower)) {
+            hints.push("read armorer_app_runtime_log for the affected alias to see the actual daemon crash reason");
+          }
+
+          // Auto-attach runtime log for host-process app run/setup jobs so the
+          // agent can see the actual crash reason without a second tool call.
+          let runtimeLog: string[] | undefined;
+          const jobAlias = stringValue((job as unknown as Record<string, unknown>).agent_alias || "");
+          if (jobAlias && /run_agent|setup_agent/.test(String(job.type || ""))) {
+            try {
+              const details = await getInstalledAgentDetails(jobAlias, this.storage.paths.configDir);
+              if (details?.install_path) {
+                const logPath = resolvePath(details.install_path, ".armorer-run.log");
+                runtimeLog = tailRuntimeLog(logPath, 50);
+              }
+            } catch {
+              // Non-fatal: skip log attachment if lookup fails.
+            }
+          }
+
           return toolJson({
             ok: true,
             job: compactJobForTool(job),
-            hints: hints.length ? hints : ["read recent output", "inspect app logs", "verify runtime status through Armorer"]
+            hints: hints.length ? hints : ["read recent output", "inspect app logs", "verify runtime status through Armorer"],
+            ...(runtimeLog !== undefined ? { runtime_log_tail: runtimeLog } : {})
+          });
+        }
+      },
+      {
+        name: "armorer_app_runtime_log",
+        description: "Return the last N lines of a host-process app's runtime log (.armorer-run.log). Use this as the first diagnostic step whenever a run or setup job fails for a host-process app — the log contains the actual daemon crash reason.",
+        parameters: Type.Object({
+          alias: Type.String({ description: "Agent alias (e.g. 'nanoclaw')" }),
+          lines: Type.Optional(Type.Number({ description: "Number of lines to return (default 200, max 500)" }))
+        }),
+        execute: async (args) => {
+          const alias = requiredArg(args, "alias");
+          const lineCount = Math.min(500, Math.max(1, Number(args.lines || 200)));
+          const details = await getInstalledAgentDetails(alias, this.storage.paths.configDir);
+          if (!details) return toolJson({ ok: false, message: `No installed agent found with alias '${alias}'.` });
+          const installPath = String(details.install_path || "").trim();
+          if (!installPath) return toolJson({ ok: false, message: `Agent '${alias}' has no install_path recorded.` });
+          const installRoot = resolvePath(installPath);
+          const logPath = resolvePath(installRoot, ".armorer-run.log");
+          const relativeLogPath = relative(installRoot, logPath);
+          if (relativeLogPath.startsWith("..") || resolvePath(relativeLogPath) === relativeLogPath) {
+            return toolJson({ ok: false, message: "Resolved log path escapes the install directory." });
+          }
+          if (!existsSync(logPath)) return toolJson({ ok: false, message: `No runtime log found at ${logPath}. The app may never have started.` });
+          const tail = tailRuntimeLog(logPath, lineCount);
+          return toolJson({ ok: true, alias, log_path: logPath, lines: tail, line_count: tail.length });
+        }
+      },
+      {
+        name: "armorer_rebuild_native_deps",
+        description: "Rebuild native Node.js addons for a host-process app using the resolved managed Node binary. Call this as the first repair action when armorer_app_runtime_log shows a 'bindings file', 'NODE_MODULE_VERSION', or 'better-sqlite3' error. After a successful rebuild, call armorer_run_agent immediately.",
+        parameters: Type.Object({
+          alias: Type.String({ description: "Agent alias (e.g. 'nanoclaw')" }),
+          modules: Type.Optional(Type.Array(Type.String(), { description: "Native modules to rebuild. Defaults to ['better-sqlite3']." }))
+        }),
+        execute: async (args) => {
+          const alias = requiredArg(args, "alias");
+          const rawModules = Array.isArray(args.modules) ? args.modules.map(String) : [];
+          const modulesToRebuild = rawModules.length ? rawModules : ["better-sqlite3"];
+          const details = await getInstalledAgentDetails(alias, this.storage.paths.configDir);
+          if (!details) return toolJson({ ok: false, message: `No installed agent found with alias '${alias}'.` });
+          const installPath = String(details.install_path || "").trim();
+          if (!installPath) return toolJson({ ok: false, message: `Agent '${alias}' has no install_path recorded.` });
+          const nodeBin = process.env.ARMORER_NANOCLAW_NODE_RESOLVED || process.env.ARMORER_MANAGED_NODE_RESOLVED || "node";
+          const nodeDir = dirname(nodeBin);
+          const spawnEnv = { ...process.env, PATH: `${nodeDir}${delimiter}${process.env.PATH || ""}` };
+          const rebuilt: string[] = [];
+          const errors: string[] = [];
+          for (const mod of modulesToRebuild) {
+            if (!/^[@a-zA-Z0-9][\w\-./@]*$/.test(mod)) {
+              errors.push(`Skipped invalid module name: ${JSON.stringify(mod)}`);
+              continue;
+            }
+            const result = spawnSync("corepack", ["pnpm", "rebuild", mod], {
+              cwd: installPath,
+              env: spawnEnv,
+              encoding: "utf8",
+              timeout: 120_000
+            });
+            if (result.status === 0) {
+              rebuilt.push(mod);
+            } else {
+              const out = [result.stdout, result.stderr].filter(Boolean).join("\n").trim();
+              errors.push(`${mod}: exit ${result.status ?? "?"}: ${out.slice(0, 500)}`);
+            }
+          }
+          const ok = errors.length === 0 && rebuilt.length > 0;
+          return toolJson({
+            ok,
+            alias,
+            rebuilt,
+            node_binary: nodeBin,
+            errors: errors.length ? errors : undefined,
+            message: ok
+              ? `Rebuilt ${rebuilt.join(", ")} for '${alias}'. Call armorer_run_agent to start the daemon.`
+              : `Rebuild had errors. ${errors.join("; ")}`
           });
         }
       },
@@ -2468,6 +2674,18 @@ function toSanitizedJsonObject(value: unknown): JsonObject {
   return (sanitized && typeof sanitized === "object" && !Array.isArray(sanitized) ? sanitized : {}) as JsonObject;
 }
 
+function tailRuntimeLog(logPath: string, lines: number): string[] {
+  try {
+    const text = readFileSync(logPath, "utf8");
+    const all = text.split(/\r?\n/);
+    // Drop trailing empty line from files that end with newline.
+    if (all.length > 0 && all[all.length - 1] === "") all.pop();
+    return all.slice(-lines);
+  } catch {
+    return [];
+  }
+}
+
 function toolJson(value: unknown): string {
   const sanitized = toSanitizedJsonObject(value);
   const json = JSON.stringify(sanitized);
@@ -2762,6 +2980,13 @@ function stringValue(value: unknown): string {
   return typeof value === "string" ? value : value === undefined || value === null ? "" : String(value);
 }
 
+function inferSubagentFromJob(job: JobRecord): string {
+  const text = [job.type, job.cwd, job.command, ...(job.recent_output || [])].join("\n").toLowerCase();
+  if (text.includes("nanoclaw")) return "nanoclaw";
+  if (text.includes("openclaw")) return "openclaw";
+  return "";
+}
+
 function jsonScalar(value: unknown): JsonValue {
   return typeof value === "string" || typeof value === "number" || typeof value === "boolean" || value === null ? value : null;
 }
@@ -2863,14 +3088,26 @@ function flueEventErrorMessage(record: Record<string, unknown>): string {
   return truncateString(stringValue(errorRecord.message || errorRecord.error || errorRecord.code), 500);
 }
 
-function repairPrompt(jobId: string, job: JsonObject): string {
+function repairPrompt(jobId: string, job: JsonObject, attemptNumber = 1, maxAttempts = 3): string {
+  const isLastChance = attemptNumber >= maxAttempts;
   return [
-    `Armorer job ${jobId} failed while handling the user's request.`,
-    "Diagnose the failure using Armorer tools and local diagnostics.",
+    `Armorer job ${jobId} failed while handling the user's request. This is repair attempt ${attemptNumber} of ${maxAttempts}.`,
+
+    // On every attempt: require reading the actual log before acting.
+    "REQUIRED FIRST STEP: If this is a host-process app failure (NanoClaw or any future host-process app), call armorer_app_runtime_log for the affected alias immediately. The log contains the actual crash reason. Do not speculate without reading it.",
+
     "If the repair is safe and bounded, perform it and start the smallest retry/verification job.",
-    "For NanoClaw Docker/Colima failures, inspect docker info, docker context ls, Colima socket state, NanoClaw logs, and the install directory before retrying.",
-    "For NanoClaw stale socket or circuit-breaker crashes, only clean NanoClaw-owned runtime files inside the NanoClaw install directory.",
+    "For host-process app failures (exits before CLI socket): read armorer_app_runtime_log first, then decide whether the root cause is a native module ABI mismatch, a missing config file, a credentials error, or something else. Only attempt a repair that directly addresses what the log shows.",
+    "If the log contains 'bindings file', 'NODE_MODULE_VERSION', 'better-sqlite3', or 'native' module errors: call armorer_rebuild_native_deps for the affected alias as the ONLY repair action. Do NOT reinstall. If the rebuild succeeds, immediately call armorer_run_agent.",
+    "For Docker/Colima failures, inspect docker info, docker context ls, Colima socket state before retrying.",
+    "For stale socket or circuit-breaker crashes, only clean app-owned runtime files inside the app's install directory.",
     "Do not delete user data or credentials. Ask for user input if a credential or destructive action is required.",
+
+    // On the last chance: require escalation if no repair can be started.
+    isLastChance
+      ? "IMPORTANT: This is your last repair attempt. If you cannot start a new bounded repair job after reading the log, you MUST end this turn by posting a single specific user-actionable question (e.g. 'The log shows better-sqlite3 failed to load under Node X. Please install Node 22 with brew install node@22 and reply to retry.'). Do NOT restate the diagnosis without a concrete next step for the user."
+      : "If after reading the log you cannot start a safe bounded repair, post one specific user-actionable question and stop. Do not restate the previous diagnosis.",
+
     `Failed job context:\n${JSON.stringify(job, null, 2)}`
   ].join("\n\n");
 }

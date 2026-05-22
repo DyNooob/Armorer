@@ -24,6 +24,7 @@ export interface NanoclawManagedRuntimeScriptOptions {
   statePath: string;
   logPath: string;
   command?: string;
+  nativeModules?: string[];
   forceRestart?: boolean;
   readinessTimeoutMs?: number;
   restartMessage?: string;
@@ -34,7 +35,12 @@ export interface NanoclawManagedRuntimeScriptOptions {
 
 export function nanoclawManagedRuntimeScript(options: NanoclawManagedRuntimeScriptOptions): string {
   const socketEnv = nanoclawSocketEnv(options.alias);
-  const command = options.command || "node dist/index.js";
+  const rawCommand = options.command || "node dist/index.js";
+  // Rewrite a bare `node <...>` command to use the Armorer-resolved Node binary
+  // so PATH ordering cannot cause a native-module ABI mismatch at spawn time.
+  const command = /^node\s/.test(rawCommand)
+    ? rawCommand.replace(/^node\s/, '"${ARMORER_NANOCLAW_NODE_RESOLVED:-node}" ')
+    : rawCommand;
   const timeoutMs = Number.isFinite(options.readinessTimeoutMs) ? Math.max(1000, Number(options.readinessTimeoutMs)) : 15000;
   const restartMessage = options.restartMessage || `[armorer-ts] Found existing ${options.alias} host process; restarting cleanly.`;
   const alreadyRunningMessage = options.alreadyRunningMessage || `[armorer-ts] ${options.alias} is already running as host process.`;
@@ -46,8 +52,11 @@ export function nanoclawManagedRuntimeScript(options: NanoclawManagedRuntimeScri
     `mkdir -p ${sh(dirname(socketEnv.NANOCLAW_SOCKET_PATH || ""))}`,
     `export NANOCLAW_CLI_SOCKET_PATH=${sh(socketEnv.NANOCLAW_CLI_SOCKET_PATH || "")}`,
     `export NANOCLAW_SOCKET_PATH=${sh(socketEnv.NANOCLAW_SOCKET_PATH || "")}`,
+    // Pin all inline Node calls inside this script to the same resolved binary
+    // so the readiness probe and state helpers use the same ABI as the daemon.
+    '_armorer_node="${ARMORER_NANOCLAW_NODE_RESOLVED:-node}"',
     "armorer_wait_nanoclaw_socket(){",
-    "node --input-type=commonjs - \"$pid\" \"$NANOCLAW_CLI_SOCKET_PATH\" \"$log_file\" " + sh(String(timeoutMs)) + " <<'NODE'",
+    '"$_armorer_node" --input-type=commonjs - "$pid" "$NANOCLAW_CLI_SOCKET_PATH" "$log_file" ' + sh(String(timeoutMs)) + " <<'NODE'",
     "const fs = require('node:fs');",
     "const net = require('node:net');",
     "const [pidRaw, socketPath, logPath, timeoutRaw] = process.argv.slice(2);",
@@ -99,7 +108,7 @@ export function nanoclawManagedRuntimeScript(options: NanoclawManagedRuntimeScri
     `  log_file=${sh(options.logPath)}`,
     "  recorded_pids=''",
     "  [ -f \"$pid_file\" ] && recorded_pids=\"$recorded_pids $(cat \"$pid_file\" || true)\"",
-    "  [ -f \"$state_file\" ] && recorded_pids=\"$recorded_pids $(node -e \"try{console.log(JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')).pid||'')}catch{}\" \"$state_file\")\"",
+    "  [ -f \"$state_file\" ] && recorded_pids=\"$recorded_pids $(\"$_armorer_node\" -e \"try{console.log(JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')).pid||'')}catch{}\" \"$state_file\")\"",
     "  alive_pids=''",
     "  for candidate in $recorded_pids; do",
     "    if [ -n \"$candidate\" ] && kill -0 \"$candidate\" 2>/dev/null; then alive_pids=\"$alive_pids $candidate\"; fi",
@@ -107,10 +116,10 @@ export function nanoclawManagedRuntimeScript(options: NanoclawManagedRuntimeScri
     "  alive_pids=\"$(printf '%s\\n' $alive_pids | sort -n -u | tr '\\n' ' ' | sed 's/[[:space:]]*$//')\"",
     "  alive_count=0",
     "  [ -n \"$alive_pids\" ] && alive_count=\"$(printf '%s\\n' $alive_pids | wc -w | tr -d ' ')\"",
-    options.forceRestart ? "" : "  if [ \"$alive_count\" = \"1\" ]; then",
+    options.forceRestart ? "" : "  if [ \"$alive_count\" = \"1\" ] && [ \"${ARMORER_NANOCLAW_FORCE_RESTART:-0}\" != \"1\" ]; then",
     options.forceRestart ? "" : "    pid=\"$alive_pids\"",
     options.forceRestart ? "" : "    printf '%s' \"$pid\" > \"$pid_file\"",
-    options.forceRestart ? "" : `    node -e ${sh("const fs=require('fs'); const p=process.argv[1]; const row={pid:Number(process.argv[2]),log_path:process.argv[3],started_at:Date.now()/1000}; fs.mkdirSync(require('path').dirname(p),{recursive:true}); fs.writeFileSync(p, JSON.stringify(row,null,2)+'\\n');")} "$state_file" "$pid" "$log_file"`,
+    options.forceRestart ? "" : `    "$_armorer_node" -e ${sh("const fs=require('fs'); const p=process.argv[1]; const row={pid:Number(process.argv[2]),log_path:process.argv[3],started_at:Date.now()/1000}; fs.mkdirSync(require('path').dirname(p),{recursive:true}); fs.writeFileSync(p, JSON.stringify(row,null,2)+'\\n');")} "$state_file" "$pid" "$log_file"`,
     options.forceRestart ? "" : `    printf '%s\\n' ${sh(alreadyRunningMessage)}`,
     options.forceRestart ? "" : "    armorer_wait_nanoclaw_socket",
     options.forceRestart ? "" : "    return 0",
@@ -122,10 +131,28 @@ export function nanoclawManagedRuntimeScript(options: NanoclawManagedRuntimeScri
     "  fi",
     "  rm -f \"$pid_file\" \"$state_file\"",
     "  rm -f data/circuit-breaker.json data/cli.sock data/ncl.sock \"$NANOCLAW_CLI_SOCKET_PATH\" \"$NANOCLAW_SOCKET_PATH\"",
-    `  nohup bash -c ${sh(`exec ${command}`)} >> "$log_file" 2>&1 &`,
-    "  pid=$!",
+    `  pid="$("$_armorer_node" --input-type=module - "$log_file" ${sh(command)} <<'NODE'`,
+    "import fs from 'node:fs';",
+    "import { spawn } from 'node:child_process';",
+    "const [logPath, command] = process.argv.slice(2);",
+    "const fd = fs.openSync(logPath, 'a');",
+    "const child = spawn(command, {",
+    "  shell: true,",
+    "  detached: true,",
+    "  cwd: process.cwd(),",
+    "  env: process.env,",
+    "  stdio: ['ignore', fd, fd]",
+    "});",
+    "child.unref();",
+    "console.log(child.pid || '');",
+    "NODE",
+    `  )"`,
+    "  if [ -z \"$pid\" ]; then",
+    `    printf '%s\\n' ${sh(exitedMessage)} >&2`,
+    "    exit 3",
+    "  fi",
     "  printf '%s' \"$pid\" > \"$pid_file\"",
-    `  node -e ${sh("const fs=require('fs'); const p=process.argv[1]; const row={pid:Number(process.argv[2]),log_path:process.argv[3],started_at:Date.now()/1000}; fs.mkdirSync(require('path').dirname(p),{recursive:true}); fs.writeFileSync(p, JSON.stringify(row,null,2)+'\\n');")} "$state_file" "$pid" "$log_file"`,
+    `  "$_armorer_node" -e ${sh("const fs=require('fs'); const p=process.argv[1]; const row={pid:Number(process.argv[2]),log_path:process.argv[3],started_at:Date.now()/1000}; fs.mkdirSync(require('path').dirname(p),{recursive:true}); fs.writeFileSync(p, JSON.stringify(row,null,2)+'\\n');")} "$state_file" "$pid" "$log_file"`,
     "  if ! kill -0 \"$pid\" 2>/dev/null; then",
     "    rm -f \"$pid_file\" \"$state_file\"",
     `    printf '%s\\n' ${sh(exitedMessage)} >&2`,
@@ -134,13 +161,25 @@ export function nanoclawManagedRuntimeScript(options: NanoclawManagedRuntimeScri
     "  armorer_wait_nanoclaw_socket",
     `  printf '%s\\n' ${sh(startedMessage)}`,
     "}",
+    ...(options.nativeModules && options.nativeModules.length > 0
+      ? [
+          '_armorer_node_dir="$(dirname "$_armorer_node")"',
+          "armorer_verify_native(){",
+          '  local mod="$1"',
+          '  "$_armorer_node" -e "require(\'$mod\')" 2>/dev/null && return 0',
+          "  printf '[armorer-ts] Native module %s missing; rebuilding...\\n' \"$mod\" >&2",
+          '  PATH="$_armorer_node_dir:$PATH" corepack pnpm rebuild "$mod" 2>&1 || true',
+          "}",
+          ...options.nativeModules.map((mod) => `armorer_verify_native ${sh(mod)}`)
+        ]
+      : []),
     "armorer_start_nanoclaw_runtime"
   ].filter(Boolean).join("\n");
 }
 
 export function nanoclawShortSocketPatchScript(): string {
   return [
-    "node --input-type=module <<'NODE'",
+    '"${ARMORER_NANOCLAW_NODE_RESOLVED:-node}" --input-type=module <<\'NODE\'',
     "import fs from 'node:fs';",
     "function replaceOnce(path, needle, replacement) {",
     "  if (!fs.existsSync(path)) return;",
@@ -157,9 +196,81 @@ export function nanoclawShortSocketPatchScript(): string {
   ].join("\n");
 }
 
+export function nanoclawShortSocketPatchAndBuildScript(): string {
+  return [
+    "set -e",
+    nanoclawShortSocketPatchScript(),
+    '_armorer_nanoclaw_node="${ARMORER_NANOCLAW_NODE_RESOLVED:-node}"',
+    "armorer_nanoclaw_socket_needs_build=\"$(\"$_armorer_nanoclaw_node\" --input-type=module <<'NODE'",
+    "import fs from 'node:fs';",
+    "const targets = [",
+    "  { source: 'src/channels/cli.ts', dist: 'dist/channels/cli.js', token: 'NANOCLAW_CLI_SOCKET_PATH', replacement: \"return process.env.NANOCLAW_CLI_SOCKET_PATH || path.join(DATA_DIR, 'cli.sock');\", patterns: [/return\\s+path\\.join\\(DATA_DIR,\\s*['\\\"]cli\\.sock['\\\"]\\);/g] },",
+    "  { source: 'scripts/chat.ts', dist: 'dist/scripts/chat.js', token: 'NANOCLAW_CLI_SOCKET_PATH', replacement: \"return process.env.NANOCLAW_CLI_SOCKET_PATH || path.join(DATA_DIR, 'cli.sock');\", patterns: [/return\\s+path\\.join\\(DATA_DIR,\\s*['\\\"]cli\\.sock['\\\"]\\);/g] },",
+    "  { source: 'src/cli/socket-client.ts', dist: 'dist/cli/socket-client.js', token: 'NANOCLAW_SOCKET_PATH', replacement: \"export const DEFAULT_SOCKET_PATH = process.env.NANOCLAW_SOCKET_PATH || path.join(DATA_DIR, 'ncl.sock');\", patterns: [/export\\s+const\\s+DEFAULT_SOCKET_PATH\\s*=\\s*path\\.join\\(DATA_DIR,\\s*['\\\"]ncl\\.sock['\\\"]\\);/g] }",
+    "];",
+    "function exists(path) { return fs.existsSync(path); }",
+    "function patchCompiled(target) {",
+    "  if (!exists(target.dist)) return false;",
+    "  const text = fs.readFileSync(target.dist, 'utf8');",
+    "  if (text.includes(target.token)) return false;",
+    "  let next = text;",
+    "  for (const pattern of target.patterns) next = next.replace(pattern, target.replacement);",
+    "  if (next === text || !next.includes(target.token)) throw new Error(`Could not patch compiled NanoClaw socket file ${target.dist}; missing expected socket expression.`);",
+    "  fs.writeFileSync(target.dist, next);",
+    "  console.error(`[armorer] Patched compiled NanoClaw socket file ${target.dist}.`);",
+    "  return true;",
+    "}",
+    "let sawSocketFile = false;",
+    "let needsBuild = false;",
+    "let patchedCompiled = false;",
+    "for (const target of targets) {",
+    "  const hasSource = exists(target.source);",
+    "  const hasDist = exists(target.dist);",
+    "  if (hasSource || hasDist) sawSocketFile = true;",
+    "  const wasStale = hasSource && hasDist && fs.statSync(target.source).mtimeMs > fs.statSync(target.dist).mtimeMs;",
+    "  if (hasDist) patchedCompiled = patchCompiled(target) || patchedCompiled;",
+    "  if (hasSource && !hasDist) needsBuild = true;",
+    "  if (wasStale) needsBuild = true;",
+    "  if (hasDist && !fs.readFileSync(target.dist, 'utf8').includes(target.token)) needsBuild = true;",
+    "}",
+    "if (!sawSocketFile) console.error('[armorer] NanoClaw socket files not found; skipping short socket patch build verification.');",
+    "console.log(needsBuild ? 'build' : patchedCompiled ? 'restart' : 'ok');",
+    "NODE",
+    ")\"",
+    "if [ \"$armorer_nanoclaw_socket_needs_build\" = \"build\" ]; then",
+    "  printf '%s\\n' '[armorer] Rebuilding NanoClaw so short socket patch is present in dist/.'",
+    "  case \"$_armorer_nanoclaw_node\" in */*) PATH=\"$(dirname \"$_armorer_nanoclaw_node\"):$PATH\";; esac",
+    "  corepack pnpm run build",
+    "  export ARMORER_NANOCLAW_FORCE_RESTART=1",
+    "elif [ \"$armorer_nanoclaw_socket_needs_build\" = \"restart\" ]; then",
+    "  export ARMORER_NANOCLAW_FORCE_RESTART=1",
+    "fi",
+    "\"$_armorer_nanoclaw_node\" --input-type=module <<'NODE'",
+    "import fs from 'node:fs';",
+    "const checks = [",
+    "  { source: 'src/channels/cli.ts', dist: 'dist/channels/cli.js', token: 'NANOCLAW_CLI_SOCKET_PATH' },",
+    "  { source: 'src/cli/socket-client.ts', dist: 'dist/cli/socket-client.js', token: 'NANOCLAW_SOCKET_PATH' }",
+    "];",
+    "let sawSocketSource = false;",
+    "let sawCompiledSocket = false;",
+    "for (const check of checks) {",
+    "  const hasSource = fs.existsSync(check.source);",
+    "  const hasDist = fs.existsSync(check.dist);",
+    "  if (hasSource) sawSocketSource = true;",
+    "  if (!hasDist) continue;",
+    "  sawCompiledSocket = true;",
+    "  const text = fs.readFileSync(check.dist, 'utf8');",
+    "  if (!text.includes(check.token)) throw new Error(`NanoClaw compiled socket file ${check.dist} is not patched with ${check.token}.`);",
+    "}",
+    "if (sawSocketSource && !sawCompiledSocket) throw new Error('NanoClaw compiled socket files are missing after short socket patch build.');",
+    "if (sawCompiledSocket) console.log('[armorer] Verified NanoClaw compiled socket files use Armorer short socket paths.');",
+    "NODE"
+  ].join("\n");
+}
+
 export function nanoclawMaterializeLocalSecretsScript(): string {
   return [
-    "node --input-type=module <<'NODE'",
+    '"${ARMORER_NANOCLAW_NODE_RESOLVED:-node}" --input-type=module <<\'NODE\'',
     "import fs from 'node:fs';",
     "import path from 'node:path';",
     "const token = String(process.env.TELEGRAM_BOT_TOKEN || '').trim();",
@@ -192,7 +303,7 @@ export function nanoclawMaterializeLocalSecretsScript(): string {
 
 export function nanoclawScrubLocalSecretsScript(): string {
   return [
-    "node --input-type=module <<'NODE'",
+    '"${ARMORER_NANOCLAW_NODE_RESOLVED:-node}" --input-type=module <<\'NODE\'',
     "import fs from 'node:fs';",
     "const secretKeys = new Set(['TELEGRAM_BOT_TOKEN', 'SLACK_BOT_TOKEN', 'SLACK_SIGNING_SECRET', 'DISCORD_BOT_TOKEN', 'DISCORD_APPLICATION_ID', 'DISCORD_PUBLIC_KEY', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'OPENAI_API_KEY', 'OPENROUTER_API_KEY', 'MINIMAX_API_KEY']);",
     "for (const file of ['.env', 'data/env/env']) {",
