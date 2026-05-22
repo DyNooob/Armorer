@@ -163,39 +163,6 @@ type FirstRunSettingsPayload = {
   };
 };
 
-type NanoClawSetupPayload = {
-  ok?: boolean;
-  agent?: string;
-  setup?: {
-    requires_setup?: boolean;
-    cli_agent_ready?: boolean;
-  };
-  model_config?: {
-    provider?: string;
-    model?: string;
-    provider_credential_present?: boolean;
-  };
-  environment?: {
-    env_file_present?: boolean;
-    timezone?: string;
-  };
-  channels?: {
-    enabled?: string[];
-    options?: Array<{ key?: string; name?: string; configured?: boolean; paired?: boolean }>;
-  };
-  options?: {
-    providers?: string[];
-    provider_models?: Record<string, string[]>;
-    provider_default_models?: Record<string, string>;
-  };
-  defaults?: {
-    provider?: string;
-    model?: string;
-    enabled_channels?: string[];
-    timezone?: string;
-  };
-};
-
 type LlmValidationStatus = "idle" | "validating" | "valid" | "invalid";
 
 type LlmValidationState = {
@@ -619,149 +586,6 @@ function actionChoices(action: UiAction | null): UiActionChoice[] {
   return choices;
 }
 
-function providerFromNanoClawPrompt(text: string): string {
-  const lower = text.toLowerCase();
-  const patterns: Array<[RegExp, string]> = [
-    [/\bcodex\b/, "codex"],
-    [/\bclaude\b|\banthropic\b/, "claude"],
-    [/\bopenai\b/, "openai"],
-    [/\bopenrouter\b/, "openrouter"],
-    [/\bgemini\b|\bgoogle\b/, "gemini"],
-    [/\bgroq\b/, "groq"],
-    [/\bxai\b|\bgrok\b/, "xai"],
-    [/\bmistral\b/, "mistral"],
-    [/\bcerebras\b/, "cerebras"],
-    [/\bminimax\b/, "minimax"],
-  ];
-  for (const [pattern, provider] of patterns) {
-    if (pattern.test(lower)) return provider;
-  }
-  return "";
-}
-
-function labelForProvider(provider: string): string {
-  const normalized = provider.trim().toLowerCase();
-  if (normalized === "codex") return "Codex";
-  if (normalized === "claude" || normalized === "anthropic") return "Claude";
-  if (normalized === "openai") return "OpenAI";
-  if (normalized === "openrouter") return "OpenRouter";
-  if (normalized === "gemini" || normalized === "google") return "Gemini";
-  if (normalized === "xai") return "xAI";
-  return normalized ? normalized[0].toUpperCase() + normalized.slice(1) : "provider";
-}
-
-function guidedNanoClawSetupAction(text: string, setup: NanoClawSetupPayload | null | undefined): UiAction | null {
-  const clean = text.replace(/\s+/g, " ").trim();
-  const lower = clean.toLowerCase();
-  if (!clean || setup?.ok === false || setup?.setup?.requires_setup === false) return null;
-  const promptProvider = providerFromNanoClawPrompt(clean);
-  const provider = String(promptProvider || setup?.model_config?.provider || setup?.defaults?.provider || setup?.options?.providers?.[0] || "").trim();
-
-  if (/\breview nanoclaw setup\b/.test(lower) || (/\bapply setup\b/.test(lower) && /\bchange something\b/.test(lower))) {
-    return {
-      type: "select",
-      prompt: "Review NanoClaw setup.",
-      options: ["Apply setup", "Change something"]
-    };
-  }
-
-  if (provider === "codex" && /\b(authenticate|credential|api key|secret|token|codex auth)\b/.test(lower)) {
-    return {
-      type: "select",
-      prompt: "Use Armorer's existing Codex auth for NanoClaw?",
-      options: ["Reuse Armorer Codex auth", "Choose another provider"]
-    };
-  }
-
-  if (/\btelegram\b/.test(lower) && /\b(bot token|botfather|token)\b/.test(lower)) {
-    if (/\breuse\b/.test(lower) && /\bexisting\b/.test(lower)) {
-      return {
-        type: "select",
-        prompt: "Use an existing Telegram bot token or enter a new one?",
-        options: ["Reuse existing Telegram bot token", "Enter new Telegram bot token", "Choose channels again"]
-      };
-    }
-    return {
-      type: "secret_input",
-      sensitive: true,
-      prompt: "Paste the Telegram bot token from BotFather."
-    };
-  }
-
-  if (
-    setup?.setup?.requires_setup &&
-    /\b(missing|credential|api key|secret|token|still needed|setup is not complete|not complete|required)\b/.test(lower)
-  ) {
-    const providers = (setup?.options?.providers || []).map((entry) => String(entry).trim()).filter(Boolean);
-    if (providers.length) {
-      return {
-        type: "select",
-        prompt: "Choose NanoClaw's model provider before adding credentials.",
-        options: providers
-      };
-    }
-  }
-
-  if (/\b(api key|credential|secret|token)\b/.test(lower)) {
-    return {
-      type: "text_input",
-      sensitive: true,
-      prompt: "Paste the provider credential for NanoClaw."
-    };
-  }
-
-  if (/\b(provider|model provider)\b/.test(lower)) {
-    const providers = (setup?.options?.providers || []).map((entry) => String(entry).trim()).filter(Boolean);
-    if (providers.length) {
-      return {
-        type: "select",
-        prompt: "Choose NanoClaw's model provider.",
-        options: providers
-      };
-    }
-  }
-
-  if (/\b(model|model id)\b/.test(lower)) {
-    const defaultProvider = String(setup?.defaults?.provider || "").trim().toLowerCase();
-    const defaultModel = provider && defaultProvider === provider ? setup?.defaults?.model : "";
-    const models = [
-      ...(provider ? setup?.options?.provider_models?.[provider] || [] : []),
-      ...(provider && setup?.options?.provider_default_models?.[provider] ? [setup.options.provider_default_models[provider]] : []),
-      ...(defaultModel ? [defaultModel] : [])
-    ].map((entry) => String(entry).trim()).filter(Boolean);
-    const uniqueModels = [...new Set(models)];
-    if (uniqueModels.length) {
-      return {
-        type: "select",
-        prompt: `Choose NanoClaw's ${labelForProvider(provider)} model.`,
-        options: uniqueModels
-      };
-    }
-  }
-
-  if (/\b(channel|telegram|slack|discord)\b/.test(lower)) {
-    const channels = (setup?.channels?.options || []).map((entry) => String(entry.key || entry.name || "").trim()).filter(Boolean);
-    const options = [...new Set([...channels, "none"])];
-    if (options.length > 1) {
-      return {
-        type: "select",
-        prompt: "Choose the channel to enable for NanoClaw.",
-        options
-      };
-    }
-  }
-
-  if (/\b(timezone|time zone)\b/.test(lower)) {
-    return {
-      type: "select",
-      prompt: "Choose NanoClaw's timezone.",
-      options: [...new Set([Intl.DateTimeFormat().resolvedOptions().timeZone || "", setup?.defaults?.timezone || "UTC", "UTC"].filter(Boolean))]
-    };
-  }
-
-  return null;
-}
-
 function redactedHistory(messages: ChatMessage[]) {
   return messages
     .filter((message) => message.role !== "system" && message.text.trim())
@@ -1098,24 +922,6 @@ export function AgentHome() {
       delete next[target];
       return next;
     });
-  };
-
-  const maybeOfferNanoClawSetupChoices = async (targetSessionId: string, assistantText: string) => {
-    const target = targetSessionId.trim();
-    const text = assistantText.trim();
-    if (!target || !text || !/\bnanoclaw\b/i.test(text)) return;
-    if (!/\b(provider|model|model id|channel|telegram|slack|discord|credential|api key|secret|token|timezone|time zone|review|apply setup|applies it)\b/i.test(text)) return;
-    try {
-      const res = await authorizedFetch("/api/nanoclaw/setup?agent=nanoclaw", { cache: "no-store" }, { token, onTokenChange: setToken });
-      const setup = await res.json().catch(() => null) as NanoClawSetupPayload | null;
-      const action = guidedNanoClawSetupAction(text, setup);
-      if (action) {
-        setManagerPendingActions((current) => {
-          if (current[target]?.setupNextAction) return current;
-          return { ...current, [target]: action };
-        });
-      }
-    } catch {}
   };
 
   const showRuntimeNotice = (notice: RuntimeNotice) => {
@@ -1772,7 +1578,6 @@ export function AgentHome() {
           assistantTextSoFar = message;
           updateAssistantStream(message);
         }
-        void maybeOfferNanoClawSetupChoices(targetSessionId, message);
       } else if (category === "tool_result") {
         if (progress) appendProgress(progress);
       } else if (progress) {
@@ -1865,7 +1670,6 @@ export function AgentHome() {
       const reply = data?.message || (res.ok ? "No response." : "Chat request failed.");
       updateManagerSessionMessages(originSessionId, (messages) => [...messages, { role: "assistant", text: reply }]);
       setManagerSessionAction(originSessionId, isPendingUiAction(data?.ui_action) ? data.ui_action : null);
-      if (!isPendingUiAction(data?.ui_action)) void maybeOfferNanoClawSetupChoices(originSessionId, reply);
       setManagerSessionBusy(originSessionId, false);
     } catch (error) {
       const detail = error instanceof Error ? error.message : "Chat request failed.";
