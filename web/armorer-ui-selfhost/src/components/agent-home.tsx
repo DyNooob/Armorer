@@ -120,6 +120,23 @@ type ChatResponse = {
   };
 };
 
+type ActiveRunLookupPayload = {
+  ok?: boolean;
+  run?: {
+    run_id?: string;
+    status?: string;
+    message?: string;
+    completed_at?: number | null;
+  } | null;
+  active?: {
+    active?: boolean;
+    run_id?: string;
+    started_at?: number | null;
+    steering_count?: number;
+  } | null;
+  message?: string;
+};
+
 type RuntimeNotice = {
   message: string;
   detail: string;
@@ -755,6 +772,9 @@ export function AgentHome() {
   const [managerSessions, setManagerSessions] = useState<SavedSession[]>([]);
   const [managerPrompt, setManagerPrompt] = useState("");
   const [managerBusySessionIds, setManagerBusySessionIds] = useState<string[]>([]);
+  const [managerActiveRunIds, setManagerActiveRunIds] = useState<Record<string, string>>({});
+  const [managerSteeringDrafts, setManagerSteeringDrafts] = useState<Record<string, string>>({});
+  const [managerRunControlBusy, setManagerRunControlBusy] = useState<Record<string, "interrupt" | "steer">>({});
   const [managerPendingActions, setManagerPendingActions] = useState<Record<string, UiAction>>({});
   const [runtimeNotice, setRuntimeNotice] = useState<RuntimeNotice | null>(null);
   const [newMessagesBelow, setNewMessagesBelow] = useState(false);
@@ -800,6 +820,9 @@ export function AgentHome() {
   const actionLabel = normalizeActionType(pendingAction);
   const actionOptions = actionChoices(pendingAction);
   const actionPrompt = actionMessage(pendingAction);
+  const managerActiveRunId = sessionId ? managerActiveRunIds[sessionId] || "" : "";
+  const managerSteeringDraft = sessionId ? managerSteeringDrafts[sessionId] || "" : "";
+  const managerRunBusyKind = managerActiveRunId ? managerRunControlBusy[managerActiveRunId] || "" : "";
   const runtimeReadinessKnown = vaultRuntime !== null;
   const setupRequired = vaultRuntime?.model?.ready === false;
   const showSetupBanner = vaultRuntime?.model?.ready === false;
@@ -911,6 +934,24 @@ export function AgentHome() {
       if (busy) return current.includes(target) ? current : [...current, target];
       return current.filter((id) => id !== target);
     });
+  };
+
+  const setManagerSessionActiveRun = (targetSessionId: string, runId: string | null) => {
+    const target = targetSessionId.trim();
+    if (!target) return;
+    setManagerActiveRunIds((current) => {
+      if (runId) return { ...current, [target]: runId };
+      const next = { ...current };
+      delete next[target];
+      return next;
+    });
+    if (!runId) {
+      setManagerSteeringDrafts((current) => {
+        const next = { ...current };
+        delete next[target];
+        return next;
+      });
+    }
   };
 
   const setManagerSessionAction = (targetSessionId: string, action: UiAction | null) => {
@@ -1470,6 +1511,7 @@ export function AgentHome() {
     const targetSessionId = originSessionId.trim();
     if (!id || !targetSessionId || activeRunWatchers.current.has(id)) return;
     setManagerSessionBusy(targetSessionId, true);
+    setManagerSessionActiveRun(targetSessionId, id);
     let lastEventId = 0;
     let assistantBuffer = "";
     let assistantTextSoFar = "";
@@ -1494,6 +1536,7 @@ export function AgentHome() {
       flushBuffers();
       stop();
       setManagerSessionBusy(targetSessionId, false);
+      setManagerSessionActiveRun(targetSessionId, null);
       void loadOperationalContext();
     };
     activeRunWatchers.current.set(id, stop);
@@ -1592,7 +1635,7 @@ export function AgentHome() {
         const payload = await res.json();
         if (stopped) return;
         if (Array.isArray(payload?.events)) payload.events.forEach(handleEvent);
-        if (isTerminalAgentRunStatus(String(payload?.status || ""))) {
+        if (payload?.terminal || payload?.completed_at || isTerminalAgentRunStatus(String(payload?.status || ""))) {
           finish();
           return;
         }
@@ -1618,6 +1661,42 @@ export function AgentHome() {
       void pollFallback();
     }
   };
+
+  const reattachManagerRun = async (targetSessionId: string) => {
+    const target = targetSessionId.trim();
+    if (!target) return;
+    try {
+      const res = await authorizedFetch(`/api/active-agent-run?surface=manager&sessionId=${encodeURIComponent(target)}`, { cache: "no-store" }, { token, onTokenChange: setToken });
+      const payload = await safeJsonResponse<ActiveRunLookupPayload>(res, "Could not inspect active Armorer run.");
+      const runId = String(payload?.run?.run_id || payload?.active?.run_id || "").trim();
+      const status = String(payload?.run?.status || "").toLowerCase();
+      const isLive = Boolean(runId && payload?.active?.active && !payload?.run?.completed_at && !isTerminalAgentRunStatus(status));
+      if (!isLive) {
+        if (managerActiveRunIds[target] && managerActiveRunIds[target] === runId) {
+          setManagerSessionBusy(target, false);
+          setManagerSessionActiveRun(target, null);
+        }
+        return;
+      }
+      if (activeRunWatchers.current.has(runId)) return;
+      setManagerSessionBusy(target, true);
+      setManagerSessionActiveRun(target, runId);
+      updateManagerSessionMessages(target, (messages) => {
+        const text = `Reconnected to active run ${shortRunId(runId)}.`;
+        return messages.some((message) => message.role === "system" && message.text === text)
+          ? messages
+          : [...messages, { role: "system", text }];
+      }, { persist: false });
+      watchManagerRun(runId, target);
+    } catch {
+      // Active-run recovery is best-effort; normal chat history still loads.
+    }
+  };
+
+  useEffect(() => {
+    if (!sessionId || selectedSurface !== "manager") return;
+    void reattachManagerRun(sessionId);
+  }, [sessionId, selectedSurface, token]);
 
   const sendManagerPrompt = async (nextPrompt: string, options: SendManagerPromptOptions = {}) => {
     const trimmed = nextPrompt.trim();
@@ -1675,6 +1754,70 @@ export function AgentHome() {
       const detail = error instanceof Error ? error.message : "Chat request failed.";
       updateManagerSessionMessages(originSessionId, (messages) => [...messages, { role: "system", text: detail }]);
       setManagerSessionBusy(originSessionId, false);
+    }
+  };
+
+  const interruptManagerRun = async (targetSessionId: string, runId: string) => {
+    const target = targetSessionId.trim();
+    const id = runId.trim();
+    if (!target || !id || managerRunControlBusy[id]) return;
+    const reason = "Interrupted from Armorer UI.";
+    setManagerRunControlBusy((current) => ({ ...current, [id]: "interrupt" }));
+    try {
+      const res = await authorizedFetch(`/api/agent-runs/${encodeURIComponent(id)}/interrupt`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ reason }),
+      }, { token, onTokenChange: setToken });
+      const data = await safeJsonResponse<{ ok?: boolean; message?: string }>(res, "Interrupt request failed.");
+      activeRunWatchers.current.get(id)?.();
+      setManagerSessionBusy(target, false);
+      setManagerSessionActiveRun(target, null);
+      updateManagerSessionMessages(target, (messages) => [
+        ...messages,
+        { role: "system", text: data?.message || reason },
+      ]);
+      void loadOperationalContext();
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : "Interrupt request failed.";
+      updateManagerSessionMessages(target, (messages) => [...messages, { role: "system", text: detail }], { persist: false });
+    } finally {
+      setManagerRunControlBusy((current) => {
+        const next = { ...current };
+        delete next[id];
+        return next;
+      });
+    }
+  };
+
+  const steerManagerRun = async (targetSessionId: string, runId: string) => {
+    const target = targetSessionId.trim();
+    const id = runId.trim();
+    const guidance = (managerSteeringDrafts[target] || "").trim();
+    if (!target || !id || !guidance || managerRunControlBusy[id]) return;
+    setManagerRunControlBusy((current) => ({ ...current, [id]: "steer" }));
+    try {
+      const res = await authorizedFetch(`/api/agent-runs/${encodeURIComponent(id)}/steer`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ guidance }),
+      }, { token, onTokenChange: setToken });
+      const data = await safeJsonResponse<{ ok?: boolean; message?: string }>(res, "Steering request failed.");
+      if (!res.ok || data?.ok === false) throw new Error(data?.message || "Steering request failed.");
+      setManagerSteeringDrafts((current) => ({ ...current, [target]: "" }));
+      updateManagerSessionMessages(target, (messages) => [
+        ...messages,
+        { role: "system", text: data?.message || "Steering guidance was recorded." },
+      ], { persist: false });
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : "Steering request failed.";
+      updateManagerSessionMessages(target, (messages) => [...messages, { role: "system", text: detail }], { persist: false });
+    } finally {
+      setManagerRunControlBusy((current) => {
+        const next = { ...current };
+        delete next[id];
+        return next;
+      });
     }
   };
 
@@ -2037,6 +2180,19 @@ export function AgentHome() {
           ) : null}
           {managerBusy ? <TypingEvent speaker="Armorer" /> : null}
         </AgentWorkstream>
+        {managerActiveRunId ? (
+          <ActiveRunControlStrip
+            runId={managerActiveRunId}
+            guidance={managerSteeringDraft}
+            busyKind={managerRunBusyKind}
+            onGuidanceChange={(value) => {
+              const target = sessionIdRef.current || sessionId;
+              setManagerSteeringDrafts((current) => ({ ...current, [target]: value }));
+            }}
+            onSteer={() => void steerManagerRun(sessionIdRef.current || sessionId, managerActiveRunId)}
+            onInterrupt={() => void interruptManagerRun(sessionIdRef.current || sessionId, managerActiveRunId)}
+          />
+        ) : null}
         <Composer
           value={managerPrompt}
           onChange={setManagerPrompt}
@@ -3280,6 +3436,75 @@ function TypingEvent({ speaker, label = "Thinking" }: { speaker: string; label?:
       </div>
     </div>
   );
+}
+
+function ActiveRunControlStrip({
+  runId,
+  guidance,
+  busyKind,
+  onGuidanceChange,
+  onSteer,
+  onInterrupt,
+}: {
+  runId: string;
+  guidance: string;
+  busyKind: string;
+  onGuidanceChange: (value: string) => void;
+  onSteer: () => void;
+  onInterrupt: () => void;
+}) {
+  const steeringDisabled = Boolean(busyKind) || !guidance.trim();
+  return (
+    <div className="border-t border-zinc-800/70 bg-zinc-950/95 px-3 py-2 sm:px-6">
+      <div className="flex flex-col gap-2 rounded-2xl border border-zinc-800 bg-zinc-900/60 p-2 sm:flex-row sm:items-center">
+        <div className="flex min-w-0 items-center gap-2 px-1 text-xs text-zinc-400">
+          <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-emerald-400" />
+          <span className="truncate">Run {shortRunId(runId)} active</span>
+        </div>
+        <form
+          className="flex min-w-0 flex-1 items-center gap-2"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (!steeringDisabled) onSteer();
+          }}
+        >
+          <input
+            value={guidance}
+            onChange={(event) => onGuidanceChange(event.target.value)}
+            className="h-9 min-w-0 flex-1 rounded-xl border border-zinc-800 bg-zinc-950/80 px-3 text-sm text-zinc-100 outline-none placeholder:text-zinc-500 focus:border-emerald-500/55"
+            placeholder="Steer this run..."
+            aria-label="Steer active Armorer run"
+          />
+          <button
+            type="submit"
+            disabled={steeringDisabled}
+            className="inline-flex h-9 shrink-0 items-center gap-2 rounded-xl border border-zinc-800 bg-zinc-950 px-3 text-xs font-semibold text-zinc-200 transition hover:border-emerald-500/45 hover:text-white disabled:cursor-not-allowed disabled:opacity-50"
+            aria-label="Send steering guidance"
+            title="Send steering guidance"
+          >
+            {busyKind === "steer" ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
+            <span className="hidden sm:inline">Steer</span>
+          </button>
+        </form>
+        <button
+          type="button"
+          onClick={onInterrupt}
+          disabled={Boolean(busyKind)}
+          className="inline-flex h-9 shrink-0 items-center justify-center gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 text-xs font-semibold text-rose-100 transition hover:border-rose-400/60 hover:bg-rose-500/15 disabled:cursor-not-allowed disabled:opacity-50"
+          aria-label="Interrupt active Armorer run"
+          title="Interrupt active run"
+        >
+          {busyKind === "interrupt" ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <X className="h-4 w-4" />}
+          Interrupt
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function shortRunId(runId: string): string {
+  const clean = runId.trim();
+  return clean.length > 8 ? clean.slice(0, 8) : clean || "unknown";
 }
 
 function Composer({

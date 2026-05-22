@@ -47,7 +47,7 @@ export async function GET(
           }
           if (closed) break;
           const status = String(payload.status || "").toLowerCase();
-          if (isTerminalAgentRunStatus(status)) {
+          if (payload.terminal || isTerminalAgentRunStatus(status)) {
             send("done", { run_id: runId, status });
             break;
           }

@@ -63,6 +63,11 @@ export interface ListAgentRunEventsInput extends AgentRunStoreOptions {
   limit?: number;
 }
 
+export interface LatestAgentRunForSessionInput extends AgentRunStoreOptions {
+  surface: string;
+  sessionId: string;
+}
+
 export interface DeleteArmorerFlueSessionsForUserSessionInput extends AgentRunStoreOptions {
   sessionId: string;
 }
@@ -224,6 +229,31 @@ export function readAgentRun(runId: string, options: AgentRunStoreOptions = {}):
     ...rowToRun(row),
     jobs: db.prepare("SELECT * FROM armorer_agent_job_links WHERE run_id = ? ORDER BY created_at ASC").all(runId).map(rowToJobLink)
   };
+}
+
+export function latestIncompleteAgentRunForSession(input: LatestAgentRunForSessionInput): AgentRunDetails | null {
+  const sessionId = String(input.sessionId || "").trim();
+  const surface = String(input.surface || "manager").trim() || "manager";
+  if (!sessionId) return null;
+  const db = openAgentDb(input.configDir);
+  const rows = db.prepare(`
+    SELECT *
+    FROM armorer_agent_runs
+    WHERE session_id = ?
+      AND surface = ?
+      AND completed_at IS NULL
+    ORDER BY updated_at DESC, created_at DESC
+    LIMIT 10
+  `).all(sessionId, surface);
+  for (const row of rows) {
+    const run = rowToRun(row);
+    if (isTerminalAgentRunStatus(run.status)) continue;
+    return {
+      ...run,
+      jobs: db.prepare("SELECT * FROM armorer_agent_job_links WHERE run_id = ? ORDER BY created_at ASC").all(run.run_id).map(rowToJobLink)
+    };
+  }
+  return null;
 }
 
 export function listAgentRunEvents(input: ListAgentRunEventsInput): AgentRunEvent[] {

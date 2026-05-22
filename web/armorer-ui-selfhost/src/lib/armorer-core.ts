@@ -38,6 +38,7 @@ import {
   openclawProviderAuthAction,
   openclawProviderAuthStatus,
   openclawSetupSummary,
+  latestIncompleteAgentRunForSession,
   readAgentRun,
   recordTrainingTrace,
   listAgentRunEvents,
@@ -211,13 +212,25 @@ export async function agentRunPayload(runId: string) {
   return { ok: true, run, active: activeArmorerRunStatus(runId) };
 }
 
+export async function activeAgentRunForSessionPayload(searchParams: URLSearchParams) {
+  const surface = String(searchParams.get("surface") || "manager").trim() || "manager";
+  const sessionId = String(searchParams.get("sessionId") || searchParams.get("session_id") || "").trim();
+  if (!sessionId) return { ok: false, message: "Missing session id.", run: null, active: null };
+  const run = latestIncompleteAgentRunForSession({ configDir: coreStorage().paths.configDir, surface, sessionId });
+  if (!run) return { ok: true, run: null, active: null };
+  const { activeArmorerRunStatus } = await import("@armorer/agent-flue");
+  const active = activeArmorerRunStatus(run.run_id);
+  if (!active.active) return { ok: true, run: null, active: null };
+  return { ok: true, run, active };
+}
+
 export async function agentRunEventsPayload(runId: string, searchParams: URLSearchParams) {
   const after = Number(searchParams.get("after") || 0);
   const limit = Number(searchParams.get("limit") || 200);
   const events = listAgentRunEvents({ configDir: coreStorage().paths.configDir, runId, after, limit });
   const run = readAgentRun(runId, { configDir: coreStorage().paths.configDir });
   if (!run) return { ok: false, message: "Agent run not found.", events: [] };
-  return { ok: true, run_id: runId, status: run.status, events };
+  return { ok: true, run_id: runId, status: run.status, completed_at: run.completed_at, terminal: Boolean(run.completed_at), events };
 }
 
 export async function activeAgentRunPayload(runId: string) {

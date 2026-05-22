@@ -2,12 +2,19 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  isTerminalAgentRunStatus,
   normalizeOutboxResponse,
   parseAppRegistryFile,
   parseArmorerTask,
   parseJobRecord,
   parseOutboxEnvelope
 } from "../dist/index.js";
+
+test("treats waiting_for_user agent runs as terminal for UI streams", () => {
+  assert.equal(isTerminalAgentRunStatus("waiting_for_user"), true);
+  assert.equal(isTerminalAgentRunStatus("waiting_input"), true);
+  assert.equal(isTerminalAgentRunStatus("running"), false);
+});
 
 test("parses the existing inbox task contract", () => {
   const task = parseArmorerTask({

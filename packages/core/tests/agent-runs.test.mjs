@@ -11,6 +11,7 @@ import {
   deleteArmorerFlueSessionsForUserSession,
   ensureAgentRunTables,
   linkAgentRunJob,
+  latestIncompleteAgentRunForSession,
   listAgentRunEvents,
   readAgentRun,
   updateAgentRun
@@ -86,6 +87,33 @@ test("agent run store links jobs and returns ordered event deltas", async () => 
     const delta = listAgentRunEvents({ configDir: root, runId: run.run_id, after: first.id });
     assert.equal(delta.some((event) => event.id === second.id), true);
     assert.equal(delta.some((event) => event.id === first.id), false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("latest incomplete agent run lookup ignores completed and waiting runs", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-agent-run-latest-"));
+  try {
+    const completed = createAgentRun({ configDir: root, surface: "manager", sessionId: "s1", prompt: "done" });
+    updateAgentRun({ configDir: root, runId: completed.run_id, status: "completed", message: "Done.", finalMessage: "Done.", completed: true });
+
+    const waiting = createAgentRun({ configDir: root, surface: "manager", sessionId: "s1", prompt: "wait" });
+    updateAgentRun({ configDir: root, runId: waiting.run_id, status: "waiting_for_user", message: "Waiting.", finalMessage: "Waiting.", completed: true });
+
+    const active = createAgentRun({ configDir: root, surface: "manager", sessionId: "s1", prompt: "repair" });
+    updateAgentRun({ configDir: root, runId: active.run_id, status: "repairing", message: "Repairing." });
+
+    const otherSession = createAgentRun({ configDir: root, surface: "manager", sessionId: "s2", prompt: "other" });
+    updateAgentRun({ configDir: root, runId: otherSession.run_id, status: "running", message: "Other." });
+
+    const loaded = latestIncompleteAgentRunForSession({ configDir: root, surface: "manager", sessionId: "s1" });
+    assert.equal(loaded.run_id, active.run_id);
+    assert.equal(loaded.status, "repairing");
+
+    updateAgentRun({ configDir: root, runId: active.run_id, status: "cancelled", message: "Stopped.", finalMessage: "Stopped.", completed: true });
+    assert.equal(latestIncompleteAgentRunForSession({ configDir: root, surface: "manager", sessionId: "s1" }), null);
+    assert.equal(latestIncompleteAgentRunForSession({ configDir: root, surface: "manager", sessionId: "s2" }).run_id, otherSession.run_id);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
