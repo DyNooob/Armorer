@@ -302,6 +302,25 @@ test("NanoClaw Telegram pairing code is treated as waiting for user", () => {
   assert.match(message, /@armorerbot/);
 });
 
+test("completed NanoClaw setup supersedes earlier provider add-on failure", () => {
+  const jobs = [
+    {
+      link: { job_id: "failed-addon", job_type: "nanoclaw_provider_addon", agent: "nanoclaw" },
+      job: { job_id: "failed-addon", type: "nanoclaw_provider_addon", status: "failed" },
+      status: "failed",
+      purpose: "nanoclaw_provider_addon:nanoclaw"
+    },
+    {
+      link: { job_id: "successful-setup", job_type: "nanoclaw_setup", agent: "nanoclaw" },
+      job: { job_id: "successful-setup", type: "nanoclaw_setup", status: "completed" },
+      status: "completed",
+      purpose: "nanoclaw_setup:nanoclaw"
+    }
+  ];
+
+  assert.equal(unresolvedFailedLinkedJobId(jobs), "");
+});
+
 test("exposes a JSON CLI boundary for the Flue harness", async () => {
   const root = await mkdtemp(join(tmpdir(), "armorer-flue-cli-"));
   await writeFile(

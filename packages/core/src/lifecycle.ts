@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 
@@ -381,12 +382,20 @@ async function recordLifecycleObservability(
 function dockerClientEnv(): Record<string, string> {
   const out: Record<string, string> = {};
   const nodeBin = dirname(process.execPath);
+  const basePath = `/opt/homebrew/bin:/opt/homebrew/sbin:${nodeBin}:${process.env.PATH || ""}`;
   if (process.platform === "darwin") {
-    const socket = join(process.env.HOME || "", ".colima", "default", "docker.sock");
-    if (socket && existsSync(socket)) {
-      out.DOCKER_HOST = `unix://${socket}`;
+    for (const socket of [
+      join(process.env.HOME || "", ".colima", "default", "docker.sock"),
+      join(process.env.HOME || "", ".colima", "docker.sock"),
+      join(process.env.HOME || "", ".docker", "run", "docker.sock")
+    ]) {
+      if (!socket || !existsSync(socket)) continue;
+      const candidate = { DOCKER_HOST: `unix://${socket}`, DOCKER_CONTEXT: "", PATH: basePath };
+      if (!dockerEndpointWorks(candidate)) continue;
+      out.DOCKER_HOST = candidate.DOCKER_HOST;
       out.DOCKER_CONTEXT = "";
-      out.PATH = `${nodeBin}:/opt/homebrew/bin:/opt/homebrew/sbin:${process.env.PATH || ""}`;
+      out.PATH = basePath;
+      break;
     }
   }
   if (!out.PATH) out.PATH = `${nodeBin}:${process.env.PATH || ""}`;
@@ -394,6 +403,19 @@ function dockerClientEnv(): Record<string, string> {
   if (!out.DOCKER_HOST && process.env.DOCKER_HOST) out.DOCKER_HOST = process.env.DOCKER_HOST;
   if (!out.DOCKER_HOST && process.env.DOCKER_CONTEXT) out.DOCKER_CONTEXT = process.env.DOCKER_CONTEXT;
   return out;
+}
+
+function dockerEndpointWorks(env: Record<string, string>): boolean {
+  try {
+    execFileSync("docker", ["version"], {
+      env: { ...process.env, ...env },
+      stdio: "ignore",
+      timeout: 5000
+    });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function installPreflightScript(playbook: ArmorerPlaybook): string[] {

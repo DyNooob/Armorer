@@ -365,11 +365,15 @@ test("NanoClaw Codex add-on patches OneCLI cert mounts and provider errors befor
     assert.match(command, /dispatchProviderError\(event, routing\);/);
     assert.match(command, /NANOCLAW_CLI_SOCKET_PATH/);
     assert.match(command, /scripts\/chat\.ts/);
+    assert.match(command, /ARMORER_NANOCLAW_BUN_ARCHIVE/);
+    assert.match(command, /ARMORER_VENDORED_BUN_PATCH/);
+    assert.match(command, /corepack pnpm rebuild better-sqlite3/);
     assert.ok(command.indexOf("ensureOneCliCertRelocationPatch();") < command.indexOf("corepack pnpm run build"));
     assert.ok(command.indexOf("ensureDockerMountRealpathPatch();") < command.indexOf("corepack pnpm run build"));
     assert.ok(command.indexOf("ensureCodexHomeAuthPatch();") < command.indexOf("corepack pnpm run build"));
     assert.ok(command.indexOf("ensureProviderErrorVisibilityPatch();") < command.indexOf("corepack pnpm run build"));
     assert.ok(command.indexOf("NANOCLAW_CLI_SOCKET_PATH") < command.indexOf("corepack pnpm run build"));
+    assert.ok(command.indexOf("ensureVendoredBunDockerfilePatch();") < command.indexOf("corepack pnpm run build"));
   } finally {
     await sleep(100);
     await rm(root, { recursive: true, force: true });
@@ -416,6 +420,52 @@ test("NanoClaw Codex add-on patches buildMounts across upstream layout shifts", 
     patched = await readFile(join(shiftedLayoutDir, "src", "container-runner.ts"), "utf8");
     assert.match(patched, /ARMORER_DOCKER_MOUNT_REALPATH_PATCH/);
     assert.match(patched, /return mounts\.map\(\(mount\) => \(\{ \.\.\.mount, hostPath: canonicalHostMountPath\(mount\.hostPath\) \}\)\);/);
+  } finally {
+    await sleep(100);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("NanoClaw setup accepts agent-style snake_case payload aliases", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-nanoclaw-snake-payload-"));
+  try {
+    const configDir = join(root, "config");
+    const installDir = join(root, "nanoclaw");
+    await mkdir(configDir, { recursive: true });
+    await mkdir(installDir, { recursive: true });
+    await writeFile(
+      join(configDir, "registry.json"),
+      JSON.stringify({
+        nanoclaw: {
+          name: "nanoclaw",
+          install_path: installDir,
+          agent_id: "nanoclaw",
+          install_type: "host-process",
+          app_config_state: {}
+        }
+      })
+    );
+
+    const storage = new ArmorerCoreStorage({ configDir });
+    const applied = await applyNanoclawSetup(
+      "nanoclaw",
+      {
+        display_name: "Operator",
+        agent_name: "Terminal Agent",
+        provider: "claude",
+        model: "claude-sonnet-4-6",
+        anthropic_api_key: "sk-ant-snake",
+        enabled_channels: [],
+        timezone: "UTC"
+      },
+      { configDir, storage, waitForCompletion: true }
+    );
+    assert.equal(applied.ok, true);
+
+    const env = await readFile(join(installDir, ".env"), "utf8");
+    assert.match(env, /NANOCLAW_DISPLAY_NAME=Operator/);
+    assert.match(env, /NANOCLAW_AGENT_NAME=Terminal Agent/);
+    assert.doesNotMatch(env, /sk-ant-snake/);
   } finally {
     await sleep(100);
     await rm(root, { recursive: true, force: true });

@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
@@ -498,6 +499,7 @@ export async function nanoclawSetupSummary(agent: string, options: SetupOptions 
 }
 
 export async function applyNanoclawSetup(agent: string, payload: JsonRecord, options: SetupOptions = {}): Promise<JsonRecord> {
+  payload = normalizeNanoclawSetupPayload(payload);
   const resolved = await resolveInstalledApp(agent, "nanoclaw", options.configDir);
   if (!resolved.ok) return resolved;
   const { entry } = resolved;
@@ -1121,6 +1123,37 @@ function stringValue(value: unknown): string {
   return typeof value === "string" || typeof value === "number" || typeof value === "boolean" ? String(value).trim() : "";
 }
 
+function normalizeNanoclawSetupPayload(payload: JsonRecord): JsonRecord {
+  const aliases: Record<string, string> = {
+    display_name: "displayName",
+    agent_name: "agentName",
+    credential_gateway: "credentialGateway",
+    enabled_channels: "enabledChannels",
+    provider_secrets: "providerSecrets",
+    connection_grants: "connectionGrants",
+    build_container: "buildContainer",
+    init_cli_agent: "initCliAgent",
+    setup_service: "setupService",
+    reuse_existing_credentials: "reuseExistingCredentials",
+    onecli_url: "onecliUrl",
+    webhook_port: "webhookPort",
+    anthropic_base_url: "anthropicBaseUrl",
+    anthropic_api_key: "anthropicApiKey",
+    provider_api_key: "providerApiKey",
+    telegram_bot_token: "telegramBotToken",
+    slack_bot_token: "slackBotToken",
+    slack_signing_secret: "slackSigningSecret",
+    discord_bot_token: "discordBotToken",
+    discord_application_id: "discordApplicationId",
+    discord_public_key: "discordPublicKey"
+  };
+  const out: JsonRecord = { ...payload };
+  for (const [from, to] of Object.entries(aliases)) {
+    if (out[to] === undefined && out[from] !== undefined) out[to] = out[from];
+  }
+  return out;
+}
+
 function scopedKey(scope: string, key: string): string {
   const normalizedScope = String(scope || "").toUpperCase().replace(/[^A-Z0-9]+/g, "_").replace(/^_+|_+$/g, "");
   const normalizedKey = String(key || "").toUpperCase().replace(/[^A-Z0-9_]+/g, "_").replace(/^_+|_+$/g, "");
@@ -1377,12 +1410,20 @@ async function guardStateForSetup(configDir?: string): Promise<JsonObject> {
 function dockerClientEnv(): Record<string, string> {
   const out: Record<string, string> = { DOCKER_BUILDKIT: "1" };
   const nodeBin = dirname(process.execPath);
+  const basePath = `/opt/homebrew/bin:/opt/homebrew/sbin:${nodeBin}:${process.env.PATH || ""}`;
   if (process.platform === "darwin") {
-    const socket = join(process.env.HOME || "", ".colima", "default", "docker.sock");
-    if (socket && existsSync(socket)) {
-      out.DOCKER_HOST = `unix://${socket}`;
+    for (const socket of [
+      join(process.env.HOME || "", ".colima", "default", "docker.sock"),
+      join(process.env.HOME || "", ".colima", "docker.sock"),
+      join(process.env.HOME || "", ".docker", "run", "docker.sock")
+    ]) {
+      if (!socket || !existsSync(socket)) continue;
+      const candidate = { DOCKER_HOST: `unix://${socket}`, DOCKER_CONTEXT: "", PATH: basePath };
+      if (!dockerEndpointWorks(candidate)) continue;
+      out.DOCKER_HOST = candidate.DOCKER_HOST;
       out.DOCKER_CONTEXT = "";
-      out.PATH = `${nodeBin}:/opt/homebrew/bin:/opt/homebrew/sbin:${process.env.PATH || ""}`;
+      out.PATH = basePath;
+      break;
     }
   }
   if (!out.PATH) out.PATH = `${nodeBin}:${process.env.PATH || ""}`;
@@ -1390,6 +1431,19 @@ function dockerClientEnv(): Record<string, string> {
   if (!out.DOCKER_HOST && process.env.DOCKER_HOST) out.DOCKER_HOST = process.env.DOCKER_HOST;
   if (!out.DOCKER_HOST && process.env.DOCKER_CONTEXT) out.DOCKER_CONTEXT = process.env.DOCKER_CONTEXT;
   return out;
+}
+
+function dockerEndpointWorks(env: Record<string, string>): boolean {
+  try {
+    execFileSync("docker", ["version"], {
+      env: { ...process.env, ...env },
+      stdio: "ignore",
+      timeout: 5000
+    });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function nanoclawProcessEnv(base: Record<string, string> = dockerClientEnv()): Record<string, string> {
@@ -1433,6 +1487,16 @@ function nanoclawProviderAddonScript(provider: string): string {
     "git show origin/providers:container/agent-runner/src/providers/codex.ts > container/agent-runner/src/providers/codex.ts",
     "git show origin/providers:container/agent-runner/src/providers/codex-app-server.ts > container/agent-runner/src/providers/codex-app-server.ts",
     "git show origin/providers:container/agent-runner/src/providers/codex.factory.test.ts > container/agent-runner/src/providers/codex.factory.test.ts",
+    "case \"$(uname -m)\" in",
+    "  arm64|aarch64) bun_archive=bun-linux-aarch64.zip ;;",
+    "  x86_64|amd64) bun_archive=bun-linux-x64.zip ;;",
+    "  *) printf '%s\\n' \"[armorer] Unsupported Bun architecture: $(uname -m)\" >&2; exit 65 ;;",
+    "esac",
+    "export ARMORER_NANOCLAW_BUN_ARCHIVE=\"$bun_archive\"",
+    "if [ ! -s \"container/$ARMORER_NANOCLAW_BUN_ARCHIVE\" ]; then",
+    "  printf '%s\\n' \"[armorer] Downloading Bun runtime archive for Docker build: $ARMORER_NANOCLAW_BUN_ARCHIVE\"",
+    "  curl -fL --retry 4 --retry-all-errors --connect-timeout 20 --max-time 180 -o \"container/$ARMORER_NANOCLAW_BUN_ARCHIVE\" \"https://github.com/oven-sh/bun/releases/latest/download/$ARMORER_NANOCLAW_BUN_ARCHIVE\"",
+    "fi",
     "node --input-type=module <<'NODE'",
     "import fs from 'node:fs';",
     "function ensureLine(path, line) {",
@@ -1456,6 +1520,22 @@ function nanoclawProviderAddonScript(provider: string): string {
     "  const lineEnd = text.indexOf('\\n', markerIndex);",
     "  const insertAt = lineEnd < 0 ? text.length : lineEnd + 1;",
     "  fs.writeFileSync(path, `${text.slice(0, insertAt)}\\n${insert}\\n${text.slice(insertAt)}`);",
+    "}",
+    "function ensureVendoredBunDockerfilePatch() {",
+    "  const path = 'container/Dockerfile';",
+    "  const archive = process.env.ARMORER_NANOCLAW_BUN_ARCHIVE || 'bun-linux-x64.zip';",
+    "  let text = fs.readFileSync(path, 'utf8');",
+    "  if (text.includes('ARMORER_VENDORED_BUN_PATCH') || /COPY\\s+bun-linux-(?:x64|aarch64)\\.zip\\s+\\/tmp\\//.test(text) || text.includes('/usr/local/bin/bun')) return;",
+    "  const fetchPattern = /RUN\\s+curl\\s+-fsSL\\s+https:\\/\\/bun\\.sh\\/install\\s+\\|\\s+bash/g;",
+    "  const install = `# ARMORER_VENDORED_BUN_PATCH\\nCOPY ${archive} /tmp/bun.zip\\nRUN unzip -q /tmp/bun.zip -d /tmp/bun \\\\n    && mkdir -p /root/.bun/bin \\\\n    && cp /tmp/bun/bun-*/bun /root/.bun/bin/bun \\\\n    && chmod +x /root/.bun/bin/bun \\\\n    && rm -rf /tmp/bun /tmp/bun.zip`;",
+    "  if (fetchPattern.test(text)) {",
+    "    text = text.replace(fetchPattern, install);",
+    "  } else {",
+    "    const marker = 'ENV PATH=\"/root/.bun/bin:${PATH}\"';",
+    "    if (!text.includes(marker)) return;",
+    "    text = text.replace(marker, `${install}\\n${marker}`);",
+    "  }",
+    "  fs.writeFileSync(path, text);",
     "}",
     "function ensureOneCliCertRelocationPatch() {",
     "  const path = 'src/container-runner.ts';",
@@ -1626,6 +1706,7 @@ function nanoclawProviderAddonScript(provider: string): string {
     "ensureLine('container/agent-runner/src/providers/index.ts', \"import './codex.js';\");",
     "ensureAfter('container/Dockerfile', 'ARG CLAUDE_CODE_VERSION=2.1.128', 'ARG CODEX_VERSION=0.124.0');",
     "ensureDockerCliInstall('container/Dockerfile', 'pnpm install -g \"@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}\"', 'RUN --mount=type=cache,target=/root/.cache/pnpm pnpm install -g \"@openai/codex@${CODEX_VERSION}\"');",
+    "ensureVendoredBunDockerfilePatch();",
     "ensureCodexHomeAuthPatch();",
     "ensureOneCliCertRelocationPatch();",
     "ensureDockerMountRealpathPatch();",
@@ -1633,6 +1714,7 @@ function nanoclawProviderAddonScript(provider: string): string {
     "NODE",
     nanoclawShortSocketPatchScript(),
     "corepack pnpm add -D @types/bun",
+    "corepack pnpm rebuild better-sqlite3",
     "corepack pnpm run build",
     "corepack pnpm exec tsx setup/index.ts --step container",
     "printf '%s\\n' '[armorer] NanoClaw Codex provider add-on installed.'"
@@ -1644,7 +1726,7 @@ function nanoclawDockerShellExports(): string {
   const nodeBin = dirname(nodePath).replace(/"/g, "\\\"");
   return [
     "export DOCKER_BUILDKIT=1",
-    `export PATH="${nodeBin}:/opt/homebrew/bin:/opt/homebrew/sbin:$PATH"`,
+    `export PATH="/opt/homebrew/bin:/opt/homebrew/sbin:${nodeBin}:$PATH"`,
     "if [ \"$(uname -s)\" = \"Darwin\" ] && [ -S \"$HOME/.colima/default/docker.sock\" ]; then",
     "  export DOCKER_CONTEXT=\"\"",
     "  export DOCKER_HOST=\"unix://$HOME/.colima/default/docker.sock\"",

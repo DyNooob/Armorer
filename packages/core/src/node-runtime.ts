@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 
 const COMPATIBLE_NODE_MIN_MAJOR = 20;
-const COMPATIBLE_NODE_MAX_MAJOR = 24;
+const COMPATIBLE_NODE_MAX_MAJOR = 22;
 const NODE_EXE = process.platform === "win32" ? "node.exe" : "node";
 
 export function compatibleManagedNodeEnv(basePath = process.env.PATH || ""): Record<string, string> {
