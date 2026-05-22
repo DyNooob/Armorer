@@ -619,75 +619,6 @@ function actionChoices(action: UiAction | null): UiActionChoice[] {
   return choices;
 }
 
-function parseMaybeJsonObject(value: unknown): Record<string, unknown> {
-  if (value && typeof value === "object" && !Array.isArray(value)) return value as Record<string, unknown>;
-  if (typeof value !== "string") return {};
-  try {
-    const parsed = JSON.parse(value);
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {};
-  } catch {
-    return {};
-  }
-}
-
-function setupWorkflowDraft(workflow: Record<string, unknown>): Record<string, unknown> {
-  const selected = parseMaybeJsonObject(workflow.selected);
-  const review = parseMaybeJsonObject(workflow.review);
-  if (Object.keys(selected).length) return selected;
-  return review;
-}
-
-function toolResultText(event: AgentRunEventPayload): string {
-  const payload = event.payload && typeof event.payload === "object" ? event.payload : {};
-  const result = payload.result && typeof payload.result === "object" ? payload.result as Record<string, unknown> : {};
-  const content = Array.isArray(result.content) ? result.content : [];
-  const firstText = content
-    .map((entry) => entry && typeof entry === "object" ? String((entry as Record<string, unknown>).text || "") : "")
-    .find((text) => text.trim());
-  return firstText || "";
-}
-
-function setupWorkflowActionFromRunEvent(event: AgentRunEventPayload): UiAction | null {
-  if (String(event.category || "") !== "tool_result") return null;
-  const payload = event.payload && typeof event.payload === "object" ? event.payload : {};
-  const toolName = String(payload.toolName || payload.tool_name || "").trim();
-  if (toolName !== "armorer_agent_setup_workflow") return null;
-
-  const workflow = parseMaybeJsonObject(toolResultText(event));
-  if (!workflow.ok || workflow.apply_allowed === true) return null;
-  const question = String(workflow.question || "").trim();
-  if (!question) return null;
-  const choices: NonNullable<UiAction["choices"]> = Array.isArray(workflow.choices)
-    ? workflow.choices as NonNullable<UiAction["choices"]>
-    : [];
-  const nextAction = String(workflow.next_action || "").trim().toLowerCase();
-  const setupAgent = String(workflow.agent || "").trim();
-  const setupDraft = setupWorkflowDraft(workflow);
-  const setupFields = {
-    ...(setupAgent ? { setupAgent } : {}),
-    ...(nextAction ? { setupNextAction: nextAction } : {}),
-    setupDraft,
-  };
-
-  if (nextAction === "review") {
-    return {
-      type: "setup_review",
-      prompt: question,
-      summary: "Review these values before Armorer applies setup.",
-      review: parseMaybeJsonObject(workflow.review),
-      choices,
-      ...setupFields,
-    };
-  }
-
-  return {
-    type: choices.length ? "select" : "text_input",
-    prompt: question,
-    choices,
-    ...setupFields,
-  };
-}
-
 function providerFromNanoClawPrompt(text: string): string {
   const lower = text.toLowerCase();
   const patterns: Array<[RegExp, string]> = [
@@ -960,14 +891,12 @@ function installIntentPrompt(agent: string, alias: string) {
     `Install and set up ${agent} as ${alias}.`,
     "This request came from the Discover page's Install with Armorer action.",
     "The initial click authorizes starting the install job for this selected agent.",
-    "Interview me for missing setup choices using the setup summary and setup workflow tools as the source of truth.",
+    "Interview me for missing setup choices using setup summary facts as context.",
     "After the install job completes, inspect setup for the installed alias and continue the setup interview if setup is required.",
-    "Then call the setup workflow and follow its next_action, question, choices, review, and apply_allowed fields.",
     "Do not stop at installation complete when the installed app still needs setup.",
     "If setup already appears complete, show the detected provider, model, channels, credential readiness, and runtime state, then ask whether to keep it or reconfigure provider/model/channels before claiming the install flow is fully done.",
-    "For NanoClaw, always offer channel choices during install/setup even when no channel is required.",
-    "Follow this order: alias, provider, exact model id, credential reuse or new credential, channels, skills, identity/timezone, and Telegram pairing if selected.",
-    "Before applying setup or starting the agent, show a final review summary and ask for confirmation. Only apply setup after the setup workflow says apply_allowed=true.",
+    "Choose the next setup question yourself from the structured setup summary instead of following a hardcoded route.",
+    "Before applying setup or starting the agent, show a final review summary and ask for confirmation. Only apply setup after explicit user confirmation.",
     "After any long-running job, read the tracked job status before claiming progress.",
   ].join("\n");
 }
@@ -1845,8 +1774,6 @@ export function AgentHome() {
         }
         void maybeOfferNanoClawSetupChoices(targetSessionId, message);
       } else if (category === "tool_result") {
-        const setupAction = setupWorkflowActionFromRunEvent(event);
-        if (setupAction) setManagerSessionAction(targetSessionId, setupAction);
         if (progress) appendProgress(progress);
       } else if (progress) {
         appendProgress(progress);
@@ -2287,40 +2214,18 @@ export function AgentHome() {
                 setManagerSessionAction(sessionIdRef.current || sessionId, null);
                 void sendManagerPrompt(`UI setup selection: ${choice.label}`, {
                   displayText: `UI selection: ${choice.label}`,
-                  intent: {
-                    type: "setup_workflow_action",
-                    agent: pendingAction.setupAgent || "nanoclaw",
-                    next_action: pendingAction.setupNextAction || "",
-                    selected_value: choice.value,
-                    selected_label: choice.label,
-                    draft: pendingAction.setupDraft || {},
-                  },
                 });
               }}
               onConfirm={(accepted) => {
                 setManagerSessionAction(sessionIdRef.current || sessionId, null);
                 void sendManagerPrompt(`UI setup confirmation: ${accepted ? "yes" : "no"}`, {
                   displayText: `UI confirmation: ${accepted ? "yes" : "no"}`,
-                  intent: {
-                    type: "setup_workflow_action",
-                    agent: pendingAction.setupAgent || "nanoclaw",
-                    next_action: pendingAction.setupNextAction || "",
-                    confirmed: accepted,
-                    draft: pendingAction.setupDraft || pendingAction.review || {},
-                  },
                 });
               }}
               onSecretSubmit={(value) => {
                 setManagerSessionAction(sessionIdRef.current || sessionId, null);
                 void sendManagerPrompt(`Sensitive value provided for: ${actionPrompt}`, {
                   displayText: `${actionPrompt}\n[secret provided]`,
-                  intent: {
-                    type: "setup_workflow_action",
-                    agent: pendingAction.setupAgent || "nanoclaw",
-                    next_action: pendingAction.setupNextAction || "",
-                    selected_value: "secret",
-                    draft: pendingAction.setupDraft || {},
-                  },
                   sensitiveInput: { label: actionPrompt, value },
                 });
               }}

@@ -70,6 +70,7 @@ import {
   updateSettings,
   verifyLlmConnection,
 } from "@armorer/core";
+import type { JsonObject } from "@armorer/shared";
 
 type ActionName = "install" | "run" | "stop" | "uninstall";
 
@@ -206,7 +207,8 @@ export async function jobPayload(jobId: string) {
 export async function agentRunPayload(runId: string) {
   const run = readAgentRun(runId, { configDir: coreStorage().paths.configDir });
   if (!run) return null;
-  return { ok: true, run };
+  const { activeArmorerRunStatus } = await import("@armorer/agent-flue");
+  return { ok: true, run, active: activeArmorerRunStatus(runId) };
 }
 
 export async function agentRunEventsPayload(runId: string, searchParams: URLSearchParams) {
@@ -216,6 +218,92 @@ export async function agentRunEventsPayload(runId: string, searchParams: URLSear
   const run = readAgentRun(runId, { configDir: coreStorage().paths.configDir });
   if (!run) return { ok: false, message: "Agent run not found.", events: [] };
   return { ok: true, run_id: runId, status: run.status, events };
+}
+
+export async function activeAgentRunPayload(runId: string) {
+  const run = readAgentRun(runId, { configDir: coreStorage().paths.configDir });
+  if (!run) return null;
+  const { activeArmorerRunStatus } = await import("@armorer/agent-flue");
+  return { ok: true, run, active: activeArmorerRunStatus(runId) };
+}
+
+export async function interruptAgentRunPayload(runId: string, body: Record<string, unknown>) {
+  const { interruptActiveArmorerRun } = await import("@armorer/agent-flue");
+  return interruptActiveArmorerRun({
+    configDir: coreStorage().paths.configDir,
+    runId,
+    reason: String(body.reason || "").trim() || undefined,
+  });
+}
+
+export async function steerAgentRunPayload(runId: string, body: Record<string, unknown>) {
+  const { steerActiveArmorerRun } = await import("@armorer/agent-flue");
+  return steerActiveArmorerRun({
+    configDir: coreStorage().paths.configDir,
+    runId,
+    guidance: String(body.guidance || body.message || "").trim(),
+  });
+}
+
+export async function learningProposalsPayload(searchParams: URLSearchParams) {
+  const { listLearningProposals } = await import("@armorer/agent-flue");
+  const status = String(searchParams.get("status") || "pending").trim() as "pending" | "applied" | "dismissed" | "all";
+  const proposals = await listLearningProposals({ configDir: coreStorage().paths.configDir, status });
+  return { ok: true, proposals };
+}
+
+export async function createLearningProposalPayload(body: Record<string, unknown>) {
+  const { createLearningProposal } = await import("@armorer/agent-flue");
+  const kind = String(body.kind || "").trim() === "skill" ? "skill" : "memory";
+  const proposalPayload = (recordValue(body.proposal) || {
+    ...(kind === "skill"
+      ? { name: String(body.name || "").trim(), content: String(body.content || "").trim() }
+      : { target: String(body.target || "MEMORY").trim(), content: String(body.content || "").trim() }),
+    rationale: String(body.rationale || "").trim(),
+  }) as JsonObject;
+  const proposal = await createLearningProposal({
+    configDir: coreStorage().paths.configDir,
+    kind,
+    title: String(body.title || `${kind} proposal`).trim(),
+    sessionId: String(body.sessionId || body.session_id || "").trim() || undefined,
+    runId: String(body.runId || body.run_id || "").trim() || undefined,
+    proposal: proposalPayload,
+  });
+  return { ok: true, proposal };
+}
+
+export async function relevantMemoryPayload(searchParams: URLSearchParams) {
+  const { searchArmorerMemories } = await import("@armorer/agent-flue");
+  const payload = await searchArmorerMemories(
+    { configDir: coreStorage().paths.configDir },
+    String(searchParams.get("query") || ""),
+    Number(searchParams.get("limit") || 6)
+  );
+  return { ok: true, ...payload };
+}
+
+export async function relevantSkillsPayload(searchParams: URLSearchParams) {
+  const { loadArmorerSkills } = await import("@armorer/agent-flue");
+  const payload = await loadArmorerSkills(
+    { configDir: coreStorage().paths.configDir },
+    String(searchParams.get("query") || ""),
+    Number(searchParams.get("limit") || 4)
+  );
+  return { ok: true, ...payload };
+}
+
+export async function applyLearningProposalPayload(id: string) {
+  const { applyLearningProposal } = await import("@armorer/agent-flue");
+  const proposal = await applyLearningProposal({ configDir: coreStorage().paths.configDir, id });
+  if (!proposal) return { ok: false, message: "Learning proposal not found." };
+  return { ok: true, proposal };
+}
+
+export async function dismissLearningProposalPayload(id: string) {
+  const { dismissLearningProposal } = await import("@armorer/agent-flue");
+  const proposal = await dismissLearningProposal({ configDir: coreStorage().paths.configDir, id });
+  if (!proposal) return { ok: false, message: "Learning proposal not found." };
+  return { ok: true, proposal };
 }
 
 export async function actionPayload(action: ActionName, body: Record<string, unknown>) {
@@ -810,15 +898,13 @@ function installIntentLines(value: unknown): string[] {
     `Selected agent: ${agent}.`,
     `Requested alias: ${alias || agent}.`,
     "The user clicked Install with Armorer, which authorizes starting the install job for this selected agent.",
-    "Use the existing Armorer setup summary and setup workflow tools as the source of truth; do not invent a separate setup schema.",
+    "Use Armorer setup summary tools for facts about readiness, options, defaults, and credentials; do not invent unsupported setup fields.",
     "After the install job completes, immediately inspect setup for the installed alias.",
-    "Then call the setup workflow tool and follow its next_action/question/choices/apply_allowed fields.",
-    "If setup is required, continue into the guided setup interview in chat instead of reporting that install alone is done.",
-    "Do not treat setup defaults as user choices. Ask the user to choose the model provider first, even if the setup summary shows a default provider or a missing default credential.",
+    "If setup is required, continue into an agent-led setup interview in chat instead of reporting that install alone is done.",
+    "Do not treat setup defaults as user choices; decide the next useful setup question from the structured setup summary.",
     "Only ask for a provider credential after the user has explicitly selected that provider and model.",
-    "For NanoClaw, offer provider choices before credential questions, then model choices, then channel choices.",
     "Ask one setup question at a time and explain what value is needed.",
-    "Before applying setup or starting the agent, present a final review and ask for confirmation. Only apply setup after the setup workflow says apply_allowed=true.",
+    "Before applying setup or starting the agent, present a final review and ask for confirmation. Only apply setup after explicit user confirmation.",
   ];
 }
 
