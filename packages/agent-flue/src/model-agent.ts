@@ -1,3 +1,7 @@
+import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
+import { promisify } from "node:util";
+
 import { configureProvider } from "@flue/sdk/app";
 import { Type, type FlueEvent, type SessionStore, type ToolDef } from "@flue/sdk/client";
 import { createFlueContext, resolveModel } from "@flue/sdk/internal";
@@ -6,6 +10,7 @@ import {
   appendAgentRunEvent,
   applyNanoclawSetup,
   applyOpenclawSetup,
+  armorerGuardStatus,
   armorerVaultConnectionsSummary,
   armorerChannelRuntimeStatus,
   armorerChannelsSummary,
@@ -18,6 +23,7 @@ import {
   deleteArmorerFlueSessionsForUserSession,
   deleteArmorerVaultCustomSecret,
   deleteArmorerVaultModelCredential,
+  ensureArmorerGuard,
   ensureArmorerChannelRuntime,
   fetchProviderModels,
   getInstalledAgentDetails,
@@ -94,6 +100,8 @@ import {
   searchArmorerMemories,
   type LearningProposal
 } from "./learning-store.js";
+
+const execFileAsync = promisify(execFile);
 
 export {
   activeArmorerRunStatus,
@@ -238,10 +246,14 @@ const TOOL_NAMES = [
   "armorer_uninstall_agent",
   "armorer_settings_get",
   "armorer_settings_update",
+  "armorer_guard_status",
+  "armorer_guard_ensure",
+  "armorer_container_runtime_status",
   "armorer_model_provider_models",
   "armorer_model_verify",
   "armorer_vault_summary",
   "armorer_vault_runtime",
+  "armorer_vault_ensure",
   "armorer_vault_save_model_credential",
   "armorer_vault_delete_model_credential",
   "armorer_vault_upsert_custom_secret",
@@ -774,6 +786,7 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
             "All linked Armorer jobs have reached terminal state.",
             "Verify the requested outcome using Armorer tools or shell diagnostics.",
             "If any completed linked job was an install_agent job, do not treat install completion as the whole outcome.",
+            "For a complete install/setup, verify Armorer Guard/MCP proxy readiness, Armorer Vault runtime readiness, and container runtime readiness when containers are required.",
             "For installed OpenClaw or NanoClaw agents, call armorer_agent_setup_summary for the installed alias.",
             "If setup remains incomplete, decide the next setup question yourself from the summary facts and wait for the user instead of applying defaults.",
             "Only report final success after setup is complete and the requested app is verified, or when you are waiting for a specific user setup value.",
@@ -989,6 +1002,52 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
         execute: async (args) => toolJson(await updateSettings(recordArg(args, "payload"), this.configOptions()))
       },
       {
+        name: "armorer_guard_status",
+        description: "Read Armorer Guard availability, version, enabled state, and MCP proxy setting without installing anything.",
+        parameters: Type.Object({}),
+        execute: async () => {
+          const settings = await settingsSummary(this.configOptions()).catch(() => ({}));
+          const sections = recordLike(recordLike(settings).sections);
+          const security = recordLike(sections.security);
+          return toolJson({
+            ok: true,
+            guard_status: await armorerGuardStatus({ configDir: this.storage.paths.configDir }),
+            mcp_proxy_enabled: security.mcp_proxy_enabled ?? true,
+            guard_enabled: security.guard_enabled ?? true
+          });
+        }
+      },
+      {
+        name: "armorer_guard_ensure",
+        description: "Ensure Armorer Guard is installed/enabled and configured for MCP proxy use. May install the external armorer-guard binary through Cargo if missing.",
+        parameters: Type.Object({
+          install_if_missing: Type.Optional(Type.Boolean()),
+          mcp_proxy_enabled: Type.Optional(Type.Boolean())
+        }),
+        execute: async (args) => {
+          const mcpProxyEnabled = args.mcp_proxy_enabled !== false;
+          await updateSettings({ security: { guard_enabled: true, mcp_proxy_enabled: mcpProxyEnabled } }, this.configOptions());
+          const status = await ensureArmorerGuard({
+            configDir: this.storage.paths.configDir,
+            installIfMissing: args.install_if_missing !== false
+          });
+          const settings = await settingsSummary(this.configOptions()).catch(() => ({}));
+          const sections = recordLike(recordLike(settings).sections);
+          const security = recordLike(sections.security);
+          return toolJson({
+            ...status,
+            mcp_proxy_enabled: security.mcp_proxy_enabled ?? mcpProxyEnabled,
+            guard_enabled: security.guard_enabled ?? status.enabled
+          });
+        }
+      },
+      {
+        name: "armorer_container_runtime_status",
+        description: "Read Docker/container runtime readiness and a compact redacted container list for setup verification.",
+        parameters: Type.Object({}),
+        execute: async () => toolJson(await containerRuntimeStatus())
+      },
+      {
         name: "armorer_model_provider_models",
         description: "List supported model ids for one Armorer agent model provider.",
         parameters: Type.Object({ provider: Type.String() }),
@@ -1015,6 +1074,16 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
         description: "Read Armorer Vault runtime readiness for storage, model credentials, Telegram, and Rust gateway.",
         parameters: Type.Object({}),
         execute: async () => toolJson(await armorerVaultRuntimeSummary(this.configOptions()))
+      },
+      {
+        name: "armorer_vault_ensure",
+        description: "Initialize and verify Armorer Vault encrypted storage/gateway files without exposing secret values.",
+        parameters: Type.Object({}),
+        execute: async () => {
+          const store = new ArmorerConfigStore(this.configOptions());
+          await store.armorerVault.ensureFiles();
+          return toolJson(await armorerVaultRuntimeSummary(this.configOptions()));
+        }
       },
       {
         name: "armorer_vault_save_model_credential",
@@ -1780,7 +1849,7 @@ function armorerRoles(): Record<string, { name: string; description: string; ins
     operator: {
       name: "operator",
       description: "Armorer lifecycle and configuration operator.",
-      instructions: "Use Armorer tools for lifecycle, setup, config, vault, jobs, and channel work. Verify concrete state before saying the task is complete.",
+      instructions: "Use Armorer tools for lifecycle, setup, Guard, Vault, container runtime, jobs, and channel work. Verify concrete state before saying the task is complete.",
       thinkingLevel: "medium"
     },
     researcher: {
@@ -1815,7 +1884,11 @@ function systemPrompt(mode: AgentMode, context: PromptContext): string {
     "Prefer genuinely useful, concise answers over ceremonial analysis.",
     `Current agent mode: ${mode.mode} (${mode.reason}). Role: ${mode.role}. Thinking level: ${mode.thinkingLevel}.`,
     "Operate Armorer through the provided tools and verify state before claiming success.",
-    "Prefer Armorer lifecycle/tools for install, run, stop, uninstall, status, setup, jobs, vault, and channel operations.",
+    "Prefer Armorer lifecycle/tools for install, run, stop, uninstall, status, setup, jobs, Guard, Vault, container runtime, and channel operations.",
+    "Treat app install/setup as full Armorer control-plane bootstrap when the user asks for a complete or working install: Guard enabled as an MCP proxy, Armorer Vault initialized and healthy, container runtime ready when the app needs containers, app setup applied, runtime started, and health verified.",
+    "For complete NanoClaw setup, inspect armorer_guard_status, armorer_vault_runtime, armorer_container_runtime_status, and armorer_agent_setup_summary; call armorer_guard_ensure and armorer_vault_ensure when those layers are not ready.",
+    "NanoClaw itself runs as an Armorer-managed host process, but its agents depend on containerization. Before claiming NanoClaw is ready, ensure the setup job has built or verified the provider/container pieces, then verify the daemon/socket/runtime status.",
+    "If Docker or another required host dependency is missing, explain the blocker and the exact smallest user action needed; continue automatically after the user fixes it.",
     "For install_agent UI intents, the user has authorized starting the selected install job; use armorer_install_agent, then inspect the tracked job before continuing.",
     "After an install_agent job completes for OpenClaw or NanoClaw, immediately call armorer_agent_setup_summary for the installed alias.",
     "Use setup summary as factual context only: it provides options, defaults, credential readiness, channel state, and validation hints. You decide the next setup question agentically.",
@@ -1971,6 +2044,76 @@ function toolJson(value: unknown): string {
     message: "Tool output was compacted before returning to the model. Use a narrower tool query for full details.",
     preview: compactForToolPrompt(sanitized, { depth: 0, maxString: 1200, maxArray: 10, maxKeys: 20 })
   }));
+}
+
+async function containerRuntimeStatus(): Promise<JsonObject> {
+  const env = { ...process.env, ...dockerClientEnv() };
+  try {
+    const info = await execFileAsync("docker", ["info", "--format", "{{json .}}"], {
+      timeout: 8000,
+      maxBuffer: 1024 * 1024,
+      env
+    });
+    const ps = await execFileAsync("docker", ["ps", "-a", "--format", "{{json .}}"], {
+      timeout: 8000,
+      maxBuffer: 1024 * 1024,
+      env
+    }).catch(() => ({ stdout: "" }));
+    const infoJson = parseJsonObject(String(info.stdout || ""));
+    const containers = String(ps.stdout || "")
+      .trim()
+      .split(/\r?\n/)
+      .map((line) => parseJsonObject(line))
+      .filter((row) => Object.keys(row).length)
+      .slice(0, 25)
+      .map((row) => ({
+        id: truncateString(stringValue(row.ID), 16),
+        name: stringValue(row.Names),
+        image: stringValue(row.Image),
+        state: stringValue(row.State),
+        status: truncateString(stringValue(row.Status), 160)
+      }));
+    return {
+      ok: true,
+      available: true,
+      running: true,
+      server_version: stringValue(infoJson.ServerVersion),
+      context: stringValue(infoJson.Name),
+      operating_system: stringValue(infoJson.OperatingSystem),
+      containers
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      available: false,
+      running: false,
+      message: error instanceof Error ? error.message : String(error),
+      hint: "Start Docker Desktop or Colima before asking Armorer to build or verify containerized agent runtimes."
+    };
+  }
+}
+
+function dockerClientEnv(): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (process.env.DOCKER_HOST) return out;
+  const home = process.env.HOME || "";
+  if (!home) return out;
+  const socket = `${home}/.colima/default/docker.sock`;
+  if (process.platform === "darwin" && existsSync(socket)) {
+    out.DOCKER_HOST = `unix://${socket}`;
+    out.DOCKER_CONTEXT = "";
+    out.PATH = `/opt/homebrew/bin:/opt/homebrew/sbin:${process.env.PATH || ""}`;
+  }
+  return out;
+}
+
+function parseJsonObject(input: string): JsonObject {
+  try {
+    const parsed = JSON.parse(String(input || "").trim());
+    return toSanitizedJsonObject(parsed);
+  } catch {
+    return {};
+  }
 }
 
 function compactJobForTool(job: unknown): JsonObject {
