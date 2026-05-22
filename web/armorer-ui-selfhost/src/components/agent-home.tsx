@@ -103,6 +103,14 @@ type SendManagerPromptOptions = {
     label: string;
     value: string;
   };
+  appendUserMessage?: boolean;
+  fromQueue?: boolean;
+};
+
+type QueuedManagerPrompt = {
+  prompt: string;
+  displayText: string;
+  intent?: ChatIntent;
 };
 
 type ChatResponse = {
@@ -775,6 +783,7 @@ export function AgentHome() {
   const [managerActiveRunIds, setManagerActiveRunIds] = useState<Record<string, string>>({});
   const [managerSteeringDrafts, setManagerSteeringDrafts] = useState<Record<string, string>>({});
   const [managerRunControlBusy, setManagerRunControlBusy] = useState<Record<string, "interrupt" | "steer">>({});
+  const [managerQueuedPrompts, setManagerQueuedPrompts] = useState<Record<string, QueuedManagerPrompt[]>>({});
   const [managerPendingActions, setManagerPendingActions] = useState<Record<string, UiAction>>({});
   const [runtimeNotice, setRuntimeNotice] = useState<RuntimeNotice | null>(null);
   const [newMessagesBelow, setNewMessagesBelow] = useState(false);
@@ -821,8 +830,8 @@ export function AgentHome() {
   const actionOptions = actionChoices(pendingAction);
   const actionPrompt = actionMessage(pendingAction);
   const managerActiveRunId = sessionId ? managerActiveRunIds[sessionId] || "" : "";
-  const managerSteeringDraft = sessionId ? managerSteeringDrafts[sessionId] || "" : "";
   const managerRunBusyKind = managerActiveRunId ? managerRunControlBusy[managerActiveRunId] || "" : "";
+  const managerQueuedPromptCount = sessionId ? managerQueuedPrompts[sessionId]?.length || 0 : 0;
   const runtimeReadinessKnown = vaultRuntime !== null;
   const setupRequired = vaultRuntime?.model?.ready === false;
   const showSetupBanner = vaultRuntime?.model?.ready === false;
@@ -952,6 +961,21 @@ export function AgentHome() {
         return next;
       });
     }
+  };
+
+  const queueManagerPrompt = (targetSessionId: string, item: QueuedManagerPrompt) => {
+    const target = targetSessionId.trim();
+    if (!target) return;
+    setManagerQueuedPrompts((current) => ({
+      ...current,
+      [target]: [...(current[target] || []), item].slice(-8),
+    }));
+    forceNextScrollRef.current = true;
+    updateManagerSessionMessages(target, (messages) => [
+      ...messages,
+      { role: "user", text: item.displayText },
+      { role: "system", text: "Queued for after the active Armorer run." },
+    ], { forceScroll: true });
   };
 
   const setManagerSessionAction = (targetSessionId: string, action: UiAction | null) => {
@@ -1700,17 +1724,33 @@ export function AgentHome() {
 
   const sendManagerPrompt = async (nextPrompt: string, options: SendManagerPromptOptions = {}) => {
     const trimmed = nextPrompt.trim();
-    if (!trimmed || managerBusy) return;
+    if (!trimmed) return;
     const originSessionId = sessionIdRef.current || sessionId;
     if (!originSessionId) return;
     const displayText = String(options.displayText || trimmed).trim();
+    if (managerBusy && !options.fromQueue) {
+      if (options.sensitiveInput) {
+        updateManagerSessionMessages(originSessionId, (messages) => [
+          ...messages,
+          { role: "system", text: "Armorer is still working. Submit the requested sensitive value after the current run finishes." },
+        ], { persist: false });
+        return;
+      }
+      queueManagerPrompt(originSessionId, { prompt: trimmed, displayText, intent: options.intent });
+      setManagerPrompt("");
+      revealContextAfterUserMessage();
+      return;
+    }
+    if (managerBusy) return;
     const history = originSessionId === sessionIdRef.current
       ? managerMessagesRef.current
       : managerSessionsRef.current.find((entry) => entry.id === originSessionId)?.messages || [];
 
     setManagerSessionBusy(originSessionId, true);
     forceNextScrollRef.current = true;
-    updateManagerSessionMessages(originSessionId, (messages) => [...messages, { role: "user", text: displayText }], { forceScroll: true });
+    if (options.appendUserMessage !== false) {
+      updateManagerSessionMessages(originSessionId, (messages) => [...messages, { role: "user", text: displayText }], { forceScroll: true });
+    }
     setManagerPrompt("");
     revealContextAfterUserMessage();
 
@@ -1790,10 +1830,15 @@ export function AgentHome() {
     }
   };
 
-  const steerManagerRun = async (targetSessionId: string, runId: string) => {
+  const steerManagerRun = async (
+    targetSessionId: string,
+    runId: string,
+    guidanceOverride?: string,
+    options: { appendUserMessage?: boolean } = {},
+  ) => {
     const target = targetSessionId.trim();
     const id = runId.trim();
-    const guidance = (managerSteeringDrafts[target] || "").trim();
+    const guidance = String(guidanceOverride ?? managerSteeringDrafts[target] ?? "").trim();
     if (!target || !id || !guidance || managerRunControlBusy[id]) return;
     setManagerRunControlBusy((current) => ({ ...current, [id]: "steer" }));
     try {
@@ -1805,10 +1850,17 @@ export function AgentHome() {
       const data = await safeJsonResponse<{ ok?: boolean; message?: string }>(res, "Steering request failed.");
       if (!res.ok || data?.ok === false) throw new Error(data?.message || "Steering request failed.");
       setManagerSteeringDrafts((current) => ({ ...current, [target]: "" }));
-      updateManagerSessionMessages(target, (messages) => [
-        ...messages,
-        { role: "system", text: data?.message || "Steering guidance was recorded." },
-      ], { persist: false });
+      if (guidanceOverride !== undefined) setManagerPrompt("");
+      forceNextScrollRef.current = true;
+      updateManagerSessionMessages(target, (messages) => {
+        const nextMessages = options.appendUserMessage === false
+          ? messages
+          : [...messages, { role: "user" as const, text: guidance }];
+        return [
+          ...nextMessages,
+          { role: "system", text: data?.message || "Steering guidance was recorded." },
+        ];
+      }, { persist: false, forceScroll: true });
     } catch (error) {
       const detail = error instanceof Error ? error.message : "Steering request failed.";
       updateManagerSessionMessages(target, (messages) => [...messages, { role: "system", text: detail }], { persist: false });
@@ -1820,6 +1872,26 @@ export function AgentHome() {
       });
     }
   };
+
+  useEffect(() => {
+    if (!sessionId || selectedSurface !== "manager" || managerBusy) return;
+    const queue = managerQueuedPrompts[sessionId] || [];
+    const next = queue[0];
+    if (!next) return;
+    setManagerQueuedPrompts((current) => {
+      const remaining = (current[sessionId] || []).slice(1);
+      const updated = { ...current };
+      if (remaining.length) updated[sessionId] = remaining;
+      else delete updated[sessionId];
+      return updated;
+    });
+    void sendManagerPrompt(next.prompt, {
+      displayText: next.displayText,
+      intent: next.intent,
+      appendUserMessage: false,
+      fromQueue: true,
+    });
+  }, [managerBusy, managerQueuedPrompts, selectedSurface, sessionId]);
 
   useEffect(() => {
     if (!sessionId || managerBusy) return;
@@ -2181,16 +2253,9 @@ export function AgentHome() {
           {managerBusy ? <TypingEvent speaker="Armorer" /> : null}
         </AgentWorkstream>
         {managerActiveRunId ? (
-          <ActiveRunControlStrip
+          <ActiveRunStatusStrip
             runId={managerActiveRunId}
-            guidance={managerSteeringDraft}
-            busyKind={managerRunBusyKind}
-            onGuidanceChange={(value) => {
-              const target = sessionIdRef.current || sessionId;
-              setManagerSteeringDrafts((current) => ({ ...current, [target]: value }));
-            }}
-            onSteer={() => void steerManagerRun(sessionIdRef.current || sessionId, managerActiveRunId)}
-            onInterrupt={() => void interruptManagerRun(sessionIdRef.current || sessionId, managerActiveRunId)}
+            queuedCount={managerQueuedPromptCount}
           />
         ) : null}
         <Composer
@@ -2198,6 +2263,11 @@ export function AgentHome() {
           onChange={setManagerPrompt}
           onSubmit={() => void sendManagerPrompt(managerPrompt)}
           busy={managerBusy}
+          activeRunId={managerActiveRunId}
+          busyKind={managerRunBusyKind}
+          queuedCount={managerQueuedPromptCount}
+          onStop={() => void interruptManagerRun(sessionIdRef.current || sessionId, managerActiveRunId)}
+          onSteerNow={() => void steerManagerRun(sessionIdRef.current || sessionId, managerActiveRunId, managerPrompt, { appendUserMessage: true })}
           disabled={!managerPrompt.trim()}
           placeholder={actionLabel === "text_input" ? "Type the value Armorer requested..." : "Ask Armorer to inspect, configure, repair, or coordinate..."}
           submitLabel={actionLabel === "text_input" ? "Submit" : "Send"}
@@ -3438,65 +3508,21 @@ function TypingEvent({ speaker, label = "Thinking" }: { speaker: string; label?:
   );
 }
 
-function ActiveRunControlStrip({
+function ActiveRunStatusStrip({
   runId,
-  guidance,
-  busyKind,
-  onGuidanceChange,
-  onSteer,
-  onInterrupt,
+  queuedCount,
 }: {
   runId: string;
-  guidance: string;
-  busyKind: string;
-  onGuidanceChange: (value: string) => void;
-  onSteer: () => void;
-  onInterrupt: () => void;
+  queuedCount: number;
 }) {
-  const steeringDisabled = Boolean(busyKind) || !guidance.trim();
   return (
     <div className="border-t border-zinc-800/70 bg-zinc-950/95 px-3 py-2 sm:px-6">
-      <div className="flex flex-col gap-2 rounded-2xl border border-zinc-800 bg-zinc-900/60 p-2 sm:flex-row sm:items-center">
-        <div className="flex min-w-0 items-center gap-2 px-1 text-xs text-zinc-400">
+      <div className="flex min-w-0 items-center justify-between gap-3 rounded-2xl border border-zinc-800 bg-zinc-900/60 px-3 py-2 text-xs text-zinc-400">
+        <div className="flex min-w-0 items-center gap-2">
           <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-emerald-400" />
-          <span className="truncate">Run {shortRunId(runId)} active</span>
+          <span className="truncate">Run {shortRunId(runId)} active. Enter queues a follow-up; Steer sends it now.</span>
         </div>
-        <form
-          className="flex min-w-0 flex-1 items-center gap-2"
-          onSubmit={(event) => {
-            event.preventDefault();
-            if (!steeringDisabled) onSteer();
-          }}
-        >
-          <input
-            value={guidance}
-            onChange={(event) => onGuidanceChange(event.target.value)}
-            className="h-9 min-w-0 flex-1 rounded-xl border border-zinc-800 bg-zinc-950/80 px-3 text-sm text-zinc-100 outline-none placeholder:text-zinc-500 focus:border-emerald-500/55"
-            placeholder="Steer this run..."
-            aria-label="Steer active Armorer run"
-          />
-          <button
-            type="submit"
-            disabled={steeringDisabled}
-            className="inline-flex h-9 shrink-0 items-center gap-2 rounded-xl border border-zinc-800 bg-zinc-950 px-3 text-xs font-semibold text-zinc-200 transition hover:border-emerald-500/45 hover:text-white disabled:cursor-not-allowed disabled:opacity-50"
-            aria-label="Send steering guidance"
-            title="Send steering guidance"
-          >
-            {busyKind === "steer" ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
-            <span className="hidden sm:inline">Steer</span>
-          </button>
-        </form>
-        <button
-          type="button"
-          onClick={onInterrupt}
-          disabled={Boolean(busyKind)}
-          className="inline-flex h-9 shrink-0 items-center justify-center gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 text-xs font-semibold text-rose-100 transition hover:border-rose-400/60 hover:bg-rose-500/15 disabled:cursor-not-allowed disabled:opacity-50"
-          aria-label="Interrupt active Armorer run"
-          title="Interrupt active run"
-        >
-          {busyKind === "interrupt" ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <X className="h-4 w-4" />}
-          Interrupt
-        </button>
+        {queuedCount ? <span className="shrink-0 rounded-full border border-zinc-800 px-2 py-1 text-zinc-300">{queuedCount} queued</span> : null}
       </div>
     </div>
   );
@@ -3512,6 +3538,11 @@ function Composer({
   onChange,
   onSubmit,
   busy,
+  activeRunId = "",
+  busyKind = "",
+  queuedCount = 0,
+  onStop,
+  onSteerNow,
   disabled,
   placeholder,
   submitLabel,
@@ -3524,6 +3555,11 @@ function Composer({
   onChange: (value: string) => void;
   onSubmit: () => void;
   busy: boolean;
+  activeRunId?: string;
+  busyKind?: string;
+  queuedCount?: number;
+  onStop?: () => void;
+  onSteerNow?: () => void;
   disabled: boolean;
   placeholder: string;
   submitLabel: string;
@@ -3532,6 +3568,15 @@ function Composer({
   suggestions?: string[];
   onSuggestion?: (prompt: string) => void;
 }) {
+  const activeRun = Boolean(activeRunId);
+  const steerDisabled = !activeRun || !value.trim() || Boolean(busyKind);
+  const stopDisabled = !activeRun || Boolean(busyKind);
+  const sendDisabled = disabled || (!activeRun && busy);
+  const hint = activeRun
+    ? queuedCount
+      ? `Enter queues next. ${queuedCount} already queued.`
+      : "Enter queues. Steer sends now."
+    : "Enter sends. Shift+Enter adds a new line.";
   return (
     <div className={`border-t border-zinc-800/70 bg-zinc-950/92 px-3 ${compact ? "py-2 sm:px-6" : "py-2 sm:px-6 sm:py-3"}`}>
       <div className="w-full">
@@ -3553,7 +3598,7 @@ function Composer({
         <form
           onSubmit={(event) => {
             event.preventDefault();
-            onSubmit();
+            if (!sendDisabled) onSubmit();
           }}
         >
           <div className={composerShellClass()}>
@@ -3565,20 +3610,49 @@ function Composer({
               onKeyDown={(event) => {
                 if (event.key === "Enter" && !event.shiftKey) {
                   event.preventDefault();
-                  if (!busy) onSubmit();
+                  if (!sendDisabled) onSubmit();
                 }
               }}
               placeholder={placeholder}
             />
             <div className="mt-2 flex items-center justify-between gap-3">
-              <p className="hidden text-xs text-zinc-500 sm:block">Enter sends. Shift+Enter adds a new line.</p>
-              <button
-                disabled={busy || disabled}
-                className="inline-flex h-9 items-center gap-2 rounded-full bg-emerald-500 px-3.5 text-sm font-semibold text-zinc-950 hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                {busy ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
-                {busy ? "Working" : submitLabel}
-              </button>
+              <p className="hidden text-xs text-zinc-500 sm:block">{hint}</p>
+              <div className="flex items-center gap-2">
+                {activeRun ? (
+                  <button
+                    type="button"
+                    onClick={onSteerNow}
+                    disabled={steerDisabled}
+                    className="inline-flex h-9 items-center gap-2 rounded-full border border-zinc-800 bg-zinc-900 px-3.5 text-sm font-semibold text-zinc-200 transition hover:border-emerald-500/45 hover:text-white disabled:cursor-not-allowed disabled:opacity-50"
+                    aria-label="Steer active Armorer run now"
+                    title="Send this message into the active run now"
+                  >
+                    {busyKind === "steer" ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
+                    Steer
+                  </button>
+                ) : null}
+                {activeRun ? (
+                  <button
+                    type="button"
+                    onClick={onStop}
+                    disabled={stopDisabled}
+                    className="inline-flex h-9 items-center gap-2 rounded-full bg-rose-500 px-3.5 text-sm font-semibold text-white transition hover:bg-rose-400 disabled:cursor-not-allowed disabled:opacity-50"
+                    aria-label="Stop active Armorer run"
+                    title="Stop active run"
+                  >
+                    {busyKind === "interrupt" ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <X className="h-4 w-4" />}
+                    Stop
+                  </button>
+                ) : (
+                  <button
+                    disabled={sendDisabled}
+                    className="inline-flex h-9 items-center gap-2 rounded-full bg-emerald-500 px-3.5 text-sm font-semibold text-zinc-950 hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {busy ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
+                    {busy ? "Working" : submitLabel}
+                  </button>
+                )}
+              </div>
             </div>
           </div>
         </form>
