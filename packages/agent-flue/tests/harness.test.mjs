@@ -14,8 +14,11 @@ import {
   createLearningProposal,
   createModelBackedArmorerAgent,
   createArmorerFlueHarness,
+  flueBuiltinToolAllowedForAgentMode,
   flueBuiltinToolNames,
+  flueSandboxForAgentMode,
   includeFlueEventsInResponse,
+  linkedJobFromToolResult,
   listLearningProposals,
   nanoclawTelegramPairingWaitMessage,
   nanoclawTelegramPairingWaitingForUser,
@@ -257,6 +260,45 @@ test("narrows Armorer tools by Hermes-like mode", () => {
   const backgroundTools = toolNamesForAgentMode("background-review");
   assert.equal(backgroundTools.has("armorer_learning_propose_memory"), true);
   assert.equal(backgroundTools.has("armorer_install_agent"), false);
+});
+
+test("keeps operator turns out of the host filesystem sandbox", () => {
+  const operator = selectAgentMode({ session: { id: "s1", source: "web", metadata: {} }, prompt: "install nanoclaw" });
+  assert.equal(operator.mode, "operator");
+  assert.equal(flueSandboxForAgentMode(operator), "empty");
+  assert.equal(flueBuiltinToolAllowedForAgentMode(operator, "grep"), false);
+  assert.equal(flueBuiltinToolAllowedForAgentMode(operator, "read"), false);
+
+  const quick = selectAgentMode({ session: { id: "s1", source: "web", metadata: {} }, prompt: "jobs list" });
+  assert.equal(flueSandboxForAgentMode(quick), "empty");
+  assert.equal(flueBuiltinToolAllowedForAgentMode(quick, "task"), false);
+
+  const deep = selectAgentMode({ session: { id: "s1", source: "web", metadata: {} }, prompt: "debug traces and inspect source files end to end" });
+  assert.equal(deep.mode, "deep");
+  assert.equal(flueSandboxForAgentMode(deep), "local");
+  assert.equal(flueBuiltinToolAllowedForAgentMode(deep, "grep"), true);
+  assert.equal(flueBuiltinToolAllowedForAgentMode(deep, "task"), true);
+});
+
+test("extracts linked jobs from nested setup tool results", () => {
+  assert.deepEqual(
+    linkedJobFromToolResult({
+      ok: true,
+      setup: {
+        agent: "nanoclaw",
+        job: {
+          job_id: "setup-job-1",
+          type: "nanoclaw_setup",
+          agent: "nanoclaw"
+        }
+      }
+    }),
+    {
+      jobId: "setup-job-1",
+      jobType: "nanoclaw_setup",
+      agent: "nanoclaw"
+    }
+  );
 });
 
 test("completed retry supersedes an earlier failed linked job", () => {
