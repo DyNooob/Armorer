@@ -729,6 +729,26 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
         });
       }
       if (!options.recoveredBlockedBuiltin && isBlockedBuiltinError(message)) {
+        const deletedSessions = deleteArmorerFlueSessionsForUserSession({
+          configDir: this.storage.paths.configDir,
+          sessionId: turn.session.id
+        });
+        if (options.runId) {
+          appendAgentRunEvent({
+            configDir: this.storage.paths.configDir,
+            runId: options.runId,
+            category: "repair_attempt",
+            message: "Reset Flue session after a blocked local tool and retrying with Armorer tools only.",
+            payload: {
+              reason: "blocked_builtin_tool",
+              error: message,
+              deleted_sessions: deletedSessions,
+              session_id: turn.session.id,
+              mode: mode.mode,
+              toolset: mode.toolset
+            }
+          });
+        }
         return this.runPrompt(turn, {
           ...options,
           overridePrompt: blockedBuiltinRecoveryPrompt(turn, options.overridePrompt, message),
@@ -784,7 +804,6 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
             promptHandle.abort(error);
             reject(error);
           }, 1000);
-          timer.unref?.();
         })
       ]);
     } finally {
