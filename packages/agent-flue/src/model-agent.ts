@@ -164,6 +164,7 @@ export interface ModelBackedArmorerAgentOptions {
   maxEvents?: number;
   observabilityParent?: JobObservabilityParent;
   supervisorPollMs?: number;
+  promptStallTimeoutMs?: number;
 }
 
 const PROVIDER_KEY_MAP: Record<string, string> = {
@@ -209,6 +210,8 @@ const FLUE_PROVIDER_MAP: Record<string, string> = {
   gemini: "google",
   google: "google"
 };
+
+const PROMPT_STALL_ERROR = "armorer_flue_prompt_stalled";
 
 export function armorerFlueProviderFor(provider: string): string {
   const normalized = String(provider || "").trim().toLowerCase();
@@ -434,7 +437,7 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
     appendAgentRunEvent({ configDir: this.storage.paths.configDir, runId, category: "final", message: first.message, payload: first.data || {} });
   }
 
-  private async runPrompt(turn: FlueHarnessTurn, options: { runId?: string; overridePrompt?: string; recoveredInvalidEncryptedContent?: boolean; recoveredBlockedBuiltin?: boolean; skipBackgroundReview?: boolean } = {}): Promise<CoreResponse> {
+  private async runPrompt(turn: FlueHarnessTurn, options: { runId?: string; overridePrompt?: string; recoveredInvalidEncryptedContent?: boolean; recoveredBlockedBuiltin?: boolean; recoveredPromptStall?: boolean; skipBackgroundReview?: boolean } = {}): Promise<CoreResponse> {
     const startedAt = Date.now();
     const config = await this.providerConfig();
     const cwd = this.cwd();
@@ -478,6 +481,7 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
     const captureEvents = includeEventsInResponse || Boolean(options.runId);
     const events: JsonObject[] = [];
     let promptHandle: CallHandle<PromptResponse> | undefined;
+    let lastPromptEventAt = 0;
     this.configureFlueProvider(config);
     this.appendAgentRunDebugEvent(options.runId, "Configured Flue provider.", {
       stage: "flue_provider_configured",
@@ -519,6 +523,7 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
       })
     });
     context.subscribeEvent((event) => {
+      if (promptHandle) lastPromptEventAt = Date.now();
       if (captureEvents && events.length < (this.options.maxEvents ?? 50)) events.push(toSanitizedJsonObject(event));
       if (options.runId) this.recordFlueEvent(options.runId, event);
       const blockedTool = blockedBuiltinToolName(mode, event);
@@ -603,8 +608,13 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
         role: mode.role,
         thinkingLevel: mode.thinkingLevel
       });
+      lastPromptEventAt = Date.now();
       if (options.runId) registerActiveArmorerRun(options.runId, promptHandle);
-      const response = await promptHandle;
+      const response = await this.awaitPromptWithStallTimeout(promptHandle, {
+        runId: options.runId,
+        mode,
+        lastEventAt: () => lastPromptEventAt
+      });
       if (options.runId) clearActiveArmorerRun(options.runId, promptHandle);
       this.appendAgentRunDebugEvent(options.runId, "Flue prompt completed.", {
         stage: "flue_prompt_completed",
@@ -693,6 +703,31 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
           recoveredInvalidEncryptedContent: true
         });
       }
+      if (!options.recoveredPromptStall && isPromptStallTimeoutError(message)) {
+        const deletedSessions = deleteArmorerFlueSessionsForUserSession({
+          configDir: this.storage.paths.configDir,
+          sessionId: turn.session.id
+        });
+        if (options.runId) {
+          appendAgentRunEvent({
+            configDir: this.storage.paths.configDir,
+            runId: options.runId,
+            category: "repair_attempt",
+            message: "Flue prompt stalled before progress; reset session state and retrying once.",
+            payload: {
+              reason: "prompt_stall_timeout",
+              deleted_sessions: deletedSessions,
+              session_id: turn.session.id,
+              mode: mode.mode,
+              toolset: mode.toolset
+            }
+          });
+        }
+        return this.runPrompt(turn, {
+          ...options,
+          recoveredPromptStall: true
+        });
+      }
       if (!options.recoveredBlockedBuiltin && isBlockedBuiltinError(message)) {
         return this.runPrompt(turn, {
           ...options,
@@ -713,6 +748,47 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
         message,
         data
       };
+    }
+  }
+
+  private async awaitPromptWithStallTimeout(
+    promptHandle: CallHandle<PromptResponse>,
+    options: { runId?: string; mode: AgentMode; lastEventAt: () => number }
+  ): Promise<PromptResponse> {
+    const timeoutMs = promptStallTimeoutMs(this.options, options.mode);
+    if (timeoutMs <= 0) return promptHandle;
+    let timer: ReturnType<typeof setInterval> | undefined;
+    try {
+      return await Promise.race([
+        promptHandle,
+        new Promise<never>((_resolve, reject) => {
+          timer = setInterval(() => {
+            const lastEventAt = options.lastEventAt();
+            if (!lastEventAt || Date.now() - lastEventAt < timeoutMs) return;
+            const seconds = Math.round(timeoutMs / 1000);
+            const error = new Error(`${PROMPT_STALL_ERROR}: Flue prompt produced no progress for ${seconds}s.`);
+            if (options.runId) {
+              appendAgentRunEvent({
+                configDir: this.storage.paths.configDir,
+                runId: options.runId,
+                category: "transport_error",
+                message: `Flue prompt stalled for ${seconds}s; aborting this attempt.`,
+                payload: {
+                  reason: "prompt_stall_timeout",
+                  timeout_ms: timeoutMs,
+                  mode: options.mode.mode,
+                  toolset: options.mode.toolset
+                }
+              });
+            }
+            promptHandle.abort(error);
+            reject(error);
+          }, 1000);
+          timer.unref?.();
+        })
+      ]);
+    } finally {
+      if (timer) clearInterval(timer);
     }
   }
 
@@ -2615,6 +2691,19 @@ function completeNanoclawSetupAuthorizationPresent(prompt: string): boolean {
 
 function isBlockedBuiltinError(message: string): boolean {
   return /^Blocked \w+ in \w+ mode\b/.test(message);
+}
+
+function isPromptStallTimeoutError(message: string): boolean {
+  return message.includes(PROMPT_STALL_ERROR);
+}
+
+function promptStallTimeoutMs(options: ModelBackedArmorerAgentOptions, mode: AgentMode): number {
+  if (typeof options.promptStallTimeoutMs === "number") return Math.max(0, options.promptStallTimeoutMs);
+  const overrideSeconds = Number(process.env.ARMORER_AGENT_PROMPT_STALL_SECONDS || "");
+  if (Number.isFinite(overrideSeconds) && overrideSeconds >= 0) return overrideSeconds * 1000;
+  if (mode.mode === "deep") return 120000;
+  if (mode.mode === "research") return 90000;
+  return 45000;
 }
 
 function blockedBuiltinRecoveryPrompt(turn: FlueHarnessTurn, previousPrompt: string | undefined, errorMessage: string): string {
