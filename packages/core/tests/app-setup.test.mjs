@@ -2,8 +2,9 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test from "node:test";
 
 import Database from "better-sqlite3";
@@ -26,6 +27,8 @@ import {
 } from "../dist/nanoclaw-onecli-certs.js";
 
 process.env.ARMORER_OBSERVABILITY_AUTOSTART = "0";
+
+const nodeRequire = createRequire(import.meta.url);
 
 test("NanoClaw setup stores provider credentials in Armorer Vault", async () => {
   const root = await mkdtemp(join(tmpdir(), "armorer-nanoclaw-vault-"));
@@ -527,6 +530,15 @@ test("NanoClaw Telegram pairing restarts runtime with token before scrubbing loc
     assert.match(command, /addMember/);
     assert.match(command, /sender_scope: 'known'/);
     assert.match(command, /Wired Telegram/);
+    assert.match(command, /TELEGRAM_BOT_USERNAME/);
+    assert.match(command, /BOT_USERNAME:/);
+    assert.match(command, /Persisted NanoClaw Telegram bot username for pairing/);
+    assert.match(command, /ARMORER_TELEGRAM_PAIRING_RUNTIME_PATCH/);
+    assert.match(command, /resolveTelegramBotUsername/);
+    assert.match(command, /wireConsumedTelegramPairing/);
+    assert.match(command, /botUsername: botUsername \|\| ''/);
+    assert.match(command, /Telegram pairing candidate observed/);
+    assert.match(command, /Telegram pairing consumed and wired/);
     assert.match(command, /trap nanoclaw_scrub_local_secrets EXIT/);
     assert.match(command, /Materialized NanoClaw Telegram token for startup/);
     assert.match(command, /Scrubbed local NanoClaw secret files/);
@@ -538,10 +550,16 @@ test("NanoClaw Telegram pairing restarts runtime with token before scrubbing loc
     const postStartScrubIndex = command.lastIndexOf("Scrubbed local NanoClaw secret files");
     assert.ok(spawnIndex > -1, "detached daemon spawn not found in command");
     assert.ok(command.indexOf("bash setup/add-telegram.sh") < spawnIndex);
+    assert.ok(command.indexOf("bash setup/add-telegram.sh") < command.indexOf("Persisted NanoClaw Telegram bot username"));
+    assert.ok(command.indexOf("Persisted NanoClaw Telegram bot username") < command.indexOf("Patched NanoClaw Telegram runtime pairing interceptor"));
+    assert.ok(command.indexOf("Patched NanoClaw Telegram runtime pairing interceptor") < spawnIndex);
     assert.ok(command.indexOf("Materialized NanoClaw Telegram token for startup") < command.indexOf("bash setup/add-telegram.sh"));
     assert.ok(spawnIndex < postStartScrubIndex);
-    assert.ok(postStartScrubIndex < command.indexOf("createPairing"));
-    assert.ok(command.indexOf("createPairing") < command.indexOf("createMessagingGroupAgent"));
+    const createPairingCodeIndex = command.indexOf("import { createPairing }");
+    const waitWireIndex = command.lastIndexOf("Wired Telegram");
+    assert.ok(createPairingCodeIndex > -1, "pairing code creation script not found");
+    assert.ok(postStartScrubIndex < createPairingCodeIndex);
+    assert.ok(createPairingCodeIndex < waitWireIndex);
   } finally {
     await sleep(100);
     await rm(root, { recursive: true, force: true });
@@ -599,7 +617,7 @@ test("NanoClaw Telegram pairing reuses an active pairing job", async () => {
   }
 });
 
-test("NanoClaw Telegram pairing reuses an existing pending code without starting a job", async () => {
+test("NanoClaw Telegram pairing restarts watcher for an existing pending code", async () => {
   const root = await mkdtemp(join(tmpdir(), "armorer-nanoclaw-telegram-pending-dedupe-"));
   try {
     const configDir = join(root, "config");
@@ -614,7 +632,11 @@ test("NanoClaw Telegram pairing reuses an existing pending code without starting
           install_path: installDir,
           agent_id: "nanoclaw",
           install_type: "host-process",
-          app_config_state: { enabled_channels: ["telegram"] }
+          app_config_state: { enabled_channels: ["telegram"] },
+          vault_provider: "armorer",
+          armorer_vault: {
+            secret_keys: { TELEGRAM_BOT_TOKEN: "NANOCLAW__TELEGRAM_BOT_TOKEN" }
+          }
         }
       })
     );
@@ -624,12 +646,77 @@ test("NanoClaw Telegram pairing reuses an existing pending code without starting
     );
 
     const storage = new ArmorerCoreStorage({ configDir });
+    const store = new ArmorerConfigStore({ configDir });
+    await store.saveToVault("NANOCLAW__TELEGRAM_BOT_TOKEN", "123456:abcdefghijklmnopqrstuvwxyzABCDEFGHI", {
+      description: "NanoClaw Telegram token",
+      aliases: ["TELEGRAM_BOT_TOKEN"]
+    });
     const started = await startNanoclawTelegramPairing("nanoclaw", { configDir, storage });
     assert.equal(started.ok, true);
     assert.equal(started.waiting_for_user, true);
     assert.equal(started.pairing_code, "1122");
-    assert.equal(started.job_status, "pending");
-    assert.equal((await storage.listJobs()).length, 0);
+    assert.equal(started.pairing_state, "waiting_for_user");
+    assert.equal(started.can_retry, true);
+    assert.equal(started.restarted_watcher, true);
+    assert.ok(started.job_id);
+    assert.equal((await storage.listJobs()).length, 1);
+    const job = await storage.readJob(started.job_id);
+    assert.ok(job);
+    assert.match(job.command, /REASON: existing-pending/);
+    assert.match(job.command, /TELEGRAM_BOT_USERNAME/);
+    assert.match(job.command, /resolveTelegramBotUsername/);
+    assert.match(job.command, /botUsername: botUsername \|\| ''/);
+  } finally {
+    await sleep(100);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("NanoClaw Telegram pairing reports observed DMs that did not consume a pending code", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-nanoclaw-telegram-diagnostic-"));
+  try {
+    const configDir = join(root, "config");
+    const installDir = join(root, "nanoclaw");
+    const dataDir = join(installDir, "data");
+    await mkdir(configDir, { recursive: true });
+    await mkdir(dataDir, { recursive: true });
+    await writeFile(
+      join(configDir, "registry.json"),
+      JSON.stringify({
+        nanoclaw: {
+          name: "nanoclaw",
+          install_path: installDir,
+          agent_id: "nanoclaw",
+          install_type: "host-process",
+          app_config_state: { enabled_channels: ["telegram"] }
+        }
+      })
+    );
+    await writeFile(
+      join(dataDir, "telegram-pairings.json"),
+      JSON.stringify({ pairings: [{ code: "7781", intent: "main", status: "pending", createdAt: "2026-05-21T00:00:00.000Z" }] })
+    );
+    const db = new Database(join(dataDir, "v2.db"));
+    try {
+      db.exec("CREATE TABLE unregistered_senders (platform_id TEXT, reason TEXT, created_at TEXT)");
+      db.prepare("INSERT INTO unregistered_senders (platform_id, reason, created_at) VALUES (?, ?, ?)").run(
+        "telegram:8773027794",
+        "no_agent_wired",
+        "2026-05-21T00:01:00.000Z"
+      );
+    } finally {
+      db.close();
+    }
+
+    const storage = new ArmorerCoreStorage({ configDir });
+    const started = await startNanoclawTelegramPairing("nanoclaw", { configDir, storage });
+    assert.equal(started.ok, true);
+    assert.equal(started.waiting_for_user, true);
+    assert.equal(started.pairing_code, "7781");
+    assert.equal(started.pairing_state, "waiting_for_user");
+    assert.equal(started.can_retry, false);
+    assert.match(started.diagnostics.join("\n"), /Telegram message was observed/);
+    assert.equal(started.watcher_repair_error.ok, false);
   } finally {
     await sleep(100);
     await rm(root, { recursive: true, force: true });
@@ -687,6 +774,8 @@ test("NanoClaw Telegram pairing returns paired when authorization is ready", asy
     assert.equal(started.ok, true);
     assert.equal(started.paired, true);
     assert.equal(started.paired_groups, 1);
+    assert.equal(started.pairing_state, "paired");
+    assert.equal(started.authorization_ready, true);
     assert.equal((await storage.listJobs()).length, 0);
   } finally {
     await sleep(100);
@@ -1569,7 +1658,8 @@ function runNodePatchScript(cwd, script) {
 async function writeNanoclawRepairFixture(installDir) {
   await mkdir(join(installDir, "dist", "db", "migrations"), { recursive: true });
   await mkdir(join(installDir, "dist", "modules", "permissions", "db"), { recursive: true });
-  await symlink(join(process.cwd(), "packages", "core", "node_modules"), join(installDir, "node_modules"), "dir");
+  await mkdir(join(installDir, "node_modules"), { recursive: true });
+  await symlink(dirname(nodeRequire.resolve("better-sqlite3/package.json")), join(installDir, "node_modules", "better-sqlite3"), "dir");
   await writeFile(join(installDir, "dist", "config.js"), "export const DATA_DIR = new URL('../data/', import.meta.url).pathname;\n");
   await writeFile(
     join(installDir, "dist", "db", "connection.js"),
@@ -1611,6 +1701,12 @@ async function writeNanoclawRepairFixture(installDir) {
       "import { getDb } from './connection.js';",
       "export function getMessagingGroupByPlatform(channelType, platformId) {",
       "  return getDb().prepare('SELECT * FROM messaging_groups WHERE channel_type = ? AND platform_id = ? LIMIT 1').get(channelType, platformId);",
+      "}",
+      "export function createMessagingGroup(row) {",
+      "  getDb().prepare('INSERT INTO messaging_groups (id, channel_type, platform_id, name, is_group, unknown_sender_policy, created_at) VALUES (@id, @channel_type, @platform_id, @name, @is_group, @unknown_sender_policy, @created_at)').run(row);",
+      "}",
+      "export function updateMessagingGroup(id, patch) {",
+      "  getDb().prepare('UPDATE messaging_groups SET name = coalesce(@name, name), is_group = @is_group WHERE id = @id').run({ id, name: patch.name ?? null, is_group: patch.is_group ?? 0 });",
       "}",
       "export function getMessagingGroupAgentByPair(messagingGroupId, agentGroupId) {",
       "  return getDb().prepare('SELECT * FROM messaging_group_agents WHERE messaging_group_id = ? AND agent_group_id = ? LIMIT 1').get(messagingGroupId, agentGroupId);",

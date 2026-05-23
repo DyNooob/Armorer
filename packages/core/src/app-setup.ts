@@ -34,6 +34,16 @@ interface SetupOptions {
   waitForCompletion?: boolean;
 }
 
+type NanoclawTelegramAuthorization = { needs_repair: boolean; reason: string };
+
+interface NanoclawTelegramDiagnostics {
+  pairing_state: string;
+  adapter_ready: boolean;
+  authorization_ready: boolean;
+  diagnostics: string[];
+  can_retry: boolean;
+}
+
 function setupConfigOptions(options: SetupOptions): SetupOptions {
   return { ...options, configDir: options.configDir || options.storage?.paths.configDir };
 }
@@ -414,6 +424,10 @@ export async function nanoclawSetupSummary(agent: string, options: SetupOptions 
     (env.DISCORD_PUBLIC_KEY || secretKeys.DISCORD_PUBLIC_KEY || reusableDiscordPublicKey)
   );
   const telegramPairing = await nanoclawTelegramPairingStatus(resolved.installDir);
+  const telegramAuthorization = telegramPairing.paired
+    ? await nanoclawTelegramAuthorizationStatus(resolved.installDir)
+    : { needs_repair: false, reason: "not_paired" };
+  const telegramDiagnostics = await nanoclawTelegramPairingDiagnostics(resolved.installDir, null, telegramAuthorization, telegramPairing);
   const configuredChannels = [telegramConfigured ? "telegram" : "", slackConfigured ? "slack" : "", discordConfigured ? "discord" : ""].filter(Boolean);
   const stateEnabledChannels = Array.isArray(state.enabled_channels) ? stringArray(state.enabled_channels, []) : null;
   const topLevelEnabledChannels = entry.channels_enabled?.length ? stringArray(entry.channels_enabled, []) : null;
@@ -450,7 +464,20 @@ export async function nanoclawSetupSummary(agent: string, options: SetupOptions 
     channels: {
       enabled: enabledChannels,
       options: [
-        { key: "telegram", name: "Telegram", description: "BotFather token plus pairing code.", configured: telegramConfigured, paired: telegramPairing.paired, paired_groups: telegramPairing.paired_groups, setup_mode: "guided" },
+        {
+          key: "telegram",
+          name: "Telegram",
+          description: "BotFather token plus pairing code.",
+          configured: telegramConfigured,
+          paired: telegramPairing.paired,
+          paired_groups: telegramPairing.paired_groups,
+          setup_mode: "guided",
+          pairing_state: telegramDiagnostics.pairing_state,
+          adapter_ready: telegramDiagnostics.adapter_ready,
+          authorization_ready: telegramDiagnostics.authorization_ready,
+          diagnostics: telegramDiagnostics.diagnostics,
+          can_retry: telegramDiagnostics.can_retry
+        },
         { key: "slack", name: "Slack", description: "Slack bot token and signing secret.", configured: slackConfigured, setup_mode: "credentials" },
         { key: "discord", name: "Discord", description: "Discord bot token, application id, and public key.", configured: discordConfigured, setup_mode: "credentials" }
       ]
@@ -761,15 +788,20 @@ export async function startNanoclawTelegramPairing(agent: string, options: Setup
   const activePairingJob = await activeNanoclawJobForInstall(storage, resolved.installDir, ["nanoclaw_telegram_pairing", "nanoclaw_telegram_pairing_repair"]);
   const pendingPairing = await nanoclawTelegramPendingPairing(resolved.installDir);
   const pairingStatus = await nanoclawTelegramPairingStatus(resolved.installDir);
+  const authorization = pairingStatus.paired
+    ? await nanoclawTelegramAuthorizationStatus(resolved.installDir)
+    : { needs_repair: false, reason: "not_paired" };
+  const diagnostics = await nanoclawTelegramPairingDiagnostics(resolved.installDir, pendingPairing, authorization, pairingStatus);
+  const diagnosticFields = nanoclawTelegramDiagnosticFields(diagnostics);
   if (pairingStatus.paired) {
-    const authorization = await nanoclawTelegramAuthorizationStatus(resolved.installDir);
     if (authorization.needs_repair) {
       if (activePairingJob) {
         return nanoclawTelegramPairingReuseResponse(agent, activePairingJob, pendingPairing, "NanoClaw Telegram is paired and Armorer is already repairing its authorization wiring.", {
           paired: true,
           paired_groups: pairingStatus.paired_groups,
           authorization_repair_started: true,
-          authorization_repair_reason: authorization.reason
+          authorization_repair_reason: authorization.reason,
+          ...diagnosticFields
         });
       }
       const job = await runCommandJob({
@@ -796,7 +828,8 @@ export async function startNanoclawTelegramPairing(agent: string, options: Setup
         paired: true,
         paired_groups: pairingStatus.paired_groups,
         authorization_repair_started: true,
-        authorization_repair_reason: authorization.reason
+        authorization_repair_reason: authorization.reason,
+        ...diagnosticFields
       };
     }
     return {
@@ -804,22 +837,109 @@ export async function startNanoclawTelegramPairing(agent: string, options: Setup
       message: "NanoClaw Telegram is already paired.",
       agent,
       paired: true,
-      paired_groups: pairingStatus.paired_groups
+      paired_groups: pairingStatus.paired_groups,
+      ...diagnosticFields
     };
   }
   if (activePairingJob) {
-    return nanoclawTelegramPairingReuseResponse(agent, activePairingJob, pendingPairing, "NanoClaw Telegram pairing is already running. Armorer is reusing the existing pairing job instead of starting another one.");
+    return nanoclawTelegramPairingReuseResponse(
+      agent,
+      activePairingJob,
+      pendingPairing,
+      "NanoClaw Telegram pairing is already running. Armorer is reusing the existing pairing job instead of starting another one.",
+      { ...diagnosticFields, can_retry: false }
+    );
   }
   if (pendingPairing) {
     const latestPairingJob = await latestNanoclawJobForInstall(storage, resolved.installDir, ["nanoclaw_telegram_pairing", "nanoclaw_telegram_pairing_repair"]);
-    return nanoclawTelegramPendingResponse(agent, pendingPairing, "NanoClaw Telegram pairing is waiting for you to send the existing code to the bot.", latestPairingJob || undefined);
+    const started = await runNanoclawTelegramPairingJob(agent, resolved, storage, resolvedConfigDir, options);
+    if (started.response) {
+      return {
+        ...nanoclawTelegramPendingResponse(agent, pendingPairing, "NanoClaw Telegram pairing is waiting for the existing code, but Armorer could not restart the watcher yet.", latestPairingJob || undefined, {
+          ...diagnosticFields,
+          can_retry: false
+        }),
+        message: stringValue(started.response.message) || "NanoClaw Telegram pairing is waiting for the existing code, but Armorer could not restart the watcher yet.",
+        watcher_repair_error: started.response
+      };
+    }
+    return nanoclawTelegramPendingResponse(
+      agent,
+      pendingPairing,
+      "NanoClaw Telegram pairing is waiting for you to send the existing code to the bot. Armorer restarted the Telegram watcher so the pending code can still be consumed.",
+      started.job,
+      {
+        ...diagnosticFields,
+        pairing_state: "waiting_for_user",
+        can_retry: true,
+        restarted_watcher: true
+      }
+    );
   }
+  const started = await runNanoclawTelegramPairingJob(agent, resolved, storage, resolvedConfigDir, options);
+  if (started.response) return { ...started.response, ...diagnosticFields };
+  const job = started.job;
+  if (options.waitForCompletion) {
+    const postPending = await nanoclawTelegramPendingPairing(resolved.installDir);
+    const postStatus = await nanoclawTelegramPairingStatus(resolved.installDir);
+    const postAuthorization = postStatus.paired
+      ? await nanoclawTelegramAuthorizationStatus(resolved.installDir)
+      : { needs_repair: false, reason: "not_paired" };
+    const postDiagnostics = await nanoclawTelegramPairingDiagnostics(resolved.installDir, postPending, postAuthorization, postStatus);
+    if (postPending && !postStatus.paired) {
+      return nanoclawTelegramPendingResponse(
+        agent,
+        postPending,
+        "NanoClaw Telegram pairing is waiting for you to send the code to the bot.",
+        job,
+        nanoclawTelegramDiagnosticFields(postDiagnostics)
+      );
+    }
+    if (postStatus.paired) {
+      return {
+        ok: true,
+        message: postAuthorization.needs_repair
+          ? "NanoClaw Telegram paired; authorization repair may still be needed."
+          : "NanoClaw Telegram pairing completed.",
+        job_id: job.job_id,
+        agent,
+        paired: true,
+        paired_groups: postStatus.paired_groups,
+        authorization_repair_started: postAuthorization.needs_repair,
+        authorization_repair_reason: postAuthorization.reason,
+        ...nanoclawTelegramDiagnosticFields(postDiagnostics)
+      };
+    }
+  }
+  return {
+    ok: true,
+    message: "NanoClaw Telegram pairing is starting asynchronously. Open a private chat with the bot and send only the 4-digit code shown in the job output.",
+    job_id: job.job_id,
+    agent,
+    runtime_started: true,
+    waiting_for_user: false,
+    paired: false,
+    pairing_state: "starting",
+    adapter_ready: diagnostics.adapter_ready,
+    authorization_ready: false,
+    diagnostics: diagnostics.diagnostics,
+    can_retry: false
+  };
+}
+
+async function runNanoclawTelegramPairingJob(
+  agent: string,
+  resolved: { ok: true; entry: AppRegistryEntry; installDir: string },
+  storage: ArmorerCoreStorage,
+  resolvedConfigDir: string | undefined,
+  options: SetupOptions
+): Promise<{ job: JobRecord; response?: never } | { job?: never; response: JsonRecord }> {
   const env = await loadEnvFile(join(resolved.installDir, ".env"));
   const runtimeEnv = await nanoclawRuntimeEnvForEntry(resolved.entry, storage, resolvedConfigDir);
   const telegramToken = runtimeEnv.TELEGRAM_BOT_TOKEN || env.TELEGRAM_BOT_TOKEN || "";
-  if (!telegramToken) return { ok: false, message: "Save a Telegram bot token in NanoClaw setup before starting pairing." };
+  if (!telegramToken) return { response: { ok: false, message: "Save a Telegram bot token in NanoClaw setup before starting pairing." } };
   const conflict = await findTelegramTokenOwnerConflict(telegramToken, { owner_type: "installed_agent", owner_alias: agent }, setupConfigOptions(options));
-  if (conflict) return conflict;
+  if (conflict) return { response: conflict };
   if (!env.WEBHOOK_PORT || !(await isPortAvailable(Number(env.WEBHOOK_PORT)))) {
     await mergeEnvFile(join(resolved.installDir, ".env"), {
       WEBHOOK_PORT: String(await resolveNanoclawWebhookPort(resolved.installDir, env.WEBHOOK_PORT))
@@ -853,6 +973,8 @@ export async function startNanoclawTelegramPairing(agent: string, options: Setup
     "trap nanoclaw_scrub_local_secrets EXIT",
     nanoclawMaterializeLocalSecretsScript(),
     "bash setup/add-telegram.sh",
+    nanoclawPersistTelegramBotUsernameScript(),
+    nanoclawPatchTelegramPairingRuntimeScript(),
     nanoclawShortSocketPatchAndBuildScript(),
     nanoclawManagedRuntimeScript({
       alias: agent,
@@ -872,7 +994,7 @@ export async function startNanoclawTelegramPairing(agent: string, options: Setup
     nanoclawWaitAndWireTelegramPairingScript(),
     "printf '%s\\n' '[armorer] NanoClaw Telegram pairing helper finished. Refresh setup status; if the code is still pending, send the exact NanoClaw code shown above to the bot.'"
   ].join("\n");
-  const job = await runCommandJob({
+  const jobResult = await runCommandJob({
     type: "nanoclaw_telegram_pairing",
     command: ["bash", "-c", script],
     cwd: resolved.installDir,
@@ -888,7 +1010,18 @@ export async function startNanoclawTelegramPairing(agent: string, options: Setup
       name: `Start NanoClaw Telegram pairing for ${agent}`
     }
   });
-  return { ok: true, message: "NanoClaw Telegram pairing is starting asynchronously. Open a private chat with the bot and send only the 4-digit code shown in the job output.", job_id: job.job_id, agent, runtime_started: true, waiting_for_user: false, paired: false };
+  const job = await storage.readJob(jobResult.job_id) || ({
+    job_id: jobResult.job_id,
+    type: "nanoclaw_telegram_pairing",
+    status: jobResult.ok ? "completed" : "failed",
+    phase: jobResult.ok ? "completed" : "failed",
+    message: "NanoClaw Telegram pairing job was created.",
+    command: "",
+    cwd: resolved.installDir,
+    started_at: Date.now() / 1000,
+    recent_output: []
+  } as JobRecord);
+  return { job };
 }
 
 async function resolveNanoclawWebhookPort(installDir: string, preferred?: unknown): Promise<number> {
@@ -1003,7 +1136,7 @@ function nanoclawTelegramPairingReuseResponse(agent: string, job: JobRecord, pen
   };
 }
 
-function nanoclawTelegramPendingResponse(agent: string, pending: JsonRecord, message: string, job?: JobRecord): JsonRecord {
+function nanoclawTelegramPendingResponse(agent: string, pending: JsonRecord, message: string, job?: JobRecord, extra: JsonRecord = {}): JsonRecord {
   const outputState = job ? nanoclawTelegramPairingStateFromJob(job) : {};
   return {
     ok: true,
@@ -1016,7 +1149,18 @@ function nanoclawTelegramPendingResponse(agent: string, pending: JsonRecord, mes
     bot_username: stringValue(outputState.bot_username),
     paired: false,
     job_status: job?.status || "pending",
-    job_phase: job?.phase || "waiting_for_user"
+    job_phase: job?.phase || "waiting_for_user",
+    ...extra
+  };
+}
+
+function nanoclawTelegramDiagnosticFields(diagnostics: NanoclawTelegramDiagnostics): JsonRecord {
+  return {
+    pairing_state: diagnostics.pairing_state,
+    adapter_ready: diagnostics.adapter_ready,
+    authorization_ready: diagnostics.authorization_ready,
+    diagnostics: diagnostics.diagnostics,
+    can_retry: diagnostics.can_retry
   };
 }
 
@@ -1251,6 +1395,95 @@ async function nanoclawTelegramAuthorizationStatus(installDir: string): Promise<
     return { needs_repair: false, reason: "ready" };
   } catch {
     return { needs_repair: true, reason: "database_unreadable" };
+  } finally {
+    db?.close();
+  }
+}
+
+async function nanoclawTelegramPairingDiagnostics(
+  installDir: string,
+  pendingPairing: JsonRecord | null = null,
+  authorization: NanoclawTelegramAuthorization = { needs_repair: false, reason: "not_paired" },
+  pairingStatus?: { paired: boolean; paired_groups: number }
+): Promise<NanoclawTelegramDiagnostics> {
+  const status = pairingStatus || await nanoclawTelegramPairingStatus(installDir);
+  const pending = pendingPairing || await nanoclawTelegramPendingPairing(installDir);
+  const diagnostics: string[] = [];
+  const env = await loadEnvFile(join(installDir, ".env"));
+  const logTail = await readTextTail(join(installDir, ".armorer-run.log"), 250000);
+  const adapterReady = /Telegram (polling started|adapter initialized|pairing adapter ready)/i.test(logTail);
+  const botUsernameReady = Boolean(env.TELEGRAM_BOT_USERNAME) || /BOT_USERNAME:\s*\w+/i.test(logTail) || /userName:\s*['"][^'"]+['"]/i.test(logTail);
+  const store = await readJsonIfExists(join(installDir, "data", "telegram-pairings.json"));
+  const pairings = Array.isArray(store.pairings) ? store.pairings : [];
+  const latestPending = pending || [...pairings].reverse().map(recordValue).find((item) => String(item?.status || "").toLowerCase() === "pending") || null;
+  const pendingAttempts = latestPending && Array.isArray(latestPending.attempts) ? latestPending.attempts : [];
+  const missedAttempts = pendingAttempts.filter((item) => recordValue(item)?.matched === false).length;
+  const consumed = status.paired || pairings.some((item) => String(recordValue(item)?.status || "").toLowerCase() === "consumed");
+  const inboundObserved = /Inbound (DM|message) received|Telegram pairing candidate|Channel registration skipped|no_agent_wired/i.test(logTail)
+    || await nanoclawTelegramUnregisteredSenderObserved(installDir);
+
+  if (status.paired && authorization.needs_repair) {
+    diagnostics.push(`Telegram pairing is consumed, but authorization wiring needs repair: ${authorization.reason}.`);
+  }
+  if (latestPending && !consumed && !adapterReady) {
+    diagnostics.push("Telegram pairing code is pending, but the NanoClaw Telegram adapter has not reported polling yet.");
+  }
+  if (latestPending && !consumed && adapterReady && !botUsernameReady) {
+    diagnostics.push("Telegram adapter is running without a cached bot username; exact 4-digit private-DM codes are still accepted.");
+  }
+  if (latestPending && inboundObserved && !consumed) {
+    diagnostics.push("A Telegram message was observed after the pairing code was created, but the code has not been consumed.");
+  }
+  if (missedAttempts > 0) {
+    diagnostics.push("A 4-digit Telegram pairing candidate was observed but did not match the pending code.");
+  }
+  return {
+    pairing_state: nanoclawTelegramPairingState(status, latestPending, authorization),
+    adapter_ready: adapterReady,
+    authorization_ready: status.paired && !authorization.needs_repair,
+    diagnostics: [...new Set(diagnostics)],
+    can_retry: Boolean(latestPending && !status.paired)
+  };
+}
+
+function nanoclawTelegramPairingState(
+  status: { paired: boolean },
+  pending: JsonRecord | null,
+  authorization: NanoclawTelegramAuthorization
+): string {
+  if (status.paired) {
+    return authorization.needs_repair ? "paired_needs_repair" : "paired";
+  }
+  if (pending) return "waiting_for_user";
+  return "not_started";
+}
+
+async function readTextTail(path: string, maxBytes: number): Promise<string> {
+  if (!existsSync(path)) return "";
+  try {
+    const raw = await readFile(path, "utf8");
+    return raw.length > maxBytes ? raw.slice(-maxBytes) : raw;
+  } catch {
+    return "";
+  }
+}
+
+async function nanoclawTelegramUnregisteredSenderObserved(installDir: string): Promise<boolean> {
+  const dbPath = join(installDir, "data", "v2.db");
+  if (!existsSync(dbPath)) return false;
+  let db: Database.Database | null = null;
+  try {
+    db = new Database(dbPath, { readonly: true, fileMustExist: true });
+    if (!sqliteTableExists(db, "unregistered_senders")) return false;
+    const columns = new Set((db.prepare("PRAGMA table_info(unregistered_senders)").all() as Array<{ name?: string }>).map((column) => String(column.name || "")));
+    let where = "1 = 1";
+    if (columns.has("platform_id")) where = "platform_id LIKE 'telegram:%'";
+    else if (columns.has("channel_type")) where = "channel_type = 'telegram'";
+    else if (columns.has("sender_user_id")) where = "sender_user_id LIKE 'telegram:%'";
+    const row = db.prepare(`SELECT COUNT(*) AS count FROM unregistered_senders WHERE ${where}`).get() as { count?: number } | undefined;
+    return Number(row?.count || 0) > 0;
+  } catch {
+    return false;
   } finally {
     db?.close();
   }
@@ -1849,6 +2082,305 @@ function nanoclawWireTelegramPairingScript(): string {
   ].join("\n");
 }
 
+function nanoclawPersistTelegramBotUsernameScript(): string {
+  return [
+    '"${ARMORER_NANOCLAW_NODE_RESOLVED:-node}" --input-type=module <<\'NODE\'',
+    "import fs from 'node:fs';",
+    "import path from 'node:path';",
+    "const token = String(process.env.TELEGRAM_BOT_TOKEN || '').trim();",
+    "function parseEnv(raw) {",
+    "  const out = {};",
+    "  for (const line of raw.split(/\\r?\\n/)) {",
+    "    const trimmed = line.trim();",
+    "    if (!trimmed || trimmed.startsWith('#') || !trimmed.includes('=')) continue;",
+    "    const [key, ...rest] = trimmed.split('=');",
+    "    out[key.trim()] = rest.join('=').trim().replace(/^['\\\"]|['\\\"]$/g, '');",
+    "  }",
+    "  return out;",
+    "}",
+    "function mergeEnvFile(file, writes) {",
+    "  const current = fs.existsSync(file) ? parseEnv(fs.readFileSync(file, 'utf8')) : {};",
+    "  for (const [key, value] of Object.entries(writes)) {",
+    "    if (String(value || '').trim()) current[key] = String(value).trim();",
+    "  }",
+    "  fs.mkdirSync(path.dirname(file), { recursive: true });",
+    "  fs.writeFileSync(file, Object.entries(current).map(([key, value]) => `${key}=${value}`).join('\\n') + '\\n');",
+    "}",
+    "async function getBotUsername() {",
+    "  if (!token) return '';",
+    "  for (let attempt = 1; attempt <= 3; attempt += 1) {",
+    "    try {",
+    "      const controller = new AbortController();",
+    "      const timer = setTimeout(() => controller.abort(), 8000);",
+    "      const res = await fetch(`https://api.telegram.org/bot${token}/getMe`, { signal: controller.signal });",
+    "      clearTimeout(timer);",
+    "      const json = await res.json();",
+    "      const username = String(json?.ok ? json?.result?.username || '' : '').trim().replace(/^@+/, '');",
+    "      if (username) return username;",
+    "    } catch {",
+    "      await new Promise((resolve) => setTimeout(resolve, 500 * attempt));",
+    "    }",
+    "  }",
+    "  return '';",
+    "}",
+    "const username = await getBotUsername();",
+    "if (username) {",
+    "  mergeEnvFile('.env', { TELEGRAM_BOT_USERNAME: username });",
+    "  mergeEnvFile(path.join('data', 'env', 'env'), { TELEGRAM_BOT_USERNAME: username });",
+    "  process.env.TELEGRAM_BOT_USERNAME = username;",
+    "  console.log(`BOT_USERNAME: ${username}`);",
+    "  console.log('[armorer] Persisted NanoClaw Telegram bot username for pairing.');",
+    "} else {",
+    "  console.log('[armorer] Telegram bot username lookup unavailable; NanoClaw will still accept exact 4-digit private-DM pairing codes.');",
+    "}",
+    "NODE"
+  ].join("\n");
+}
+
+function nanoclawPatchTelegramPairingRuntimeScript(): string {
+  const usernameBlock = [
+    "/** ARMORER_TELEGRAM_PAIRING_RUNTIME_PATCH: resilient bot username lookup. */",
+    "let cachedTelegramBotUsername: string | null = null;",
+    "",
+    "function normalizeBotUsername(value: string | null | undefined): string | null {",
+    "  const normalized = String(value || '').trim().replace(/^@+/, '');",
+    "  return normalized || null;",
+    "}",
+    "",
+    "async function resolveTelegramBotUsername(token: string, fallbackUsername?: string | null): Promise<string | null> {",
+    "  const fallback = normalizeBotUsername(fallbackUsername);",
+    "  if (fallback) {",
+    "    cachedTelegramBotUsername = fallback;",
+    "    return fallback;",
+    "  }",
+    "  if (cachedTelegramBotUsername) return cachedTelegramBotUsername;",
+    "  for (let attempt = 1; attempt <= 3; attempt += 1) {",
+    "    try {",
+    "      const controller = new AbortController();",
+    "      const timer = setTimeout(() => controller.abort(), 8000);",
+    "      const res = await fetch(`https://api.telegram.org/bot${token}/getMe`, { signal: controller.signal });",
+    "      clearTimeout(timer);",
+    "      const json = (await res.json()) as { ok: boolean; result?: { username?: string } };",
+    "      const username = normalizeBotUsername(json.ok ? json.result?.username : null);",
+    "      if (username) {",
+    "        cachedTelegramBotUsername = username;",
+    "        return username;",
+    "      }",
+    "    } catch (err) {",
+    "      log.warn('Telegram pairing getMe failed', { attempt, errorName: err instanceof Error ? err.name : typeof err });",
+    "      await new Promise((resolve) => setTimeout(resolve, 500 * attempt));",
+    "    }",
+    "  }",
+    "  return null;",
+    "}"
+  ].join("\n");
+  const pairingBlock = [
+    "/** ARMORER_TELEGRAM_PAIRING_RUNTIME_PATCH: complete pairing authorization before routing. */",
+    "type ConsumedPairingRecord = NonNullable<Awaited<ReturnType<typeof tryConsume>>>;",
+    "",
+    "function escapeRegExp(value: string): string {",
+    "  return value.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&');",
+    "}",
+    "",
+    "function hasExactPairingCandidate(text: string, botUsername: string | null): boolean {",
+    "  let candidate = text.trim();",
+    "  if (botUsername) {",
+    "    const re = new RegExp(`^@${escapeRegExp(botUsername)}\\\\b`, 'i');",
+    "    const match = candidate.match(re);",
+    "    if (match) candidate = candidate.slice(match[0].length).trim();",
+    "  }",
+    "  return /^\\d{4}$/.test(candidate);",
+    "}",
+    "",
+    "function telegramUserId(raw: string | null | undefined): string {",
+    "  const value = String(raw || '').trim();",
+    "  if (!value) return '';",
+    "  return value.startsWith('telegram:') ? value : `telegram:${value}`;",
+    "}",
+    "",
+    "function pairedTelegramUserId(consumed: ConsumedPairingRecord, platformId: string): string {",
+    "  const details = consumed.consumed!;",
+    "  return telegramUserId(details.adminUserId) || (details.isGroup ? '' : platformId);",
+    "}",
+    "",
+    "function wireConsumedTelegramPairing(consumed: ConsumedPairingRecord, platformId: string): { pairedUserId: string; messagingGroupId: string; agentGroupId: string | null; promotedToOwner: boolean; wiredAgentGroup: boolean } {",
+    "  const details = consumed.consumed!;",
+    "  const now = new Date().toISOString();",
+    "  const existing = getMessagingGroupByPlatform('telegram', platformId);",
+    "  const messagingGroupId = existing?.id || `mg-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;",
+    "  if (existing) {",
+    "    updateMessagingGroup(existing.id, {",
+    "      name: details.name ?? existing.name,",
+    "      is_group: details.isGroup ? 1 : 0,",
+    "    });",
+    "  } else {",
+    "    createMessagingGroup({",
+    "      id: messagingGroupId,",
+    "      channel_type: 'telegram',",
+    "      platform_id: platformId,",
+    "      name: details.name,",
+    "      is_group: details.isGroup ? 1 : 0,",
+    "      unknown_sender_policy: 'strict',",
+    "      created_at: now,",
+    "    });",
+    "  }",
+    "",
+    "  const pairedUserId = pairedTelegramUserId(consumed, platformId);",
+    "  let promotedToOwner = false;",
+    "  if (pairedUserId) {",
+    "    upsertUser({",
+    "      id: pairedUserId,",
+    "      kind: 'telegram',",
+    "      display_name: details.name || 'Telegram user',",
+    "      created_at: now,",
+    "    });",
+    "    if (!hasAnyOwner()) {",
+    "      grantRole({",
+    "        user_id: pairedUserId,",
+    "        role: 'owner',",
+    "        agent_group_id: null,",
+    "        granted_by: null,",
+    "        granted_at: now,",
+    "      });",
+    "      promotedToOwner = true;",
+    "    }",
+    "  }",
+    "",
+    "  const agentGroup = getAllAgentGroups()[0] || null;",
+    "  let wiredAgentGroup = false;",
+    "  if (agentGroup && pairedUserId) {",
+    "    addMember({ user_id: pairedUserId, agent_group_id: agentGroup.id, added_by: null, added_at: now });",
+    "    if (!getMessagingGroupAgentByPair(messagingGroupId, agentGroup.id)) {",
+    "      createMessagingGroupAgent({",
+    "        id: `mga-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,",
+    "        messaging_group_id: messagingGroupId,",
+    "        agent_group_id: agentGroup.id,",
+    "        engage_mode: details.isGroup ? 'mention-sticky' : 'pattern',",
+    "        engage_pattern: details.isGroup ? null : '.',",
+    "        sender_scope: 'known',",
+    "        ignored_message_policy: 'accumulate',",
+    "        session_mode: 'shared',",
+    "        priority: 0,",
+    "        created_at: now,",
+    "      });",
+    "    }",
+    "    wiredAgentGroup = true;",
+    "  }",
+    "",
+    "  return { pairedUserId, messagingGroupId, agentGroupId: agentGroup?.id || null, promotedToOwner, wiredAgentGroup };",
+    "}",
+    "",
+    "function createPairingInterceptor(",
+    "  botUsernamePromise: Promise<string | null>,",
+    "  hostOnInbound: ChannelSetup['onInbound'],",
+    "  token: string,",
+    "): ChannelSetup['onInbound'] {",
+    "  let missingBotUsernameLogged = false;",
+    "  return async (platformId, threadId, message) => {",
+    "    try {",
+    "      const botUsername = await botUsernamePromise;",
+    "      const isGroup = isGroupPlatformId(platformId);",
+    "      if (!botUsername && !missingBotUsernameLogged) {",
+    "        missingBotUsernameLogged = true;",
+    "        log.warn('Telegram pairing bot username unavailable; exact private-DM codes remain accepted', { isGroup });",
+    "      }",
+    "      const { text, authorUserId } = readInboundFields(message);",
+    "      if (!text) {",
+    "        log.info('Telegram pairing skipped - no text', { platformId, isGroup });",
+    "        hostOnInbound(platformId, threadId, message);",
+    "        return;",
+    "      }",
+    "      const hasCandidate = hasExactPairingCandidate(text, botUsername);",
+    "      if (hasCandidate) {",
+    "        log.info('Telegram pairing candidate observed', { platformId, isGroup, botUsernameAvailable: Boolean(botUsername) });",
+    "      }",
+    "      const consumed = await tryConsume({",
+    "        text,",
+    "        botUsername: botUsername || '',",
+    "        platformId,",
+    "        isGroup,",
+    "        adminUserId: authorUserId,",
+    "      });",
+    "      if (!consumed) {",
+    "        if (hasCandidate) log.info('Telegram pairing candidate missed', { platformId, isGroup, reason: 'no_pending_or_mismatch' });",
+    "        hostOnInbound(platformId, threadId, message);",
+    "        return;",
+    "      }",
+    "      const wiring = wireConsumedTelegramPairing(consumed, platformId);",
+    "      log.info('Telegram pairing consumed and wired', {",
+    "        platformId,",
+    "        pairedUser: wiring.pairedUserId,",
+    "        messagingGroupId: wiring.messagingGroupId,",
+    "        agentGroupId: wiring.agentGroupId,",
+    "        promotedToOwner: wiring.promotedToOwner,",
+    "        wiredAgentGroup: wiring.wiredAgentGroup,",
+    "        intent: consumed.intent,",
+    "      });",
+    "      await sendPairingConfirmation(token, platformId);",
+    "    } catch (err) {",
+    "      log.error('Telegram pairing interceptor error', { errorName: err instanceof Error ? err.name : typeof err });",
+    "      hostOnInbound(platformId, threadId, message);",
+    "    }",
+    "  };",
+    "}"
+  ].join("\n");
+  return [
+    '"${ARMORER_NANOCLAW_NODE_RESOLVED:-node}" --input-type=module <<\'NODE\'',
+    "import fs from 'node:fs';",
+    "const sourcePath = 'src/channels/telegram.ts';",
+    "if (!fs.existsSync(sourcePath)) {",
+    "  console.log('[armorer] NanoClaw Telegram source not found; runtime pairing patch skipped.');",
+    "  process.exit(0);",
+    "}",
+    "let text = fs.readFileSync(sourcePath, 'utf8');",
+    "const marker = 'ARMORER_TELEGRAM_PAIRING_RUNTIME_PATCH';",
+    "if (text.includes(marker)) {",
+    "  console.log('[armorer] NanoClaw Telegram runtime pairing patch already present.');",
+    "  process.exit(0);",
+    "}",
+    "function replaceRequired(needle, replacement, label) {",
+    "  if (!text.includes(needle)) throw new Error(`Could not patch NanoClaw Telegram runtime (${label}).`);",
+    "  text = text.replace(needle, replacement);",
+    "}",
+    "replaceRequired(",
+    "  \"import { createMessagingGroup, getMessagingGroupByPlatform, updateMessagingGroup } from '../db/messaging-groups.js';\",",
+    "  \"import { getAllAgentGroups } from '../db/agent-groups.js';\\nimport { createMessagingGroup, createMessagingGroupAgent, getMessagingGroupAgentByPair, getMessagingGroupByPlatform, updateMessagingGroup } from '../db/messaging-groups.js';\",",
+    "  'messaging group imports'",
+    ");",
+    "replaceRequired(",
+    "  \"import { grantRole, hasAnyOwner } from '../modules/permissions/db/user-roles.js';\",",
+    "  \"import { addMember } from '../modules/permissions/db/agent-group-members.js';\\nimport { grantRole, hasAnyOwner } from '../modules/permissions/db/user-roles.js';\",",
+    "  'authorization imports'",
+    ");",
+    `const usernameBlock = ${JSON.stringify(usernameBlock)};`,
+    "text = text.replace(/\\/\\*\\* Look up the bot username via Telegram getMe\\. Cached after first call\\. \\*\\/\\nasync function fetchBotUsername\\([\\s\\S]*?\\n}\\n\\nfunction isGroupPlatformId/, `${usernameBlock}\\nfunction isGroupPlatformId`);",
+    "if (!text.includes('resolveTelegramBotUsername')) throw new Error('Could not patch Telegram bot username lookup.');",
+    `const pairingBlock = ${JSON.stringify(pairingBlock)};`,
+    "const pairingStart = text.indexOf('function createPairingInterceptor(');",
+    "const pairingEnd = text.indexOf(\"\\nregisterChannelAdapter('telegram'\", pairingStart);",
+    "if (pairingStart < 0 || pairingEnd < 0) throw new Error('Could not patch Telegram pairing interceptor.');",
+    "text = text.slice(0, pairingStart) + pairingBlock + text.slice(pairingEnd);",
+    "replaceRequired(\"const env = readEnvFile(['TELEGRAM_BOT_TOKEN']);\", \"const env = readEnvFile(['TELEGRAM_BOT_TOKEN', 'TELEGRAM_BOT_USERNAME']);\", 'Telegram env keys');",
+    "replaceRequired(",
+    "  \"const telegramAdapter = createTelegramAdapter({\\n      botToken: token,\\n      mode: 'polling',\\n    });\",",
+    "  \"const telegramAdapter = createTelegramAdapter({\\n      botToken: token,\\n      mode: 'polling',\\n      userName: env.TELEGRAM_BOT_USERNAME || undefined,\\n    });\",",
+    "  'Telegram adapter username'",
+    ");",
+    "replaceRequired(\"const botUsernamePromise = fetchBotUsername(token);\", \"const botUsernamePromise = resolveTelegramBotUsername(token, env.TELEGRAM_BOT_USERNAME);\", 'bot username promise');",
+    "if (text.includes(\"log.warn('Telegram pairing confirmation failed', { err });\")) {",
+    "  text = text.replace(\"log.warn('Telegram pairing confirmation failed', { err });\", \"log.warn('Telegram pairing confirmation failed', { errorName: err instanceof Error ? err.name : typeof err });\");",
+    "}",
+    "replaceRequired(",
+    "  \"async setup(hostConfig: ChannelSetup) {\\n        const intercepted: ChannelSetup = {\",",
+    "  \"async setup(hostConfig: ChannelSetup) {\\n        log.info('Telegram pairing adapter ready', { botUsernameAvailable: Boolean(env.TELEGRAM_BOT_USERNAME) });\\n        const intercepted: ChannelSetup = {\",",
+    "  'adapter ready log'",
+    ");",
+    "fs.writeFileSync(sourcePath, text);",
+    "console.log('[armorer] Patched NanoClaw Telegram runtime pairing interceptor.');",
+    "NODE"
+  ].join("\n");
+}
+
 function nanoclawCreateTelegramPairingCodeScript(intent: string): string {
   return [
     "node --input-type=module <<'NODE'",
@@ -1901,7 +2433,7 @@ function nanoclawWaitAndWireTelegramPairingScript(): string {
     "import { initDb } from './dist/db/connection.js';",
     "import { runMigrations } from './dist/db/migrations/index.js';",
     "import { getAllAgentGroups } from './dist/db/agent-groups.js';",
-    "import { createMessagingGroupAgent, getMessagingGroupAgentByPair, getMessagingGroupByPlatform } from './dist/db/messaging-groups.js';",
+    "import { createMessagingGroup, createMessagingGroupAgent, getMessagingGroupAgentByPair, getMessagingGroupByPlatform, updateMessagingGroup } from './dist/db/messaging-groups.js';",
     "import { addMember } from './dist/modules/permissions/db/agent-group-members.js';",
     "import { getUserRoles, grantRole, hasAnyOwner } from './dist/modules/permissions/db/user-roles.js';",
     "import { upsertUser } from './dist/modules/permissions/db/users.js';",
@@ -1921,7 +2453,26 @@ function nanoclawWaitAndWireTelegramPairingScript(): string {
     "}",
     "const db = initDb(path.join(DATA_DIR, 'v2.db'));",
     "runMigrations(db);",
-    "const group = getMessagingGroupByPlatform('telegram', String(consumed.consumed.platformId));",
+    "const platformId = String(consumed.consumed.platformId);",
+    "let group = getMessagingGroupByPlatform('telegram', platformId);",
+    "if (group) {",
+    "  updateMessagingGroup(group.id, {",
+    "    name: consumed.consumed.name ?? group.name,",
+    "    is_group: consumed.consumed.isGroup ? 1 : 0,",
+    "  });",
+    "} else {",
+    "  const groupId = `mg-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;",
+    "  createMessagingGroup({",
+    "    id: groupId,",
+    "    channel_type: 'telegram',",
+    "    platform_id: platformId,",
+    "    name: consumed.consumed.name ?? null,",
+    "    is_group: consumed.consumed.isGroup ? 1 : 0,",
+    "    unknown_sender_policy: 'strict',",
+    "    created_at: new Date().toISOString(),",
+    "  });",
+    "  group = getMessagingGroupByPlatform('telegram', platformId);",
+    "}",
     "const agentGroup = getAllAgentGroups()[0];",
     "if (!group || !agentGroup) {",
     "  console.log('[armorer] Telegram paired, but NanoClaw agent group wiring is not ready yet.');",
