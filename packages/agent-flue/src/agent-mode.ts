@@ -41,6 +41,7 @@ export function toolNamesForAgentMode(mode: AgentModeName): Set<string> {
     "armorer_runtime_events",
     "armorer_observability_summary",
     "armorer_agent_setup_summary",
+    "armorer_agent_setup_workflow",
     "armorer_app_runtime_log",
     "armorer_memory_search",
     "armorer_skill_load"
