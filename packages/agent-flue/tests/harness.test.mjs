@@ -74,6 +74,8 @@ test("exposes Armorer Ops tools for lifecycle, setup, vault, channels, and telem
   const tools = armorerAgentToolNames();
   for (const name of [
     "armorer_install_agent",
+    "armorer_self_diagnose",
+    "armorer_self_repair",
     "armorer_job_wait",
     "armorer_job_diagnose_context",
     "armorer_agent_setup_summary",
@@ -245,6 +247,7 @@ test("selects Hermes-like agent modes without answering deterministically", () =
 test("narrows Armorer tools by Hermes-like mode", () => {
   const quickTools = toolNamesForAgentMode("quick");
   assert.equal(quickTools.has("armorer_jobs_list"), true);
+  assert.equal(quickTools.has("armorer_self_diagnose"), true);
   assert.equal(quickTools.has("armorer_guard_status"), true);
   assert.equal(quickTools.has("armorer_container_runtime_status"), true);
   assert.equal(quickTools.has("armorer_install_agent"), false);
@@ -253,6 +256,7 @@ test("narrows Armorer tools by Hermes-like mode", () => {
 
   const operatorTools = toolNamesForAgentMode("operator");
   assert.equal(operatorTools.has("armorer_install_agent"), true);
+  assert.equal(operatorTools.has("armorer_self_repair"), true);
   assert.equal(operatorTools.has("armorer_guard_ensure"), true);
   assert.equal(operatorTools.has("armorer_vault_ensure"), true);
   assert.equal(operatorTools.has("armorer_vault_connection_grant"), true);

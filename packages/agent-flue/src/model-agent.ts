@@ -64,6 +64,8 @@ import {
   sanitizeJobForDisplay,
   sanitizeJsonForDisplay,
   settingsSummary,
+  armorerSelfDiagnostics,
+  armorerSelfRepair,
   readAgentRun,
   readCodexAccessToken,
   startLifecycleJob,
@@ -241,6 +243,8 @@ const TOOL_NAMES = [
   "armorer_jobs_get",
   "armorer_job_wait",
   "armorer_job_diagnose_context",
+  "armorer_self_diagnose",
+  "armorer_self_repair",
   "armorer_app_runtime_log",
   "armorer_rebuild_native_deps",
   "armorer_agents_list",
@@ -1091,6 +1095,24 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
           }
           return toolJson(job ? sanitizeJobForDisplay(job) : { ok: false, message: "Job not found.", job_id: jobId });
         }
+      },
+      {
+        name: "armorer_self_diagnose",
+        description: "Run an Armorer-owned self-check across LLM readiness, Guard, Vault, observability, Telegram, and channel runtime. Use this first when Armorer itself appears broken.",
+        parameters: Type.Object({}),
+        execute: async () => toolJson(await armorerSelfDiagnostics(this.configOptions()))
+      },
+      {
+        name: "armorer_self_repair",
+        description: "Repair reversible Armorer-owned subsystem failures found by self-diagnosis: Guard, Vault, observability gateway, Telegram sync, and channel runtime. It will not invent credentials or bypass user confirmation.",
+        parameters: Type.Object({
+          components: Type.Optional(Type.Array(Type.String()))
+        }),
+        execute: async (args) => toolJson(await armorerSelfRepair({
+          ...this.configOptions(),
+          runId,
+          components: Array.isArray(args.components) ? args.components.map(String) : []
+        }))
       },
       {
         name: "armorer_job_diagnose_context",
@@ -2448,6 +2470,8 @@ function systemPrompt(mode: AgentMode, context: PromptContext): string {
     `Current agent mode: ${mode.mode} (${mode.reason}). Role: ${mode.role}. Thinking level: ${mode.thinkingLevel}.`,
     "Operate Armorer through the provided tools and verify state before claiming success.",
     "Evidence rule: every operational claim must be backed by a fresh tool result or completed tracked job. If you say something is installed, cite installed-agent/job evidence; if you say it is running or healthy, cite runtime/status/health evidence; if you say Telegram or another channel is ready/running/paired, cite channel runtime, setup, or pairing evidence. If evidence is missing or stale, say it is unverified or unknown and keep checking or ask for the needed action.",
+    "When Armorer itself appears unhealthy, such as Telegram not replying, Vault errors, observability failures, Guard/MCP proxy issues, or broken internal config, call armorer_self_diagnose first. If the diagnosis reports repairable issues and the user asked you to fix them, call armorer_self_repair and verify with another diagnosis before reporting completion.",
+    "Armorer self-repair may restart or ensure Armorer-owned runtime pieces, but it must not invent credentials, bypass missing user auth, or claim external services are healthy without fresh evidence.",
     "Prefer Armorer lifecycle/tools for install, run, stop, uninstall, status, setup, jobs, Guard, Vault, container runtime, and channel operations.",
     "Treat app install/setup as full Armorer control-plane bootstrap when the user asks for a complete or working install: Guard enabled as an MCP proxy, Armorer Vault initialized and healthy, container runtime ready when the app needs containers, app setup applied, runtime started, and health verified.",
     "For starting or restarting an installed app, use armorer_run_agent first so Armorer injects the correct runtime environment. Only use bash to start an app if the lifecycle tool is unavailable or has already failed with evidence you can repair.",

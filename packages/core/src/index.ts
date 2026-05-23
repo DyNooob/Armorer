@@ -31,6 +31,7 @@ export * from "./runtime-events.js";
 export * from "./runtime.js";
 export * from "./security.js";
 export * from "./server.js";
+export * from "./self-healing.js";
 export * from "./storage.js";
 export * from "./training.js";
 export * from "./vault.js";

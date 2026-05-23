@@ -26,6 +26,7 @@ export function toolNamesForAgentMode(mode: AgentModeName): Set<string> {
     "armorer_jobs_list",
     "armorer_jobs_get",
     "armorer_job_diagnose_context",
+    "armorer_self_diagnose",
     "armorer_agents_list",
     "armorer_agents_get",
     "armorer_supported_agents",
@@ -50,6 +51,7 @@ export function toolNamesForAgentMode(mode: AgentModeName): Set<string> {
     "armorer_stop_agent",
     "armorer_uninstall_agent",
     "armorer_job_wait",
+    "armorer_self_repair",
     "armorer_settings_update",
     "armorer_guard_ensure",
     "armorer_vault_ensure",
@@ -109,7 +111,7 @@ function fromRequestedMode(value: string): AgentMode {
 function inferMode(prompt: string, metadata: JsonObject): AgentMode {
   const text = String(prompt || "").toLowerCase();
   const metadataType = String(metadata.type || "").toLowerCase();
-  if (metadataType.includes("install") || /\b(install|uninstall|run|stop|configure|setup|set up|pair|credential|vault|provider|model|telegram|gmail|notion|channel)\b/.test(text)) {
+  if (metadataType.includes("install") || /\b(install|uninstall|run|stop|configure|setup|set up|pair|credential|vault|provider|model|telegram|gmail|notion|channel|guard|mcp|observability|self[- ]?diagnos|self[- ]?repair)\b/.test(text)) {
     return { mode: "operator", thinkingLevel: "medium", role: "operator", toolset: "operator", reason: "request touches Armorer operations or configuration" };
   }
   if (/\b(implement|fix|debug|repair|migrate|refactor|proposal|plan|analyze|research|diff|investigate|review|test|validate|e2e|uat|logs?|trace|postmortem)\b/.test(text)) {

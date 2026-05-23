@@ -347,10 +347,11 @@ export async function observabilitySummary(options: ObservabilityQueryOptions = 
   }
 }
 
-export async function observabilityGatewayStatus(): Promise<Record<string, unknown>> {
-  const runtime = await ensureObservabilityGatewayRuntime();
+export async function observabilityGatewayStatus(options: ObservabilityRuntimeOptions = {}): Promise<Record<string, unknown>> {
+  const runtime = await ensureObservabilityGatewayRuntime(options);
+  const endpoint = String(runtime.endpoint || armorerObservabilityEndpoint()).trim();
   try {
-    const response = await fetch(`${armorerObservabilityEndpoint()}/status`, { cache: "no-store", signal: AbortSignal.timeout(1200) });
+    const response = await fetch(`${endpoint}/status`, { cache: "no-store", signal: AbortSignal.timeout(1200) });
     const payload = await response.json().catch(() => ({}));
     const record = payload && typeof payload === "object" && !Array.isArray(payload) ? payload as Record<string, unknown> : {};
     return { ok: response.ok, runtime, ...record };
