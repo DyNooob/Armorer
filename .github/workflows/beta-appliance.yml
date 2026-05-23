@@ -1,0 +1,44 @@
+name: Beta appliance image
+
+on:
+  push:
+    branches:
+      - experimental
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  appliance:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push beta appliance image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          push: true
+          platforms: linux/amd64,linux/arm64
+          tags: |
+            ghcr.io/armorerlabs/armorer/appliance:experimental
+            ghcr.io/armorerlabs/armorer/appliance:beta
+            ghcr.io/armorerlabs/armorer/appliance:experimental-${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/ArmorerLabs/Armorer
+            org.opencontainers.image.description=Armorer beta local appliance
+            org.opencontainers.image.licenses=MIT

@@ -13,7 +13,7 @@ ENV PATH="/root/.local/bin:/root/bin:${PATH}"
 
 RUN set -eux; \
     apt-get update; \
-    apt-get install -y --no-install-recommends ca-certificates curl git g++ make python3; \
+    apt-get install -y --no-install-recommends ca-certificates curl git g++ make python3 xz-utils; \
     apt-get clean; \
     rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*
 
@@ -24,12 +24,12 @@ RUN set -eux; \
       arm64) docker_arch="aarch64"; buildx_arch="arm64" ;; \
       *) echo "Unsupported architecture: $arch" >&2; exit 1 ;; \
     esac; \
-    curl -fsSL "https://download.docker.com/linux/static/stable/${docker_arch}/docker-29.3.0.tgz" -o /tmp/docker.tgz; \
+    curl -fL --retry 5 --retry-all-errors --connect-timeout 20 --max-time 240 "https://download.docker.com/linux/static/stable/${docker_arch}/docker-29.3.0.tgz" -o /tmp/docker.tgz; \
     tar -xzf /tmp/docker.tgz -C /tmp; \
     install -m 0755 /tmp/docker/docker /usr/local/bin/docker; \
     mkdir -p /usr/local/libexec/docker/cli-plugins; \
-    curl -fsSL "https://github.com/docker/buildx/releases/download/v0.23.0/buildx-v0.23.0.linux-${buildx_arch}" -o /usr/local/libexec/docker/cli-plugins/docker-buildx; \
-    curl -fsSL "https://github.com/docker/compose/releases/download/v2.35.1/docker-compose-linux-${docker_arch}" -o /usr/local/libexec/docker/cli-plugins/docker-compose; \
+    curl -fL --retry 5 --retry-all-errors --connect-timeout 20 --max-time 180 "https://github.com/docker/buildx/releases/download/v0.23.0/buildx-v0.23.0.linux-${buildx_arch}" -o /usr/local/libexec/docker/cli-plugins/docker-buildx; \
+    curl -fL --retry 5 --retry-all-errors --connect-timeout 20 --max-time 180 "https://github.com/docker/compose/releases/download/v2.35.1/docker-compose-linux-${docker_arch}" -o /usr/local/libexec/docker/cli-plugins/docker-compose; \
     chmod +x /usr/local/libexec/docker/cli-plugins/docker-buildx /usr/local/libexec/docker/cli-plugins/docker-compose; \
     rm -rf /tmp/docker /tmp/docker.tgz
 
