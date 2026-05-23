@@ -50,6 +50,7 @@ test("Armorer channel runtime reports live Telegram adapter parity", async () =>
   const runtime = ensureArmorerChannelRuntime({ configDir: await mkdtemp(join(tmpdir(), "armorer-channel-runtime-")), secretBackend: "local" });
   try {
     assert.equal(runtime.started, true);
+    if (typeof runtime.timer?.hasRef === "function") assert.equal(runtime.timer.hasRef(), false);
     const status = armorerChannelRuntimeStatus();
     assert.deepEqual(status.live_adapters, ["telegram"]);
   } finally {

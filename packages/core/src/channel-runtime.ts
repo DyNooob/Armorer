@@ -46,6 +46,7 @@ export function ensureArmorerChannelRuntime(options: ArmorerConfigStoreOptions =
   state.timer = setInterval(() => {
     void runChannelRuntimeTick(options);
   }, Number(process.env.ARMORER_CHANNEL_RUNTIME_INTERVAL_MS || 2000));
+  state.timer.unref?.();
   void runChannelRuntimeTick(options);
   return state;
 }
