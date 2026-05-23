@@ -4,6 +4,8 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 RUN cargo build --release --package armorer-gateway
+RUN cargo install armorer-guard --locked --force --version 0.2.4 && \
+    /usr/local/cargo/bin/armorer-guard --version
 
 FROM node:22-bookworm-slim
 
@@ -39,11 +41,13 @@ COPY packages ./packages
 COPY catalog ./catalog
 COPY web/armorer-ui-selfhost ./web/armorer-ui-selfhost
 COPY --from=rust-builder /src/target/release/armorer-gateway /usr/local/bin/armorer-gateway
+COPY --from=rust-builder /usr/local/cargo/bin/armorer-guard /usr/local/bin/armorer-guard
 
 RUN corepack enable && pnpm install --frozen-lockfile && pnpm build && pnpm --filter armorer-ui-selfhost build
 
 ENV NODE_ENV=production
 ENV PORT=3000
+ENV ARMORER_GUARD_BIN=/usr/local/bin/armorer-guard
 
 RUN mkdir -p /root/.armorer /app/installed
 VOLUME /root/.armorer
