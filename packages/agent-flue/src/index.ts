@@ -155,8 +155,11 @@ function writeStdout(value: string): Promise<void> {
 
 if (process.argv[1]?.endsWith("/index.js") || process.argv[1]?.endsWith("\\index.js")) {
   main()
+    .then(() => {
+      process.exit(0);
+    })
     .catch((error) => {
       process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
-      process.exitCode = 1;
+      process.exit(1);
     });
 }
