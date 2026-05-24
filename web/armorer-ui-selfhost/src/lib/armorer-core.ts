@@ -12,6 +12,7 @@ import {
   armorerGuardFeedbackRecord,
   ensureArmorerGuard,
   appendChatMessages,
+  applianceHealthPayload,
   applyNanoclawSetup,
   applyOpenclawSetup,
   completeArmorerVaultConnectionOAuth,
@@ -164,6 +165,11 @@ export async function statusPayload() {
       active: jobs.filter((job) => ["queued", "running"].includes(String(job.status).toLowerCase())).length,
     },
   };
+}
+
+export async function healthzPayload() {
+  const storage = coreStorage();
+  return applianceHealthPayload({ configDir: storage.paths.configDir });
 }
 
 export async function installedAgentsPayload(origin?: string) {

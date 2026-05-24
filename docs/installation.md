@@ -39,6 +39,17 @@ curl -fsSL https://armorerlabs.com/install | sh -s -- --port 3018
 curl -fsSL https://armorerlabs.com/install | sh -s -- --no-start
 ```
 
+If multiple Docker-compatible runtimes are installed and Armorer chooses the
+wrong socket, set the socket explicitly:
+
+```bash
+ARMORER_DOCKER_SOCKET="$HOME/.colima/default/docker.sock" armorer start
+```
+
+`armorer start` waits for `http://127.0.0.1:<port>/api/healthz` before reporting
+success. `armorer doctor` shows the chosen Docker socket, detected alternate
+sockets, nested Docker health, the image digest, and the appliance health body.
+
 ## Development From Source
 
 Source installs are for contributors and local development only:

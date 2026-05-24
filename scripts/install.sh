@@ -44,6 +44,9 @@ Options:
   --repo URL     Dev source repository.
   --branch NAME  Dev source branch.
   --dir PATH     Dev source checkout directory.
+
+Environment:
+  ARMORER_DOCKER_SOCKET=/path/to/docker.sock overrides automatic Docker socket detection.
 USAGE
 }
 
@@ -178,6 +181,31 @@ docker_works() {
   docker version >/dev/null 2>&1 && docker compose version >/dev/null 2>&1
 }
 
+docker_with_socket_works() {
+  sock="$1"
+  [ -S "$sock" ] || return 1
+  DOCKER_HOST="unix://$sock" DOCKER_CONTEXT= docker version >/dev/null 2>&1 &&
+    DOCKER_HOST="unix://$sock" DOCKER_CONTEXT= docker compose version >/dev/null 2>&1
+}
+
+try_existing_macos_runtime() {
+  [ "$OS" = "darwin" ] || return 1
+  for sock in \
+    "$HOME/.orbstack/run/docker.sock" \
+    "$HOME/.docker/run/docker.sock" \
+    "$HOME/.rd/docker.sock" \
+    "$HOME/.colima/default/docker.sock"
+  do
+    if docker_with_socket_works "$sock"; then
+      log "Using existing Docker-compatible runtime socket: $sock"
+      export DOCKER_HOST="unix://$sock"
+      export DOCKER_CONTEXT=
+      return 0
+    fi
+  done
+  return 1
+}
+
 colima_docker_works() {
   have colima || return 1
   colima status >/dev/null 2>&1 || return 1
@@ -185,8 +213,19 @@ colima_docker_works() {
   docker_works
 }
 
+wait_for_colima_socket() {
+  sock="$HOME/.colima/default/docker.sock"
+  i=0
+  while [ "$i" -lt 30 ]; do
+    [ -S "$sock" ] && return 0
+    i=$((i + 1))
+    sleep 1
+  done
+  fail "Colima started but $sock did not appear"
+}
+
 ensure_macos_runtime() {
-  if docker_works || colima_docker_works; then
+  if docker_works || try_existing_macos_runtime || colima_docker_works; then
     return 0
   fi
 
@@ -198,6 +237,7 @@ ensure_macos_runtime() {
     log "Starting Colima..."
     colima start --cpu "${ARMORER_COLIMA_CPU:-4}" --memory "${ARMORER_COLIMA_MEMORY:-8}" --disk "${ARMORER_COLIMA_DISK:-40}"
   fi
+  wait_for_colima_socket
 
   docker context use colima >/dev/null 2>&1 || true
   colima_docker_works || fail "Docker is still unavailable after starting Colima"
@@ -253,21 +293,51 @@ image_exists_locally() {
 start_appliance() {
   image="$1"
   if [ "$NO_PULL" = "1" ]; then
-    "$BIN_DIR/armorer" start --image "$image" --port "$PORT" --no-pull
-    return
+    if "$BIN_DIR/armorer" start --image "$image" --port "$PORT" --no-pull; then
+      return 0
+    fi
+    print_appliance_diagnostics
+    fail "could not start local image $image"
   fi
 
   if "$BIN_DIR/armorer" start --image "$image" --port "$PORT"; then
-    return
+    return 0
   fi
 
   if image_exists_locally "$image"; then
     log "Image pull failed, but $image exists locally. Retrying without pulling..."
-    "$BIN_DIR/armorer" start --image "$image" --port "$PORT" --no-pull
-    return
+    if "$BIN_DIR/armorer" start --image "$image" --port "$PORT" --no-pull; then
+      return 0
+    fi
   fi
 
-  fail "could not pull $image and no local copy is available"
+  print_appliance_diagnostics
+  fail "could not start $image"
+}
+
+verify_appliance_health() {
+  port="$1"
+  tmp="$(mktemp)"
+  i=0
+  while [ "$i" -lt 60 ]; do
+    if curl -fsS "http://127.0.0.1:$port/api/healthz" -o "$tmp" >/dev/null 2>&1; then
+      rm -f "$tmp"
+      return 0
+    fi
+    i=$((i + 1))
+    sleep 1
+  done
+  if [ -s "$tmp" ]; then
+    cat "$tmp" >&2
+  fi
+  rm -f "$tmp"
+  return 1
+}
+
+print_appliance_diagnostics() {
+  log "Armorer appliance diagnostics:"
+  "$BIN_DIR/armorer" logs --tail 100 2>/dev/null || true
+  "$BIN_DIR/armorer" doctor 2>/dev/null || true
 }
 
 install_launcher() {
@@ -415,6 +485,10 @@ main() {
     ARMORER_IMAGE_VALUE="$(default_image)"
     log "Starting Armorer appliance with $ARMORER_IMAGE_VALUE..."
     start_appliance "$ARMORER_IMAGE_VALUE"
+    if ! verify_appliance_health "$PORT"; then
+      print_appliance_diagnostics
+      fail "Armorer appliance did not become healthy at http://127.0.0.1:$PORT/api/healthz"
+    fi
     if [ "$OPEN_UI" = "1" ]; then
       "$BIN_DIR/armorer" open --port "$PORT" || true
     fi

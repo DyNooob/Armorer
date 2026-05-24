@@ -1,20 +1,43 @@
 use std::env;
 use std::fs;
-use std::net::TcpListener;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+#[cfg(unix)]
+use std::os::unix::fs::FileTypeExt;
 
 const DEFAULT_IMAGE: &str = "ghcr.io/armorerlabs/armorer/appliance:stable";
 const DEFAULT_CONTAINER: &str = "armorer";
 const DEFAULT_PORT: u16 = 3000;
+const DEFAULT_BOOT_TIMEOUT_SECONDS: u64 = 60;
 
 #[derive(Debug, Clone)]
 struct Config {
     image: String,
+    image_explicit: bool,
     container: String,
     port: u16,
     data_dir: PathBuf,
     no_pull: bool,
+    log_tail: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DockerSocketMount {
+    source: PathBuf,
+    destination: PathBuf,
+    label: String,
+    explicit: bool,
+}
+
+#[derive(Debug)]
+struct HttpResponse {
+    status: u16,
+    body: String,
 }
 
 fn main() {
@@ -52,7 +75,14 @@ fn run(args: Vec<String>) -> Result<(), String> {
 
 impl Config {
     fn from_args(args: &[String]) -> Result<Self, String> {
-        let mut image = env::var("ARMORER_IMAGE").unwrap_or_else(|_| DEFAULT_IMAGE.to_string());
+        let mut image_explicit = false;
+        let mut image = match env::var("ARMORER_IMAGE") {
+            Ok(value) if !value.trim().is_empty() => {
+                image_explicit = true;
+                value
+            }
+            _ => DEFAULT_IMAGE.to_string(),
+        };
         let mut container =
             env::var("ARMORER_CONTAINER").unwrap_or_else(|_| DEFAULT_CONTAINER.to_string());
         let mut port = env::var("ARMORER_UI_PORT")
@@ -63,6 +93,7 @@ impl Config {
             .map(PathBuf::from)
             .unwrap_or_else(|_| home_dir().join(".armorer"));
         let mut no_pull = false;
+        let mut log_tail = None;
 
         let mut index = 0;
         while index < args.len() {
@@ -73,6 +104,7 @@ impl Config {
                         .get(index)
                         .ok_or("--image requires a value")?
                         .to_string();
+                    image_explicit = true;
                 }
                 "--container" => {
                     index += 1;
@@ -92,6 +124,14 @@ impl Config {
                     index += 1;
                     data_dir = PathBuf::from(args.get(index).ok_or("--home requires a value")?);
                 }
+                "--tail" => {
+                    index += 1;
+                    let raw = args.get(index).ok_or("--tail requires a value")?;
+                    log_tail = Some(
+                        raw.parse::<usize>()
+                            .map_err(|_| format!("invalid tail count '{raw}'"))?,
+                    );
+                }
                 "--no-pull" => no_pull = true,
                 "--follow" | "-f" => {}
                 unknown if unknown.starts_with('-') => {
@@ -104,15 +144,21 @@ impl Config {
 
         Ok(Self {
             image,
+            image_explicit,
             container,
             port,
             data_dir,
             no_pull,
+            log_tail,
         })
     }
 
     fn url(&self) -> String {
         format!("http://127.0.0.1:{}", self.port)
+    }
+
+    fn healthz_url(&self) -> String {
+        format!("{}/api/healthz", self.url())
     }
 
     fn installed_dir(&self) -> PathBuf {
@@ -126,26 +172,92 @@ impl Config {
     fn codex_addon_dir(&self) -> PathBuf {
         self.codex_addon_root().join(".codex")
     }
+
+    fn boot_timeout(&self) -> Duration {
+        let seconds = env::var("ARMORER_BOOT_TIMEOUT")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|value| *value > 0)
+            .unwrap_or(DEFAULT_BOOT_TIMEOUT_SECONDS);
+        Duration::from_secs(seconds)
+    }
 }
 
 fn start(config: &Config) -> Result<(), String> {
     ensure_docker()?;
     ensure_dirs(config)?;
     import_existing_codex_auth(config)?;
-    let socket = docker_socket_mount_path();
+    let sockets = docker_socket_mounts()?;
+    let host_engine = docker_engine_fingerprint()?;
+
     if container_exists(&config.container)? {
         if container_running(&config.container)? {
-            println!("Armorer is already running at {}", config.url());
-            return Ok(());
+            match running_container_ready(config, &host_engine) {
+                Ok(()) => {
+                    println!("Armorer is already running at {}", config.url());
+                    return Ok(());
+                }
+                Err(error) => {
+                    println!("Existing Armorer container is not healthy: {error}");
+                    println!("Recreating Armorer container...");
+                }
+            }
         }
         docker(["rm", "-f", &config.container])?;
     }
+
     if !config.no_pull {
         println!("Pulling {}...", config.image);
         docker(["pull", &config.image])?;
     }
     ensure_port_available(config.port)?;
 
+    let mut failures = Vec::new();
+    for socket in sockets {
+        println!(
+            "Starting Armorer with Docker socket {} ({})...",
+            socket.source.display(),
+            socket.label
+        );
+        match run_container(config, &socket) {
+            Ok(_) => {}
+            Err(error) => {
+                let _ = docker(["rm", "-f", &config.container]);
+                failures.push(format!("{}: docker run failed: {error}", socket.label));
+                if socket.explicit {
+                    break;
+                }
+                continue;
+            }
+        }
+
+        match wait_for_appliance_ready(config, &host_engine, config.boot_timeout()) {
+            Ok(_) => {
+                println!("Armorer is running at {}", config.url());
+                return Ok(());
+            }
+            Err(error) => {
+                print_start_diagnostics(config, &error);
+                let _ = docker(["rm", "-f", &config.container]);
+                failures.push(format!("{}: {error}", socket.label));
+                if socket.explicit {
+                    break;
+                }
+            }
+        }
+    }
+
+    Err(format!(
+        "Armorer appliance failed to start with all Docker socket candidates:\n{}",
+        failures
+            .iter()
+            .map(|failure| format!("  - {failure}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    ))
+}
+
+fn run_container(config: &Config, socket: &DockerSocketMount) -> Result<String, String> {
     let mut args = vec![
         "run".to_string(),
         "-d".to_string(),
@@ -167,16 +279,14 @@ fn start(config: &Config) -> Result<(), String> {
         format!("{}:/root/.armorer", config.data_dir.display()),
         "-v".to_string(),
         format!("{}:/app/installed", config.installed_dir().display()),
-    ];
-    if let Some(path) = socket {
-        args.extend([
-            "-v".to_string(),
-            format!("{}:/var/run/docker.sock", path.display()),
-            "-e".to_string(),
-            "DOCKER_HOST=unix:///var/run/docker.sock".to_string(),
-        ]);
-    }
-    args.extend([
+        "-v".to_string(),
+        format!(
+            "{}:{}",
+            socket.source.display(),
+            socket.destination.display()
+        ),
+        "-e".to_string(),
+        format!("DOCKER_HOST=unix://{}", socket.destination.display()),
         "-v".to_string(),
         format!("{}:/root/.codex", config.codex_addon_dir().display()),
         "-e".to_string(),
@@ -189,12 +299,87 @@ fn start(config: &Config) -> Result<(), String> {
             "ARMORER_HOST_CODEX_LOGIN_HOME={}",
             config.codex_addon_root().display()
         ),
-    ]);
+    ];
     args.push(config.image.clone());
+    docker_owned(args)
+}
 
-    docker_owned(args)?;
-    println!("Armorer is running at {}", config.url());
+fn running_container_ready(config: &Config, host_engine: &str) -> Result<(), String> {
+    if config.image_explicit {
+        let actual = container_config_image(&config.container)?;
+        if actual.trim() != config.image.trim() {
+            return Err(format!(
+                "running image is {actual}, requested image is {}",
+                config.image
+            ));
+        }
+    }
+    verify_mount_liveness(&config.container)?;
+    verify_nested_docker(&config.container, host_engine)?;
+    let health = http_get_healthz(config)?;
+    if health.status != 200 {
+        return Err(format!(
+            "{} returned HTTP {}: {}",
+            config.healthz_url(),
+            health.status,
+            truncate(&health.body, 500)
+        ));
+    }
     Ok(())
+}
+
+fn wait_for_appliance_ready(
+    config: &Config,
+    host_engine: &str,
+    timeout: Duration,
+) -> Result<(), String> {
+    let deadline = Instant::now() + timeout;
+    let mut last_error = "Armorer did not become ready.".to_string();
+    while Instant::now() < deadline {
+        if !container_running(&config.container).unwrap_or(false) {
+            return Err("Armorer container exited during startup".to_string());
+        }
+
+        match verify_mount_liveness(&config.container) {
+            Ok(_) => {}
+            Err(error) => {
+                last_error = error;
+                thread::sleep(Duration::from_secs(1));
+                continue;
+            }
+        }
+
+        match verify_nested_docker(&config.container, host_engine) {
+            Ok(_) => {}
+            Err(error) if error.contains("daemon mismatch") => return Err(error),
+            Err(error) => {
+                last_error = error;
+                thread::sleep(Duration::from_secs(1));
+                continue;
+            }
+        }
+
+        let health_status =
+            container_health_status(&config.container).unwrap_or_else(|_| "unknown".to_string());
+        match http_get_healthz(config) {
+            Ok(response) if response.status == 200 && health_status != "unhealthy" => return Ok(()),
+            Ok(response) => {
+                last_error = format!(
+                    "health={} {} returned HTTP {}: {}",
+                    health_status,
+                    config.healthz_url(),
+                    response.status,
+                    truncate(&response.body, 500)
+                );
+            }
+            Err(error) => {
+                last_error = format!("{} is not reachable yet: {error}", config.healthz_url());
+            }
+        }
+
+        thread::sleep(Duration::from_secs(1));
+    }
+    Err(last_error)
 }
 
 fn stop(config: &Config) -> Result<(), String> {
@@ -216,7 +401,17 @@ fn status(config: &Config) -> Result<(), String> {
     let exists = container_exists(&config.container)?;
     let running = exists && container_running(&config.container)?;
     println!("Armorer container: {}", config.container);
-    println!("Image: {}", config.image);
+    println!("Configured image: {}", config.image);
+    if exists {
+        println!(
+            "Running image: {}",
+            container_config_image(&config.container)?
+        );
+        println!(
+            "Image digest/id: {}",
+            docker(["inspect", "-f", "{{.Image}}", &config.container])?
+        );
+    }
     println!("URL: {}", config.url());
     println!("Data: {}", config.data_dir.display());
     println!("Installed agents: {}", config.installed_dir().display());
@@ -241,6 +436,9 @@ fn logs(config: &Config, follow: bool) -> Result<(), String> {
     }
     let mut command = Command::new("docker");
     command.arg("logs");
+    if let Some(tail) = config.log_tail {
+        command.arg("--tail").arg(tail.to_string());
+    }
     if follow {
         command.arg("-f");
     }
@@ -277,10 +475,13 @@ fn doctor(config: &Config) -> Result<(), String> {
         "docker command is on PATH",
         &mut failed,
     );
+    let host_engine = docker_engine_fingerprint();
     check(
         "Docker engine",
-        docker(["version"]).is_ok(),
-        "docker engine responds",
+        host_engine.is_ok(),
+        host_engine
+            .as_deref()
+            .unwrap_or("docker engine did not respond"),
         &mut failed,
     );
     check(
@@ -289,21 +490,44 @@ fn doctor(config: &Config) -> Result<(), String> {
         "docker compose plugin responds",
         &mut failed,
     );
-    if let Some(socket) = docker_socket_mount_path() {
-        check(
-            "Docker socket",
-            env::consts::OS == "macos" || socket.exists(),
-            &format!("{}", socket.display()),
-            &mut failed,
-        );
+
+    let running_socket_source = if container_exists(&config.container).unwrap_or(false) {
+        container_docker_socket_source(&config.container).ok()
     } else {
-        check(
-            "Docker socket",
-            false,
-            "could not resolve a unix Docker socket",
-            &mut failed,
-        );
+        None
+    };
+    match docker_socket_mounts() {
+        Ok(sockets) => {
+            for socket in &sockets {
+                println!(
+                    "[info] Docker socket candidate: {} -> {} ({}){}",
+                    socket.source.display(),
+                    socket.destination.display(),
+                    socket.label,
+                    if socket.explicit { " explicit" } else { "" }
+                );
+            }
+            if sockets.len() > 1 {
+                let choice = running_socket_source
+                    .as_deref()
+                    .map(|source| format!("running container mounts {source}"))
+                    .unwrap_or_else(|| {
+                        format!(
+                            "start will validate candidates in order, beginning with {}",
+                            sockets[0].source.display()
+                        )
+                    });
+                println!("[warn] Multiple Docker sockets detected; {choice}. Override with ARMORER_DOCKER_SOCKET=/path/to/docker.sock.");
+            }
+            let chosen_detail = running_socket_source
+                .as_deref()
+                .map(|source| format!("running container mounts {source}"))
+                .unwrap_or_else(|| format!("first candidate {}", sockets[0].source.display()));
+            check("Docker socket", true, &chosen_detail, &mut failed);
+        }
+        Err(error) => check("Docker socket", false, &error, &mut failed),
     }
+
     check(
         "Data directory",
         ensure_dirs(config).is_ok(),
@@ -327,6 +551,62 @@ fn doctor(config: &Config) -> Result<(), String> {
         &format!("127.0.0.1:{}", config.port),
         &mut failed,
     );
+
+    if container_exists(&config.container).unwrap_or(false) {
+        println!(
+            "[info] Running image: {}",
+            container_config_image(&config.container).unwrap_or_else(|error| error)
+        );
+        println!(
+            "[info] Image digest/id: {}",
+            docker(["inspect", "-f", "{{.Image}}", &config.container])
+                .unwrap_or_else(|error| error)
+        );
+        println!(
+            "[info] Image metadata:\n{}",
+            docker_exec_output(
+                &config.container,
+                &[
+                    "sh",
+                    "-lc",
+                    "printf 'ARMORER_IMAGE_SHA=%s\\nARMORER_IMAGE_BUILD_TIME=%s\\n' \"${ARMORER_IMAGE_SHA:-}\" \"${ARMORER_IMAGE_BUILD_TIME:-}\""
+                ],
+            )
+            .unwrap_or_else(|error| error)
+        );
+        match verify_mount_liveness(&config.container) {
+            Ok(detail) => check("Container config mount", true, &detail, &mut failed),
+            Err(error) => check("Container config mount", false, &error, &mut failed),
+        }
+        match host_engine.as_deref() {
+            Ok(engine) => match verify_nested_docker(&config.container, engine) {
+                Ok(detail) => check("Nested Docker", true, &detail, &mut failed),
+                Err(error) => check("Nested Docker", false, &error, &mut failed),
+            },
+            Err(_) => check(
+                "Nested Docker",
+                false,
+                "host engine fingerprint unavailable",
+                &mut failed,
+            ),
+        }
+        match http_get_healthz(config) {
+            Ok(response) => {
+                println!(
+                    "[info] /api/healthz response: {}",
+                    truncate(&response.body, 2000)
+                );
+                check(
+                    "Armorer health endpoint",
+                    response.status == 200,
+                    &format!("HTTP {}", response.status),
+                    &mut failed,
+                );
+            }
+            Err(error) => check("Armorer health endpoint", false, &error, &mut failed),
+        }
+    }
+
     if failed {
         Err("doctor found blocking issues".to_string())
     } else {
@@ -405,7 +685,7 @@ fn docker<const N: usize>(args: [&str; N]) -> Result<String, String> {
         .output()
         .map_err(|error| format!("failed to run docker: {error}"))?;
     if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+        return Err(command_error(&output.stdout, &output.stderr));
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
@@ -416,9 +696,30 @@ fn docker_owned(args: Vec<String>) -> Result<String, String> {
         .output()
         .map_err(|error| format!("failed to run docker: {error}"))?;
     if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+        return Err(command_error(&output.stdout, &output.stderr));
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+fn docker_exec_output(container: &str, args: &[&str]) -> Result<String, String> {
+    let output = Command::new("docker")
+        .arg("exec")
+        .arg(container)
+        .args(args)
+        .output()
+        .map_err(|error| format!("failed to run docker exec: {error}"))?;
+    if !output.status.success() {
+        return Err(command_error(&output.stdout, &output.stderr));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+fn command_error(stdout: &[u8], stderr: &[u8]) -> String {
+    let stderr = String::from_utf8_lossy(stderr).trim().to_string();
+    if !stderr.is_empty() {
+        return stderr;
+    }
+    String::from_utf8_lossy(stdout).trim().to_string()
 }
 
 fn container_exists(name: &str) -> Result<bool, String> {
@@ -436,38 +737,361 @@ fn container_running(name: &str) -> Result<bool, String> {
     Ok(output.trim() == "true")
 }
 
-fn docker_socket_path() -> Option<PathBuf> {
-    if let Ok(host) = env::var("DOCKER_HOST") {
-        if let Some(path) = unix_socket_from_host(&host) {
-            return Some(path);
-        }
+fn container_config_image(name: &str) -> Result<String, String> {
+    docker(["inspect", "-f", "{{.Config.Image}}", name])
+}
+
+fn container_docker_socket_source(name: &str) -> Result<String, String> {
+    let source = docker([
+        "inspect",
+        "-f",
+        "{{range .Mounts}}{{if eq .Destination \"/var/run/docker.sock\"}}{{.Source}}{{end}}{{end}}",
+        name,
+    ])?;
+    if source.trim().is_empty() {
+        return Err("container does not mount /var/run/docker.sock".to_string());
     }
-    if let Ok(host) = docker([
+    Ok(source)
+}
+
+fn container_health_status(name: &str) -> Result<String, String> {
+    docker([
+        "inspect",
+        "-f",
+        "{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}",
+        name,
+    ])
+}
+
+fn docker_engine_fingerprint() -> Result<String, String> {
+    docker([
+        "info",
+        "--format",
+        "{{.ID}}|{{.ServerVersion}}|{{.DockerRootDir}}",
+    ])
+}
+
+fn verify_nested_docker(container: &str, host_engine: &str) -> Result<String, String> {
+    let nested = docker_exec_output(
+        container,
+        &[
+            "docker",
+            "info",
+            "--format",
+            "{{.ID}}|{{.ServerVersion}}|{{.DockerRootDir}}",
+        ],
+    )?;
+    if nested.trim() != host_engine.trim() {
+        return Err(format!(
+            "nested Docker daemon mismatch: host={host_engine}, appliance={nested}"
+        ));
+    }
+    Ok(nested)
+}
+
+fn verify_mount_liveness(container: &str) -> Result<String, String> {
+    docker_exec_output(
+        container,
+        &[
+            "sh",
+            "-lc",
+            "test -d /root/.armorer && test -w /root/.armorer && source=$(findmnt -T /root/.armorer -o SOURCE -n 2>/dev/null || true); case \"$source\" in *deleted*) echo \"$source\" >&2; exit 7;; esac; printf '%s' \"${source:-/root/.armorer}\"",
+        ],
+    )
+    .map_err(|error| format!("config mount is not live/writable: {error}"))
+}
+
+fn docker_socket_mounts() -> Result<Vec<DockerSocketMount>, String> {
+    let explicit = env::var("ARMORER_DOCKER_SOCKET")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let docker_host = env::var("DOCKER_HOST").ok();
+    let context_host = docker([
         "context",
         "inspect",
         "--format",
         "{{.Endpoints.docker.Host}}",
-    ]) {
-        if let Some(path) = unix_socket_from_host(host.trim()) {
-            return Some(path);
-        }
-    }
-    let default = PathBuf::from("/var/run/docker.sock");
-    default.exists().then_some(default)
+    ])
+    .ok();
+    resolve_socket_mounts_from_values(
+        explicit,
+        docker_host,
+        context_host,
+        known_socket_paths(&home_dir()),
+        env::consts::OS,
+    )
 }
 
-fn docker_socket_mount_path() -> Option<PathBuf> {
-    let socket = docker_socket_path()?;
-    if env::consts::OS == "macos" && socket.to_string_lossy().contains(".colima") {
-        return Some(PathBuf::from("/var/run/docker.sock"));
+fn resolve_socket_mounts_from_values(
+    explicit: Option<String>,
+    docker_host: Option<String>,
+    context_host: Option<String>,
+    known_paths: Vec<(PathBuf, String)>,
+    os: &str,
+) -> Result<Vec<DockerSocketMount>, String> {
+    if let Some(raw) = explicit {
+        let path = PathBuf::from(raw);
+        let source = normalize_socket_path(&path).ok_or_else(|| {
+            format!(
+                "ARMORER_DOCKER_SOCKET={} does not exist or is not a Unix socket",
+                path.display()
+            )
+        })?;
+        return Ok(vec![socket_mount(source, "ARMORER_DOCKER_SOCKET", true)]);
     }
-    Some(socket)
+
+    let mut out = Vec::new();
+    if let Some(host) = docker_host.as_deref() {
+        if let Some(path) = unix_socket_from_host(host) {
+            if let Some(source) = normalize_socket_path(&path) {
+                push_socket_mount_with_macos_fallback(&mut out, source, "DOCKER_HOST", false, os);
+            }
+        }
+    }
+    if let Some(host) = context_host.as_deref() {
+        if let Some(path) = unix_socket_from_host(host.trim()) {
+            if let Some(source) = normalize_socket_path(&path) {
+                push_socket_mount_with_macos_fallback(
+                    &mut out,
+                    source,
+                    "active Docker context",
+                    false,
+                    os,
+                );
+            }
+        }
+    }
+    for (path, label) in known_paths {
+        if let Some(source) = normalize_socket_path(&path) {
+            push_socket_mount_with_macos_fallback(&mut out, source, &label, false, os);
+        }
+    }
+
+    if out.is_empty() {
+        return Err(format!(
+            "could not resolve a Docker Unix socket. Looked at ARMORER_DOCKER_SOCKET, DOCKER_HOST, active docker context, ~/.colima/default/docker.sock, ~/.docker/run/docker.sock, ~/.orbstack/run/docker.sock, ~/.rd/docker.sock, and /var/run/docker.sock"
+        ));
+    }
+    Ok(out)
+}
+
+fn socket_mount(source: PathBuf, label: &str, explicit: bool) -> DockerSocketMount {
+    DockerSocketMount {
+        source,
+        destination: PathBuf::from("/var/run/docker.sock"),
+        label: label.to_string(),
+        explicit,
+    }
+}
+
+fn push_socket_mount(
+    out: &mut Vec<DockerSocketMount>,
+    source: PathBuf,
+    label: &str,
+    explicit: bool,
+) {
+    if out.iter().any(|existing| existing.source == source) {
+        return;
+    }
+    out.push(socket_mount(source, label, explicit));
+}
+
+fn push_socket_mount_with_macos_fallback(
+    out: &mut Vec<DockerSocketMount>,
+    source: PathBuf,
+    label: &str,
+    explicit: bool,
+    os: &str,
+) {
+    let needs_daemon_local = os == "macos" && is_macos_vm_socket(&source);
+    push_socket_mount(out, source, label, explicit);
+    if needs_daemon_local {
+        push_socket_mount(
+            out,
+            PathBuf::from("/var/run/docker.sock"),
+            &format!("{label} daemon-local /var/run/docker.sock fallback"),
+            false,
+        );
+    }
+}
+
+fn is_macos_vm_socket(source: &Path) -> bool {
+    let text = source.to_string_lossy();
+    text.contains(".colima")
+        || text.contains(".orbstack")
+        || text.contains(".docker/run/docker.sock")
+        || text.contains(".rd/docker.sock")
+}
+
+fn known_socket_paths(home: &Path) -> Vec<(PathBuf, String)> {
+    vec![
+        (
+            home.join(".colima").join("default").join("docker.sock"),
+            "Colima".to_string(),
+        ),
+        (
+            home.join(".docker").join("run").join("docker.sock"),
+            "Docker Desktop".to_string(),
+        ),
+        (
+            home.join(".orbstack").join("run").join("docker.sock"),
+            "OrbStack".to_string(),
+        ),
+        (
+            home.join(".rd").join("docker.sock"),
+            "Rancher Desktop".to_string(),
+        ),
+        (
+            PathBuf::from("/var/run/docker.sock"),
+            "/var/run/docker.sock".to_string(),
+        ),
+    ]
+}
+
+fn normalize_socket_path(path: &Path) -> Option<PathBuf> {
+    if !is_unix_socket(path) {
+        return None;
+    }
+    fs::canonicalize(path)
+        .ok()
+        .or_else(|| Some(path.to_path_buf()))
+}
+
+#[cfg(unix)]
+fn is_unix_socket(path: &Path) -> bool {
+    fs::metadata(path)
+        .map(|metadata| metadata.file_type().is_socket())
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_unix_socket(_path: &Path) -> bool {
+    false
 }
 
 fn unix_socket_from_host(host: &str) -> Option<PathBuf> {
     host.strip_prefix("unix://")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
+}
+
+fn http_get_healthz(config: &Config) -> Result<HttpResponse, String> {
+    http_get_local(config.port, "/api/healthz", Duration::from_secs(2))
+}
+
+fn http_get_local(port: u16, path: &str, timeout: Duration) -> Result<HttpResponse, String> {
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = TcpStream::connect_timeout(&address, timeout)
+        .map_err(|error| format!("connect failed: {error}"))?;
+    stream
+        .set_read_timeout(Some(timeout))
+        .map_err(|error| format!("set read timeout failed: {error}"))?;
+    stream
+        .set_write_timeout(Some(timeout))
+        .map_err(|error| format!("set write timeout failed: {error}"))?;
+    let request =
+        format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|error| format!("request write failed: {error}"))?;
+    let mut raw = String::new();
+    stream
+        .read_to_string(&mut raw)
+        .map_err(|error| format!("response read failed: {error}"))?;
+    let status = raw
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| "invalid HTTP response".to_string())?;
+    let body = raw
+        .split_once("\r\n\r\n")
+        .map(|(headers, body)| decode_http_body(headers, body))
+        .unwrap_or_default();
+    Ok(HttpResponse { status, body })
+}
+
+fn decode_http_body(headers: &str, body: &str) -> String {
+    let chunked = headers.lines().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.starts_with("transfer-encoding:") && lower.contains("chunked")
+    });
+    if !chunked {
+        return body.to_string();
+    }
+
+    let bytes = body.as_bytes();
+    let mut index = 0;
+    let mut out = Vec::new();
+    loop {
+        let Some(line_end) = find_crlf(bytes, index) else {
+            return body.to_string();
+        };
+        let size_line = String::from_utf8_lossy(&bytes[index..line_end]);
+        let Some(size_raw) = size_line.split(';').next() else {
+            return body.to_string();
+        };
+        let Ok(size) = usize::from_str_radix(size_raw.trim(), 16) else {
+            return body.to_string();
+        };
+        index = line_end + 2;
+        if size == 0 {
+            break;
+        }
+        if index + size > bytes.len() {
+            return body.to_string();
+        }
+        out.extend_from_slice(&bytes[index..index + size]);
+        index += size;
+        if bytes.get(index..index + 2) == Some(b"\r\n") {
+            index += 2;
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| body.to_string())
+}
+
+fn find_crlf(bytes: &[u8], start: usize) -> Option<usize> {
+    bytes
+        .get(start..)?
+        .windows(2)
+        .position(|window| window == b"\r\n")
+        .map(|offset| start + offset)
+}
+
+fn print_start_diagnostics(config: &Config, error: &str) {
+    eprintln!("Armorer did not become healthy: {error}");
+    if let Ok(response) = http_get_healthz(config) {
+        eprintln!(
+            "Last /api/healthz response (HTTP {}): {}",
+            response.status,
+            truncate(&response.body, 2000)
+        );
+    }
+    if let Ok(logs) = docker_logs_tail(&config.container, 100) {
+        eprintln!("Last Armorer logs:\n{}", truncate(&logs, 8000));
+    }
+}
+
+fn docker_logs_tail(container: &str, tail: usize) -> Result<String, String> {
+    let output = Command::new("docker")
+        .args(["logs", "--tail", &tail.to_string(), container])
+        .output()
+        .map_err(|error| format!("failed to read logs: {error}"))?;
+    let mut text = String::new();
+    text.push_str(String::from_utf8_lossy(&output.stdout).trim());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !stderr.trim().is_empty() {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(stderr.trim());
+    }
+    if output.status.success() {
+        Ok(text)
+    } else {
+        Err(text)
+    }
 }
 
 fn ensure_port_available(port: u16) -> Result<(), String> {
@@ -513,6 +1137,13 @@ fn home_dir() -> PathBuf {
         .unwrap_or_else(|_| Path::new(".").to_path_buf())
 }
 
+fn truncate(value: &str, limit: usize) -> String {
+    if value.len() <= limit {
+        return value.to_string();
+    }
+    format!("{}...", &value[..limit])
+}
+
 fn print_help() {
     println!(
         "{}",
@@ -523,17 +1154,19 @@ fn print_help() {
             "  start [--image IMAGE] [--port PORT] [--home PATH] [--no-pull]",
             "  stop",
             "  status",
-            "  logs [--follow]",
+            "  logs [--tail N] [--follow]",
             "  update [--image IMAGE]",
             "  doctor",
             "  open",
             "  version",
             "",
             "Environment:",
-            "  ARMORER_IMAGE       Container image. Defaults to ghcr.io/armorerlabs/armorer/appliance:stable.",
-            "  ARMORER_UI_PORT     Host UI port. Defaults to 3000.",
-            "  ARMORER_HOME        Data directory. Defaults to ~/.armorer.",
-            "  ARMORER_CONTAINER   Container name. Defaults to armorer."
+            "  ARMORER_IMAGE           Container image. Defaults to ghcr.io/armorerlabs/armorer/appliance:stable.",
+            "  ARMORER_UI_PORT         Host UI port. Defaults to 3000.",
+            "  ARMORER_HOME            Data directory. Defaults to ~/.armorer.",
+            "  ARMORER_CONTAINER       Container name. Defaults to armorer.",
+            "  ARMORER_DOCKER_SOCKET  Explicit Docker socket path to mount into the appliance.",
+            "  ARMORER_BOOT_TIMEOUT   Seconds to wait for appliance health. Defaults to 60."
         ]
         .join("\n")
     );
@@ -542,6 +1175,16 @@ fn print_help() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::net::UnixListener;
+
+    fn temp_socket(name: &str) -> (PathBuf, UnixListener) {
+        let dir = PathBuf::from(format!("/tmp/al-{}-{}", std::process::id(), name));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("docker.sock");
+        let _ = fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        (path, listener)
+    }
 
     #[test]
     fn parses_unix_socket_hosts() {
@@ -550,6 +1193,143 @@ mod tests {
             Some(PathBuf::from("/tmp/docker.sock"))
         );
         assert_eq!(unix_socket_from_host("tcp://127.0.0.1:2375"), None);
+    }
+
+    #[test]
+    fn explicit_socket_override_wins() {
+        let (explicit, _explicit_listener) = temp_socket("explicit");
+        let (docker_host, _docker_host_listener) = temp_socket("docker-host");
+        let sockets = resolve_socket_mounts_from_values(
+            Some(explicit.display().to_string()),
+            Some(format!("unix://{}", docker_host.display())),
+            None,
+            vec![],
+            "linux",
+        )
+        .unwrap();
+        assert_eq!(sockets.len(), 1);
+        assert_eq!(sockets[0].source, fs::canonicalize(explicit).unwrap());
+        assert!(sockets[0].explicit);
+    }
+
+    #[test]
+    fn docker_host_socket_is_preferred_before_context() {
+        let (docker_host, _docker_host_listener) = temp_socket("docker-host-preferred");
+        let (context, _context_listener) = temp_socket("context");
+        let sockets = resolve_socket_mounts_from_values(
+            None,
+            Some(format!("unix://{}", docker_host.display())),
+            Some(format!("unix://{}", context.display())),
+            vec![],
+            "linux",
+        )
+        .unwrap();
+        assert_eq!(sockets[0].source, fs::canonicalize(docker_host).unwrap());
+        assert_eq!(sockets[0].label, "DOCKER_HOST");
+    }
+
+    #[test]
+    fn macos_vm_docker_host_adds_daemon_local_fallback() {
+        let base = PathBuf::from(format!("/tmp/al-{}-docker-host-colima", std::process::id()))
+            .join(".colima")
+            .join("default");
+        fs::create_dir_all(&base).unwrap();
+        let path = base.join("docker.sock");
+        let _ = fs::remove_file(&path);
+        let _listener = UnixListener::bind(&path).unwrap();
+        let sockets = resolve_socket_mounts_from_values(
+            None,
+            Some(format!("unix://{}", path.display())),
+            None,
+            vec![],
+            "macos",
+        )
+        .unwrap();
+        assert_eq!(sockets[0].source, fs::canonicalize(path).unwrap());
+        assert_eq!(sockets[1].source, PathBuf::from("/var/run/docker.sock"));
+    }
+
+    #[test]
+    fn active_colima_context_keeps_real_socket_and_adds_daemon_fallback() {
+        let base = PathBuf::from(format!("/tmp/al-{}-colima", std::process::id()))
+            .join(".colima")
+            .join("default");
+        fs::create_dir_all(&base).unwrap();
+        let path = base.join("docker.sock");
+        let _ = fs::remove_file(&path);
+        let _listener = UnixListener::bind(&path).unwrap();
+        let sockets = resolve_socket_mounts_from_values(
+            None,
+            None,
+            Some(format!("unix://{}", path.display())),
+            vec![],
+            "macos",
+        )
+        .unwrap();
+        assert_eq!(sockets[0].source, fs::canonicalize(path).unwrap());
+        assert!(sockets
+            .iter()
+            .any(|socket| socket.source == PathBuf::from("/var/run/docker.sock")));
+    }
+
+    #[test]
+    fn docker_desktop_symlink_uses_real_socket_path() {
+        let (target, _listener) = temp_socket("desktop-target");
+        let link_dir = PathBuf::from(format!("/tmp/al-{}-desktop-link", std::process::id()));
+        fs::create_dir_all(&link_dir).unwrap();
+        let link = link_dir.join("docker.sock");
+        let _ = fs::remove_file(&link);
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let sockets = resolve_socket_mounts_from_values(
+            None,
+            None,
+            None,
+            vec![(link, "Docker Desktop".to_string())],
+            "macos",
+        )
+        .unwrap();
+        assert_eq!(sockets[0].source, fs::canonicalize(target).unwrap());
+    }
+
+    #[test]
+    fn missing_sockets_return_actionable_error() {
+        let result = resolve_socket_mounts_from_values(
+            None,
+            Some("tcp://127.0.0.1:2375".to_string()),
+            None,
+            vec![],
+            "linux",
+        );
+        assert!(result.unwrap_err().contains("ARMORER_DOCKER_SOCKET"));
+    }
+
+    #[test]
+    fn reports_multiple_runtime_candidates() {
+        let (first, _first_listener) = temp_socket("multi-first");
+        let (second, _second_listener) = temp_socket("multi-second");
+        let sockets = resolve_socket_mounts_from_values(
+            None,
+            None,
+            None,
+            vec![(first, "first".to_string()), (second, "second".to_string())],
+            "linux",
+        )
+        .unwrap();
+        assert_eq!(sockets.len(), 2);
+    }
+
+    #[test]
+    fn decodes_chunked_health_response_body() {
+        let headers = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked";
+        let body = "7\r\n{\"ok\":t\r\n4\r\nrue}\r\n0\r\n\r\n";
+        assert_eq!(decode_http_body(headers, body), "{\"ok\":true}");
+    }
+
+    #[test]
+    fn leaves_non_chunked_health_response_body_alone() {
+        let headers = "HTTP/1.1 200 OK\r\nContent-Length: 11";
+        let body = "{\"ok\":true}";
+        assert_eq!(decode_http_body(headers, body), body);
     }
 
     #[test]
@@ -562,12 +1342,16 @@ mod tests {
             "--home".into(),
             "/tmp/armorer".into(),
             "--no-pull".into(),
+            "--tail".into(),
+            "100".into(),
         ])
         .unwrap();
         assert_eq!(config.image, "example/armorer:v1");
+        assert!(config.image_explicit);
         assert_eq!(config.port, 3018);
         assert_eq!(config.data_dir, PathBuf::from("/tmp/armorer"));
         assert!(config.no_pull);
+        assert_eq!(config.log_tail, Some(100));
     }
 
     #[test]
@@ -579,6 +1363,7 @@ mod tests {
     fn keeps_default_image_stable() {
         let config = Config::from_args(&[]).unwrap();
         assert_eq!(config.image, DEFAULT_IMAGE);
+        assert!(!config.image_explicit);
         assert_eq!(config.container, DEFAULT_CONTAINER);
         assert_eq!(config.port, DEFAULT_PORT);
     }

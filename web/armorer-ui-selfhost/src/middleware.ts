@@ -6,6 +6,7 @@ const RECOVERY_STREAM_PATH = "/api/chat/recovery-stream";
 
 const PUBLIC_API_PATHS = new Set([
   "/api/bootstrap",
+  "/api/healthz",
   "/api/vault/connections/oauth/callback",
 ]);
 

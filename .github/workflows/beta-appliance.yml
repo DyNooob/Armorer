@@ -11,11 +11,16 @@ permissions:
   packages: write
 
 jobs:
-  appliance:
+  build_candidate:
     runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.meta.outputs.image }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -27,18 +32,106 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push beta appliance image
+      - name: Prepare image metadata
+        id: meta
+        run: |
+          echo "image=ghcr.io/armorerlabs/armorer/appliance:experimental-${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+          echo "build_time=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push immutable candidate
         uses: docker/build-push-action@v6
         with:
           context: .
           file: ./Dockerfile
           push: true
           platforms: linux/amd64,linux/arm64
-          tags: |
-            ghcr.io/armorerlabs/armorer/appliance:experimental
-            ghcr.io/armorerlabs/armorer/appliance:beta
-            ghcr.io/armorerlabs/armorer/appliance:experimental-${{ github.sha }}
+          tags: ${{ steps.meta.outputs.image }}
+          build-args: |
+            GIT_SHA=${{ github.sha }}
+            BUILD_TIME=${{ steps.meta.outputs.build_time }}
           labels: |
             org.opencontainers.image.source=https://github.com/ArmorerLabs/Armorer
             org.opencontainers.image.description=Armorer beta local appliance
             org.opencontainers.image.licenses=MIT
+
+  smoke:
+    needs: build_candidate
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            name: amd64
+          - platform: linux/arm64
+            name: arm64
+    steps:
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Smoke test appliance
+        env:
+          IMAGE: ${{ needs.build_candidate.outputs.image }}
+          PLATFORM: ${{ matrix.platform }}
+          NAME: armorer-smoke-${{ matrix.name }}
+        run: |
+          set -euo pipefail
+          rm -rf .armorer-smoke
+          mkdir -p .armorer-smoke
+          docker pull --platform "$PLATFORM" "$IMAGE"
+          docker rm -f "$NAME" >/dev/null 2>&1 || true
+          docker run -d \
+            --platform "$PLATFORM" \
+            --name "$NAME" \
+            -p 127.0.0.1:3000:3000 \
+            -e DOCKER_HOST=unix:///var/run/docker.sock \
+            -v "$PWD/.armorer-smoke:/root/.armorer" \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            "$IMAGE"
+          for _ in $(seq 1 90); do
+            status="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$NAME" 2>/dev/null || true)"
+            if curl -fsS http://127.0.0.1:3000/api/healthz >/tmp/armorer-health.json 2>/dev/null && { [ "$status" = "healthy" ] || [ "$status" = "none" ]; }; then
+              cat /tmp/armorer-health.json
+              docker rm -f "$NAME"
+              exit 0
+            fi
+            if [ "$status" = "unhealthy" ]; then
+              break
+            fi
+            sleep 2
+          done
+          docker logs --tail 120 "$NAME" || true
+          docker inspect "$NAME" || true
+          cat /tmp/armorer-health.json 2>/dev/null || true
+          docker rm -f "$NAME" || true
+          exit 1
+
+  promote:
+    needs:
+      - build_candidate
+      - smoke
+    runs-on: ubuntu-latest
+    steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Promote candidate to beta tags
+        run: |
+          docker buildx imagetools create \
+            --tag ghcr.io/armorerlabs/armorer/appliance:experimental \
+            --tag ghcr.io/armorerlabs/armorer/appliance:beta \
+            "${{ needs.build_candidate.outputs.image }}"

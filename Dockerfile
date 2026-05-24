@@ -11,6 +11,9 @@ FROM node:22-bookworm-slim
 
 WORKDIR /app
 
+ARG GIT_SHA=unknown
+ARG BUILD_TIME=unknown
+
 ENV PATH="/root/.local/bin:/root/bin:${PATH}"
 
 RUN set -eux; \
@@ -48,11 +51,15 @@ RUN corepack enable && pnpm install --frozen-lockfile && pnpm build && pnpm --fi
 ENV NODE_ENV=production
 ENV PORT=3000
 ENV ARMORER_GUARD_BIN=/usr/local/bin/armorer-guard
+ENV ARMORER_IMAGE_SHA="${GIT_SHA}"
+ENV ARMORER_IMAGE_BUILD_TIME="${BUILD_TIME}"
 
 RUN mkdir -p /root/.armorer /app/installed
 VOLUME /root/.armorer
 VOLUME /app/installed
 
 EXPOSE 3000
+HEALTHCHECK --interval=10s --timeout=3s --start-period=30s --retries=5 \
+    CMD curl -fsS http://127.0.0.1:3000/api/healthz || exit 1
 ENTRYPOINT ["pnpm"]
 CMD ["start"]

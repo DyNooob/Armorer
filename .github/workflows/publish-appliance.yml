@@ -26,6 +26,14 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Verify source image is multi-arch
+        run: |
+          set -euo pipefail
+          docker buildx imagetools inspect "${{ inputs.source }}" > /tmp/armorer-source-manifest.txt
+          cat /tmp/armorer-source-manifest.txt
+          grep -q 'Platform:[[:space:]]*linux/amd64' /tmp/armorer-source-manifest.txt
+          grep -q 'Platform:[[:space:]]*linux/arm64' /tmp/armorer-source-manifest.txt
+
       - name: Publish repo-scoped appliance tag
         run: |
           docker buildx imagetools create \
