@@ -66,17 +66,17 @@ import {
   settingsSummary,
   armorerSelfDiagnostics,
   armorerSelfRepair,
+  codexAuthStatus,
   readAgentRun,
   readCodexAccessToken,
+  startChannelPairingForOwner,
   startLifecycleJob,
-  startArmorerVaultTelegramPairing,
   testArmorerVaultConnection,
-  startNanoclawTelegramPairing,
-  syncArmorerChannelPairings,
+  syncChannelsForOwner,
   syncTelegramSetup,
   syncTelegramShortcuts,
-  unpairArmorerVaultTelegram,
-  updateArmorerVaultChannels,
+  unpairChannelForOwner,
+  updateChannelsForOwner,
   updateArmorerVaultModelCredential,
   updateAgentRun,
   updateAgentRunJobLink,
@@ -132,6 +132,11 @@ type ProviderConfig = {
   model: string;
   apiKey: string;
   baseUrl: string;
+  authStatus?: {
+    present?: boolean;
+    usable?: boolean;
+    reason?: string;
+  };
 };
 
 export type LinkedJobSnapshot = {
@@ -322,6 +327,11 @@ const TOOL_NAMES = [
 export function armorerAgentToolNames(): string[] {
   return [...TOOL_NAMES];
 }
+
+const ChannelOwnerSchema = Type.Object({
+  type: Type.String({ description: "Use 'armorer' for Armorer's own channels, or 'installed_agent' for a managed app." }),
+  alias: Type.String({ description: "Use 'armorer' for Armorer's own channels, or the installed agent alias such as 'nanoclaw'." })
+});
 
 export function flueBuiltinToolNames(): string[] {
   return [...FLUE_BUILTIN_TOOL_NAMES];
@@ -1709,37 +1719,45 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
       },
       {
         name: "armorer_channels_update",
-        description: "Enable implemented channels and save channel credentials. Non-implemented channels remain locked as coming soon.",
+        description: "Enable implemented channels and save channel credentials. Owner is required; pick installed_agent whenever configuring a managed app like NanoClaw.",
         parameters: Type.Object({
+          owner: ChannelOwnerSchema,
           enabled: Type.Optional(Type.Array(Type.String())),
           credentials: Type.Optional(Type.Any())
         }),
-        execute: async (args) => toolJson(await updateArmorerVaultChannels(args, this.configOptions()))
+        execute: async (args) => toolJson(await updateChannelsForOwner(requiredRecordArg(args, "owner"), args, this.setupOptions()))
       },
       {
         name: "armorer_telegram_start_pairing",
-        description: "Start Armorer Telegram pairing after a bot token is configured. Returns a pairing code for the user to send to the bot.",
-        parameters: Type.Object({}),
-        execute: async () => {
-          ensureArmorerChannelRuntime();
-          return toolJson(await startArmorerVaultTelegramPairing(this.configOptions()));
+        description: "Start Telegram pairing for the explicit owner after a bot token is configured. Owner is required; pick installed_agent for managed apps like NanoClaw.",
+        parameters: Type.Object({
+          owner: ChannelOwnerSchema
+        }),
+        execute: async (args) => {
+          const owner = requiredRecordArg(args, "owner");
+          if (String(owner.type || "").trim().toLowerCase() === "armorer") ensureArmorerChannelRuntime(this.configOptions());
+          return toolJson(await startChannelPairingForOwner(owner, "telegram", this.setupOptions()));
         }
       },
       {
         name: "armorer_telegram_sync",
-        description: "Sync Telegram pairing/messages with the live channel adapter and report what was consumed or handled.",
-        parameters: Type.Object({}),
-        execute: async () => {
-          const options = this.configOptions();
-          ensureArmorerChannelRuntime(options);
-          return toolJson(await syncArmorerChannelPairings(options));
+        description: "Sync Telegram pairing/messages for the explicit owner and report what was consumed or handled. Owner is required; use the same owner used to start pairing.",
+        parameters: Type.Object({
+          owner: ChannelOwnerSchema
+        }),
+        execute: async (args) => {
+          const owner = requiredRecordArg(args, "owner");
+          if (String(owner.type || "").trim().toLowerCase() === "armorer") ensureArmorerChannelRuntime(this.configOptions());
+          return toolJson(await syncChannelsForOwner(owner, this.setupOptions()));
         }
       },
       {
         name: "armorer_telegram_unpair",
-        description: "Unpair all Armorer Telegram destinations and cancel pending Telegram pairings.",
-        parameters: Type.Object({}),
-        execute: async () => toolJson(await unpairArmorerVaultTelegram(this.configOptions()))
+        description: "Unpair Telegram for the explicit owner. Owner is required; pick installed_agent for managed apps like NanoClaw.",
+        parameters: Type.Object({
+          owner: ChannelOwnerSchema
+        }),
+        execute: async (args) => toolJson(await unpairChannelForOwner(requiredRecordArg(args, "owner"), "telegram", this.setupOptions()))
       },
       {
         name: "armorer_telegram_setup_sync",
@@ -1972,11 +1990,11 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
       },
       {
         name: "armorer_nanoclaw_telegram_pair",
-        description: "Start NanoClaw Telegram pairing through its native adapter path.",
+        description: "Compatibility alias: start NanoClaw Telegram pairing through the generic owner-aware Telegram pairing tool.",
         parameters: Type.Object({ agent: Type.String() }),
         execute: async (args) => {
           const agent = requiredArg(args, "agent");
-          return this.toolResult(await startNanoclawTelegramPairing(agent, this.setupOptions()), runId);
+          return this.toolResult(await startChannelPairingForOwner({ type: "installed_agent", alias: agent }, "telegram", this.setupOptions()), runId);
         }
       }
     ];
@@ -2073,11 +2091,15 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
   }
 
   private async setupSummary(agent: string): Promise<JsonObject> {
+    return toSanitizedJsonObject(await this.rawSetupSummary(agent));
+  }
+
+  private async rawSetupSummary(agent: string): Promise<JsonObject> {
     const details = await getInstalledAgentDetails(agent, this.storage.paths.configDir);
     if (!details) return { ok: false, message: `Agent '${agent}' is not installed.` };
     const normalized = String(details.agent_id || "").toLowerCase();
-    if (normalized === "openclaw") return toSanitizedJsonObject(await openclawSetupSummary(details.alias, this.setupOptions()));
-    if (normalized === "nanoclaw") return toSanitizedJsonObject(await nanoclawSetupSummary(details.alias, this.setupOptions()));
+    if (normalized === "openclaw") return openclawSetupSummary(details.alias, this.setupOptions()) as Promise<JsonObject>;
+    if (normalized === "nanoclaw") return nanoclawSetupSummary(details.alias, this.setupOptions()) as Promise<JsonObject>;
     return {
       ok: true,
       agent: details.alias,
@@ -2093,7 +2115,7 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
   }
 
   private async setupWorkflow(agent: string, draft: JsonObject = {}, userConfirmedReview = false): Promise<JsonObject> {
-    const summary = await this.setupSummary(agent);
+    const summary = await this.rawSetupSummary(agent);
     if (summary.ok === false) return summary;
     const details = await getInstalledAgentDetails(agent, this.storage.paths.configDir);
     const agentId = String(details?.agent_id || "").toLowerCase();
@@ -2130,6 +2152,11 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
     const credentialReuse = recordLike(environment.credential_reuse);
     const channelOptions = Array.isArray(channels.options) ? channels.options.map((entry) => recordLike(entry)) : [];
     const existingChannels = setupStringArray(channels.enabled || setup.enabled_channels || summary.channels_enabled);
+    const pairingRequired = setup.pairing_required === true;
+    const pendingPairingChannels = setupStringArray(setup.pending_pairing_channels);
+    const setupBaseReady = Boolean(setup.cli_agent_ready)
+      && !stringValue(setup.unsupported_provider)
+      && Boolean(modelConfig.provider_credential_present);
     const requestedComplete = Boolean(provider && model && displayName && timezone && (Object.hasOwn(draft, "enabledChannels") || Object.hasOwn(draft, "enabled_channels")));
     const existingMatchesRequest = requestedComplete
       && provider === existingProvider
@@ -2138,7 +2165,7 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
       && timezone === (stringValue(environment.timezone) || stringValue(defaults.timezone) || timezone)
       && sameStringSet(draftChannels, existingChannels);
 
-    if (existingComplete && !reconfigure && existingMatchesRequest) {
+    if (existingComplete && !pairingRequired && !reconfigure && existingMatchesRequest) {
       return {
         ok: true,
         agent,
@@ -2153,7 +2180,7 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
       };
     }
 
-    if (existingComplete && !reconfigure && !provider) {
+    if (existingComplete && !pairingRequired && !reconfigure && !provider) {
       return {
         ok: true,
         agent,
@@ -2166,6 +2193,61 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
           { title: "Reconfigure", value: "reconfigure", description: "Choose provider, model, credentials, and channels again." }
         ],
         detected: existingSetupForWorkflow(summary),
+        summary
+      };
+    }
+
+    if (pairingRequired && setupBaseReady && pendingPairingChannels.length && !reconfigure) {
+      const channel = pendingPairingChannels[0];
+      const owner = { type: "installed_agent", alias: agent };
+      const channelOption = channelOptions.find((row) => stringValue(row.key) === channel);
+      if (channel === "telegram" && !Boolean(channelOption?.configured)) {
+        return {
+          ok: true,
+          agent,
+          agent_id: agentId,
+          next_action: "choose_telegram_token",
+          apply_allowed: false,
+          owner,
+          target_app: agentId,
+          question: "Telegram is enabled for NanoClaw but needs a NanoClaw bot token before pairing can start.",
+          choices: [
+            { title: "Enter Telegram bot token", value: "enter", description: "Paste the BotFather token in the next message." },
+            { title: "Choose channels again", value: "change_channels", description: "Go back to channel selection." }
+          ],
+          selected: { enabled_channels: existingChannels },
+          summary
+        };
+      }
+      const pairingResult = channel === "telegram"
+        ? await startChannelPairingForOwner(owner, "telegram", { ...this.setupOptions(), waitForCompletion: true })
+        : { ok: false, message: `${channel} pairing is not supported yet.` };
+      const pairingJson = recordLike(pairingResult);
+      const pairingRecord = recordLike(pairingJson.pairing);
+      const code = stringValue(pairingJson.pairing_code || pairingRecord.code);
+      const pairedGroups = setupStringArray(pairingJson.paired_groups);
+      const state = stringValue(pairingJson.pairing_state || pairingRecord.status || (pairingJson.paired ? "paired" : "pending"));
+      return {
+        ok: true,
+        agent,
+        agent_id: agentId,
+        next_action: "pair_channel",
+        apply_allowed: false,
+        channel,
+        owner,
+        target_app: agentId,
+        pairing: {
+          code,
+          code_expires_at: stringValue(pairingJson.code_expires_at || pairingRecord.expires_at),
+          job_id: stringValue(pairingJson.job_id),
+          paired_groups: pairedGroups,
+          state
+        },
+        pairing_result: pairingJson as JsonObject,
+        waiting_message: code
+          ? `Send code ${code} to the NanoClaw bot from your Telegram account, then come back here and say you sent it.`
+          : stringValue(pairingJson.message) || "Send the pairing code to the NanoClaw bot, then come back here and say you sent it.",
+        instruction: "After the user confirms they sent the code, call armorer_telegram_sync with the same owner and re-call this workflow.",
         summary
       };
     }
@@ -2369,7 +2451,7 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
       apply_allowed: true,
       payload,
       instruction: draftChannels.includes("telegram")
-        ? "Call the matching apply setup tool with this payload, track and verify the returned job, then call armorer_nanoclaw_telegram_pair and guide the user through pairing."
+        ? "Call the matching apply setup tool with this payload, track and verify the returned job, then re-call this workflow and follow next_action=pair_channel before claiming setup complete."
         : "Call the matching apply setup tool with this payload, then track and verify the returned job.",
       summary
     };
@@ -2402,7 +2484,7 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
     if (config.provider === "openai-codex" && !config.apiKey) {
       return {
         status: "model_unconfigured",
-        message: "Armorer agent provider 'openai-codex' needs local Codex auth. Run `codex login` so ~/.codex/auth.json is available."
+        message: String(config.authStatus?.reason || "Armorer agent provider 'openai-codex' needs local Codex auth. Run `codex login` so ~/.codex/auth.json is available.")
       };
     }
     return null;
@@ -2427,6 +2509,7 @@ export function createModelBackedArmorerAgent(options: ModelBackedArmorerAgentOp
 async function resolveProviderConfig(options: ModelBackedArmorerAgentOptions, storage: ArmorerCoreStorage): Promise<ProviderConfig> {
   const store = options.configStore ?? new ArmorerConfigStore({ configDir: storage.paths.configDir });
   const provider = String(options.provider || (await store.getKey("MODEL_PROVIDER")) || "openai-codex").trim().toLowerCase();
+  const authStatus = provider === "openai-codex" ? codexAuthStatus() : undefined;
   const model = String(
     options.model ||
       (await store.getKey("Armorer_MODEL")) ||
@@ -2448,7 +2531,7 @@ async function resolveProviderConfig(options: ModelBackedArmorerAgentOptions, st
       armorerDefaultBaseUrlFor(provider, customBaseUrl, ollamaBaseUrl) ||
       ""
   ).trim();
-  return { provider, flueProvider: armorerFlueProviderFor(provider), model, apiKey, baseUrl };
+  return { provider, flueProvider: armorerFlueProviderFor(provider), model, apiKey, baseUrl, authStatus };
 }
 
 function lifecycleTool(
@@ -2587,7 +2670,11 @@ function systemPrompt(mode: AgentMode, context: PromptContext): string {
     "Never ask for a credential for a default provider such as Claude unless the user has explicitly chosen that provider/model.",
     "When the selected NanoClaw provider is Codex and Armorer Manager already has openai-codex auth, ask whether to reuse Armorer Codex auth; do not ask for a Codex API key.",
     "For NanoClaw install/setup, prefer the setup workflow for interactive installs, but do not force a pending-action interview when the user has already supplied provider, model, credential reuse, channel choice, identity, timezone, and authorization to apply.",
-    "When Telegram is selected for NanoClaw, collect or reuse a Telegram bot token before review/apply, then after setup verification call armorer_nanoclaw_telegram_pair and guide the user through the pairing code.",
+    "When Telegram is selected for NanoClaw, collect or reuse a Telegram bot token before review/apply, then after setup verification re-call the setup workflow and guide the user through next_action='pair_channel'.",
+    "Channel tools (armorer_channels_update, armorer_telegram_*) require an explicit owner. Pass {type:'installed_agent', alias:'<agent>'} whenever the user's most recent intent was about a managed app; pass {type:'armorer', alias:'armorer'} only when configuring Armorer's own channels. If unsure, ask one clarifying question; do not guess.",
+    "When armorer_agent_setup_workflow returns next_action='pair_channel', show the user pairing.code and waiting_message, then wait. After the user confirms they sent the code, call armorer_telegram_sync with the same owner and re-call armorer_agent_setup_workflow.",
+    "Never claim setup is complete while summary.setup.pairing_required is true or while next_action is pair_channel.",
+    "Echo target_app / owner_alias from tool outputs verbatim when telling the user where a credential was saved; do not synthesize that target yourself.",
     "If the user asked for Telegram or another channel and the required channel credential is missing, do not silently remove that channel to make setup apply_allowed true. Stop and ask for the missing credential or pairing input.",
     "When setup input is needed, ask exactly one concrete question and wait for the user answer.",
     "For agent setup, use armorer_agent_setup_summary, armorer_agent_setup_workflow, and the matching apply setup tool as the source of truth. Do not invent setup fields outside those tools.",
@@ -2788,6 +2875,12 @@ function optionalNumber(args: Record<string, unknown>, name: string): number | u
 function recordArg(args: Record<string, unknown>, name: string): JsonObject {
   const value = args[name];
   return value && typeof value === "object" && !Array.isArray(value) ? value as JsonObject : {};
+}
+
+function requiredRecordArg(args: Record<string, unknown>, name: string): JsonObject {
+  const value = recordArg(args, name);
+  if (!Object.keys(value).length) throw new Error(`Tool argument '${name}' is required.`);
+  return value;
 }
 
 function arrayRecordArg(args: Record<string, unknown>, name: string): JsonObject[] {

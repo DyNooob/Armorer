@@ -184,6 +184,8 @@ type FirstRunSettingsPayload = {
       required_key?: string;
       credential_present?: boolean;
       codex_auth_present?: boolean;
+      codex_auth_usable?: boolean;
+      codex_auth_reason?: string;
       codex_login_home?: string;
       codex_auth_dir?: string;
       provider_model_choices?: Record<string, string[]>;
@@ -2563,7 +2565,9 @@ function FirstRunSetupGate({
   const llmSettings = settings?.sections?.llm || {};
   const isCodex = llm.provider === "openai-codex";
   const credentialReady = Boolean(llmSettings.credential_present);
-  const codexReady = Boolean(llmSettings.codex_auth_present);
+  const codexReady = Boolean(llmSettings.codex_auth_usable ?? llmSettings.credential_present);
+  const codexAuthPresent = Boolean(llmSettings.codex_auth_present);
+  const codexAuthReason = String(llmSettings.codex_auth_reason || "").trim();
   const authReady = isCodex ? codexReady : validationRequired ? validation.status === "valid" : true;
   const canValidate = Boolean(settings && llm.provider && llm.model && validationRequired && !busy);
   const canSave = Boolean(llm.provider && llm.model && authReady);
@@ -2635,7 +2639,7 @@ function FirstRunSetupGate({
                   autoComplete="new-password"
                   value={credential}
                   onChange={(event) => onCredentialChange(event.target.value)}
-                  placeholder={isCodex ? (codexReady ? "Codex auth detected" : "Codex auth is not detected in this appliance") : validationRequired ? credentialReady ? "Credential already saved" : "Paste credential" : "No hosted key required"}
+                  placeholder={isCodex ? (codexReady ? "Codex auth detected" : codexAuthPresent ? "Codex auth needs refresh" : "Codex auth is not detected in this appliance") : validationRequired ? credentialReady ? "Credential already saved" : "Paste credential" : "No hosted key required"}
                   disabled={isCodex || !validationRequired || busy}
                 />
               </FirstRunField>
@@ -2660,7 +2664,7 @@ function FirstRunSetupGate({
                   "Codex auth is connected. No API key is needed."
                 ) : (
                   <div className="space-y-3">
-                    <p>Codex needs device auth. Start it here, then use the code shown below.</p>
+                    <p>{codexAuthPresent ? codexAuthReason || "Codex auth needs to be refreshed." : "Codex needs device auth. Start it here, then use the code shown below."}</p>
                     <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
                       <button
                         type="button"

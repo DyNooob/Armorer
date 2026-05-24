@@ -1383,6 +1383,8 @@ test("NanoClaw setup persists explicit no-channel intent", async () => {
     const before = await nanoclawSetupSummary("nanoclaw", { configDir, storage });
     assert.deepEqual(before.channels.enabled, []);
     assert.deepEqual(before.defaults.enabled_channels, []);
+    assert.equal(before.setup.pairing_required, false);
+    assert.deepEqual(before.setup.pending_pairing_channels, []);
 
     const applied = await applyNanoclawSetup(
       "nanoclaw",
@@ -1405,6 +1407,101 @@ test("NanoClaw setup persists explicit no-channel intent", async () => {
     const after = await nanoclawSetupSummary("nanoclaw", { configDir, storage });
     assert.deepEqual(after.channels.enabled, []);
     assert.deepEqual(after.defaults.enabled_channels, []);
+    assert.equal(after.setup.pairing_required, false);
+    assert.deepEqual(after.setup.pending_pairing_channels, []);
+    assert.deepEqual(after.channels.pairing_summary.pending, []);
+  } finally {
+    await sleep(100);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("NanoClaw setup requires pairing when Telegram is enabled but unpaired", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-nanoclaw-telegram-setup-gate-"));
+  try {
+    const configDir = join(root, "config");
+    const installDir = join(root, "nanoclaw");
+    await mkdir(configDir, { recursive: true });
+    await mkdir(installDir, { recursive: true });
+    await writeFile(join(installDir, ".env"), "NANOCLAW_DISPLAY_NAME=Operator\nNANOCLAW_PROVIDER=codex\nNANOCLAW_MODEL=gpt-5.5\nTZ=UTC\n");
+    await writeFile(
+      join(configDir, "registry.json"),
+      JSON.stringify({
+        nanoclaw: {
+          name: "nanoclaw",
+          install_path: installDir,
+          agent_id: "nanoclaw",
+          install_type: "host-process",
+          channels_enabled: ["telegram"],
+          app_config_state: { enabled_channels: ["telegram"] },
+          vault_provider: "armorer",
+          armorer_vault: {
+            secret_keys: { TELEGRAM_BOT_TOKEN: "NANOCLAW__TELEGRAM_BOT_TOKEN" }
+          }
+        }
+      })
+    );
+    const storage = new ArmorerCoreStorage({ configDir });
+    const store = new ArmorerConfigStore({ configDir, secretBackend: "local" });
+    await store.saveToVault("NANOCLAW__TELEGRAM_BOT_TOKEN", "123456:telegramSetupGateTokenABCDE", {
+      description: "NanoClaw Telegram token",
+      aliases: ["TELEGRAM_BOT_TOKEN"]
+    });
+
+    const summary = await nanoclawSetupSummary("nanoclaw", { configDir, storage, secretBackend: "local" });
+    assert.equal(summary.setup.cli_agent_ready, true);
+    assert.equal(summary.model_config.provider_credential_present, true);
+    assert.equal(summary.setup.requires_setup, true);
+    assert.equal(summary.setup.pairing_required, true);
+    assert.deepEqual(summary.setup.pending_pairing_channels, ["telegram"]);
+    assert.deepEqual(summary.channels.pairing_summary.pending, ["telegram"]);
+    assert.equal(summary.channels.pairing_summary.total_paired, 0);
+  } finally {
+    await sleep(100);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("NanoClaw setup completes after consumed and authorized Telegram pairing", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-nanoclaw-telegram-setup-authorized-"));
+  try {
+    const configDir = join(root, "config");
+    const installDir = join(root, "nanoclaw");
+    const dataDir = join(installDir, "data");
+    await mkdir(configDir, { recursive: true });
+    await mkdir(dataDir, { recursive: true });
+    await writeFile(join(installDir, ".env"), "NANOCLAW_DISPLAY_NAME=Operator\nNANOCLAW_PROVIDER=codex\nNANOCLAW_MODEL=gpt-5.5\nTZ=UTC\n");
+    await writeFile(
+      join(configDir, "registry.json"),
+      JSON.stringify({
+        nanoclaw: {
+          name: "nanoclaw",
+          install_path: installDir,
+          agent_id: "nanoclaw",
+          install_type: "host-process",
+          channels_enabled: ["telegram"],
+          app_config_state: { enabled_channels: ["telegram"] },
+          vault_provider: "armorer",
+          armorer_vault: {
+            secret_keys: { TELEGRAM_BOT_TOKEN: "NANOCLAW__TELEGRAM_BOT_TOKEN" }
+          }
+        }
+      })
+    );
+    const storage = new ArmorerCoreStorage({ configDir });
+    const store = new ArmorerConfigStore({ configDir, secretBackend: "local" });
+    await store.saveToVault("NANOCLAW__TELEGRAM_BOT_TOKEN", "123456:telegramSetupPairedTokenABCDE", {
+      description: "NanoClaw Telegram token",
+      aliases: ["TELEGRAM_BOT_TOKEN"]
+    });
+    await seedNanoclawAuthorizedTelegramPairing(dataDir);
+
+    const summary = await nanoclawSetupSummary("nanoclaw", { configDir, storage, secretBackend: "local" });
+    assert.equal(summary.setup.requires_setup, false);
+    assert.equal(summary.setup.pairing_required, false);
+    assert.deepEqual(summary.setup.pending_pairing_channels, []);
+    assert.deepEqual(summary.channels.pairing_summary.pending, []);
+    assert.equal(summary.channels.pairing_summary.total_paired, 1);
   } finally {
     await sleep(100);
     await rm(root, { recursive: true, force: true });
@@ -1809,6 +1906,35 @@ function nanoclawRepairSchemaSql() {
       PRIMARY KEY (user_id, agent_group_id)
     );
   `;
+}
+
+async function seedNanoclawAuthorizedTelegramPairing(dataDir) {
+  await mkdir(dataDir, { recursive: true });
+  await writeFile(
+    join(dataDir, "telegram-pairings.json"),
+    JSON.stringify({
+      pairings: [
+        {
+          code: "7788",
+          intent: "main",
+          status: "consumed",
+          consumed: { platformId: "telegram:42", isGroup: false, consumedAt: "2026-05-21T00:00:00.000Z" }
+        }
+      ]
+    })
+  );
+  const db = new Database(join(dataDir, "v2.db"));
+  try {
+    createNanoclawRepairSchema(db);
+    db.prepare("INSERT INTO users (id, kind, display_name, created_at) VALUES (?, ?, ?, ?)").run("telegram:42", "telegram", "Operator", "2026-05-21T00:00:00.000Z");
+    db.prepare("INSERT INTO agent_groups (id, name, folder, agent_provider, created_at) VALUES (?, ?, ?, ?, ?)").run("ag-1", "Terminal Agent", "telegram-with-operator", "codex", "2026-05-21T00:00:00.000Z");
+    db.prepare("INSERT INTO messaging_groups (id, channel_type, platform_id, name, is_group, unknown_sender_policy, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)").run("mg-1", "telegram", "telegram:42", "Operator", 0, "request_approval", "2026-05-21T00:00:00.000Z");
+    db.prepare("INSERT INTO messaging_group_agents (id, messaging_group_id, agent_group_id, session_mode, priority, created_at, sender_scope) VALUES (?, ?, ?, ?, ?, ?, ?)").run("mga-1", "mg-1", "ag-1", "shared", 0, "2026-05-21T00:00:00.000Z", "known");
+    db.prepare("INSERT INTO user_roles (user_id, role, agent_group_id, granted_by, granted_at) VALUES (?, ?, ?, ?, ?)").run("telegram:42", "owner", null, "armorer", "2026-05-21T00:00:00.000Z");
+    db.prepare("INSERT INTO agent_group_members (user_id, agent_group_id, added_by, added_at) VALUES (?, ?, ?, ?)").run("telegram:42", "ag-1", "armorer", "2026-05-21T00:00:00.000Z");
+  } finally {
+    db.close();
+  }
 }
 
 function sleep(ms) {

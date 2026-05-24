@@ -2,12 +2,22 @@ import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 import type { ArmorerConfigStoreOptions } from "./config.js";
-import { writeJsonAtomic } from "./storage.js";
+import { readRegistry, writeRegistry } from "./registry.js";
+import { type ArmorerCoreStorage, writeJsonAtomic } from "./storage.js";
 
 type JsonRecord = Record<string, unknown>;
+
+export type ChannelOwner =
+  | { type: "armorer"; alias: "armorer" }
+  | { type: "installed_agent"; alias: string };
+
+interface ChannelOwnerOptions extends ArmorerConfigStoreOptions {
+  storage?: ArmorerCoreStorage;
+  waitForCompletion?: boolean;
+}
 
 export interface ChannelCredentialField {
   key: string;
@@ -152,7 +162,263 @@ export const ARMORER_CHANNEL_CATALOG: ChannelCatalogEntry[] = [
 
 const CHANNEL_CONFIG_FILE = "channels.json";
 const IMPLEMENTED_CHANNELS = new Set(["telegram"]);
+const MANAGED_AGENT_CHANNELS = new Set(["telegram", "slack", "discord"]);
+const MANAGED_AGENT_CHANNEL_SECRET_KEYS: Record<string, Record<string, string>> = {
+  telegram: {
+    bot_token: "TELEGRAM_BOT_TOKEN",
+    telegram_bot_token: "TELEGRAM_BOT_TOKEN"
+  },
+  slack: {
+    bot_token: "SLACK_BOT_TOKEN",
+    signing_secret: "SLACK_SIGNING_SECRET",
+    app_token: "SLACK_APP_TOKEN"
+  },
+  discord: {
+    bot_token: "DISCORD_BOT_TOKEN",
+    application_id: "DISCORD_APPLICATION_ID",
+    public_key: "DISCORD_PUBLIC_KEY"
+  }
+};
 let channelSyncMutex: Promise<unknown> = Promise.resolve();
+
+export function normalizeChannelOwner(input: unknown): ChannelOwner {
+  const owner = recordValue(input);
+  if (!owner) throw new Error("Channel owner is required.");
+  const type = String(owner.type || "").trim().toLowerCase();
+  const alias = String(owner.alias || "").trim();
+  if (type === "armorer" && alias === "armorer") return { type: "armorer", alias: "armorer" };
+  if (type === "installed_agent" && alias) return { type: "installed_agent", alias };
+  throw new Error("Channel owner must be { type: 'armorer', alias: 'armorer' } or { type: 'installed_agent', alias: '<agent alias>' }.");
+}
+
+export async function updateChannelsForOwner(ownerInput: unknown, payload: JsonRecord, options: ChannelOwnerOptions = {}): Promise<JsonRecord> {
+  const owner = normalizeChannelOwner(ownerInput);
+  if (owner.type === "armorer") return ownerResult(owner, "armorer", await updateArmorerChannels(payload, options), { pairing_required: false });
+  const resolved = await resolveInstalledChannelOwner(owner, options);
+  if (!resolved.ok) return ownerResult(owner, owner.alias, resolved, { pairing_required: false });
+  if (resolved.targetApp === "nanoclaw") return updateNanoclawChannelsForOwner(owner, resolved.installDir, payload, options);
+  return ownerResult(owner, resolved.targetApp, {
+    ok: false,
+    message: `${resolved.targetApp} does not support Armorer-managed channel updates yet.`
+  }, { pairing_required: false });
+}
+
+export async function startChannelPairingForOwner(ownerInput: unknown, channel: string, options: ChannelOwnerOptions = {}): Promise<JsonRecord> {
+  const owner = normalizeChannelOwner(ownerInput);
+  const normalizedChannel = String(channel || "telegram").trim().toLowerCase();
+  if (owner.type === "armorer") {
+    const result = await startArmorerChannelPairing(normalizedChannel, options);
+    const ok = recordValue(result)?.ok !== false;
+    return ownerResult(owner, "armorer", result, {
+      pairing_required: ok,
+      pending_pairing_channels: ok ? [normalizedChannel] : []
+    });
+  }
+  const resolved = await resolveInstalledChannelOwner(owner, options);
+  if (!resolved.ok) return ownerResult(owner, owner.alias, resolved, { pairing_required: false });
+  if (resolved.targetApp === "nanoclaw" && normalizedChannel === "telegram") {
+    const { startNanoclawTelegramPairing } = await import("./app-setup.js");
+    return ownerResult(owner, "nanoclaw", await startNanoclawTelegramPairing(owner.alias, options), { pairing_required: true, pending_pairing_channels: ["telegram"] });
+  }
+  return ownerResult(owner, resolved.targetApp, {
+    ok: false,
+    message: `${resolved.targetApp} does not support ${normalizedChannel} pairing through Armorer yet.`
+  }, { pairing_required: false });
+}
+
+export async function syncChannelsForOwner(ownerInput: unknown, options: ChannelOwnerOptions = {}): Promise<JsonRecord> {
+  const owner = normalizeChannelOwner(ownerInput);
+  if (owner.type === "armorer") return ownerResult(owner, "armorer", await syncArmorerChannelPairings(options));
+  const resolved = await resolveInstalledChannelOwner(owner, options);
+  if (!resolved.ok) return ownerResult(owner, owner.alias, resolved, { pairing_required: false });
+  if (resolved.targetApp === "nanoclaw") {
+    const { startNanoclawTelegramPairing } = await import("./app-setup.js");
+    const result = await startNanoclawTelegramPairing(owner.alias, options);
+    const paired = result.paired === true && result.authorization_repair_started !== true && result.pairing_state !== "paired_needs_repair";
+    return ownerResult(owner, "nanoclaw", result, { pairing_required: !paired, pending_pairing_channels: paired ? [] : ["telegram"] });
+  }
+  return ownerResult(owner, resolved.targetApp, {
+    ok: false,
+    message: `${resolved.targetApp} does not support channel sync through Armorer yet.`
+  }, { pairing_required: false });
+}
+
+export async function unpairChannelForOwner(ownerInput: unknown, channel: string, options: ChannelOwnerOptions = {}): Promise<JsonRecord> {
+  const owner = normalizeChannelOwner(ownerInput);
+  const normalizedChannel = String(channel || "telegram").trim().toLowerCase();
+  if (owner.type === "armorer") return ownerResult(owner, "armorer", await unpairArmorerChannel(normalizedChannel, options), { pairing_required: false });
+  const resolved = await resolveInstalledChannelOwner(owner, options);
+  if (!resolved.ok) return ownerResult(owner, owner.alias, resolved, { pairing_required: false });
+  if (resolved.targetApp === "nanoclaw" && normalizedChannel === "telegram") return unpairNanoclawTelegram(owner, options);
+  return ownerResult(owner, resolved.targetApp, {
+    ok: false,
+    message: `${resolved.targetApp} does not support ${normalizedChannel} unpair through Armorer yet.`
+  }, { pairing_required: false });
+}
+
+function ownerResult(owner: ChannelOwner, targetApp: string, result: unknown, extra: JsonRecord = {}): JsonRecord {
+  const record = recordValue(result) || { ok: true, result };
+  const conflictFields = record.conflict && record.owner_type && record.owner_alias
+    ? {
+        conflict_owner_type: record.owner_type,
+        conflict_owner_alias: record.owner_alias
+      }
+    : {};
+  return {
+    ...extra,
+    ...record,
+    ...conflictFields,
+    owner,
+    owner_alias: owner.alias,
+    target_app: targetApp
+  };
+}
+
+async function resolveInstalledChannelOwner(
+  owner: Extract<ChannelOwner, { type: "installed_agent" }>,
+  options: ChannelOwnerOptions
+): Promise<{ ok: true; targetApp: string; installDir: string; entry: JsonRecord } | { ok: false; message: string }> {
+  const registry = await readRegistry(options.configDir);
+  const entry = registry[owner.alias];
+  if (!entry) return { ok: false, message: `Installed agent '${owner.alias}' is not installed.` };
+  const targetApp = String(entry.agent_id || entry.name || owner.alias).trim().toLowerCase();
+  const installDir = resolve(String(entry.install_path || ""));
+  if (!existsSync(installDir)) return { ok: false, message: `Install path no longer exists: ${installDir}` };
+  return { ok: true, targetApp, installDir, entry: entry as unknown as JsonRecord };
+}
+
+async function updateNanoclawChannelsForOwner(
+  owner: Extract<ChannelOwner, { type: "installed_agent" }>,
+  installDir: string,
+  payload: JsonRecord,
+  options: ChannelOwnerOptions
+): Promise<JsonRecord> {
+  const { ArmorerConfigStore, findTelegramTokenOwnerConflict } = await import("./config.js");
+  const store = new ArmorerConfigStore(options);
+  const registry = await readRegistry(options.configDir);
+  const entry = registry[owner.alias];
+  if (!entry) return ownerResult(owner, "nanoclaw", { ok: false, message: `Installed agent '${owner.alias}' is not installed.` }, { pairing_required: false });
+
+  const currentState = recordValue(entry.app_config_state) || {};
+  const currentVault = recordValue(entry.armorer_vault) || {};
+  const currentSecretKeys = recordValue(currentVault.secret_keys) || {};
+  const nextSecretKeys: Record<string, string> = Object.fromEntries(
+    Object.entries(currentSecretKeys).map(([key, value]) => [key, String(value || "")]).filter(([, value]) => value)
+  );
+  const credentials = recordValue(payload.credentials) || {};
+  const credentialChannels = Object.keys(credentials).filter((channel) => MANAGED_AGENT_CHANNELS.has(channel));
+  const currentEnabledChannels = Array.isArray(entry.channels_enabled)
+    ? entry.channels_enabled
+    : Array.isArray(currentState.enabled_channels)
+      ? currentState.enabled_channels
+      : [];
+  const enabledChannels = "enabled" in payload
+    ? normalizeEnabledChannels(payload.enabled)
+    : normalizeEnabledChannels([...currentEnabledChannels, ...credentialChannels]);
+  const flatSecretKeys = new Set(
+    Object.values(MANAGED_AGENT_CHANNEL_SECRET_KEYS).flatMap((mapping) => Object.values(mapping).map((key) => scopedChannelKey(owner.alias, key)))
+  );
+  const flatCredentialKeys = Object.keys(credentials).filter((key) => flatSecretKeys.has(key) || key === "ARMORER_TELEGRAM_BOT_TOKEN");
+  if (flatCredentialKeys.length) {
+    return ownerResult(owner, "nanoclaw", {
+      ok: false,
+      message: `Channel credentials for ${owner.alias} must be nested by channel key, e.g. { telegram: { bot_token: "..." } }; got flat key ${flatCredentialKeys[0]}.`
+    }, { pairing_required: enabledChannels.includes("telegram"), pending_pairing_channels: enabledChannels.includes("telegram") ? ["telegram"] : [] });
+  }
+
+  for (const [channel, fieldMap] of Object.entries(MANAGED_AGENT_CHANNEL_SECRET_KEYS)) {
+    const channelCredentials = recordValue(credentials[channel]) || {};
+    for (const [credentialKey, envKey] of Object.entries(fieldMap)) {
+      if (!(credentialKey in channelCredentials)) continue;
+      const value = String(channelCredentials[credentialKey] || "").trim();
+      if (!value) continue;
+      if (envKey === "TELEGRAM_BOT_TOKEN") {
+        const conflict = await findTelegramTokenOwnerConflict(value, { owner_type: "installed_agent", owner_alias: owner.alias }, options);
+        if (conflict) return ownerResult(owner, "nanoclaw", conflict, { pairing_required: true, pending_pairing_channels: ["telegram"] });
+      }
+      const vaultKey = scopedChannelKey(owner.alias, envKey);
+      await store.saveToVault(vaultKey, value, {
+        description: `${owner.alias} ${envKey}`,
+        aliases: [envKey]
+      });
+      nextSecretKeys[envKey] = vaultKey;
+    }
+  }
+
+  if (enabledChannels.includes("telegram")) {
+    const telegramKey = nextSecretKeys.TELEGRAM_BOT_TOKEN;
+    const telegramToken = telegramKey ? await store.getKey(telegramKey) : "";
+    if (!telegramToken) {
+      return ownerResult(owner, "nanoclaw", {
+        ok: false,
+        message: `Telegram bot token is required before enabling Telegram for ${owner.alias}.`
+      }, { pairing_required: true, pending_pairing_channels: ["telegram"] });
+    }
+    const conflict = await findTelegramTokenOwnerConflict(telegramToken, { owner_type: "installed_agent", owner_alias: owner.alias }, options);
+    if (conflict) return ownerResult(owner, "nanoclaw", conflict, { pairing_required: true, pending_pairing_channels: ["telegram"] });
+  }
+
+  const updatedEntry = {
+    ...entry,
+    name: String(entry.name || owner.alias),
+    install_path: installDir,
+    channels_enabled: enabledChannels,
+    app_config_state: {
+      ...(recordValue(entry.app_config_state) || {}),
+      enabled_channels: enabledChannels
+    },
+    vault_provider: "armorer",
+    armorer_vault: {
+      ...(recordValue(entry.armorer_vault) || {}),
+      provider: "armorer",
+      secret_keys: nextSecretKeys,
+      last_provisioned_at: new Date().toISOString(),
+      reuse_mode: "automatic"
+    }
+  };
+  registry[owner.alias] = updatedEntry;
+  await writeRegistry(registry, options.configDir);
+
+  return ownerResult(owner, "nanoclaw", {
+    ok: true,
+    message: `Channels updated for ${owner.alias}.`,
+    enabled_channels: enabledChannels,
+    armorer_vault: {
+      provider: "armorer",
+      secret_keys: nextSecretKeys,
+      reuse_mode: "automatic"
+    }
+  }, {
+    pairing_required: enabledChannels.includes("telegram"),
+    pending_pairing_channels: enabledChannels.includes("telegram") ? ["telegram"] : []
+  });
+}
+
+async function unpairNanoclawTelegram(
+  owner: Extract<ChannelOwner, { type: "installed_agent" }>,
+  options: ChannelOwnerOptions
+): Promise<JsonRecord> {
+  const registry = await readRegistry(options.configDir);
+  const entry = registry[owner.alias];
+  if (!entry) return ownerResult(owner, "nanoclaw", { ok: false, message: `Installed agent '${owner.alias}' is not installed.` }, { pairing_required: false });
+  const currentState = recordValue(entry.app_config_state) || {};
+  const enabledChannels = normalizeEnabledChannels(Array.isArray(entry.channels_enabled) ? entry.channels_enabled : currentState.enabled_channels)
+    .filter((channel) => channel !== "telegram");
+  registry[owner.alias] = {
+    ...entry,
+    channels_enabled: enabledChannels,
+    app_config_state: {
+      ...(recordValue(entry.app_config_state) || {}),
+      enabled_channels: enabledChannels
+    }
+  };
+  await writeRegistry(registry, options.configDir);
+  return ownerResult(owner, "nanoclaw", {
+    ok: true,
+    channel: "telegram",
+    message: `Telegram was disabled for ${owner.alias}.`
+  }, { pairing_required: false, pending_pairing_channels: [] });
+}
 
 export async function armorerChannelsSummary(options: ArmorerConfigStoreOptions = {}): Promise<JsonRecord> {
   const { ArmorerConfigStore } = await import("./config.js");
@@ -200,6 +466,18 @@ export async function updateArmorerChannels(payload: JsonRecord, options: Armore
   const enabled = Array.isArray(payload.enabled) ? payload.enabled.map(String) : state.enabled;
   state.enabled = [...new Set(enabled.map((item) => item.trim().toLowerCase()).filter((item) => IMPLEMENTED_CHANNELS.has(item)))];
   const credentials = recordValue(payload.credentials) || {};
+  const flatSecretKeys = new Set(ARMORER_CHANNEL_CATALOG.flatMap((entry) => entry.credentials.map((field) => field.secretKey)));
+  const flatCredentialKeys = Object.keys(credentials).filter((key) => flatSecretKeys.has(key));
+  if (flatCredentialKeys.length) {
+    return {
+      ok: false,
+      message: `Channel credentials must be nested by channel key, e.g. { telegram: { bot_token: "..." } }; got flat key ${flatCredentialKeys[0]}.`,
+      owner: { type: "armorer", alias: "armorer" },
+      owner_alias: "armorer",
+      target_app: "armorer",
+      pairing_required: false
+    };
+  }
   for (const entry of ARMORER_CHANNEL_CATALOG) {
     const channelValues = recordValue(credentials[entry.key]) || {};
     for (const field of entry.credentials) {
@@ -214,7 +492,13 @@ export async function updateArmorerChannels(payload: JsonRecord, options: Armore
     }
   }
   await saveChannelState(store.configDir, state);
-  return { ok: true };
+  return {
+    ok: true,
+    owner: { type: "armorer", alias: "armorer" },
+    owner_alias: "armorer",
+    target_app: "armorer",
+    pairing_required: false
+  };
 }
 
 export async function startArmorerChannelPairing(channel: string, options: ArmorerConfigStoreOptions = {}): Promise<JsonRecord> {
@@ -251,6 +535,11 @@ export async function startArmorerChannelPairing(channel: string, options: Armor
   await saveChannelState(store.configDir, state);
   return {
     ok: true,
+    owner: { type: "armorer", alias: "armorer" },
+    owner_alias: "armorer",
+    target_app: "armorer",
+    pairing_required: true,
+    pending_pairing_channels: [normalized],
     channel: normalized,
     pairing: sanitizePairing(record),
     message: `Pairing code created for ${entry.name}. Send the exact code to the channel adapter.`
@@ -273,6 +562,10 @@ export async function unpairArmorerChannel(channel: string, options: ArmorerConf
   await saveChannelState(store.configDir, state);
   return {
     ok: true,
+    owner: { type: "armorer", alias: "armorer" },
+    owner_alias: "armorer",
+    target_app: "armorer",
+    pairing_required: false,
     channel: normalized,
     message: destinationCount
       ? `Removed ${destinationCount} ${entry.name} destination${destinationCount === 1 ? "" : "s"}.`
@@ -354,6 +647,11 @@ async function syncArmorerChannelPairingsUnlocked(options: ArmorerConfigStoreOpt
     }
   }
   return {
+    owner: { type: "armorer", alias: "armorer" },
+    owner_alias: "armorer",
+    target_app: "armorer",
+    pairing_required: pendingTelegram.length > 0 && consumed.length === 0,
+    pending_pairing_channels: pendingTelegram.length > 0 && consumed.length === 0 ? ["telegram"] : [],
     ok: errors.length === 0,
     consumed,
     handled,
@@ -655,6 +953,17 @@ function redactTelegramPairingText(text: string): string {
 function redactTelegramMessageText(text: string): string {
   const normalized = text.trim().replace(/\s+/g, " ");
   return normalized.length > 80 ? `${normalized.slice(0, 77)}...` : normalized;
+}
+
+function normalizeEnabledChannels(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return [...new Set(value.map((item) => String(item || "").trim().toLowerCase()).filter((item) => MANAGED_AGENT_CHANNELS.has(item)))];
+}
+
+function scopedChannelKey(scope: string, key: string): string {
+  const normalizedScope = String(scope || "agent").trim().toUpperCase().replace(/[^A-Z0-9]+/g, "_").replace(/^_+|_+$/g, "") || "AGENT";
+  const normalizedKey = String(key || "").trim().toUpperCase().replace(/[^A-Z0-9_]/g, "_");
+  return `${normalizedScope}__${normalizedKey}`;
 }
 
 function recordValue(value: unknown): JsonRecord | null {

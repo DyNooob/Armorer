@@ -209,10 +209,49 @@ jobs:
           docker rm -f "$NAME" || true
           exit 1
 
+  launcher_release_smoke:
+    needs:
+      - launcher_artifacts
+      - build_release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Linux launcher
+        uses: actions/download-artifact@v4
+        with:
+          name: armorer-linux-amd64
+          path: launcher
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Smoke test launcher with release candidate appliance
+        env:
+          IMAGE: ${{ needs.build_release.outputs.candidate_image }}
+          ARMORER_HOME: ${{ github.workspace }}/.armorer-launcher-smoke
+          ARMORER_CONTAINER: armorer-release-launcher-smoke
+          ARMORER_UI_PORT: "3010"
+        run: |
+          set -euo pipefail
+          tar -xzf launcher/armorer-linux-amd64.tar.gz -C launcher
+          chmod +x launcher/armorer
+          rm -rf "$ARMORER_HOME"
+          mkdir -p "$ARMORER_HOME"
+          docker rm -f "$ARMORER_CONTAINER" >/dev/null 2>&1 || true
+          ./launcher/armorer start --image "$IMAGE" --port "$ARMORER_UI_PORT"
+          curl -fsS "http://127.0.0.1:${ARMORER_UI_PORT}/api/healthz"
+          curl -fsS "http://127.0.0.1:${ARMORER_UI_PORT}/api/readyz"
+          ./launcher/armorer status --image "$IMAGE" --port "$ARMORER_UI_PORT"
+          docker rm -f "$ARMORER_CONTAINER"
+
   publish_release:
     needs:
       - build_release
       - appliance_smoke
+      - launcher_release_smoke
     runs-on: ubuntu-latest
     steps:
       - name: Download release artifacts

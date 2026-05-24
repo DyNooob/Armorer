@@ -44,6 +44,8 @@ type VaultPayload = {
     required_key: string;
     credential_present: boolean;
     codex_auth_present?: boolean;
+    codex_auth_usable?: boolean;
+    codex_auth_reason?: string;
     provider_model_choices: Record<string, string[]>;
     provider_default_models: Record<string, string>;
   };
@@ -849,9 +851,11 @@ export default function ConnectionsPage() {
               </button>
             </form>
             {modelForm.provider === "openai-codex" ? (
-              <div className={`mt-3 rounded-lg border px-4 py-3 text-sm leading-6 ${payload?.llm?.codex_auth_present ? "border-emerald-500/25 bg-emerald-500/10 text-emerald-100" : "border-amber-500/30 bg-amber-500/10 text-amber-100"}`}>
-                {payload?.llm?.codex_auth_present ? (
+              <div className={`mt-3 rounded-lg border px-4 py-3 text-sm leading-6 ${payload?.llm?.codex_auth_usable ? "border-emerald-500/25 bg-emerald-500/10 text-emerald-100" : "border-amber-500/30 bg-amber-500/10 text-amber-100"}`}>
+                {payload?.llm?.codex_auth_usable ? (
                   "Codex auth is available."
+                ) : payload?.llm?.codex_auth_present ? (
+                  payload.llm.codex_auth_reason || "Codex auth needs to be refreshed."
                 ) : (
                   <div className="space-y-3">
                     <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">

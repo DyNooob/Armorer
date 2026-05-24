@@ -37,7 +37,9 @@ type SettingsPayload = {
       required_key: string;
       credential_present: boolean;
       codex_auth_present?: boolean;
+      codex_auth_usable?: boolean;
       codex_auth_source?: string;
+      codex_auth_reason?: string;
       codex_login_home?: string;
       provider_model_choices: Record<string, string[]>;
       provider_default_models: Record<string, string>;
@@ -541,7 +543,7 @@ export default function SettingsPage() {
                         clearFeedback("model");
                         setModelApiKey(event.target.value);
                       }}
-                      placeholder={llm.provider === "openai-codex" ? (settings?.sections.llm.codex_auth_present ? "Codex auth detected" : "Use device auth below") : selectedProviderRequiresHostedValidation ? credentialReady ? "Already saved" : "Paste credential" : "No hosted key required"}
+                      placeholder={llm.provider === "openai-codex" ? (settings?.sections.llm.codex_auth_usable ? "Codex auth detected" : settings?.sections.llm.codex_auth_present ? "Codex auth needs refresh" : "Use device auth below") : selectedProviderRequiresHostedValidation ? credentialReady ? "Already saved" : "Paste credential" : "No hosted key required"}
                       disabled={!selectedProviderRequiresHostedValidation}
                     />
                   </Field>
@@ -579,9 +581,11 @@ export default function SettingsPage() {
                 </details>
               </form>
               {llm.provider === "openai-codex" ? (
-                <div className={`mt-3 rounded-lg border px-4 py-3 text-sm leading-6 ${settings?.sections.llm.codex_auth_present ? "border-emerald-500/25 bg-emerald-500/10 text-emerald-100" : "border-amber-500/30 bg-amber-500/10 text-amber-100"}`}>
-                  {settings?.sections.llm.codex_auth_present ? (
+                <div className={`mt-3 rounded-lg border px-4 py-3 text-sm leading-6 ${settings?.sections.llm.codex_auth_usable ? "border-emerald-500/25 bg-emerald-500/10 text-emerald-100" : "border-amber-500/30 bg-amber-500/10 text-amber-100"}`}>
+                  {settings?.sections.llm.codex_auth_usable ? (
                     `Codex auth is available${settings?.sections.llm.codex_auth_source ? ` from ${settings.sections.llm.codex_auth_source}.` : "."}`
+                  ) : settings?.sections.llm.codex_auth_present ? (
+                    settings.sections.llm.codex_auth_reason || "Codex auth needs to be refreshed."
                   ) : (
                     <div className="space-y-3">
                       <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">

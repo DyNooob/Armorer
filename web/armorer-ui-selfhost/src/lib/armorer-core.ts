@@ -24,7 +24,9 @@ import {
   deleteArmorerVaultCustomSecret,
   deleteChatSession,
   deleteArmorerVaultModelCredential,
+  codexAuthStatus,
   ensureArmorerChannelRuntime,
+  ensureAgentRunTables,
   fetchProviderModels,
   getInstalledAgentDetails,
   installNanoclawProviderAddon,
@@ -120,16 +122,10 @@ export async function statusPayload() {
   const llmProvider = String((await config.getKey("MODEL_PROVIDER")) || process.env.MODEL_PROVIDER || "openai-codex").trim().toLowerCase();
   const llmModel = String((await config.getKey("Armorer_MODEL")) || (await config.getKey("ARMORER_MODEL")) || process.env.ARMORER_MODEL || "").trim();
   const requiredKey = STATUS_PROVIDER_KEYS[llmProvider] || "";
-  const codexAuthPresent = Boolean(
-    existsSync(join(homedir(), ".codex", "auth.json"))
-    || (process.env.ARMORER_HOST_CODEX_DIR && existsSync(join(String(process.env.ARMORER_HOST_CODEX_DIR), "auth.json")))
-    || (process.env.ARMORER_HOST_CODEX_LOGIN_HOME && existsSync(join(String(process.env.ARMORER_HOST_CODEX_LOGIN_HOME), ".codex", "auth.json")))
-    || String(process.env.CODEX_ACCESS_TOKEN || "").trim()
-    || String(process.env.OPENAI_API_KEY || "").trim()
-  );
+  const codexStatus = codexAuthStatus();
   const llmCredentialPresent = Boolean(
     llmProvider &&
-      (llmProvider === "openai-codex" ? codexAuthPresent : !requiredKey || (await config.getKey(requiredKey)))
+      (llmProvider === "openai-codex" ? codexStatus.usable : !requiredKey || (await config.getKey(requiredKey)))
   );
   return {
     ok: true,
@@ -147,6 +143,14 @@ export async function statusPayload() {
       credential_present: llmCredentialPresent,
       provider: llmProvider || "unconfigured",
       model: llmModel,
+      ...(llmProvider === "openai-codex" ? {
+        codex_auth_present: codexStatus.present,
+        codex_auth_usable: codexStatus.usable,
+        codex_auth_status: codexStatus.usable ? "usable" : codexStatus.present ? "stale" : "missing",
+        codex_auth_reason: codexStatus.reason,
+        codex_auth_source: codexStatus.source,
+        codex_auth_expires_at: codexStatus.expires_at
+      } : {}),
     },
     telegram: {
       enabled: Boolean(process.env.TELEGRAM_BOT_TOKEN),
@@ -170,6 +174,52 @@ export async function statusPayload() {
 export async function healthzPayload() {
   const storage = coreStorage();
   return applianceHealthPayload({ configDir: storage.paths.configDir });
+}
+
+export async function readyzPayload() {
+  const storage = coreStorage();
+  await storage.ensureDirs();
+  const checks: Record<string, JsonObject> = {};
+  const warnings: JsonObject[] = [];
+  try {
+    const status = await statusPayload();
+    checks.status = { ok: Boolean(status.ok), status: status.ok ? "ready" : "error", message: "Status payload loaded." };
+  } catch (error) {
+    checks.status = { ok: false, status: "error", message: error instanceof Error ? error.message : String(error) };
+  }
+  try {
+    const runtime = await armorerVaultRuntimeSummary({ configDir: storage.paths.configDir });
+    const storageReady = Boolean((runtime.storage as JsonObject | undefined)?.healthy);
+    const gatewayReady = Boolean((runtime.gateway as JsonObject | undefined)?.ready);
+    checks.runtime = {
+      ok: storageReady && gatewayReady,
+      status: storageReady && gatewayReady ? "ready" : "degraded",
+      message: "Vault storage and gateway runtime loaded.",
+      model_ready: Boolean((runtime.model as JsonObject | undefined)?.ready)
+    };
+    if (!(runtime.model as JsonObject | undefined)?.ready) {
+      warnings.push({ check: "model", ok: false, status: "setup_required", message: "Model auth is not ready; UI can show first-run setup." });
+    }
+  } catch (error) {
+    checks.runtime = { ok: false, status: "error", message: error instanceof Error ? error.message : String(error) };
+  }
+  try {
+    ensureAgentRunTables(storage.paths.configDir);
+    checks.database = { ok: true, status: "ready", message: "Armorer database is ready." };
+  } catch (error) {
+    checks.database = { ok: false, status: "error", message: error instanceof Error ? error.message : String(error) };
+  }
+  checks.bootstrap = {
+    ok: true,
+    status: "ready",
+    message: "UI token bootstrap route is available in this process.",
+    configured: Boolean(String(process.env.ARMORER_UI_API_TOKEN || process.env.ARMORER_UI_DEFAULT_TOKEN || "").trim())
+  };
+  return {
+    ok: Object.values(checks).every((check) => check.ok !== false),
+    checks,
+    warnings
+  };
 }
 
 export async function installedAgentsPayload(origin?: string) {

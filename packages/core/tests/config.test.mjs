@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -6,12 +6,45 @@ import assert from "node:assert/strict";
 
 import {
   ArmorerConfigStore,
+  codexAuthStatus,
   revealSecretValue,
   settingsSummary,
   updateArmorerVaultModelCredential,
   updateSettings,
   verifyLlmConnection
 } from "../dist/index.js";
+
+function jwtWithExp(exp) {
+  const encode = (value) => Buffer.from(JSON.stringify(value)).toString("base64url");
+  return `${encode({ alg: "none", typ: "JWT" })}.${encode({ exp })}.sig`;
+}
+
+async function withCodexHome(auth, fn) {
+  const root = await mkdtemp(join(tmpdir(), "armorer-codex-auth-"));
+  const previous = {
+    CODEX_HOME: process.env.CODEX_HOME,
+    ARMORER_HOST_CODEX_DIR: process.env.ARMORER_HOST_CODEX_DIR,
+    ARMORER_HOST_CODEX_LOGIN_HOME: process.env.ARMORER_HOST_CODEX_LOGIN_HOME,
+    CODEX_ACCESS_TOKEN: process.env.CODEX_ACCESS_TOKEN,
+    OPENAI_API_KEY: process.env.OPENAI_API_KEY
+  };
+  try {
+    await mkdir(root, { recursive: true });
+    await writeFile(join(root, "auth.json"), JSON.stringify(auth), "utf8");
+    process.env.CODEX_HOME = root;
+    delete process.env.ARMORER_HOST_CODEX_DIR;
+    delete process.env.ARMORER_HOST_CODEX_LOGIN_HOME;
+    delete process.env.CODEX_ACCESS_TOKEN;
+    delete process.env.OPENAI_API_KEY;
+    return await fn(root);
+  } finally {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    await rm(root, { recursive: true, force: true });
+  }
+}
 
 test("settings defaults to Codex as the first Armorer provider option", async () => {
   const configDir = await mkdtemp(join(tmpdir(), "armorer-config-codex-default-"));
@@ -31,6 +64,46 @@ test("settings defaults to Codex as the first Armorer provider option", async ()
   } finally {
     await rm(configDir, { recursive: true, force: true });
   }
+});
+
+test("Codex auth status treats expired local auth as present but unusable", async () => {
+  await withCodexHome({ tokens: { access_token: jwtWithExp(1) } }, async (codexHome) => {
+    const status = codexAuthStatus();
+    assert.equal(status.present, true);
+    assert.equal(status.usable, false);
+    assert.equal(status.source, "CODEX_HOME");
+    assert.equal(status.source_path, join(codexHome, "auth.json"));
+    assert.match(status.reason, /expired/i);
+  });
+});
+
+test("Codex auth status lets an explicit API key override stale local auth", async () => {
+  await withCodexHome({ tokens: { access_token: jwtWithExp(1) } }, async () => {
+    process.env.OPENAI_API_KEY = "sk-test-codex-fallback";
+    const status = codexAuthStatus();
+    assert.equal(status.present, true);
+    assert.equal(status.usable, true);
+    assert.equal(status.source, "OPENAI_API_KEY");
+    assert.equal(status.token_kind, "api_key");
+  });
+});
+
+test("settings does not mark expired Codex auth as a usable model credential", async () => {
+  await withCodexHome({ tokens: { access_token: jwtWithExp(1) } }, async () => {
+    const configDir = await mkdtemp(join(tmpdir(), "armorer-config-expired-codex-"));
+    try {
+      const summary = await settingsSummary({ configDir, secretBackend: "local" });
+      assert.equal(summary.sections.llm.provider, "openai-codex");
+      assert.equal(summary.sections.llm.codex_auth_present, true);
+      assert.equal(summary.sections.llm.codex_auth_usable, false);
+      assert.equal(summary.sections.llm.credential_present, false);
+      const validation = await verifyLlmConnection({ provider: "openai-codex", model: "gpt-5.5" }, { configDir, secretBackend: "local" });
+      assert.equal(validation.ok, false);
+      assert.match(validation.message, /expired/i);
+    } finally {
+      await rm(configDir, { recursive: true, force: true });
+    }
+  });
 });
 
 test("settings writes non-secrets to env and secrets to vault", async () => {

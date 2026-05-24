@@ -14,6 +14,7 @@ const DEFAULT_IMAGE: &str = "ghcr.io/armorerlabs/armorer/appliance:stable";
 const DEFAULT_CONTAINER: &str = "armorer";
 const DEFAULT_PORT: u16 = 3000;
 const DEFAULT_BOOT_TIMEOUT_SECONDS: u64 = 60;
+const APPLIANCE_STATE_VERSION: u8 = 1;
 
 #[derive(Debug, Clone)]
 struct Config {
@@ -161,6 +162,10 @@ impl Config {
         format!("{}/api/healthz", self.url())
     }
 
+    fn readyz_url(&self) -> String {
+        format!("{}/api/readyz", self.url())
+    }
+
     fn installed_dir(&self) -> PathBuf {
         self.data_dir.join("installed")
     }
@@ -171,6 +176,10 @@ impl Config {
 
     fn codex_addon_dir(&self) -> PathBuf {
         self.codex_addon_root().join(".codex")
+    }
+
+    fn state_file(&self) -> PathBuf {
+        self.data_dir.join("appliance-state.json")
     }
 
     fn boot_timeout(&self) -> Duration {
@@ -190,10 +199,17 @@ fn start(config: &Config) -> Result<(), String> {
     let sockets = docker_socket_mounts()?;
     let host_engine = docker_engine_fingerprint()?;
 
+    if !config.no_pull {
+        println!("Pulling {}...", config.image);
+        docker(["pull", &config.image])?;
+    }
+    let requested_image_id = docker_image_id(&config.image).ok();
+
     if container_exists(&config.container)? {
         if container_running(&config.container)? {
-            match running_container_ready(config, &host_engine) {
+            match running_container_ready(config, &host_engine, requested_image_id.as_deref()) {
                 Ok(()) => {
+                    write_appliance_state(config).ok();
                     println!("Armorer is already running at {}", config.url());
                     return Ok(());
                 }
@@ -206,10 +222,6 @@ fn start(config: &Config) -> Result<(), String> {
         docker(["rm", "-f", &config.container])?;
     }
 
-    if !config.no_pull {
-        println!("Pulling {}...", config.image);
-        docker(["pull", &config.image])?;
-    }
     ensure_port_available(config.port)?;
 
     let mut failures = Vec::new();
@@ -233,6 +245,7 @@ fn start(config: &Config) -> Result<(), String> {
 
         match wait_for_appliance_ready(config, &host_engine, config.boot_timeout()) {
             Ok(_) => {
+                write_appliance_state(config).ok();
                 println!("Armorer is running at {}", config.url());
                 return Ok(());
             }
@@ -304,16 +317,29 @@ fn run_container(config: &Config, socket: &DockerSocketMount) -> Result<String, 
     docker_owned(args)
 }
 
-fn running_container_ready(config: &Config, host_engine: &str) -> Result<(), String> {
-    if config.image_explicit {
-        let actual = container_config_image(&config.container)?;
-        if actual.trim() != config.image.trim() {
+fn running_container_ready(
+    config: &Config,
+    host_engine: &str,
+    requested_image_id: Option<&str>,
+) -> Result<(), String> {
+    let actual = container_config_image(&config.container)?;
+    if actual.trim() != config.image.trim() {
+        return Err(format!(
+            "running image is {actual}, requested image is {}",
+            config.image
+        ));
+    }
+    if let Some(requested) = requested_image_id {
+        let running_id = container_image_id(&config.container)?;
+        if running_id.trim() != requested.trim() {
             return Err(format!(
-                "running image is {actual}, requested image is {}",
-                config.image
+                "running image digest/id is stale: running={}, requested={}",
+                running_id.trim(),
+                requested.trim()
             ));
         }
     }
+    verify_container_config(config)?;
     verify_mount_liveness(&config.container)?;
     verify_nested_docker(&config.container, host_engine)?;
     let health = http_get_healthz(config)?;
@@ -323,6 +349,15 @@ fn running_container_ready(config: &Config, host_engine: &str) -> Result<(), Str
             config.healthz_url(),
             health.status,
             truncate(&health.body, 500)
+        ));
+    }
+    let ready = http_get_readyz(config)?;
+    if ready.status != 200 && ready.status != 404 {
+        return Err(format!(
+            "{} returned HTTP {}: {}",
+            config.readyz_url(),
+            ready.status,
+            truncate(&ready.body, 500)
         ));
     }
     Ok(())
@@ -362,7 +397,24 @@ fn wait_for_appliance_ready(
         let health_status =
             container_health_status(&config.container).unwrap_or_else(|_| "unknown".to_string());
         match http_get_healthz(config) {
-            Ok(response) if response.status == 200 && health_status != "unhealthy" => return Ok(()),
+            Ok(response) if response.status == 200 && health_status != "unhealthy" => {
+                match http_get_readyz(config) {
+                    Ok(ready) if ready.status == 200 || ready.status == 404 => return Ok(()),
+                    Ok(ready) => {
+                        last_error = format!(
+                            "health={} {} returned HTTP {}: {}",
+                            health_status,
+                            config.readyz_url(),
+                            ready.status,
+                            truncate(&ready.body, 500)
+                        );
+                    }
+                    Err(error) => {
+                        last_error =
+                            format!("{} is not reachable yet: {error}", config.readyz_url());
+                    }
+                }
+            }
             Ok(response) => {
                 last_error = format!(
                     "health={} {} returned HTTP {}: {}",
@@ -416,6 +468,7 @@ fn status(config: &Config) -> Result<(), String> {
     println!("Data: {}", config.data_dir.display());
     println!("Installed agents: {}", config.installed_dir().display());
     println!("Codex add-on: {}", config.codex_addon_dir().display());
+    println!("State file: {}", config.state_file().display());
     println!(
         "State: {}",
         if running {
@@ -450,15 +503,41 @@ fn logs(config: &Config, follow: bool) -> Result<(), String> {
 }
 
 fn update(config: &Config) -> Result<(), String> {
-    ensure_docker()?;
-    println!("Updating {}...", config.image);
-    docker(["pull", &config.image])?;
-    if container_exists(&config.container)? {
-        docker(["rm", "-f", &config.container])?;
+    let installer_url = env::var("ARMORER_INSTALL_URL")
+        .unwrap_or_else(|_| "https://armorerlabs.com/install".into());
+    let image = update_image(config);
+    let version = env::var("ARMORER_VERSION").unwrap_or_else(|_| version_from_image(&image));
+    let bin_dir = env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| home_dir().join(".local").join("bin"));
+    println!(
+        "Updating Armorer via installer channel {} with image {}...",
+        version, image
+    );
+    let script = format!(
+        "curl -fsSL {} | ARMORER_VERSION={} ARMORER_IMAGE={} ARMORER_UI_PORT={} ARMORER_BIN_DIR={} sh -s -- --yes --no-open",
+        shell_quote(&installer_url),
+        shell_quote(&version),
+        shell_quote(&image),
+        shell_quote(&config.port.to_string()),
+        shell_quote(bin_dir.to_string_lossy().as_ref())
+    );
+    let status = Command::new("sh")
+        .arg("-c")
+        .arg(script)
+        .status()
+        .map_err(|error| format!("failed to run installer: {error}"))?;
+    status_result(status, "armorer update installer")
+}
+
+fn update_image(config: &Config) -> String {
+    if config.image_explicit {
+        return config.image.clone();
     }
-    let mut next = config.clone();
-    next.no_pull = true;
-    start(&next)
+    appliance_state_field(config, "configured_image")
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| config.image.clone())
 }
 
 fn doctor(config: &Config) -> Result<(), String> {
@@ -574,6 +653,12 @@ fn doctor(config: &Config) -> Result<(), String> {
             )
             .unwrap_or_else(|error| error)
         );
+        println!(
+            "[info] Appliance state: {}",
+            fs::read_to_string(config.state_file())
+                .map(|value| truncate(&value, 2000))
+                .unwrap_or_else(|_| "legacy install: no appliance-state.json yet".to_string())
+        );
         match verify_mount_liveness(&config.container) {
             Ok(detail) => check("Container config mount", true, &detail, &mut failed),
             Err(error) => check("Container config mount", false, &error, &mut failed),
@@ -604,6 +689,21 @@ fn doctor(config: &Config) -> Result<(), String> {
                 );
             }
             Err(error) => check("Armorer health endpoint", false, &error, &mut failed),
+        }
+        match http_get_readyz(config) {
+            Ok(response) => {
+                println!(
+                    "[info] /api/readyz response: {}",
+                    truncate(&response.body, 2000)
+                );
+                check(
+                    "Armorer UI readiness endpoint",
+                    response.status == 200 || response.status == 404,
+                    &format!("HTTP {}", response.status),
+                    &mut failed,
+                );
+            }
+            Err(error) => check("Armorer UI readiness endpoint", false, &error, &mut failed),
         }
     }
 
@@ -645,14 +745,26 @@ fn ensure_dirs(config: &Config) -> Result<(), String> {
 fn import_existing_codex_auth(config: &Config) -> Result<(), String> {
     let source = home_dir().join(".codex");
     let target = config.codex_addon_dir();
-    if !source.exists() || target.join("auth.json").exists() {
+    if !source.exists() {
         return Ok(());
     }
-    copy_dir_contents(&source, &target)
+    let source_auth = source.join("auth.json");
+    let target_auth = target.join("auth.json");
+    let should_sync = !target_auth.exists()
+        || source_newer_than_target(&source_auth, &target_auth)
+        || (codex_auth_expired(&target_auth) && !codex_auth_expired(&source_auth));
+    if !should_sync {
+        return Ok(());
+    }
+    copy_dir_contents(&source, &target, true)
         .map_err(|error| format!("failed to import existing Codex auth: {error}"))
 }
 
-fn copy_dir_contents(source: &Path, target: &Path) -> std::io::Result<()> {
+fn copy_dir_contents(
+    source: &Path,
+    target: &Path,
+    overwrite_existing: bool,
+) -> std::io::Result<()> {
     fs::create_dir_all(target)?;
     for entry in fs::read_dir(source)? {
         let entry = entry?;
@@ -660,12 +772,107 @@ fn copy_dir_contents(source: &Path, target: &Path) -> std::io::Result<()> {
         let target_path = target.join(entry.file_name());
         let metadata = entry.metadata()?;
         if metadata.is_dir() {
-            copy_dir_contents(&source_path, &target_path)?;
-        } else if metadata.is_file() && !target_path.exists() {
+            copy_dir_contents(&source_path, &target_path, overwrite_existing)?;
+        } else if metadata.is_file() && (overwrite_existing || !target_path.exists()) {
             fs::copy(&source_path, &target_path)?;
         }
     }
     Ok(())
+}
+
+fn source_newer_than_target(source: &Path, target: &Path) -> bool {
+    let Ok(source_modified) = fs::metadata(source).and_then(|metadata| metadata.modified()) else {
+        return false;
+    };
+    let Ok(target_modified) = fs::metadata(target).and_then(|metadata| metadata.modified()) else {
+        return true;
+    };
+    source_modified > target_modified
+}
+
+fn codex_auth_expired(path: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(path) else {
+        return true;
+    };
+    let Some(token) = json_string_field(&text, "access_token") else {
+        return false;
+    };
+    let Some(exp) = jwt_expiry_seconds(&token) else {
+        return false;
+    };
+    exp <= unix_time_ms() / 1000 + 60
+}
+
+fn json_string_field(text: &str, field: &str) -> Option<String> {
+    let needle = format!("\"{field}\"");
+    let start = text.find(&needle)?;
+    let after = &text[start + needle.len()..];
+    let colon = after.find(':')?;
+    let mut chars = after[colon + 1..].trim_start().chars();
+    if chars.next()? != '"' {
+        return None;
+    }
+    let mut out = String::new();
+    let mut escaped = false;
+    for ch in chars {
+        if escaped {
+            out.push(ch);
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            return Some(out);
+        } else {
+            out.push(ch);
+        }
+    }
+    None
+}
+
+fn jwt_expiry_seconds(token: &str) -> Option<u128> {
+    let payload = token.split('.').nth(1)?;
+    let decoded = base64_url_decode(payload)?;
+    let text = String::from_utf8(decoded).ok()?;
+    json_number_field(&text, "exp")
+}
+
+fn json_number_field(text: &str, field: &str) -> Option<u128> {
+    let needle = format!("\"{field}\"");
+    let start = text.find(&needle)?;
+    let after = &text[start + needle.len()..];
+    let colon = after.find(':')?;
+    let digits: String = after[colon + 1..]
+        .trim_start()
+        .chars()
+        .take_while(|ch| ch.is_ascii_digit())
+        .collect();
+    digits.parse::<u128>().ok()
+}
+
+fn base64_url_decode(value: &str) -> Option<Vec<u8>> {
+    let mut bits = 0u32;
+    let mut bit_count = 0u8;
+    let mut out = Vec::new();
+    for ch in value.chars() {
+        if ch == '=' {
+            break;
+        }
+        let val = match ch {
+            'A'..='Z' => ch as u8 - b'A',
+            'a'..='z' => ch as u8 - b'a' + 26,
+            '0'..='9' => ch as u8 - b'0' + 52,
+            '-' => 62,
+            '_' => 63,
+            _ => return None,
+        } as u32;
+        bits = (bits << 6) | val;
+        bit_count += 6;
+        if bit_count >= 8 {
+            bit_count -= 8;
+            out.push(((bits >> bit_count) & 0xff) as u8);
+        }
+    }
+    Some(out)
 }
 
 fn ensure_docker() -> Result<(), String> {
@@ -741,17 +948,74 @@ fn container_config_image(name: &str) -> Result<String, String> {
     docker(["inspect", "-f", "{{.Config.Image}}", name])
 }
 
-fn container_docker_socket_source(name: &str) -> Result<String, String> {
+fn docker_image_id(image: &str) -> Result<String, String> {
+    docker(["image", "inspect", "-f", "{{.Id}}", image])
+}
+
+fn container_image_id(name: &str) -> Result<String, String> {
+    docker(["inspect", "-f", "{{.Image}}", name])
+}
+
+fn verify_container_config(config: &Config) -> Result<(), String> {
+    verify_mount_source(&config.container, "/root/.armorer", &config.data_dir)?;
+    verify_mount_source(&config.container, "/app/installed", &config.installed_dir())?;
+    verify_mount_source(&config.container, "/root/.codex", &config.codex_addon_dir())?;
+    let host_config = container_env_value(&config.container, "ARMORER_HOST_CONFIG_DIR")?;
+    if host_config.trim() != config.data_dir.to_string_lossy() {
+        return Err(format!(
+            "container points at data dir {host_config}, requested {}",
+            config.data_dir.display()
+        ));
+    }
+    Ok(())
+}
+
+fn verify_mount_source(container: &str, destination: &str, expected: &Path) -> Result<(), String> {
+    let actual = container_mount_source(container, destination)?;
+    let actual_path = fs::canonicalize(&actual).unwrap_or_else(|_| PathBuf::from(&actual));
+    let expected_path = fs::canonicalize(expected).unwrap_or_else(|_| expected.to_path_buf());
+    if actual_path != expected_path {
+        return Err(format!(
+            "container mount {destination} uses {actual}, requested {}",
+            expected.display()
+        ));
+    }
+    Ok(())
+}
+
+fn container_mount_source(name: &str, destination: &str) -> Result<String, String> {
     let source = docker([
         "inspect",
         "-f",
-        "{{range .Mounts}}{{if eq .Destination \"/var/run/docker.sock\"}}{{.Source}}{{end}}{{end}}",
+        &format!(
+            "{{{{range .Mounts}}}}{{{{if eq .Destination {:?}}}}}{{{{.Source}}}}{{{{end}}}}{{{{end}}}}",
+            destination
+        ),
         name,
     ])?;
     if source.trim().is_empty() {
-        return Err("container does not mount /var/run/docker.sock".to_string());
+        return Err(format!("container does not mount {destination}"));
     }
     Ok(source)
+}
+
+fn container_env_value(name: &str, key: &str) -> Result<String, String> {
+    let values = docker([
+        "inspect",
+        "-f",
+        "{{range .Config.Env}}{{println .}}{{end}}",
+        name,
+    ])?;
+    let prefix = format!("{key}=");
+    Ok(values
+        .lines()
+        .find_map(|line| line.strip_prefix(&prefix))
+        .unwrap_or("")
+        .to_string())
+}
+
+fn container_docker_socket_source(name: &str) -> Result<String, String> {
+    container_mount_source(name, "/var/run/docker.sock")
 }
 
 fn container_health_status(name: &str) -> Result<String, String> {
@@ -980,6 +1244,10 @@ fn http_get_healthz(config: &Config) -> Result<HttpResponse, String> {
     http_get_local(config.port, "/api/healthz", Duration::from_secs(2))
 }
 
+fn http_get_readyz(config: &Config) -> Result<HttpResponse, String> {
+    http_get_local(config.port, "/api/readyz", Duration::from_secs(2))
+}
+
 fn http_get_local(port: u16, path: &str, timeout: Duration) -> Result<HttpResponse, String> {
     let address = SocketAddr::from(([127, 0, 0, 1], port));
     let mut stream = TcpStream::connect_timeout(&address, timeout)
@@ -1068,6 +1336,13 @@ fn print_start_diagnostics(config: &Config, error: &str) {
             truncate(&response.body, 2000)
         );
     }
+    if let Ok(response) = http_get_readyz(config) {
+        eprintln!(
+            "Last /api/readyz response (HTTP {}): {}",
+            response.status,
+            truncate(&response.body, 2000)
+        );
+    }
     if let Ok(logs) = docker_logs_tail(&config.container, 100) {
         eprintln!("Last Armorer logs:\n{}", truncate(&logs, 8000));
     }
@@ -1092,6 +1367,70 @@ fn docker_logs_tail(container: &str, tail: usize) -> Result<String, String> {
     } else {
         Err(text)
     }
+}
+
+fn write_appliance_state(config: &Config) -> Result<(), String> {
+    let image_id = container_image_id(&config.container).unwrap_or_default();
+    let health = http_get_healthz(config)
+        .map(|response| response.body)
+        .unwrap_or_default();
+    let metadata = docker_exec_output(
+        &config.container,
+        &[
+            "sh",
+            "-lc",
+            "printf '%s\\n%s\\n' \"${ARMORER_IMAGE_SHA:-}\" \"${ARMORER_IMAGE_BUILD_TIME:-}\"",
+        ],
+    )
+    .unwrap_or_default();
+    let mut lines = metadata.lines();
+    let image_sha = lines.next().unwrap_or("");
+    let image_build_time = lines.next().unwrap_or("");
+    let body = format!(
+        "{{\n  \"schema_version\": {},\n  \"launcher_version\": {},\n  \"container\": {},\n  \"configured_image\": {},\n  \"running_image\": {},\n  \"image_id\": {},\n  \"image_sha\": {},\n  \"image_build_time\": {},\n  \"last_successful_health\": {},\n  \"updated_at_unix_ms\": {}\n}}\n",
+        APPLIANCE_STATE_VERSION,
+        json_string(env!("CARGO_PKG_VERSION")),
+        json_string(&config.container),
+        json_string(&config.image),
+        json_string(&container_config_image(&config.container).unwrap_or_default()),
+        json_string(&image_id),
+        json_string(image_sha),
+        json_string(image_build_time),
+        json_string(&truncate(&health, 4000)),
+        unix_time_ms()
+    );
+    fs::write(config.state_file(), body)
+        .map_err(|error| format!("failed to write appliance state: {error}"))
+}
+
+fn appliance_state_field(config: &Config, field: &str) -> Option<String> {
+    fs::read_to_string(config.state_file())
+        .ok()
+        .and_then(|text| json_string_field(&text, field))
+}
+
+fn json_string(value: &str) -> String {
+    let mut out = String::from("\"");
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn unix_time_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or(0)
 }
 
 fn ensure_port_available(port: u16) -> Result<(), String> {
@@ -1129,6 +1468,27 @@ fn status_result(status: ExitStatus, context: &str) -> Result<(), String> {
     } else {
         Err(format!("{context} exited with {status}"))
     }
+}
+
+fn version_from_image(image: &str) -> String {
+    let tag = image
+        .rsplit_once(':')
+        .map(|(_, tag)| tag)
+        .unwrap_or("stable");
+    match tag {
+        "beta" | "experimental" => "beta".to_string(),
+        "stable" | "latest" => "stable".to_string(),
+        other if other.starts_with("experimental-") => "beta".to_string(),
+        other if other.starts_with('v') => other.to_string(),
+        _ => "stable".to_string(),
+    }
+}
+
+fn shell_quote(value: &str) -> String {
+    if value.is_empty() {
+        return "''".to_string();
+    }
+    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 fn home_dir() -> PathBuf {
@@ -1333,6 +1693,22 @@ mod tests {
     }
 
     #[test]
+    fn detects_expired_codex_jwt_without_exposing_token() {
+        let token = "eyJhbGciOiJub25lIn0.eyJleHAiOjF9.sig";
+        assert_eq!(jwt_expiry_seconds(token), Some(1));
+        let dir = PathBuf::from(format!("/tmp/al-{}-codex-expired", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let auth = dir.join("auth.json");
+        fs::write(
+            &auth,
+            format!("{{\"tokens\":{{\"access_token\":\"{}\"}}}}", token),
+        )
+        .unwrap();
+        assert!(codex_auth_expired(&auth));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn parses_launcher_options() {
         let config = Config::from_args(&[
             "--image".into(),
@@ -1352,6 +1728,51 @@ mod tests {
         assert_eq!(config.data_dir, PathBuf::from("/tmp/armorer"));
         assert!(config.no_pull);
         assert_eq!(config.log_tail, Some(100));
+    }
+
+    #[test]
+    fn update_uses_saved_channel_when_image_is_not_explicit() {
+        let dir = PathBuf::from(format!("/tmp/al-{}-update-state", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut config =
+            Config::from_args(&["--home".into(), dir.to_string_lossy().into_owned()]).unwrap();
+        fs::write(
+            config.state_file(),
+            "{\"configured_image\":\"ghcr.io/armorerlabs/armorer/appliance:beta\"}",
+        )
+        .unwrap();
+        assert_eq!(
+            update_image(&config),
+            "ghcr.io/armorerlabs/armorer/appliance:beta"
+        );
+        config.image = "ghcr.io/armorerlabs/armorer/appliance:v1.2.3".to_string();
+        config.image_explicit = true;
+        assert_eq!(
+            update_image(&config),
+            "ghcr.io/armorerlabs/armorer/appliance:v1.2.3"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn derives_install_channel_from_image_tag() {
+        assert_eq!(
+            version_from_image("ghcr.io/armorerlabs/armorer/appliance:beta"),
+            "beta"
+        );
+        assert_eq!(
+            version_from_image("ghcr.io/armorerlabs/armorer/appliance:experimental-deadbeef"),
+            "beta"
+        );
+        assert_eq!(
+            version_from_image("ghcr.io/armorerlabs/armorer/appliance:v1.2.3"),
+            "v1.2.3"
+        );
+        assert_eq!(
+            version_from_image("ghcr.io/armorerlabs/armorer/appliance:stable"),
+            "stable"
+        );
     }
 
     #[test]

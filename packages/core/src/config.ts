@@ -2,11 +2,11 @@ import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
-import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 
 import { armorerChannelsSummary, startArmorerChannelPairing, unpairArmorerChannel, updateArmorerChannels } from "./channels.js";
+import { codexAuthStatus } from "./codex-auth.js";
 import { ensureObservabilityGatewayRuntime } from "./observability.js";
 import {
   armorerGuardStatus,
@@ -163,21 +163,6 @@ const OPENAI_COMPATIBLE_VALIDATION_BASE_URLS: Record<string, string> = {
 };
 
 const envWriteLocks = new Map<string, Promise<void>>();
-
-function codexAuthPresent(): boolean {
-  return Boolean(codexAuthSource());
-}
-
-function codexAuthSource(): string {
-  if (existsSync(join(homedir(), ".codex", "auth.json"))) return "auth_file";
-  const hostCodexDir = String(process.env.ARMORER_HOST_CODEX_DIR || "").trim();
-  if (hostCodexDir && existsSync(join(hostCodexDir, "auth.json"))) return "ARMORER_HOST_CODEX_DIR";
-  const hostCodexHome = String(process.env.ARMORER_HOST_CODEX_LOGIN_HOME || "").trim();
-  if (hostCodexHome && existsSync(join(hostCodexHome, ".codex", "auth.json"))) return "ARMORER_HOST_CODEX_LOGIN_HOME";
-  if (String(process.env.CODEX_ACCESS_TOKEN || "").trim()) return "CODEX_ACCESS_TOKEN";
-  if (String(process.env.OPENAI_API_KEY || "").trim()) return "OPENAI_API_KEY";
-  return "";
-}
 
 export class ArmorerConfigStore {
   readonly configDir: string;
@@ -517,10 +502,12 @@ export async function verifyLlmConnection(payload: JsonRecord, options: VerifyLl
   const providedKey = String(payload.api_key || "").trim();
   const configuredKey = requiredKey ? await new ArmorerConfigStore(options).getKey(requiredKey) : "";
   const apiKey = providedKey || configuredKey;
-  if (provider === "openai-codex" && !codexAuthPresent()) {
+  const codexStatus = provider === "openai-codex" ? codexAuthStatus() : null;
+  if (provider === "openai-codex" && !codexStatus?.usable) {
     return {
       ok: false,
-      message: "Codex uses local Codex auth. Run `codex login` so ~/.codex/auth.json exists, then retry."
+      message: codexStatus?.reason || "Codex uses local Codex auth. Run `codex login` so ~/.codex/auth.json exists, then retry.",
+      codex_auth: codexStatus
     };
   }
   if (requiredKey && !apiKey) {
@@ -618,18 +605,21 @@ export async function armorerVaultRuntimeSummary(options: ArmorerConfigStoreOpti
   const store = new ArmorerConfigStore(options);
   const provider = canonicalProvider(await store.getKey("MODEL_PROVIDER"));
   const requiredKey = PROVIDER_KEY_MAP[provider] || "";
+  const codexStatus = provider === "openai-codex" ? codexAuthStatus() : null;
   const modelReady = provider === "openai-codex"
-    ? codexAuthPresent()
+    ? Boolean(codexStatus?.usable)
     : Boolean(provider && (!requiredKey || await store.getKey(requiredKey)));
   const channels = await armorerChannelsSummary(options);
   const catalog = Array.isArray(channels.catalog) ? channels.catalog as JsonRecord[] : [];
   const telegram = catalog.find((entry) => entry.key === "telegram");
   const gateway = await armorerGatewayHealth(store.configDir);
-  return store.armorerVault.runtimeSummary({
+  const runtime = await store.armorerVault.runtimeSummary({
     modelReady,
     telegramReady: Boolean(telegram?.configured && telegram?.paired),
     gateway
   });
+  if (codexStatus) runtime.model = { ...(recordValue(runtime.model) || {}), codex_auth: codexStatus };
+  return runtime;
 }
 
 export async function updateArmorerVaultModelCredential(payload: JsonRecord, options: VerifyLlmConnectionOptions = {}): Promise<JsonRecord> {
@@ -980,7 +970,8 @@ async function structuredSettingsPayload(
   );
   const telegramToken = await store.getArmorerTelegramBotToken();
   const telegramShortcuts = telegramShortcutCommands();
-  const codexAuthenticated = codexAuthPresent();
+  const codexStatus = codexAuthStatus();
+  const codexAuthenticated = codexStatus.usable;
   const guardDefaults = defaultArmorerGuardSettings();
   const effectiveGuardSettings = { ...guardDefaults, ...guardSettings };
   const guardStatus = await armorerGuardStatus({ configDir: store.configDir }).catch((error) => ({
@@ -1011,8 +1002,12 @@ async function structuredSettingsPayload(
       custom_api_format: (await store.getKey("CUSTOM_LLM_API_FORMAT")) || "openai",
       required_key: requiredKey,
       credential_present: Boolean(provider && model && (provider === "openai-codex" ? codexAuthenticated : requiredKey ? await store.getKey(requiredKey) : true)),
-      codex_auth_present: codexAuthenticated,
-      codex_auth_source: codexAuthSource(),
+      codex_auth_present: codexStatus.present,
+      codex_auth_usable: codexStatus.usable,
+      codex_auth_source: codexStatus.source,
+      codex_auth_status: codexStatus.usable ? "usable" : codexStatus.present ? "stale" : "missing",
+      codex_auth_reason: codexStatus.reason,
+      codex_auth_expires_at: codexStatus.expires_at,
       codex_login_home: String(process.env.ARMORER_HOST_CODEX_LOGIN_HOME || "").trim(),
       codex_auth_dir: String(process.env.ARMORER_HOST_CODEX_DIR || "").trim(),
       model_choices: modelChoices,

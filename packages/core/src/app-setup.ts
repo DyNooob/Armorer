@@ -11,7 +11,7 @@ import Database from "better-sqlite3";
 
 import { grantArmorerVaultConnection } from "./connections.js";
 import { ArmorerConfigStore, findTelegramTokenOwnerConflict } from "./config.js";
-import { codexAuthPresent, codexHostAuthEnv } from "./codex-auth.js";
+import { codexAuthUsable, codexHostAuthEnv } from "./codex-auth.js";
 import { armorerGuardRuntimeEnv, armorerGuardStatus, defaultArmorerGuardSettings, loadArmorerGuardSettings } from "./guard.js";
 import { runCommandJob } from "./jobs.js";
 import {
@@ -104,6 +104,7 @@ const NANOCLAW_DEFAULT_MODELS: Record<string, string> = {
 };
 
 const NANOCLAW_ARMORER_MANAGED_PROVIDERS = new Set(["codex", "claude"]);
+const CHANNEL_REQUIRES_RUNTIME_PAIRING = new Set(["telegram"]);
 
 const NANOCLAW_PROVIDER_SECRET_ROUTES: Record<string, {
   key: string;
@@ -150,7 +151,7 @@ export async function openclawSetupSummary(agent: string, options: SetupOptions 
   const enabledSkills = stringArray(state.enabled_skills, []);
   const providerKey = OPENCLAW_PROVIDER_KEYS[provider] || "";
   const providerCredentialPresent = provider === "openai-codex"
-    ? codexAuthPresent()
+    ? codexAuthUsable()
     : Boolean((providerKey && appEnv[providerKey]) || (providerKey && await store.getKey(scopedKey(agent, providerKey))));
   const telegramTokenPresent = Boolean(appEnv.TELEGRAM_BOT_TOKEN || await store.getKey(scopedKey(agent, "TELEGRAM_BOT_TOKEN")));
   const telegramEnabled = enabledChannels.includes("telegram");
@@ -168,6 +169,8 @@ export async function openclawSetupSummary(agent: string, options: SetupOptions 
     telegram_verified: telegramTokenPresent,
     telegram_linked: false,
     telegram_detail: telegramTokenPresent ? "Telegram token is configured." : "Telegram token is not configured.",
+    pairing_required: false,
+    pending_pairing_channels: [],
     access_mode: String(state.access_mode || "local"),
     remote_host: String(state.remote_host || ""),
     remote_magicdns_name: String(state.remote_magicdns_name || ""),
@@ -432,6 +435,18 @@ export async function nanoclawSetupSummary(agent: string, options: SetupOptions 
   const stateEnabledChannels = Array.isArray(state.enabled_channels) ? stringArray(state.enabled_channels, []) : null;
   const topLevelEnabledChannels = entry.channels_enabled?.length ? stringArray(entry.channels_enabled, []) : null;
   const enabledChannels = stateEnabledChannels ?? topLevelEnabledChannels ?? configuredChannels;
+  const runtimePairingReady: Record<string, boolean> = {
+    telegram: Boolean(telegramPairing.paired && !telegramAuthorization.needs_repair)
+  };
+  const runtimePairingChannels = enabledChannels.filter((channel) => CHANNEL_REQUIRES_RUNTIME_PAIRING.has(channel));
+  const pendingPairingChannels = runtimePairingChannels.filter((channel) => !runtimePairingReady[channel]);
+  const pairingPending = pendingPairingChannels.length > 0;
+  const pairingSummary = {
+    total_enabled: enabledChannels.length,
+    total_paired: runtimePairingChannels.filter((channel) => runtimePairingReady[channel]).length,
+    pending: pendingPairingChannels
+  };
+  const baseRequiresSetup = !managedProvider || !env.NANOCLAW_DISPLAY_NAME || (providerRoute ? !Boolean(secretKeys[providerRoute.key] || reusableProviderKey) : false);
   return {
     ok: true,
     agent,
@@ -463,6 +478,7 @@ export async function nanoclawSetupSummary(agent: string, options: SetupOptions 
     },
     channels: {
       enabled: enabledChannels,
+      pairing_summary: pairingSummary,
       options: [
         {
           key: "telegram",
@@ -502,9 +518,11 @@ export async function nanoclawSetupSummary(agent: string, options: SetupOptions 
       )
     },
     setup: {
-      requires_setup: !managedProvider || !env.NANOCLAW_DISPLAY_NAME || (providerRoute ? !Boolean(secretKeys[providerRoute.key] || reusableProviderKey) : false),
+      requires_setup: baseRequiresSetup || pairingPending,
       cli_agent_ready: Boolean(env.NANOCLAW_DISPLAY_NAME),
       unsupported_provider: managedProvider ? "" : provider,
+      pairing_required: pairingPending,
+      pending_pairing_channels: pendingPairingChannels,
       container_ready: false,
       container_images: [],
       service_managed_by_armorer: true,
@@ -741,11 +759,17 @@ export async function applyNanoclawSetup(agent: string, payload: JsonRecord, opt
       name: `Apply NanoClaw setup for ${agent}`
     }
   });
+  const pendingPairingChannels = enabledChannels.filter((channel) => CHANNEL_REQUIRES_RUNTIME_PAIRING.has(channel));
   return {
     ok: true,
     message: "NanoClaw setup started. Armorer stored provider credentials in Armorer Vault and opened a tracked verification/runtime-start job.",
     job_id: job.job_id,
     agent,
+    owner: nanoclawOwner(agent),
+    owner_alias: agent,
+    target_app: "nanoclaw",
+    pairing_required: pendingPairingChannels.length > 0,
+    pending_pairing_channels: pendingPairingChannels,
     armorer_vault: {
       provider: "armorer",
       secret_keys: nextSecretKeys,
@@ -825,6 +849,7 @@ export async function startNanoclawTelegramPairing(agent: string, options: Setup
         message: "NanoClaw Telegram is paired; repairing paired-user authorization.",
         job_id: job.job_id,
         agent,
+        ...nanoclawOwnerFields(agent, true),
         paired: true,
         paired_groups: pairingStatus.paired_groups,
         authorization_repair_started: true,
@@ -836,6 +861,7 @@ export async function startNanoclawTelegramPairing(agent: string, options: Setup
       ok: true,
       message: "NanoClaw Telegram is already paired.",
       agent,
+      ...nanoclawOwnerFields(agent, false, []),
       paired: true,
       paired_groups: pairingStatus.paired_groups,
       ...diagnosticFields
@@ -877,7 +903,7 @@ export async function startNanoclawTelegramPairing(agent: string, options: Setup
     );
   }
   const started = await runNanoclawTelegramPairingJob(agent, resolved, storage, resolvedConfigDir, options);
-  if (started.response) return { ...started.response, ...diagnosticFields };
+  if (started.response) return { ...started.response, ...nanoclawOwnerFields(agent, true), ...diagnosticFields };
   const job = started.job;
   if (options.waitForCompletion) {
     const postPending = await nanoclawTelegramPendingPairing(resolved.installDir);
@@ -903,6 +929,7 @@ export async function startNanoclawTelegramPairing(agent: string, options: Setup
           : "NanoClaw Telegram pairing completed.",
         job_id: job.job_id,
         agent,
+        ...nanoclawOwnerFields(agent, postAuthorization.needs_repair, postAuthorization.needs_repair ? ["telegram"] : []),
         paired: true,
         paired_groups: postStatus.paired_groups,
         authorization_repair_started: postAuthorization.needs_repair,
@@ -916,6 +943,7 @@ export async function startNanoclawTelegramPairing(agent: string, options: Setup
     message: "NanoClaw Telegram pairing is starting asynchronously. Open a private chat with the bot and send only the 4-digit code shown in the job output.",
     job_id: job.job_id,
     agent,
+    ...nanoclawOwnerFields(agent, true),
     runtime_started: true,
     waiting_for_user: false,
     paired: false,
@@ -1050,13 +1078,13 @@ async function isPortAvailable(port: number): Promise<boolean> {
   });
 }
 
-async function resolveInstalledApp(agent: string, expectedAgentId: string, configDir?: string): Promise<{ ok: true; entry: AppRegistryEntry; installDir: string } | { ok: false; message: string }> {
+export async function resolveInstalledApp(agent: string, expectedAgentId = "", configDir?: string): Promise<{ ok: true; entry: AppRegistryEntry; installDir: string } | { ok: false; message: string }> {
   const alias = String(agent || "").trim();
   if (!alias) return { ok: false, message: "Agent alias is required." };
   const registry = await readRegistry(configDir);
   const entry = registry[alias];
-  if (!entry) return { ok: false, message: `${expectedAgentId} instance '${alias}' is not installed.` };
-  if (String(entry.agent_id || entry.name || "").trim().toLowerCase() !== expectedAgentId) return { ok: false, message: `'${alias}' is not a ${expectedAgentId} instance.` };
+  if (!entry) return { ok: false, message: `${expectedAgentId || "Installed app"} instance '${alias}' is not installed.` };
+  if (expectedAgentId && String(entry.agent_id || entry.name || "").trim().toLowerCase() !== expectedAgentId) return { ok: false, message: `'${alias}' is not a ${expectedAgentId} instance.` };
   const installDir = resolve(String(entry.install_path || ""));
   if (!existsSync(installDir)) return { ok: false, message: `Install path no longer exists: ${installDir}` };
   return { ok: true, entry, installDir };
@@ -1090,6 +1118,20 @@ function isNanoclawSetupJobForInstall(job: JobRecord, installDir: string): boole
   return String(job.type || "") === "nanoclaw_setup" && resolve(String(job.cwd || "")) === resolve(installDir);
 }
 
+function nanoclawOwner(agent: string): JsonRecord {
+  return { type: "installed_agent", alias: agent };
+}
+
+function nanoclawOwnerFields(agent: string, pairingRequired = false, pendingPairingChannels: string[] = pairingRequired ? ["telegram"] : []): JsonRecord {
+  return {
+    owner: nanoclawOwner(agent),
+    owner_alias: agent,
+    target_app: "nanoclaw",
+    pairing_required: pairingRequired,
+    pending_pairing_channels: pendingPairingChannels
+  };
+}
+
 async function activeNanoclawJobForInstall(storage: ArmorerCoreStorage, installDir: string, types: string[]): Promise<JobRecord | null> {
   return latestNanoclawJobForInstall(storage, installDir, types, (job) => ["queued", "running"].includes(String(job.status).toLowerCase()));
 }
@@ -1109,6 +1151,7 @@ function nanoclawSetupJobReuseResponse(agent: string, job: JobRecord, message: s
     message,
     job_id: job.job_id,
     agent,
+    ...nanoclawOwnerFields(agent),
     reused_existing_job: true,
     already_configured: alreadyConfigured,
     job_status: job.status,
@@ -1125,6 +1168,7 @@ function nanoclawTelegramPairingReuseResponse(agent: string, job: JobRecord, pen
     message,
     job_id: job.job_id,
     agent,
+    ...nanoclawOwnerFields(agent, true),
     reused_existing_job: true,
     waiting_for_user: Boolean(pairingCode) && String(job.type || "") === "nanoclaw_telegram_pairing",
     pairing_code: pairingCode,
@@ -1143,6 +1187,7 @@ function nanoclawTelegramPendingResponse(agent: string, pending: JsonRecord, mes
     message,
     job_id: job?.job_id,
     agent,
+    ...nanoclawOwnerFields(agent, true),
     reused_existing_job: Boolean(job),
     waiting_for_user: true,
     pairing_code: stringValue(pending.code),

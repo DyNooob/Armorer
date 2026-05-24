@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -29,6 +30,8 @@ import {
 } from "../dist/index.js";
 
 const cliEntry = new URL("../dist/index.js", import.meta.url).pathname;
+const coreRequire = createRequire(new URL("../../core/package.json", import.meta.url));
+const Database = coreRequire("better-sqlite3");
 
 test("routes former deterministic prompts through the agent boundary", async () => {
   const root = await mkdtemp(join(tmpdir(), "armorer-flue-"));
@@ -95,6 +98,153 @@ test("exposes Armorer Ops tools for lifecycle, setup, vault, channels, and telem
     "armorer_runtime_events"
   ]) {
     assert.equal(tools.includes(name), true, `${name} should be exposed`);
+  }
+});
+
+test("owner-aware channel tools require owner and NanoClaw pairing alias still works", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-flue-owner-tools-"));
+  try {
+    const installDir = join(root, "nanoclaw");
+    await mkdir(installDir, { recursive: true });
+    await writeFile(
+      join(root, "registry.json"),
+      JSON.stringify({
+        nanoclaw: {
+          name: "nanoclaw",
+          install_path: installDir,
+          agent_id: "nanoclaw",
+          install_type: "host-process",
+          app_config_state: { enabled_channels: ["telegram"] }
+        }
+      })
+    );
+    const storage = new ArmorerCoreStorage({ configDir: root });
+    await storage.writeJob({
+      job_id: "running-nanoclaw-telegram-pair",
+      type: "nanoclaw_telegram_pairing",
+      status: "running",
+      phase: "running",
+      message: "Waiting for Telegram pairing.",
+      cwd: installDir,
+      started_at: Date.now() / 1000,
+      recent_output: [
+        "BOT_USERNAME: nanoclawbot",
+        "=== NANOCLAW SETUP: PAIR_TELEGRAM_CODE ===",
+        "CODE: 9317",
+        "=== END ==="
+      ]
+    });
+    const agent = createModelBackedArmorerAgent({ storage, provider: "not-a-real-provider", model: "not-a-real-model", apiKey: "test-key" });
+    const mode = selectAgentMode({ session: { id: "s1", source: "web", metadata: {} }, prompt: "setup telegram for nanoclaw" });
+    const tools = agent.tools(mode);
+
+    for (const name of ["armorer_channels_update", "armorer_telegram_start_pairing", "armorer_telegram_sync", "armorer_telegram_unpair"]) {
+      const tool = tools.find((candidate) => candidate.name === name);
+      assert.ok(tool, `${name} should be exposed`);
+      assert.equal(tool.parameters.required.includes("owner"), true, `${name} should require owner`);
+    }
+
+    const alias = tools.find((candidate) => candidate.name === "armorer_nanoclaw_telegram_pair");
+    assert.ok(alias);
+    const result = JSON.parse(await alias.execute({ agent: "nanoclaw" }));
+    assert.equal(result.ok, true);
+    assert.equal(result.owner.type, "installed_agent");
+    assert.equal(result.owner.alias, "nanoclaw");
+    assert.equal(result.target_app, "nanoclaw");
+    assert.equal(result.pairing_code, "9317");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("NanoClaw setup workflow gates completion on Telegram pairing", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-flue-nanoclaw-pairing-workflow-"));
+  try {
+    const installDir = join(root, "nanoclaw");
+    const dataDir = join(installDir, "data");
+    await mkdir(dataDir, { recursive: true });
+    await writeFile(
+      join(root, "registry.json"),
+      JSON.stringify({
+        nanoclaw: {
+          name: "nanoclaw",
+          install_path: installDir,
+          agent_id: "nanoclaw",
+          install_type: "host-process",
+          app_config_state: {}
+        }
+      })
+    );
+    const storage = new ArmorerCoreStorage({ configDir: root });
+    const agent = createModelBackedArmorerAgent({ storage, provider: "not-a-real-provider", model: "not-a-real-model", apiKey: "test-key" });
+    const draft = {
+      provider: "codex",
+      model: "gpt-5.5",
+      credentialMode: "reuse",
+      enabledChannels: ["telegram"],
+      telegramBotToken: "123456:nanoclawWorkflowTelegramABCDE",
+      displayName: "Operator",
+      timezone: "UTC"
+    };
+
+    const apply = await agent.setupWorkflow("nanoclaw", draft, true);
+    assert.equal(apply.next_action, "apply_setup");
+    assert.equal(apply.apply_allowed, true);
+
+    const store = new ArmorerConfigStore({ configDir: root, secretBackend: "local" });
+    await store.saveToVault("NANOCLAW__TELEGRAM_BOT_TOKEN", draft.telegramBotToken, {
+      description: "NanoClaw Telegram token",
+      aliases: ["TELEGRAM_BOT_TOKEN"]
+    });
+    await writeFile(join(installDir, ".env"), "NANOCLAW_DISPLAY_NAME=Operator\nNANOCLAW_PROVIDER=codex\nNANOCLAW_MODEL=gpt-5.5\nTZ=UTC\n");
+    await writeFile(
+      join(root, "registry.json"),
+      JSON.stringify({
+        nanoclaw: {
+          name: "nanoclaw",
+          install_path: installDir,
+          agent_id: "nanoclaw",
+          install_type: "host-process",
+          channels_enabled: ["telegram"],
+          app_config_state: { enabled_channels: ["telegram"] },
+          vault_provider: "armorer",
+          armorer_vault: {
+            secret_keys: { TELEGRAM_BOT_TOKEN: "NANOCLAW__TELEGRAM_BOT_TOKEN" }
+          }
+        }
+      })
+    );
+    await storage.writeJob({
+      job_id: "running-nanoclaw-telegram-pair",
+      type: "nanoclaw_telegram_pairing",
+      status: "running",
+      phase: "running",
+      message: "Waiting for Telegram pairing.",
+      cwd: installDir,
+      started_at: Date.now() / 1000,
+      recent_output: [
+        "BOT_USERNAME: nanoclawbot",
+        "=== NANOCLAW SETUP: PAIR_TELEGRAM_CODE ===",
+        "CODE: 4421",
+        "=== END ==="
+      ]
+    });
+
+    const pair = await agent.setupWorkflow("nanoclaw", draft, true);
+    assert.equal(pair.next_action, "pair_channel");
+    assert.equal(pair.apply_allowed, false);
+    assert.equal(pair.owner.type, "installed_agent");
+    assert.equal(pair.owner.alias, "nanoclaw");
+    assert.equal(pair.channel, "telegram");
+    assert.equal(pair.pairing.code, "4421");
+    assert.match(pair.waiting_message, /Send code 4421/);
+
+    await seedAuthorizedTelegramPairing(dataDir);
+    const complete = await agent.setupWorkflow("nanoclaw", draft, true);
+    assert.equal(complete.next_action, "setup_complete");
+    assert.equal(complete.setup_complete, true);
+  } finally {
+    await rm(root, { recursive: true, force: true });
   }
 });
 
@@ -483,4 +633,84 @@ async function waitForRunTerminal(configDir, runId) {
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
   throw new Error(`Timed out waiting for agent run ${runId}`);
+}
+
+async function seedAuthorizedTelegramPairing(dataDir) {
+  await writeFile(
+    join(dataDir, "telegram-pairings.json"),
+    JSON.stringify({
+      pairings: [
+        {
+          code: "4421",
+          intent: "main",
+          status: "consumed",
+          consumed: { platformId: "telegram:42", isGroup: false, consumedAt: "2026-05-21T00:00:00.000Z" }
+        }
+      ]
+    })
+  );
+  const db = new Database(join(dataDir, "v2.db"));
+  try {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS users (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        display_name TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS agent_groups (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        folder TEXT NOT NULL UNIQUE,
+        agent_provider TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS messaging_groups (
+        id TEXT PRIMARY KEY,
+        channel_type TEXT NOT NULL,
+        platform_id TEXT NOT NULL,
+        name TEXT,
+        is_group INTEGER DEFAULT 0,
+        unknown_sender_policy TEXT NOT NULL DEFAULT 'strict',
+        created_at TEXT NOT NULL,
+        UNIQUE(channel_type, platform_id)
+      );
+      CREATE TABLE IF NOT EXISTS messaging_group_agents (
+        id TEXT PRIMARY KEY,
+        messaging_group_id TEXT NOT NULL,
+        agent_group_id TEXT NOT NULL,
+        session_mode TEXT DEFAULT 'shared',
+        priority INTEGER DEFAULT 0,
+        created_at TEXT NOT NULL,
+        engage_mode TEXT,
+        engage_pattern TEXT,
+        sender_scope TEXT,
+        ignored_message_policy TEXT,
+        UNIQUE(messaging_group_id, agent_group_id)
+      );
+      CREATE TABLE IF NOT EXISTS user_roles (
+        user_id TEXT NOT NULL,
+        role TEXT NOT NULL,
+        agent_group_id TEXT,
+        granted_by TEXT,
+        granted_at TEXT NOT NULL,
+        PRIMARY KEY (user_id, role, agent_group_id)
+      );
+      CREATE TABLE IF NOT EXISTS agent_group_members (
+        user_id TEXT NOT NULL,
+        agent_group_id TEXT NOT NULL,
+        added_by TEXT,
+        added_at TEXT NOT NULL,
+        PRIMARY KEY (user_id, agent_group_id)
+      );
+    `);
+    db.prepare("INSERT INTO users (id, kind, display_name, created_at) VALUES (?, ?, ?, ?)").run("telegram:42", "telegram", "Operator", "2026-05-21T00:00:00.000Z");
+    db.prepare("INSERT INTO agent_groups (id, name, folder, agent_provider, created_at) VALUES (?, ?, ?, ?, ?)").run("ag-1", "Terminal Agent", "telegram-with-operator", "codex", "2026-05-21T00:00:00.000Z");
+    db.prepare("INSERT INTO messaging_groups (id, channel_type, platform_id, name, is_group, unknown_sender_policy, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)").run("mg-1", "telegram", "telegram:42", "Operator", 0, "request_approval", "2026-05-21T00:00:00.000Z");
+    db.prepare("INSERT INTO messaging_group_agents (id, messaging_group_id, agent_group_id, session_mode, priority, created_at, sender_scope) VALUES (?, ?, ?, ?, ?, ?, ?)").run("mga-1", "mg-1", "ag-1", "shared", 0, "2026-05-21T00:00:00.000Z", "known");
+    db.prepare("INSERT INTO user_roles (user_id, role, agent_group_id, granted_by, granted_at) VALUES (?, ?, ?, ?, ?)").run("telegram:42", "owner", null, "armorer", "2026-05-21T00:00:00.000Z");
+    db.prepare("INSERT INTO agent_group_members (user_id, agent_group_id, added_by, added_at) VALUES (?, ?, ?, ?)").run("telegram:42", "ag-1", "armorer", "2026-05-21T00:00:00.000Z");
+  } finally {
+    db.close();
+  }
 }

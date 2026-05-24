@@ -5,6 +5,8 @@ REPO_URL="${ARMORER_REPO_URL:-https://github.com/ArmorerLabs/Armorer.git}"
 BRANCH="${ARMORER_BRANCH:-main}"
 INSTALL_DIR="${ARMORER_INSTALL_DIR:-$HOME/.armorer/source}"
 VERSION="${ARMORER_VERSION:-stable}"
+VERSION_EXPLICIT="0"
+[ "${ARMORER_VERSION+x}" = "x" ] && VERSION_EXPLICIT="1"
 IMAGE="${ARMORER_IMAGE:-}"
 BIN_DIR="${ARMORER_BIN_DIR:-$HOME/.local/bin}"
 YES="0"
@@ -33,7 +35,7 @@ Usage:
 
 Options:
   --yes          Use safe defaults and avoid prompts.
-  --version V    Launcher/image version. Defaults to stable. Use vX.Y.Z for pinned releases.
+  --version V    Launcher/image version. Defaults to stable. Use beta for the beta channel or vX.Y.Z for pinned releases.
   --image IMAGE  Container image override. Defaults to ghcr.io/armorerlabs/armorer/appliance:<version>.
   --bin-dir DIR  Install the native launcher here. Defaults to ~/.local/bin.
   --port PORT    Local UI port. Defaults to 3000.
@@ -59,6 +61,7 @@ while [ "$#" -gt 0 ]; do
       shift
       [ "$#" -gt 0 ] || fail "--version needs a value"
       VERSION="$1"
+      VERSION_EXPLICIT="1"
       ;;
     --image)
       shift
@@ -112,6 +115,15 @@ while [ "$#" -gt 0 ]; do
   esac
   shift
 done
+
+if [ "$VERSION_EXPLICIT" = "0" ] && [ -n "$IMAGE" ]; then
+  case "$IMAGE" in
+    *:beta|*:experimental|*:experimental-*)
+      VERSION="beta"
+      log "Inferred launcher channel beta from ARMORER_IMAGE=$IMAGE"
+      ;;
+  esac
+fi
 
 case "$(uname -s)" in
   Darwin)
@@ -319,11 +331,37 @@ verify_appliance_health() {
   port="$1"
   tmp="$(mktemp)"
   i=0
+  consecutive=0
+  last_restart_count=""
+  warned_legacy_readyz="0"
   while [ "$i" -lt 60 ]; do
-    if curl -fsS "http://127.0.0.1:$port/api/healthz" -o "$tmp" >/dev/null 2>&1; then
-      rm -f "$tmp"
-      return 0
+    health_tmp="$tmp.health"
+    ready_tmp="$tmp.ready"
+    ready_code="000"
+    if curl -fsS "http://127.0.0.1:$port/api/healthz" -o "$health_tmp" >/dev/null 2>&1; then
+      ready_code="$(curl -sS "http://127.0.0.1:$port/api/readyz" -o "$ready_tmp" -w '%{http_code}' 2>/dev/null || printf '000')"
     fi
+    if [ "$ready_code" = "200" ] || [ "$ready_code" = "404" ]; then
+      if [ "$ready_code" = "404" ] && [ "$warned_legacy_readyz" = "0" ]; then
+        log "Warning: /api/readyz is not available on this appliance version; using /api/healthz compatibility mode."
+        warned_legacy_readyz="1"
+      fi
+      restart_count="$(docker inspect -f '{{.RestartCount}}' armorer 2>/dev/null || printf 'unknown')"
+      if [ "$restart_count" = "$last_restart_count" ]; then
+        consecutive=$((consecutive + 1))
+      else
+        consecutive=1
+        last_restart_count="$restart_count"
+      fi
+      if [ "$consecutive" -ge 2 ]; then
+        rm -f "$tmp" "$health_tmp" "$ready_tmp"
+        return 0
+      fi
+    else
+      consecutive=0
+      cat "$health_tmp" "$ready_tmp" > "$tmp" 2>/dev/null || true
+    fi
+    rm -f "$health_tmp" "$ready_tmp"
     i=$((i + 1))
     sleep 1
   done
