@@ -303,6 +303,12 @@ fn run_container(config: &Config, socket: &DockerSocketMount) -> Result<String, 
         "-v".to_string(),
         format!("{}:/root/.codex", config.codex_addon_dir().display()),
         "-e".to_string(),
+        "ARMORER_CODEX_DIR=/root/.codex".to_string(),
+        "-e".to_string(),
+        "ARMORER_CODEX_LOGIN_HOME=/root".to_string(),
+        "-e".to_string(),
+        "CODEX_HOME=/root/.codex".to_string(),
+        "-e".to_string(),
         format!(
             "ARMORER_HOST_CODEX_DIR={}",
             config.codex_addon_dir().display()

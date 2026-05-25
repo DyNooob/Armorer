@@ -13,6 +13,7 @@ WORKDIR /app
 
 ARG GIT_SHA=unknown
 ARG BUILD_TIME=unknown
+ARG CODEX_CLI_VERSION=0.133.0
 
 ENV PATH="/root/.local/bin:/root/bin:${PATH}"
 
@@ -47,6 +48,7 @@ COPY --from=rust-builder /src/target/release/armorer-gateway /usr/local/bin/armo
 COPY --from=rust-builder /usr/local/cargo/bin/armorer-guard /usr/local/bin/armorer-guard
 
 RUN corepack enable && pnpm install --frozen-lockfile && pnpm build && pnpm --filter armorer-ui-selfhost build
+RUN npm install -g "@openai/codex@${CODEX_CLI_VERSION}" && codex --version
 
 ENV NODE_ENV=production
 ENV PORT=3000

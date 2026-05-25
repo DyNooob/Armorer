@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
+import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { promisify } from "node:util";
 
 import {
   ArmorerConfigStore,
@@ -80,6 +82,8 @@ import {
   runWithRecovery,
 } from "@armorer/core";
 import type { JsonObject } from "@armorer/shared";
+
+const execFileAsync = promisify(execFile);
 
 type ActionName = "install" | "run" | "stop" | "uninstall";
 
@@ -608,13 +612,27 @@ export async function verifyLlmPayload(body: Record<string, unknown>) {
 
 export async function startCodexLoginPayload() {
   const storage = new ArmorerCoreStorage();
-  const loginHome = String(process.env.ARMORER_HOST_CODEX_LOGIN_HOME || process.env.HOME || homedir()).trim() || homedir();
+  const loginHome = String(process.env.ARMORER_CODEX_LOGIN_HOME || process.env.HOME || homedir()).trim() || homedir();
+  const codexHome = String(process.env.ARMORER_CODEX_DIR || join(loginHome, ".codex")).trim();
   const codexBin = String(process.env.ARMORER_CODEX_BIN || "codex").trim() || "codex";
+  try {
+    await execFileAsync(codexBin, ["--version"], {
+      env: { ...process.env, HOME: loginHome, CODEX_HOME: codexHome },
+      timeout: 5000
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return {
+      ok: false,
+      auth_url: "https://auth.openai.com/codex/device",
+      message: `Codex CLI is not available in this Armorer appliance. Reinstall the latest beta image and try again. (${message})`
+    };
+  }
   const result = await new ArmorerJobRunner(storage).runCommandJob({
     type: "codex_login",
     command: [codexBin, "login", "--device-auth"],
     description: "Starting Codex device authentication.",
-    env: { HOME: loginHome },
+    env: { HOME: loginHome, CODEX_HOME: codexHome },
     waitForCompletion: false,
   });
   return {

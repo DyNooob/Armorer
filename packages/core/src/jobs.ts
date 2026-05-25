@@ -70,6 +70,7 @@ export class ArmorerJobRunner {
     return new Promise((resolve) => {
       let resolved = false;
       let closed = false;
+      let spawnFailed = false;
       let writeQueue = Promise.resolve();
       const finish = (result: CommandJobResult) => {
         if (resolved) return;
@@ -119,6 +120,7 @@ export class ArmorerJobRunner {
       child.stdout?.on("data", append);
       child.stderr?.on("data", append);
       child.on("error", async (error) => {
+        spawnFailed = true;
         closed = true;
         clearInterval(heartbeat);
         await writeQueue.catch(() => undefined);
@@ -142,6 +144,7 @@ export class ArmorerJobRunner {
         finish(result);
       });
       child.on("close", async (code) => {
+        if (spawnFailed) return;
         closed = true;
         clearInterval(heartbeat);
         await writeQueue.catch(() => undefined);

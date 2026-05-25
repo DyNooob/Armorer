@@ -91,10 +91,12 @@ export function codexAuthStatus(now = Date.now()): CodexAuthStatus {
 export function codexHostAuthEnv(): Record<string, string> {
   const out: Record<string, string> = {};
   const dir = codexAuthDir();
-  if (dir) {
-    out.ARMORER_HOST_CODEX_DIR = dir;
-    out.CODEX_HOME = dir;
-  }
+  const hostDir = String(process.env.ARMORER_HOST_CODEX_DIR || "").trim();
+  const hostLoginHome = String(process.env.ARMORER_HOST_CODEX_LOGIN_HOME || "").trim();
+  if (hostDir) out.ARMORER_HOST_CODEX_DIR = hostDir;
+  else if (dir) out.ARMORER_HOST_CODEX_DIR = dir;
+  if (hostLoginHome) out.ARMORER_HOST_CODEX_LOGIN_HOME = hostLoginHome;
+  if (dir) out.CODEX_HOME = dir;
   for (const key of CODEX_AUTH_ENV_KEYS) {
     const value = String(process.env[key] || "").trim();
     if (value) out[key] = value;
@@ -122,12 +124,14 @@ export async function readCodexAccessToken(): Promise<string> {
 }
 
 function codexAuthDirCandidates(): string[] {
-  const explicitCandidates = [
+  const candidates = [
+    process.env.ARMORER_CODEX_DIR,
     process.env.ARMORER_HOST_CODEX_DIR,
     process.env.CODEX_HOME,
-    process.env.ARMORER_HOST_CODEX_LOGIN_HOME ? join(process.env.ARMORER_HOST_CODEX_LOGIN_HOME, ".codex") : ""
+    process.env.ARMORER_CODEX_LOGIN_HOME ? join(process.env.ARMORER_CODEX_LOGIN_HOME, ".codex") : "",
+    process.env.ARMORER_HOST_CODEX_LOGIN_HOME ? join(process.env.ARMORER_HOST_CODEX_LOGIN_HOME, ".codex") : "",
+    join(homedir(), ".codex")
   ].map((candidate) => String(candidate || "").trim()).filter(Boolean);
-  const candidates = explicitCandidates.length > 0 ? explicitCandidates : [join(homedir(), ".codex")];
   return Array.from(new Set(candidates));
 }
 
@@ -220,8 +224,11 @@ function base64UrlToBase64(value: string): string {
 function authSourceLabel(dir: string): string {
   const normalized = String(dir || "").trim();
   if (normalized === join(homedir(), ".codex")) return "auth_file";
+  if (normalized === String(process.env.ARMORER_CODEX_DIR || "").trim()) return "ARMORER_CODEX_DIR";
   if (normalized === String(process.env.ARMORER_HOST_CODEX_DIR || "").trim()) return "ARMORER_HOST_CODEX_DIR";
   if (normalized === String(process.env.CODEX_HOME || "").trim()) return "CODEX_HOME";
+  const containerLoginHome = String(process.env.ARMORER_CODEX_LOGIN_HOME || "").trim();
+  if (containerLoginHome && normalized === join(containerLoginHome, ".codex")) return "ARMORER_CODEX_LOGIN_HOME";
   const loginHome = String(process.env.ARMORER_HOST_CODEX_LOGIN_HOME || "").trim();
   if (loginHome && normalized === join(loginHome, ".codex")) return "ARMORER_HOST_CODEX_LOGIN_HOME";
   return normalized || "auth_file";

@@ -501,6 +501,20 @@ test("records failed command jobs", async () => {
   assert.equal(job.returncode, 7);
 });
 
+test("preserves spawn errors for missing command jobs", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-job-missing-command-"));
+  const storage = new ArmorerCoreStorage({ configDir: root });
+  const result = await new ArmorerJobRunner(storage).runCommandJob({
+    type: "smoke",
+    command: ["armorer-definitely-missing-command-for-test"]
+  });
+  const job = await storage.readJob(result.job_id);
+  assert.equal(result.ok, false);
+  assert.equal(job.status, "failed");
+  assert.match(job.message, /spawn armorer-definitely-missing-command-for-test ENOENT/);
+  assert.match(job.result.error, /ENOENT/);
+});
+
 test("keeps silent running command jobs fresh with heartbeats", async () => {
   const root = await mkdtemp(join(tmpdir(), "armorer-job-"));
   const storage = new ArmorerCoreStorage({
