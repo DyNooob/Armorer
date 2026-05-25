@@ -104,6 +104,7 @@ const NANOCLAW_DEFAULT_MODELS: Record<string, string> = {
 };
 
 const NANOCLAW_ARMORER_MANAGED_PROVIDERS = new Set(["codex", "claude"]);
+const NANOCLAW_CREDENTIAL_GATEWAY = "armorer_vault";
 const CHANNEL_REQUIRES_RUNTIME_PAIRING = new Set(["telegram"]);
 
 const NANOCLAW_PROVIDER_SECRET_ROUTES: Record<string, {
@@ -410,7 +411,7 @@ export async function nanoclawSetupSummary(agent: string, options: SetupOptions 
   const provider = String(env.NANOCLAW_PROVIDER || env.PROVIDER || "codex").trim().toLowerCase();
   const managedProvider = NANOCLAW_ARMORER_MANAGED_PROVIDERS.has(provider);
   const model = String(env.NANOCLAW_MODEL || env.MODEL || NANOCLAW_DEFAULT_MODELS[provider] || "").trim();
-  const credentialGateway = "armorer_vault";
+  const credentialGateway = NANOCLAW_CREDENTIAL_GATEWAY;
   const providerRoute = NANOCLAW_PROVIDER_SECRET_ROUTES[provider];
   const reusableProviderKey = providerRoute && !secretKeys[providerRoute.key] ? await reusableVaultSecretKey(store, providerRoute.key, agent) : "";
   const reusableTelegramKey = !secretKeys.TELEGRAM_BOT_TOKEN ? await reusableVaultSecretKey(store, "TELEGRAM_BOT_TOKEN", agent) : "";
@@ -556,6 +557,19 @@ export async function applyNanoclawSetup(agent: string, payload: JsonRecord, opt
   }
   const displayName = String(payload.displayName || "").trim();
   if (!displayName) return { ok: false, message: "Tell NanoClaw what to call you before applying setup." };
+  const credentialGateway = normalizeNanoclawCredentialGateway(payload.credentialGateway);
+  if (payload.onecliUrl !== undefined) {
+    return {
+      ok: false,
+      message: "NanoClaw setup is managed through Armorer Vault. OneCLI URLs are legacy and are not accepted by Armorer-managed setup."
+    };
+  }
+  if (!credentialGateway) {
+    return {
+      ok: false,
+      message: "NanoClaw setup is managed through Armorer Vault. Choose Armorer Vault for credentials instead of OneCLI."
+    };
+  }
   const provider = String(payload.provider || "codex").trim().toLowerCase();
   if (!NANOCLAW_ARMORER_MANAGED_PROVIDERS.has(provider)) {
     return {
@@ -592,7 +606,6 @@ export async function applyNanoclawSetup(agent: string, payload: JsonRecord, opt
     PROVIDER: provider,
     NANOCLAW_MODEL: model,
     MODEL: model,
-    ONECLI_URL: String(payload.onecliUrl || "http://127.0.0.1:10254").trim(),
     TZ: String(payload.timezone || "UTC").trim(),
     WEBHOOK_PORT: String(await resolveNanoclawWebhookPort(resolved.installDir, payload.webhookPort)),
     ...observabilityEnvForAgent({
@@ -655,7 +668,7 @@ export async function applyNanoclawSetup(agent: string, payload: JsonRecord, opt
     agentName: envWrites.NANOCLAW_AGENT_NAME,
     provider,
     model,
-    onecliUrl: envWrites.ONECLI_URL,
+    credentialGateway,
     timezone: envWrites.TZ,
     webhookPort: envWrites.WEBHOOK_PORT,
     enabledChannels: [...enabledChannels].sort(),
@@ -687,6 +700,7 @@ export async function applyNanoclawSetup(agent: string, payload: JsonRecord, opt
     "OPENAI_API_KEY",
     "OPENROUTER_API_KEY",
     "MINIMAX_API_KEY",
+    "ONECLI_URL",
     ...Object.values(channelSecretPayloadKeys)
   ]);
   const updatedEntry: AppRegistryEntry = {
@@ -698,6 +712,7 @@ export async function applyNanoclawSetup(agent: string, payload: JsonRecord, opt
       ...(recordValue(entry.app_config_state) || {}),
       primary_provider: provider,
       default_model: model,
+      credential_gateway: credentialGateway,
       enabled_channels: enabledChannels,
       nanoclaw_setup_signature: setupSignature,
       nanoclaw_setup_status: "running"
@@ -725,7 +740,7 @@ export async function applyNanoclawSetup(agent: string, payload: JsonRecord, opt
       "set -euo pipefail",
       "printf '%s\\n' '[armorer] NanoClaw setup saved. Verifying provider/runtime pieces...'",
       provider === "codex" ? nanoclawProviderAddonScript("codex") : "printf '%s\\n' '[armorer] Native provider does not require an add-on build.'",
-      nanoclawEnsureOneCliScript(envWrites.ONECLI_URL),
+      "printf '%s\\n' '[armorer] Using Armorer Vault for NanoClaw credentials.'",
       provider === "codex" ? "printf '%s\\n' '[armorer] Container image prepared by Codex provider add-on.'" : nanoclawEnsureContainerScript(),
       nanoclawEnsureCliAgentScript(displayName, envWrites.NANOCLAW_AGENT_NAME),
       nanoclawSyncProviderScript(provider, model, envWrites.NANOCLAW_AGENT_NAME),
@@ -984,7 +999,6 @@ async function runNanoclawTelegramPairingJob(
     "export TELEGRAM_BOT_TOKEN=\"${TELEGRAM_BOT_TOKEN:-$(read_env TELEGRAM_BOT_TOKEN)}\"",
     "[ -n \"$TELEGRAM_BOT_TOKEN\" ] || { printf '%s\\n' '[armorer] TELEGRAM_BOT_TOKEN is missing.' >&2; exit 2; }",
     "export WEBHOOK_PORT=\"${WEBHOOK_PORT:-$(read_env WEBHOOK_PORT)}\"",
-    "export ONECLI_URL=\"${ONECLI_URL:-$(read_env ONECLI_URL)}\"",
     "export NANOCLAW_PROVIDER=\"${NANOCLAW_PROVIDER:-$(read_env NANOCLAW_PROVIDER)}\"",
     "export PROVIDER=\"${NANOCLAW_PROVIDER:-$(read_env PROVIDER)}\"",
     "export NANOCLAW_MODEL=\"${NANOCLAW_MODEL:-$(read_env NANOCLAW_MODEL)}\"",
@@ -1344,6 +1358,12 @@ function normalizeNanoclawSetupPayload(payload: JsonRecord): JsonRecord {
   return out;
 }
 
+function normalizeNanoclawCredentialGateway(value: unknown): "armorer_vault" | null {
+  const normalized = String(value || NANOCLAW_CREDENTIAL_GATEWAY).trim().toLowerCase().replace(/-/g, "_");
+  if (!normalized || normalized === NANOCLAW_CREDENTIAL_GATEWAY || normalized === "armorer") return NANOCLAW_CREDENTIAL_GATEWAY;
+  return null;
+}
+
 function scopedKey(scope: string, key: string): string {
   const normalizedScope = String(scope || "").toUpperCase().replace(/[^A-Z0-9]+/g, "_").replace(/^_+|_+$/g, "");
   const normalizedKey = String(key || "").toUpperCase().replace(/[^A-Z0-9_]+/g, "_").replace(/^_+|_+$/g, "");
@@ -1640,7 +1660,6 @@ async function nanoclawRuntimeEnvForEntry(entry: AppRegistryEntry, storage?: Arm
     "NANOCLAW_MODEL",
     "PROVIDER",
     "MODEL",
-    "ONECLI_URL",
     "CODEX_MODEL",
     "ARMORER_OBSERVABILITY_ENDPOINT",
     "ARMORER_AGENT_ID",
@@ -2029,35 +2048,6 @@ function nanoclawSyncProviderScript(provider: string, model: string, assistantNa
     "db.prepare(\"update container_configs set provider = ?, model = ?, assistant_name = coalesce(nullif(assistant_name, ''), ?), updated_at = datetime('now')\").run(provider, model, assistantName);",
     "console.log(`[armorer] Synced NanoClaw groups to provider=${provider} model=${model || 'default'}.`);",
     "NODE"
-  ].join("\n");
-}
-
-function nanoclawEnsureOneCliScript(onecliUrl: string): string {
-  const url = String(onecliUrl || "http://127.0.0.1:10254").trim();
-  const defaultLocalUrl = "http://127.0.0.1:10254";
-  return [
-    `onecli_url=${shellQuote(url)}`,
-    "if node --input-type=module <<'NODE'",
-    `const url = ${JSON.stringify(url)};`,
-    "const controller = new AbortController();",
-    "const timer = setTimeout(() => controller.abort(), 3000);",
-    "try {",
-    "  const res = await fetch(`${url.replace(/\\/+$/, '')}/api/health`, { signal: controller.signal });",
-    "  process.exit(res.ok ? 0 : 42);",
-    "} catch {",
-    "  process.exit(42);",
-    "} finally {",
-    "  clearTimeout(timer);",
-    "}",
-    "NODE",
-    "then",
-    "  printf '%s\\n' '[armorer] OneCLI gateway is reachable.'",
-    "else",
-    "  printf '%s\\n' '[armorer] Preparing OneCLI gateway for NanoClaw...'",
-    url && url !== defaultLocalUrl
-      ? `  pnpm exec tsx setup/index.ts --step onecli --remote-url "$onecli_url"`
-      : "  pnpm exec tsx setup/index.ts --step onecli",
-    "fi"
   ].join("\n");
 }
 

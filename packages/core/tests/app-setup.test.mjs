@@ -71,6 +71,9 @@ test("NanoClaw setup stores provider credentials in Armorer Vault", async () => 
     assert.equal(applied.armorer_vault.secret_keys.ANTHROPIC_API_KEY, "NANOCLAW__ANTHROPIC_API_KEY");
     const setupJob = await storage.readJob(applied.job_id);
     assert.ok(setupJob);
+    assert.match(setupJob.command, /Using Armorer Vault for NanoClaw credentials/);
+    assert.doesNotMatch(setupJob.command, /setup\/index\.ts --step onecli/);
+    assert.doesNotMatch(setupJob.command, /ONECLI_URL/);
     assert.match(setupJob.command, /armorer_wait_nanoclaw_socket/);
     assert.match(setupJob.command, /ARMORER_NANOCLAW_NODE_RESOLVED.*node.*dist\/index\.js/);
     assert.match(setupJob.command, /armorer_verify_native/);
@@ -82,13 +85,74 @@ test("NanoClaw setup stores provider credentials in Armorer Vault", async () => 
 
     const env = await readFile(join(installDir, ".env"), "utf8");
     assert.doesNotMatch(env, /ANTHROPIC_API_KEY=/);
+    assert.doesNotMatch(env, /ONECLI_URL=/);
     assert.doesNotMatch(env, /sk-ant-test/);
 
     const registry = await readRegistry(configDir);
     assert.equal(registry.nanoclaw.vault_provider, "armorer");
+    assert.equal(registry.nanoclaw.app_config_state.credential_gateway, "armorer_vault");
     assert.equal(registry.nanoclaw.armorer_vault.secret_keys.ANTHROPIC_API_KEY, "NANOCLAW__ANTHROPIC_API_KEY");
     const vaultFile = await readFile(join(configDir, "armorer-vault.json"), "utf8");
     assert.doesNotMatch(vaultFile, /sk-ant-test/);
+  } finally {
+    await sleep(100);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("NanoClaw setup rejects OneCLI credential gateway inputs", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-nanoclaw-reject-onecli-"));
+  try {
+    const configDir = join(root, "config");
+    const installDir = join(root, "nanoclaw");
+    await mkdir(configDir, { recursive: true });
+    await mkdir(installDir, { recursive: true });
+    await writeFile(
+      join(configDir, "registry.json"),
+      JSON.stringify({
+        nanoclaw: {
+          name: "nanoclaw",
+          install_path: installDir,
+          agent_id: "nanoclaw",
+          install_type: "host-process",
+          app_config_state: {}
+        }
+      })
+    );
+
+    const storage = new ArmorerCoreStorage({ configDir });
+    const onecliGateway = await applyNanoclawSetup(
+      "nanoclaw",
+      {
+        displayName: "Operator",
+        agentName: "Terminal Agent",
+        provider: "codex",
+        model: "gpt-5.5",
+        credentialGateway: "onecli"
+      },
+      { configDir, storage, waitForCompletion: true }
+    );
+    assert.equal(onecliGateway.ok, false);
+    assert.match(onecliGateway.message, /Armorer Vault/);
+    assert.match(onecliGateway.message, /OneCLI/);
+
+    const onecliUrl = await applyNanoclawSetup(
+      "nanoclaw",
+      {
+        displayName: "Operator",
+        agentName: "Terminal Agent",
+        provider: "codex",
+        model: "gpt-5.5",
+        credentialGateway: "armorer_vault",
+        onecliUrl: "http://127.0.0.1:10254"
+      },
+      { configDir, storage, waitForCompletion: true }
+    );
+    assert.equal(onecliUrl.ok, false);
+    assert.match(onecliUrl.message, /OneCLI URLs are legacy/);
+    await assert.rejects(readFile(join(installDir, ".env"), "utf8"));
+    const jobs = await storage.listJobs();
+    assert.equal(jobs.length, 0);
   } finally {
     await sleep(100);
     await rm(root, { recursive: true, force: true });
@@ -263,7 +327,7 @@ test("NanoClaw setup skips a completed same-config setup without explicit new se
       agentName: "Terminal Agent",
       provider: "codex",
       model: "gpt-5.4-mini",
-      onecliUrl: "http://127.0.0.1:10254",
+      credentialGateway: "armorer_vault",
       timezone: "UTC",
       webhookPort,
       enabledChannels: [],

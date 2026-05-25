@@ -1965,7 +1965,7 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
       },
       {
         name: "armorer_apply_nanoclaw_setup",
-        description: "Apply NanoClaw setup after display name, provider, model, credentials, channels, and skill choices are known. Ask the user for missing values first and present a final review before calling this tool.",
+        description: "Apply NanoClaw setup after display name, provider, model, credentials, channels, and skill choices are known. This tool uses Armorer Vault for credentials; do not pass OneCLI credential gateway fields. Ask the user for missing values first and present a final review before calling this tool.",
         parameters: Type.Object({ agent: Type.String(), payload: Type.Any() }),
         execute: async (args) => {
           const agent = requiredArg(args, "agent");
@@ -2422,6 +2422,7 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
       agentName: stringValue(draft.agentName || draft.agent_name) || stringValue(defaults.agent_name) || "Terminal Agent",
       provider,
       model,
+      credentialGateway: "armorer_vault",
       enabledChannels: draftChannels,
       timezone,
       ...(draft.telegramBotToken || draft.telegram_bot_token ? { telegramBotToken: stringValue(draft.telegramBotToken || draft.telegram_bot_token) } : {})
@@ -2654,6 +2655,7 @@ function systemPrompt(mode: AgentMode, context: PromptContext): string {
     "Treat app install/setup as full Armorer control-plane bootstrap when the user asks for a complete or working install: Guard enabled as an MCP proxy, Armorer Vault initialized and healthy, container runtime ready when the app needs containers, app setup applied, runtime started, and health verified.",
     "For starting or restarting an installed app, use armorer_run_agent first so Armorer injects the correct runtime environment. Only use bash to start an app if the lifecycle tool is unavailable or has already failed with evidence you can repair.",
     "For complete NanoClaw setup, inspect armorer_guard_status, armorer_vault_runtime, armorer_container_runtime_status, and armorer_agent_setup_summary; call armorer_guard_ensure and armorer_vault_ensure when those layers are not ready.",
+    "NanoClaw credentials must go through Armorer Vault. Do not configure OneCLI, do not pass onecliUrl, and do not use OneCLI as a credential gateway for Armorer-managed NanoClaw setup.",
     "NanoClaw itself runs as an Armorer-managed host process, but its agents depend on containerization. Before claiming NanoClaw is ready, ensure the setup job has built or verified the provider/container pieces, then verify the daemon/socket/runtime status.",
     "For Codex-backed NanoClaw setup, armorer_apply_nanoclaw_setup is the normal path: it saves setup, builds/verifies the Codex provider/container pieces, creates the CLI agent, starts the daemon, and opens a tracked setup job. Do not treat a standalone provider add-on job as completed setup.",
     "If Docker or another required host dependency is missing, explain the blocker and the exact smallest user action needed; continue automatically after the user fixes it.",

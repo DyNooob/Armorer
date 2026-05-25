@@ -323,7 +323,6 @@ async function runtimeEnvForApp(app: AppRegistryEntry, storage?: ArmorerCoreStor
     "NANOCLAW_MODEL",
     "PROVIDER",
     "MODEL",
-    "ONECLI_URL",
     "CODEX_MODEL",
     "ARMORER_OBSERVABILITY_ENDPOINT",
     "ARMORER_AGENT_ID",
