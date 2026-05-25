@@ -195,7 +195,10 @@ impl Config {
 fn start(config: &Config) -> Result<(), String> {
     ensure_docker()?;
     ensure_dirs(config)?;
-    import_existing_codex_auth(config)?;
+    if let Err(error) = import_existing_codex_auth(config) {
+        eprintln!("Warning: could not import existing Codex auth: {error}");
+        eprintln!("Armorer will still start; use the Codex setup button in the UI if model auth is needed.");
+    }
     let sockets = docker_socket_mounts()?;
     let host_engine = docker_engine_fingerprint()?;
 
@@ -749,6 +752,9 @@ fn import_existing_codex_auth(config: &Config) -> Result<(), String> {
         return Ok(());
     }
     let source_auth = source.join("auth.json");
+    if !source_auth.exists() {
+        return Ok(());
+    }
     let target_auth = target.join("auth.json");
     let should_sync = !target_auth.exists()
         || source_newer_than_target(&source_auth, &target_auth)
@@ -756,27 +762,38 @@ fn import_existing_codex_auth(config: &Config) -> Result<(), String> {
     if !should_sync {
         return Ok(());
     }
-    copy_dir_contents(&source, &target, true)
+    fs::create_dir_all(&target)
+        .map_err(|error| format!("failed to create {}: {error}", target.display()))?;
+    copy_auth_file(&source_auth, &target_auth)
         .map_err(|error| format!("failed to import existing Codex auth: {error}"))
 }
 
-fn copy_dir_contents(
-    source: &Path,
-    target: &Path,
-    overwrite_existing: bool,
-) -> std::io::Result<()> {
-    fs::create_dir_all(target)?;
-    for entry in fs::read_dir(source)? {
-        let entry = entry?;
-        let source_path = entry.path();
-        let target_path = target.join(entry.file_name());
-        let metadata = entry.metadata()?;
-        if metadata.is_dir() {
-            copy_dir_contents(&source_path, &target_path, overwrite_existing)?;
-        } else if metadata.is_file() && (overwrite_existing || !target_path.exists()) {
-            fs::copy(&source_path, &target_path)?;
+fn copy_auth_file(source: &Path, target: &Path) -> std::io::Result<()> {
+    match fs::copy(source, target) {
+        Ok(_) => {}
+        Err(first_error) => {
+            if target.exists() {
+                fs::remove_file(target)?;
+                fs::copy(source, target)?;
+            } else {
+                return Err(first_error);
+            }
         }
     }
+    restrict_owner_read_write(target)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn restrict_owner_read_write(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut permissions = fs::metadata(path)?.permissions();
+    permissions.set_mode(0o600);
+    fs::set_permissions(path, permissions)
+}
+
+#[cfg(not(unix))]
+fn restrict_owner_read_write(_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
@@ -1630,6 +1647,38 @@ mod tests {
         assert_eq!(sockets.len(), 1);
         assert_eq!(sockets[0].source, fs::canonicalize(explicit).unwrap());
         assert!(sockets[0].explicit);
+    }
+
+    #[test]
+    fn copy_auth_file_overwrites_auth_without_copying_codex_tree() {
+        let dir = PathBuf::from(format!("/tmp/al-{}-copy-auth", std::process::id()));
+        let source_dir = dir.join("source");
+        let target_dir = dir.join("target");
+        fs::create_dir_all(&source_dir).unwrap();
+        fs::create_dir_all(&target_dir).unwrap();
+        let source_auth = source_dir.join("auth.json");
+        let source_session = source_dir.join("session.json");
+        let target_auth = target_dir.join("auth.json");
+        fs::write(&source_auth, "{\"access_token\":\"new\"}\n").unwrap();
+        fs::write(&source_session, "do not copy").unwrap();
+        fs::write(&target_auth, "{\"access_token\":\"old\"}\n").unwrap();
+
+        copy_auth_file(&source_auth, &target_auth).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(&target_auth).unwrap(),
+            "{\"access_token\":\"new\"}\n"
+        );
+        assert!(!target_dir.join("session.json").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&target_auth).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
