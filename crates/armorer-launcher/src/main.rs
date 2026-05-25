@@ -143,6 +143,17 @@ impl Config {
             index += 1;
         }
 
+        if !image_explicit {
+            if let Some(saved_image) = appliance_state_field_path(
+                &data_dir.join("appliance-state.json"),
+                "configured_image",
+            )
+            .filter(|value| !value.trim().is_empty())
+            {
+                image = saved_image;
+            }
+        }
+
         Ok(Self {
             image,
             image_explicit,
@@ -1481,7 +1492,11 @@ fn write_appliance_state(config: &Config) -> Result<(), String> {
 }
 
 fn appliance_state_field(config: &Config, field: &str) -> Option<String> {
-    fs::read_to_string(config.state_file())
+    appliance_state_field_path(&config.state_file(), field)
+}
+
+fn appliance_state_field_path(path: &Path, field: &str) -> Option<String> {
+    fs::read_to_string(path)
         .ok()
         .and_then(|text| json_string_field(&text, field))
 }
@@ -1887,6 +1902,36 @@ mod tests {
     }
 
     #[test]
+    fn config_uses_saved_image_when_image_is_not_explicit() {
+        let dir = PathBuf::from(format!("/tmp/al-{}-config-state", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("appliance-state.json"),
+            "{\"configured_image\":\"ghcr.io/armorerlabs/armorer/appliance:beta\"}",
+        )
+        .unwrap();
+        let config =
+            Config::from_args(&["--home".into(), dir.to_string_lossy().into_owned()]).unwrap();
+        assert_eq!(config.image, "ghcr.io/armorerlabs/armorer/appliance:beta");
+        assert!(!config.image_explicit);
+
+        let explicit = Config::from_args(&[
+            "--home".into(),
+            dir.to_string_lossy().into_owned(),
+            "--image".into(),
+            "ghcr.io/armorerlabs/armorer/appliance:v1.2.3".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            explicit.image,
+            "ghcr.io/armorerlabs/armorer/appliance:v1.2.3"
+        );
+        assert!(explicit.image_explicit);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn derives_install_channel_from_image_tag() {
         assert_eq!(
             version_from_image("ghcr.io/armorerlabs/armorer/appliance:beta"),
@@ -1913,10 +1958,15 @@ mod tests {
 
     #[test]
     fn keeps_default_image_stable() {
-        let config = Config::from_args(&[]).unwrap();
+        let dir = PathBuf::from(format!("/tmp/al-{}-default-state", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let config =
+            Config::from_args(&["--home".into(), dir.to_string_lossy().into_owned()]).unwrap();
         assert_eq!(config.image, DEFAULT_IMAGE);
         assert!(!config.image_explicit);
         assert_eq!(config.container, DEFAULT_CONTAINER);
         assert_eq!(config.port, DEFAULT_PORT);
+        let _ = fs::remove_dir_all(dir);
     }
 }
