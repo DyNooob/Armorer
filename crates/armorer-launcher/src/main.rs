@@ -5,7 +5,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(unix)]
 use std::os::unix::fs::FileTypeExt;
@@ -236,9 +236,6 @@ fn start(config: &Config) -> Result<(), String> {
             Err(error) => {
                 let _ = docker(["rm", "-f", &config.container]);
                 failures.push(format!("{}: docker run failed: {error}", socket.label));
-                if socket.explicit {
-                    break;
-                }
                 continue;
             }
         }
@@ -253,9 +250,6 @@ fn start(config: &Config) -> Result<(), String> {
                 print_start_diagnostics(config, &error);
                 let _ = docker(["rm", "-f", &config.container]);
                 failures.push(format!("{}: {error}", socket.label));
-                if socket.explicit {
-                    break;
-                }
             }
         }
     }
@@ -346,7 +340,7 @@ fn running_container_ready(
         }
     }
     verify_container_config(config)?;
-    verify_mount_liveness(&config.container)?;
+    verify_mount_liveness(config)?;
     verify_nested_docker(&config.container, host_engine)?;
     let health = http_get_healthz(config)?;
     if health.status != 200 {
@@ -381,7 +375,7 @@ fn wait_for_appliance_ready(
             return Err("Armorer container exited during startup".to_string());
         }
 
-        match verify_mount_liveness(&config.container) {
+        match verify_mount_liveness(config) {
             Ok(_) => {}
             Err(error) => {
                 last_error = error;
@@ -493,7 +487,7 @@ fn logs(config: &Config, follow: bool) -> Result<(), String> {
     if !container_exists(&config.container)? {
         return Err("Armorer container does not exist. Run 'armorer start' first.".to_string());
     }
-    let mut command = Command::new("docker");
+    let mut command = docker_command();
     command.arg("logs");
     if let Some(tail) = config.log_tail {
         command.arg("--tail").arg(tail.to_string());
@@ -665,7 +659,7 @@ fn doctor(config: &Config) -> Result<(), String> {
                 .map(|value| truncate(&value, 2000))
                 .unwrap_or_else(|_| "legacy install: no appliance-state.json yet".to_string())
         );
-        match verify_mount_liveness(&config.container) {
+        match verify_mount_liveness(config) {
             Ok(detail) => check("Container config mount", true, &detail, &mut failed),
             Err(error) => check("Container config mount", false, &error, &mut failed),
         }
@@ -893,7 +887,7 @@ fn ensure_docker() -> Result<(), String> {
 }
 
 fn docker<const N: usize>(args: [&str; N]) -> Result<String, String> {
-    let output = Command::new("docker")
+    let output = docker_command()
         .args(args)
         .output()
         .map_err(|error| format!("failed to run docker: {error}"))?;
@@ -904,7 +898,7 @@ fn docker<const N: usize>(args: [&str; N]) -> Result<String, String> {
 }
 
 fn docker_owned(args: Vec<String>) -> Result<String, String> {
-    let output = Command::new("docker")
+    let output = docker_command()
         .args(args)
         .output()
         .map_err(|error| format!("failed to run docker: {error}"))?;
@@ -915,7 +909,7 @@ fn docker_owned(args: Vec<String>) -> Result<String, String> {
 }
 
 fn docker_exec_output(container: &str, args: &[&str]) -> Result<String, String> {
-    let output = Command::new("docker")
+    let output = docker_command()
         .arg("exec")
         .arg(container)
         .args(args)
@@ -935,8 +929,23 @@ fn command_error(stdout: &[u8], stderr: &[u8]) -> String {
     String::from_utf8_lossy(stdout).trim().to_string()
 }
 
+fn docker_command() -> Command {
+    let mut command = Command::new("docker");
+    if env::var_os("DOCKER_HOST").is_none() {
+        if let Some(socket) = env::var("ARMORER_DOCKER_SOCKET")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+        {
+            command.env("DOCKER_HOST", format!("unix://{socket}"));
+            command.env_remove("DOCKER_CONTEXT");
+        }
+    }
+    command
+}
+
 fn container_exists(name: &str) -> Result<bool, String> {
-    let status = Command::new("docker")
+    let status = docker_command()
         .args(["inspect", name])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -1041,6 +1050,13 @@ fn docker_engine_fingerprint() -> Result<String, String> {
     ])
 }
 
+fn unix_millis() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or(0)
+}
+
 fn verify_nested_docker(container: &str, host_engine: &str) -> Result<String, String> {
     let nested = docker_exec_output(
         container,
@@ -1059,16 +1075,52 @@ fn verify_nested_docker(container: &str, host_engine: &str) -> Result<String, St
     Ok(nested)
 }
 
-fn verify_mount_liveness(container: &str) -> Result<String, String> {
+fn verify_mount_liveness(config: &Config) -> Result<String, String> {
+    let marker = format!(
+        ".armorer-mount-check-{}-{}",
+        std::process::id(),
+        unix_millis()
+    );
+    let host_marker = config.data_dir.join(&marker);
+    fs::write(&host_marker, "host")
+        .map_err(|error| format!("failed to write host mount marker: {error}"))?;
+
+    let container_marker = format!("/root/.armorer/{marker}");
+    let read_script = format!(
+        "test -d /root/.armorer && test -w /root/.armorer && test \"$(cat {container_marker} 2>/dev/null)\" = host"
+    );
+    let read_result = docker_exec_output(&config.container, &["sh", "-lc", &read_script]);
+    if let Err(error) = read_result {
+        let _ = fs::remove_file(&host_marker);
+        return Err(format!(
+            "config mount is not visible from host to appliance: {error}"
+        ));
+    }
+
+    let write_script = format!("printf container > {container_marker}");
+    let write_result = docker_exec_output(&config.container, &["sh", "-lc", &write_script]);
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&host_marker);
+        return Err(format!(
+            "config mount is not writable from appliance to host: {error}"
+        ));
+    }
+
+    let host_value = fs::read_to_string(&host_marker).unwrap_or_default();
+    let _ = fs::remove_file(&host_marker);
+    if host_value != "container" {
+        return Err("config mount writes do not round-trip between appliance and host".to_string());
+    }
+
     docker_exec_output(
-        container,
+        &config.container,
         &[
             "sh",
             "-lc",
-            "test -d /root/.armorer && test -w /root/.armorer && source=$(findmnt -T /root/.armorer -o SOURCE -n 2>/dev/null || true); case \"$source\" in *deleted*) echo \"$source\" >&2; exit 7;; esac; printf '%s' \"${source:-/root/.armorer}\"",
+            "source=$(findmnt -T /root/.armorer -o SOURCE -n 2>/dev/null || true); case \"$source\" in *deleted*) echo \"$source\" >&2; exit 7;; esac; printf '%s' \"${source:-/root/.armorer}\"",
         ],
     )
-    .map_err(|error| format!("config mount is not live/writable: {error}"))
+    .map_err(|error| format!("config mount is stale: {error}"))
 }
 
 fn docker_socket_mounts() -> Result<Vec<DockerSocketMount>, String> {
@@ -1108,7 +1160,9 @@ fn resolve_socket_mounts_from_values(
                 path.display()
             )
         })?;
-        return Ok(vec![socket_mount(source, "ARMORER_DOCKER_SOCKET", true)]);
+        let mut out = Vec::new();
+        push_socket_mount_with_macos_fallback(&mut out, source, "ARMORER_DOCKER_SOCKET", true, os);
+        return Ok(out);
     }
 
     let mut out = Vec::new();
@@ -1355,7 +1409,7 @@ fn print_start_diagnostics(config: &Config, error: &str) {
 }
 
 fn docker_logs_tail(container: &str, tail: usize) -> Result<String, String> {
-    let output = Command::new("docker")
+    let output = docker_command()
         .args(["logs", "--tail", &tail.to_string(), container])
         .output()
         .map_err(|error| format!("failed to read logs: {error}"))?;
@@ -1576,6 +1630,28 @@ mod tests {
         assert_eq!(sockets.len(), 1);
         assert_eq!(sockets[0].source, fs::canonicalize(explicit).unwrap());
         assert!(sockets[0].explicit);
+    }
+
+    #[test]
+    fn explicit_macos_vm_socket_adds_daemon_local_fallback() {
+        let base = PathBuf::from(format!("/tmp/al-{}-explicit-colima", std::process::id()))
+            .join(".colima")
+            .join("default");
+        fs::create_dir_all(&base).unwrap();
+        let path = base.join("docker.sock");
+        let _ = fs::remove_file(&path);
+        let _listener = UnixListener::bind(&path).unwrap();
+        let sockets = resolve_socket_mounts_from_values(
+            Some(path.display().to_string()),
+            None,
+            None,
+            vec![],
+            "macos",
+        )
+        .unwrap();
+        assert_eq!(sockets[0].source, fs::canonicalize(path).unwrap());
+        assert!(sockets[0].explicit);
+        assert_eq!(sockets[1].source, PathBuf::from("/var/run/docker.sock"));
     }
 
     #[test]

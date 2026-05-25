@@ -177,6 +177,23 @@ have() {
   command -v "$1" >/dev/null 2>&1
 }
 
+detect_user_home() {
+  user="$(id -un 2>/dev/null || printf '')"
+  detected=""
+  if [ -n "$user" ] && [ "$OS" = "darwin" ] && have dscl; then
+    detected="$(dscl . -read "/Users/$user" NFSHomeDirectory 2>/dev/null | awk '{print $2}' || true)"
+  elif [ -n "$user" ] && have getent; then
+    detected="$(getent passwd "$user" 2>/dev/null | cut -d: -f6 || true)"
+  fi
+  if [ -n "$detected" ]; then
+    printf '%s\n' "$detected"
+  else
+    printf '%s\n' "$HOME"
+  fi
+}
+
+HOST_HOME="${ARMORER_HOST_HOME:-$(detect_user_home)}"
+
 ensure_homebrew() {
   if have brew; then
     return 0
@@ -190,43 +207,56 @@ ensure_homebrew() {
 }
 
 docker_works() {
-  docker version >/dev/null 2>&1 && docker compose version >/dev/null 2>&1
+  docker version >/dev/null 2>&1 && HOME="$HOST_HOME" docker compose version >/dev/null 2>&1
 }
 
 docker_with_socket_works() {
   sock="$1"
   [ -S "$sock" ] || return 1
   DOCKER_HOST="unix://$sock" DOCKER_CONTEXT= docker version >/dev/null 2>&1 &&
-    DOCKER_HOST="unix://$sock" DOCKER_CONTEXT= docker compose version >/dev/null 2>&1
+    HOME="$HOST_HOME" DOCKER_HOST="unix://$sock" DOCKER_CONTEXT= docker compose version >/dev/null 2>&1
 }
 
 try_existing_macos_runtime() {
   [ "$OS" = "darwin" ] || return 1
-  for sock in \
-    "$HOME/.orbstack/run/docker.sock" \
-    "$HOME/.docker/run/docker.sock" \
-    "$HOME/.rd/docker.sock" \
-    "$HOME/.colima/default/docker.sock"
-  do
-    if docker_with_socket_works "$sock"; then
-      log "Using existing Docker-compatible runtime socket: $sock"
-      export DOCKER_HOST="unix://$sock"
-      export DOCKER_CONTEXT=
-      return 0
-    fi
+  seen_home=""
+  for runtime_home in "$HOME" "$HOST_HOME"; do
+    [ -n "$runtime_home" ] || continue
+    [ "$runtime_home" = "$seen_home" ] && continue
+    seen_home="$runtime_home"
+    for sock in \
+      "$runtime_home/.orbstack/run/docker.sock" \
+      "$runtime_home/.docker/run/docker.sock" \
+      "$runtime_home/.rd/docker.sock" \
+      "$runtime_home/.colima/default/docker.sock"
+    do
+      if docker_with_socket_works "$sock"; then
+        log "Using existing Docker-compatible runtime socket: $sock"
+        export DOCKER_HOST="unix://$sock"
+        export DOCKER_CONTEXT=
+        return 0
+      fi
+    done
   done
   return 1
 }
 
 colima_docker_works() {
   have colima || return 1
-  colima status >/dev/null 2>&1 || return 1
-  docker context use colima >/dev/null 2>&1 || return 1
-  docker_works
+  HOME="$HOST_HOME" colima status >/dev/null 2>&1 || return 1
+  sock="$HOST_HOME/.colima/default/docker.sock"
+  if docker_with_socket_works "$sock"; then
+    log "Using existing Colima runtime socket: $sock"
+    export DOCKER_HOST="unix://$sock"
+    export DOCKER_CONTEXT=
+    return 0
+  fi
+  HOME="$HOST_HOME" docker context use colima >/dev/null 2>&1 || return 1
+  HOME="$HOST_HOME" docker_works
 }
 
 wait_for_colima_socket() {
-  sock="$HOME/.colima/default/docker.sock"
+  sock="$HOST_HOME/.colima/default/docker.sock"
   i=0
   while [ "$i" -lt 30 ]; do
     [ -S "$sock" ] && return 0
@@ -237,7 +267,7 @@ wait_for_colima_socket() {
 }
 
 ensure_macos_runtime() {
-  if docker_works || try_existing_macos_runtime || colima_docker_works; then
+  if try_existing_macos_runtime || colima_docker_works || docker_works; then
     return 0
   fi
 
@@ -245,13 +275,13 @@ ensure_macos_runtime() {
   log "Installing Armorer's macOS container runtime: Colima..."
   brew install colima docker docker-compose
 
-  if ! colima status >/dev/null 2>&1; then
+  if ! HOME="$HOST_HOME" colima status >/dev/null 2>&1; then
     log "Starting Colima..."
-    colima start --cpu "${ARMORER_COLIMA_CPU:-4}" --memory "${ARMORER_COLIMA_MEMORY:-8}" --disk "${ARMORER_COLIMA_DISK:-40}"
+    HOME="$HOST_HOME" colima start --cpu "${ARMORER_COLIMA_CPU:-4}" --memory "${ARMORER_COLIMA_MEMORY:-8}" --disk "${ARMORER_COLIMA_DISK:-40}"
   fi
   wait_for_colima_socket
 
-  docker context use colima >/dev/null 2>&1 || true
+  HOME="$HOST_HOME" docker context use colima >/dev/null 2>&1 || true
   colima_docker_works || fail "Docker is still unavailable after starting Colima"
 }
 
@@ -329,6 +359,7 @@ start_appliance() {
 
 verify_appliance_health() {
   port="$1"
+  container="${ARMORER_CONTAINER:-armorer}"
   tmp="$(mktemp)"
   i=0
   consecutive=0
@@ -346,7 +377,7 @@ verify_appliance_health() {
         log "Warning: /api/readyz is not available on this appliance version; using /api/healthz compatibility mode."
         warned_legacy_readyz="1"
       fi
-      restart_count="$(docker inspect -f '{{.RestartCount}}' armorer 2>/dev/null || printf 'unknown')"
+      restart_count="$(docker inspect -f '{{.RestartCount}}' "$container" 2>/dev/null || printf 'unknown')"
       if [ "$restart_count" = "$last_restart_count" ]; then
         consecutive=$((consecutive + 1))
       else
