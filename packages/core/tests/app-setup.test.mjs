@@ -84,6 +84,8 @@ test("NanoClaw setup stores provider credentials in Armorer Vault", async () => 
     assert.match(setupJob.command, /NanoClaw daemon did not open CLI socket/);
 
     const env = await readFile(join(installDir, ".env"), "utf8");
+    assert.match(env, /NANOCLAW_CREDENTIAL_GATEWAY=armorer_vault/);
+    assert.match(env, /ARMORER_NANOCLAW_CREDENTIAL_GATEWAY=armorer_vault/);
     assert.doesNotMatch(env, /ANTHROPIC_API_KEY=/);
     assert.doesNotMatch(env, /ONECLI_URL=/);
     assert.doesNotMatch(env, /sk-ant-test/);
@@ -430,6 +432,8 @@ test("NanoClaw Codex add-on patches OneCLI cert mounts and provider errors befor
     assert.match(command, /relocateOneCliCertMounts\(args\);/);
     assert.match(command, /ARMORER_DOCKER_MOUNT_REALPATH_PATCH/);
     assert.match(command, /canonicalHostMountPath/);
+    assert.match(command, /ARMORER_VAULT_ONECLI_BYPASS_PATCH/);
+    assert.match(command, /OneCLI gateway skipped for Armorer Vault Codex setup/);
     assert.match(command, /ARMORER_PROVIDER_ERROR_VISIBILITY_PATCH/);
     assert.match(command, /dispatchProviderError\(event, routing\);/);
     assert.match(command, /NANOCLAW_CLI_SOCKET_PATH/);
@@ -438,6 +442,7 @@ test("NanoClaw Codex add-on patches OneCLI cert mounts and provider errors befor
     assert.match(command, /ARMORER_VENDORED_BUN_PATCH/);
     assert.match(command, /corepack pnpm rebuild better-sqlite3/);
     assert.ok(command.indexOf("ensureOneCliCertRelocationPatch();") < command.indexOf("corepack pnpm run build"));
+    assert.ok(command.indexOf("ensureArmorerVaultOneCliBypassPatch();") < command.indexOf("corepack pnpm run build"));
     assert.ok(command.indexOf("ensureDockerMountRealpathPatch();") < command.indexOf("corepack pnpm run build"));
     assert.ok(command.indexOf("ensureCodexHomeAuthPatch();") < command.indexOf("corepack pnpm run build"));
     assert.ok(command.indexOf("ensureProviderErrorVisibilityPatch();") < command.indexOf("corepack pnpm run build"));
@@ -482,6 +487,8 @@ test("NanoClaw Codex add-on patches buildMounts across upstream layout shifts", 
     let patched = await readFile(join(oldLayoutDir, "src", "container-runner.ts"), "utf8");
     assert.match(patched, /ARMORER_DOCKER_MOUNT_REALPATH_PATCH/);
     assert.match(patched, /return mounts\.map\(\(mount\) => \(\{ \.\.\.mount, hostPath: canonicalHostMountPath\(mount\.hostPath\) \}\)\);/);
+    assert.match(patched, /ARMORER_VAULT_ONECLI_BYPASS_PATCH/);
+    assert.match(patched, /shouldUseOneCliGateway = !\(provider === 'codex' && armorerVaultGateway\)/);
 
     const shiftedLayoutDir = join(root, "shifted-layout");
     await writeNanoclawProviderAddonFixture(shiftedLayoutDir, shiftedBuildMountsLayout());
@@ -489,6 +496,8 @@ test("NanoClaw Codex add-on patches buildMounts across upstream layout shifts", 
     patched = await readFile(join(shiftedLayoutDir, "src", "container-runner.ts"), "utf8");
     assert.match(patched, /ARMORER_DOCKER_MOUNT_REALPATH_PATCH/);
     assert.match(patched, /return mounts\.map\(\(mount\) => \(\{ \.\.\.mount, hostPath: canonicalHostMountPath\(mount\.hostPath\) \}\)\);/);
+    assert.match(patched, /ARMORER_VAULT_ONECLI_BYPASS_PATCH/);
+    assert.match(patched, /shouldUseOneCliGateway = !\(provider === 'codex' && armorerVaultGateway\)/);
   } finally {
     await sleep(100);
     await rm(root, { recursive: true, force: true });
@@ -820,6 +829,7 @@ test("NanoClaw Telegram pairing returns paired when authorization is ready", asy
         ]
       })
     );
+    await writeFile(join(installDir, ".armorer-run.log"), "Telegram polling started\n");
     const db = new Database(join(dataDir, "v2.db"));
     try {
       createNanoclawRepairSchema(db);
@@ -841,6 +851,76 @@ test("NanoClaw Telegram pairing returns paired when authorization is ready", asy
     assert.equal(started.pairing_state, "paired");
     assert.equal(started.authorization_ready, true);
     assert.equal((await storage.listJobs()).length, 0);
+  } finally {
+    await sleep(100);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("NanoClaw paired Telegram reinstalls adapter when runtime adapter is missing", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-nanoclaw-telegram-adapter-repair-"));
+  try {
+    const configDir = join(root, "config");
+    const installDir = join(root, "nanoclaw");
+    const dataDir = join(installDir, "data");
+    await mkdir(configDir, { recursive: true });
+    await mkdir(dataDir, { recursive: true });
+    await mkdir(join(installDir, "setup"), { recursive: true });
+    await writeFile(join(installDir, ".env"), "WEBHOOK_PORT=0\nNANOCLAW_CREDENTIAL_GATEWAY=armorer_vault\nARMORER_NANOCLAW_CREDENTIAL_GATEWAY=armorer_vault\n");
+    await writeFile(join(installDir, "setup", "add-telegram.sh"), "#!/usr/bin/env bash\nprintf 'adapter repair\\n'\n");
+    await writeFile(
+      join(configDir, "registry.json"),
+      JSON.stringify({
+        nanoclaw: {
+          name: "nanoclaw",
+          install_path: installDir,
+          agent_id: "nanoclaw",
+          install_type: "host-process",
+          app_config_state: { enabled_channels: ["telegram"] },
+          armorer_vault: {
+            secret_keys: { TELEGRAM_BOT_TOKEN: "NANOCLAW__TELEGRAM_BOT_TOKEN" }
+          }
+        }
+      })
+    );
+    await writeFile(
+      join(dataDir, "telegram-pairings.json"),
+      JSON.stringify({
+        pairings: [
+          {
+            code: "4488",
+            intent: "main",
+            status: "consumed",
+            consumed: { platformId: "telegram:42", isGroup: false, consumedAt: "2026-05-21T00:00:00.000Z" }
+          }
+        ]
+      })
+    );
+    const db = new Database(join(dataDir, "v2.db"));
+    try {
+      createNanoclawRepairSchema(db);
+      db.prepare("INSERT INTO users (id, kind, display_name, created_at) VALUES (?, ?, ?, ?)").run("telegram:42", "telegram", "Operator", "2026-05-21T00:00:00.000Z");
+      db.prepare("INSERT INTO agent_groups (id, name, folder, agent_provider, created_at) VALUES (?, ?, ?, ?, ?)").run("ag-1", "Terminal Agent", "telegram-with-operator", "codex", "2026-05-21T00:00:00.000Z");
+      db.prepare("INSERT INTO messaging_groups (id, channel_type, platform_id, name, is_group, unknown_sender_policy, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)").run("mg-1", "telegram", "telegram:42", "Operator", 0, "request_approval", "2026-05-21T00:00:00.000Z");
+      db.prepare("INSERT INTO messaging_group_agents (id, messaging_group_id, agent_group_id, session_mode, priority, created_at, sender_scope) VALUES (?, ?, ?, ?, ?, ?, ?)").run("mga-1", "mg-1", "ag-1", "shared", 0, "2026-05-21T00:00:00.000Z", "known");
+      db.prepare("INSERT INTO user_roles (user_id, role, agent_group_id, granted_by, granted_at) VALUES (?, ?, ?, ?, ?)").run("telegram:42", "owner", null, "armorer", "2026-05-21T00:00:00.000Z");
+      db.prepare("INSERT INTO agent_group_members (user_id, agent_group_id, added_by, added_at) VALUES (?, ?, ?, ?)").run("telegram:42", "ag-1", "armorer", "2026-05-21T00:00:00.000Z");
+    } finally {
+      db.close();
+    }
+    const storage = new ArmorerCoreStorage({ configDir });
+    const store = new ArmorerConfigStore({ configDir });
+    await store.saveToVault("NANOCLAW__TELEGRAM_BOT_TOKEN", "123456:telegramTokenForAdapterRepairABCDE", {
+      description: "nanoclaw Telegram token",
+      aliases: ["TELEGRAM_BOT_TOKEN"]
+    });
+
+    const started = await startNanoclawTelegramPairing("nanoclaw", { configDir, storage });
+    assert.equal(started.ok, true);
+    assert.equal(started.paired, true);
+    assert.equal(started.adapter_repair_started, true);
+    assert.match(started.message, /reinstalling the Telegram adapter/);
+    assert.equal(started.job_id, (await storage.listJobs())[0].job_id);
   } finally {
     await sleep(100);
     await rm(root, { recursive: true, force: true });
@@ -930,6 +1010,7 @@ test("NanoClaw already-paired Telegram repair seeds paired user authorization", 
       })
     );
     await writeNanoclawRepairFixture(installDir);
+    await writeFile(join(installDir, ".armorer-run.log"), "Telegram polling started\n");
     const dbPath = join(dataDir, "v2.db");
     const db = new Database(dbPath);
     try {

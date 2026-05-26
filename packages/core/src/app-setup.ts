@@ -602,6 +602,8 @@ export async function applyNanoclawSetup(agent: string, payload: JsonRecord, opt
   const envWrites: Record<string, string> = {
     NANOCLAW_DISPLAY_NAME: displayName,
     NANOCLAW_AGENT_NAME: String(payload.agentName || "Terminal Agent").trim(),
+    NANOCLAW_CREDENTIAL_GATEWAY: credentialGateway,
+    ARMORER_NANOCLAW_CREDENTIAL_GATEWAY: credentialGateway,
     NANOCLAW_PROVIDER: provider,
     PROVIDER: provider,
     NANOCLAW_MODEL: model,
@@ -833,6 +835,31 @@ export async function startNanoclawTelegramPairing(agent: string, options: Setup
   const diagnostics = await nanoclawTelegramPairingDiagnostics(resolved.installDir, pendingPairing, authorization, pairingStatus);
   const diagnosticFields = nanoclawTelegramDiagnosticFields(diagnostics);
   if (pairingStatus.paired) {
+    if (!diagnostics.adapter_ready) {
+      if (activePairingJob) {
+        return nanoclawTelegramPairingReuseResponse(agent, activePairingJob, pendingPairing, "NanoClaw Telegram is paired and Armorer is already reinstalling its Telegram adapter.", {
+          paired: true,
+          paired_groups: pairingStatus.paired_groups,
+          adapter_repair_started: true,
+          ...diagnosticFields,
+          can_retry: false
+        });
+      }
+      const started = await runNanoclawTelegramAdapterRepairJob(agent, resolved, storage, resolvedConfigDir, options);
+      if (started.response) return { ...started.response, ...nanoclawOwnerFields(agent, true), ...diagnosticFields };
+      return {
+        ok: true,
+        message: "NanoClaw Telegram is paired; reinstalling the Telegram adapter and restarting NanoClaw.",
+        job_id: started.job.job_id,
+        agent,
+        ...nanoclawOwnerFields(agent, true, ["telegram"]),
+        paired: true,
+        paired_groups: pairingStatus.paired_groups,
+        adapter_repair_started: true,
+        ...diagnosticFields,
+        can_retry: false
+      };
+    }
     if (authorization.needs_repair) {
       if (activePairingJob) {
         return nanoclawTelegramPairingReuseResponse(agent, activePairingJob, pendingPairing, "NanoClaw Telegram is paired and Armorer is already repairing its authorization wiring.", {
@@ -970,6 +997,105 @@ export async function startNanoclawTelegramPairing(agent: string, options: Setup
   };
 }
 
+async function runNanoclawTelegramAdapterRepairJob(
+  agent: string,
+  resolved: { ok: true; entry: AppRegistryEntry; installDir: string },
+  storage: ArmorerCoreStorage,
+  resolvedConfigDir: string | undefined,
+  options: SetupOptions
+): Promise<{ job: JobRecord; response?: never } | { job?: never; response: JsonRecord }> {
+  const env = await loadEnvFile(join(resolved.installDir, ".env"));
+  const runtimeEnv = await nanoclawRuntimeEnvForEntry(resolved.entry, storage, resolvedConfigDir);
+  const telegramToken = runtimeEnv.TELEGRAM_BOT_TOKEN || env.TELEGRAM_BOT_TOKEN || "";
+  if (!telegramToken) return { response: { ok: false, message: "Save a Telegram bot token in NanoClaw setup before repairing the Telegram adapter." } };
+  const conflict = await findTelegramTokenOwnerConflict(telegramToken, { owner_type: "installed_agent", owner_alias: agent }, setupConfigOptions(options));
+  if (conflict) return { response: conflict };
+  if (!env.WEBHOOK_PORT || !(await isPortAvailable(Number(env.WEBHOOK_PORT)))) {
+    await mergeEnvFile(join(resolved.installDir, ".env"), {
+      WEBHOOK_PORT: String(await resolveNanoclawWebhookPort(resolved.installDir, env.WEBHOOK_PORT))
+    });
+  }
+  const configDir = resolvedConfigDir || "";
+  const hostStateDir = configDir ? join(configDir, "host_processes") : join(resolved.installDir, ".armorer");
+  const hostStatePath = join(hostStateDir, `${agent}.json`);
+  const logPath = join(resolved.installDir, ".armorer-run.log");
+  const pidPath = join(resolved.installDir, ".armorer-run.pid");
+  const script = [
+    "set -euo pipefail",
+    "read_env(){ node -e \"const fs=require('fs'); const key=process.argv[1]; const raw=fs.existsSync('.env')?fs.readFileSync('.env','utf8'):''; const m=raw.match(new RegExp('^'+key+'=(.*)$','m')); if(m) console.log(m[1].trim())\" \"$1\"; }",
+    "export TELEGRAM_BOT_TOKEN=\"${TELEGRAM_BOT_TOKEN:-$(read_env TELEGRAM_BOT_TOKEN)}\"",
+    "[ -n \"$TELEGRAM_BOT_TOKEN\" ] || { printf '%s\\n' '[armorer] TELEGRAM_BOT_TOKEN is missing.' >&2; exit 2; }",
+    "export WEBHOOK_PORT=\"${WEBHOOK_PORT:-$(read_env WEBHOOK_PORT)}\"",
+    "export NANOCLAW_CREDENTIAL_GATEWAY=\"${NANOCLAW_CREDENTIAL_GATEWAY:-$(read_env NANOCLAW_CREDENTIAL_GATEWAY)}\"",
+    "export ARMORER_NANOCLAW_CREDENTIAL_GATEWAY=\"${ARMORER_NANOCLAW_CREDENTIAL_GATEWAY:-$(read_env ARMORER_NANOCLAW_CREDENTIAL_GATEWAY)}\"",
+    "export NANOCLAW_PROVIDER=\"${NANOCLAW_PROVIDER:-$(read_env NANOCLAW_PROVIDER)}\"",
+    "export PROVIDER=\"${NANOCLAW_PROVIDER:-$(read_env PROVIDER)}\"",
+    "export NANOCLAW_MODEL=\"${NANOCLAW_MODEL:-$(read_env NANOCLAW_MODEL)}\"",
+    "export MODEL=\"${NANOCLAW_MODEL:-$(read_env MODEL)}\"",
+    "export CODEX_MODEL=\"${CODEX_MODEL:-$(read_env CODEX_MODEL)}\"",
+    "export ARMORER_OBSERVABILITY_ENDPOINT=\"${ARMORER_OBSERVABILITY_ENDPOINT:-$(read_env ARMORER_OBSERVABILITY_ENDPOINT)}\"",
+    "export ARMORER_AGENT_ID=\"${ARMORER_AGENT_ID:-$(read_env ARMORER_AGENT_ID)}\"",
+    "export ARMORER_AGENT_ALIAS=\"${ARMORER_AGENT_ALIAS:-$(read_env ARMORER_AGENT_ALIAS)}\"",
+    "export ARMORER_SESSION_ID=\"${ARMORER_SESSION_ID:-$(read_env ARMORER_SESSION_ID)}\"",
+    "export ARMORER_TRACE_SOURCE=\"${ARMORER_TRACE_SOURCE:-$(read_env ARMORER_TRACE_SOURCE)}\"",
+    "nanoclaw_scrub_local_secrets(){",
+    nanoclawScrubLocalSecretsScript(),
+    "}",
+    "trap nanoclaw_scrub_local_secrets EXIT",
+    nanoclawMaterializeLocalSecretsScript(),
+    "bash setup/add-telegram.sh",
+    nanoclawPersistTelegramBotUsernameScript(),
+    nanoclawPatchTelegramPairingRuntimeScript(),
+    nanoclawShortSocketPatchAndBuildScript(),
+    nanoclawManagedRuntimeScript({
+      alias: agent,
+      hostStateDir,
+      pidPath,
+      statePath: hostStatePath,
+      logPath,
+      command: "node dist/index.js",
+      nativeModules: ["better-sqlite3"],
+      forceRestart: true,
+      restartMessage: "[armorer] Restarting NanoClaw so Telegram adapter changes are loaded.",
+      startedMessage: "[armorer] NanoClaw daemon is running and the CLI socket is reachable.",
+      exitedMessage: "[armorer] NanoClaw runtime exited before Telegram adapter repair completed. Check .armorer-run.log."
+    }),
+    nanoclawWaitAndWireTelegramPairingScript(),
+    "printf '%s\\n' '[armorer] NanoClaw Telegram adapter repair finished.'"
+  ].join("\n");
+  const jobResult = await runCommandJob({
+    type: "nanoclaw_telegram_pairing_repair",
+    command: ["bash", "-c", script],
+    cwd: resolved.installDir,
+    description: "Repairing NanoClaw Telegram adapter.",
+    env: nanoclawProcessEnv({
+      TELEGRAM_BOT_TOKEN: telegramToken,
+      ...runtimeEnv
+    }),
+    storage,
+    waitForCompletion: options.waitForCompletion ?? false,
+    observability: {
+      traceType: "managed_app_setup",
+      agentId: "nanoclaw",
+      agentAlias: agent,
+      source: "armorer-setup",
+      name: `Repair NanoClaw Telegram adapter for ${agent}`
+    }
+  });
+  const job = await storage.readJob(jobResult.job_id) || ({
+    job_id: jobResult.job_id,
+    type: "nanoclaw_telegram_pairing_repair",
+    status: jobResult.ok ? "completed" : "failed",
+    phase: jobResult.ok ? "completed" : "failed",
+    message: "NanoClaw Telegram adapter repair job was created.",
+    command: "",
+    cwd: resolved.installDir,
+    started_at: Date.now() / 1000,
+    recent_output: []
+  } as JobRecord);
+  return { job };
+}
+
 async function runNanoclawTelegramPairingJob(
   agent: string,
   resolved: { ok: true; entry: AppRegistryEntry; installDir: string },
@@ -999,6 +1125,8 @@ async function runNanoclawTelegramPairingJob(
     "export TELEGRAM_BOT_TOKEN=\"${TELEGRAM_BOT_TOKEN:-$(read_env TELEGRAM_BOT_TOKEN)}\"",
     "[ -n \"$TELEGRAM_BOT_TOKEN\" ] || { printf '%s\\n' '[armorer] TELEGRAM_BOT_TOKEN is missing.' >&2; exit 2; }",
     "export WEBHOOK_PORT=\"${WEBHOOK_PORT:-$(read_env WEBHOOK_PORT)}\"",
+    "export NANOCLAW_CREDENTIAL_GATEWAY=\"${NANOCLAW_CREDENTIAL_GATEWAY:-$(read_env NANOCLAW_CREDENTIAL_GATEWAY)}\"",
+    "export ARMORER_NANOCLAW_CREDENTIAL_GATEWAY=\"${ARMORER_NANOCLAW_CREDENTIAL_GATEWAY:-$(read_env ARMORER_NANOCLAW_CREDENTIAL_GATEWAY)}\"",
     "export NANOCLAW_PROVIDER=\"${NANOCLAW_PROVIDER:-$(read_env NANOCLAW_PROVIDER)}\"",
     "export PROVIDER=\"${NANOCLAW_PROVIDER:-$(read_env PROVIDER)}\"",
     "export NANOCLAW_MODEL=\"${NANOCLAW_MODEL:-$(read_env NANOCLAW_MODEL)}\"",
@@ -1656,6 +1784,8 @@ async function nanoclawRuntimeEnvForEntry(entry: AppRegistryEntry, storage?: Arm
   for (const key of [
     "WEBHOOK_PORT",
     "TZ",
+    "NANOCLAW_CREDENTIAL_GATEWAY",
+    "ARMORER_NANOCLAW_CREDENTIAL_GATEWAY",
     "NANOCLAW_PROVIDER",
     "NANOCLAW_MODEL",
     "PROVIDER",
@@ -1905,6 +2035,22 @@ function nanoclawProviderAddonScript(provider: string): string {
     "  }",
     "  fs.writeFileSync(path, text);",
     "}",
+    "function ensureArmorerVaultOneCliBypassPatch() {",
+    "  const path = 'src/container-runner.ts';",
+    "  let text = fs.readFileSync(path, 'utf8');",
+    "  if (text.includes('ARMORER_VAULT_ONECLI_BYPASS_PATCH')) return;",
+    "  const before = \"  if (agentIdentifier) {\\n    await onecli.ensureAgent({ name: agentGroup.name, identifier: agentIdentifier });\\n  }\\n  const onecliApplied = await onecli.applyContainerConfig(args, { addHostMapping: false, agent: agentIdentifier });\\n  if (!onecliApplied) {\\n    throw new Error('OneCLI gateway not applied — refusing to spawn container without credentials');\\n  }\\n  relocateOneCliCertMounts(args);\\n  log.info('OneCLI gateway applied', { containerName });\";",
+    "  const after = \"  // ARMORER_VAULT_ONECLI_BYPASS_PATCH\\n  const armorerVaultGateway = process.env.NANOCLAW_CREDENTIAL_GATEWAY === 'armorer_vault' || process.env.ARMORER_NANOCLAW_CREDENTIAL_GATEWAY === 'armorer_vault';\\n  const shouldUseOneCliGateway = !(provider === 'codex' && armorerVaultGateway);\\n  if (shouldUseOneCliGateway) {\\n    if (agentIdentifier) {\\n      await onecli.ensureAgent({ name: agentGroup.name, identifier: agentIdentifier });\\n    }\\n    const onecliApplied = await onecli.applyContainerConfig(args, { addHostMapping: false, agent: agentIdentifier });\\n    if (!onecliApplied) {\\n      throw new Error('OneCLI gateway not applied — refusing to spawn container without credentials');\\n    }\\n    relocateOneCliCertMounts(args);\\n    log.info('OneCLI gateway applied', { containerName });\\n  } else {\\n    log.info('OneCLI gateway skipped for Armorer Vault Codex setup', { containerName, provider });\\n  }\";",
+    "  const legacyBefore = \"  const onecliApplied = await onecli.applyContainerConfig(args, { addHostMapping: false, agent: agentIdentifier });\\n  if (!onecliApplied) {\\n    throw new Error('OneCLI gateway not applied — refusing to spawn container without credentials');\\n  }\\n  relocateOneCliCertMounts(args);\";",
+    "  if (text.includes(before)) {",
+    "    text = text.replace(before, after);",
+    "  } else if (text.includes(legacyBefore)) {",
+    "    text = text.replace(legacyBefore, after);",
+    "  } else {",
+    "    throw new Error(`Could not find OneCLI gateway block in ${path}`);",
+    "  }",
+    "  fs.writeFileSync(path, text);",
+    "}",
     "function findFunctionRange(text, name) {",
     "  const pattern = new RegExp(`(?:export\\\\s+)?(?:async\\\\s+)?function\\\\s+${name}\\\\s*\\\\(`);",
     "  const match = pattern.exec(text);",
@@ -2007,6 +2153,7 @@ function nanoclawProviderAddonScript(provider: string): string {
     "ensureVendoredBunDockerfilePatch();",
     "ensureCodexHomeAuthPatch();",
     "ensureOneCliCertRelocationPatch();",
+    "ensureArmorerVaultOneCliBypassPatch();",
     "ensureDockerMountRealpathPatch();",
     "ensureProviderErrorVisibilityPatch();",
     "NODE",

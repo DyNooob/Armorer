@@ -55,6 +55,7 @@ ENV PORT=3000
 ENV ARMORER_GUARD_BIN=/usr/local/bin/armorer-guard
 ENV ARMORER_IMAGE_SHA="${GIT_SHA}"
 ENV ARMORER_IMAGE_BUILD_TIME="${BUILD_TIME}"
+ENV ARMORER_INSTALL_ROOT=/app/installed
 
 RUN mkdir -p /root/.armorer /app/installed
 VOLUME /root/.armorer

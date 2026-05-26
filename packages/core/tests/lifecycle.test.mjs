@@ -6,11 +6,22 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import test from "node:test";
 
-import { ArmorerConfigStore, ArmorerCoreStorage, listInstalledAgents, readRegistry, startLifecycleJob } from "../dist/index.js";
+import { ArmorerConfigStore, ArmorerCoreStorage, listInstalledAgents, readRegistry, resolveInstallRoot, startLifecycleJob } from "../dist/index.js";
 import { nanoclawShortSocketPatchAndBuildScript } from "../dist/nanoclaw-runtime.js";
 
 const execFileAsync = promisify(execFile);
 process.env.ARMORER_OBSERVABILITY_AUTOSTART = "0";
+
+test("install root honors appliance and explicit environment overrides", async () => {
+  const previous = process.env.ARMORER_INSTALL_ROOT;
+  try {
+    process.env.ARMORER_INSTALL_ROOT = "/tmp/armorer-mounted-installed";
+    assert.equal(resolveInstallRoot("/app/web/armorer-ui-selfhost"), "/tmp/armorer-mounted-installed");
+  } finally {
+    if (previous === undefined) delete process.env.ARMORER_INSTALL_ROOT;
+    else process.env.ARMORER_INSTALL_ROOT = previous;
+  }
+});
 
 test("installs from a playbook through the TypeScript lifecycle", async () => {
   const fixture = await makeLifecycleFixture("install");

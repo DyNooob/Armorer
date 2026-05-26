@@ -189,7 +189,13 @@ function readDirSafe(path: string): string[] {
 }
 
 export function resolveInstallRoot(projectRoot = process.cwd(), explicit?: string): string {
-  return resolve(explicit || process.env.ARMORER_INSTALL_ROOT || join(projectRoot, "installed"));
+  return resolve(explicit || process.env.ARMORER_INSTALL_ROOT || defaultInstallRoot(projectRoot));
+}
+
+function defaultInstallRoot(projectRoot: string): string {
+  const root = resolve(projectRoot);
+  if ((root === "/app" || root.startsWith("/app/")) && existsSync("/app/installed")) return "/app/installed";
+  return join(root, "installed");
 }
 
 function objectAt(value: unknown): Record<string, unknown> {
