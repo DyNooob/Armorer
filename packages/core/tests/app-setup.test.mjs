@@ -14,6 +14,7 @@ import {
   ArmorerCoreStorage,
   applyNanoclawSetup,
   applyOpenclawSetup,
+  createDebugBundle,
   installNanoclawProviderAddon,
   nanoclawSetupSummary,
   readRegistry,
@@ -84,8 +85,6 @@ test("NanoClaw setup stores provider credentials in Armorer Vault", async () => 
     assert.match(setupJob.command, /NanoClaw daemon did not open CLI socket/);
 
     const env = await readFile(join(installDir, ".env"), "utf8");
-    assert.match(env, /NANOCLAW_CREDENTIAL_GATEWAY=armorer_vault/);
-    assert.match(env, /ARMORER_NANOCLAW_CREDENTIAL_GATEWAY=armorer_vault/);
     assert.doesNotMatch(env, /ANTHROPIC_API_KEY=/);
     assert.doesNotMatch(env, /ONECLI_URL=/);
     assert.doesNotMatch(env, /sk-ant-test/);
@@ -329,6 +328,7 @@ test("NanoClaw setup skips a completed same-config setup without explicit new se
       agentName: "Terminal Agent",
       provider: "codex",
       model: "gpt-5.4-mini",
+      runtime_auth_mode: "codex-auth-mount-v1",
       credentialGateway: "armorer_vault",
       timezone: "UTC",
       webhookPort,
@@ -430,10 +430,12 @@ test("NanoClaw Codex add-on patches OneCLI cert mounts and provider errors befor
     assert.match(command, /ctx\.hostEnv\.CODEX_HOME/);
     assert.match(command, /parseOneCliCertVolumeSpec/);
     assert.match(command, /relocateOneCliCertMounts\(args\);/);
+    assert.match(command, /ARMORER_CODEX_ONECLI_GATEWAY_SKIP_PATCH/);
+    assert.match(command, /shouldSkipOneCliGatewayForCodex/);
+    assert.match(command, /ARMORER_NANOCLAW_SKIP_ONECLI_GATEWAY/);
+    assert.match(command, /Skipping OneCLI gateway for Codex provider/);
     assert.match(command, /ARMORER_DOCKER_MOUNT_REALPATH_PATCH/);
     assert.match(command, /canonicalHostMountPath/);
-    assert.match(command, /ARMORER_VAULT_ONECLI_BYPASS_PATCH/);
-    assert.match(command, /OneCLI gateway skipped for Armorer Vault Codex setup/);
     assert.match(command, /ARMORER_PROVIDER_ERROR_VISIBILITY_PATCH/);
     assert.match(command, /dispatchProviderError\(event, routing\);/);
     assert.match(command, /NANOCLAW_CLI_SOCKET_PATH/);
@@ -442,7 +444,7 @@ test("NanoClaw Codex add-on patches OneCLI cert mounts and provider errors befor
     assert.match(command, /ARMORER_VENDORED_BUN_PATCH/);
     assert.match(command, /corepack pnpm rebuild better-sqlite3/);
     assert.ok(command.indexOf("ensureOneCliCertRelocationPatch();") < command.indexOf("corepack pnpm run build"));
-    assert.ok(command.indexOf("ensureArmorerVaultOneCliBypassPatch();") < command.indexOf("corepack pnpm run build"));
+    assert.ok(command.indexOf("ensureManagedCodexGatewayPatch();") < command.indexOf("corepack pnpm run build"));
     assert.ok(command.indexOf("ensureDockerMountRealpathPatch();") < command.indexOf("corepack pnpm run build"));
     assert.ok(command.indexOf("ensureCodexHomeAuthPatch();") < command.indexOf("corepack pnpm run build"));
     assert.ok(command.indexOf("ensureProviderErrorVisibilityPatch();") < command.indexOf("corepack pnpm run build"));
@@ -485,19 +487,20 @@ test("NanoClaw Codex add-on patches buildMounts across upstream layout shifts", 
     await writeNanoclawProviderAddonFixture(oldLayoutDir, oldBuildMountsLayout());
     await runNodePatchScript(oldLayoutDir, patchScript);
     let patched = await readFile(join(oldLayoutDir, "src", "container-runner.ts"), "utf8");
+    assert.match(patched, /ARMORER_CODEX_ONECLI_GATEWAY_SKIP_PATCH/);
+    assert.match(patched, /shouldSkipOneCliGatewayForCodex\(provider, providerContribution\)/);
+    assert.match(patched, /if \(shouldSkipOneCliGatewayForCodex\(provider, providerContribution\)\)/);
     assert.match(patched, /ARMORER_DOCKER_MOUNT_REALPATH_PATCH/);
     assert.match(patched, /return mounts\.map\(\(mount\) => \(\{ \.\.\.mount, hostPath: canonicalHostMountPath\(mount\.hostPath\) \}\)\);/);
-    assert.match(patched, /ARMORER_VAULT_ONECLI_BYPASS_PATCH/);
-    assert.match(patched, /shouldUseOneCliGateway = !\(provider === 'codex' && armorerVaultGateway\)/);
 
     const shiftedLayoutDir = join(root, "shifted-layout");
     await writeNanoclawProviderAddonFixture(shiftedLayoutDir, shiftedBuildMountsLayout());
     await runNodePatchScript(shiftedLayoutDir, patchScript);
     patched = await readFile(join(shiftedLayoutDir, "src", "container-runner.ts"), "utf8");
+    assert.match(patched, /ARMORER_CODEX_ONECLI_GATEWAY_SKIP_PATCH/);
+    assert.match(patched, /if \(shouldSkipOneCliGatewayForCodex\(provider, providerContribution\)\)/);
     assert.match(patched, /ARMORER_DOCKER_MOUNT_REALPATH_PATCH/);
     assert.match(patched, /return mounts\.map\(\(mount\) => \(\{ \.\.\.mount, hostPath: canonicalHostMountPath\(mount\.hostPath\) \}\)\);/);
-    assert.match(patched, /ARMORER_VAULT_ONECLI_BYPASS_PATCH/);
-    assert.match(patched, /shouldUseOneCliGateway = !\(provider === 'codex' && armorerVaultGateway\)/);
   } finally {
     await sleep(100);
     await rm(root, { recursive: true, force: true });
@@ -676,7 +679,8 @@ test("NanoClaw Telegram pairing reuses an active pairing job", async () => {
       ]
     });
 
-    const started = await startNanoclawTelegramPairing("nanoclaw", { configDir, storage });
+    const startedAt = Date.now();
+    const started = await startNanoclawTelegramPairing("nanoclaw", { configDir, storage, waitForPairingCodeMs: 15000 });
     assert.equal(started.ok, true);
     assert.equal(started.reused_existing_job, true);
     assert.equal(started.waiting_for_user, true);
@@ -684,6 +688,7 @@ test("NanoClaw Telegram pairing reuses an active pairing job", async () => {
     assert.equal(started.pairing_code, "2473");
     assert.equal(started.bot_username, "armorerbot");
     assert.equal((await storage.listJobs()).length, 1);
+    assert.ok(Date.now() - startedAt < 1000, "active pairing code should return without waiting for pairing completion");
   } finally {
     await sleep(100);
     await rm(root, { recursive: true, force: true });
@@ -792,6 +797,66 @@ test("NanoClaw Telegram pairing reports observed DMs that did not consume a pend
     assert.equal(started.watcher_repair_error.ok, false);
   } finally {
     await sleep(100);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("debug bundle captures redacted NanoClaw setup evidence and training references", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-debug-bundle-"));
+  try {
+    const configDir = join(root, "config");
+    const installDir = join(root, "nanoclaw");
+    await mkdir(join(installDir, "data"), { recursive: true });
+    await mkdir(join(configDir, "training_data", "raw", "2026-05-26"), { recursive: true });
+    await writeFile(join(installDir, ".armorer-run.log"), "started\ntelegram token=123456:abcdefghijklmnopqrstuvwxyzABCDEFGHI\n");
+    await writeFile(
+      join(configDir, "registry.json"),
+      JSON.stringify({
+        nanoclaw: {
+          name: "nanoclaw",
+          install_path: installDir,
+          agent_id: "nanoclaw",
+          install_type: "host-process",
+          app_config_state: { enabled_channels: ["telegram"] }
+        }
+      })
+    );
+    await writeFile(
+      join(configDir, "training_data", "raw", "2026-05-26", "trace.json"),
+      JSON.stringify({
+        trace_id: "trace-1",
+        timestamp: Date.now() / 1000,
+        task_type: "manager_chat",
+        outcome: "success",
+        final_response: "ok",
+        messages: [{ role: "user", content: "token=123456:abcdefghijklmnopqrstuvwxyzABCDEFGHI" }]
+      })
+    );
+    const storage = new ArmorerCoreStorage({ configDir });
+    await storage.writeJob({
+      job_id: "debug-job",
+      type: "nanoclaw_telegram_pairing",
+      status: "running",
+      phase: "running",
+      message: "Pairing with token=123456:abcdefghijklmnopqrstuvwxyzABCDEFGHI",
+      command: `bash -c "echo ${"x".repeat(5000)}"`,
+      cwd: installDir,
+      started_at: Date.now() / 1000,
+      recent_output: ["CODE: 1234", "token=123456:abcdefghijklmnopqrstuvwxyzABCDEFGHI"]
+    });
+
+    const result = await createDebugBundle({ configDir, agent: "nanoclaw", since: "24h" });
+    assert.equal(result.ok, true);
+    const bundle = JSON.parse(await readFile(result.path, "utf8"));
+    assert.equal(bundle.jobs[0].job_id, "debug-job");
+    assert.match(bundle.jobs[0].message, /REDACTED/);
+    assert.match(bundle.runtime.runtime_log_tail.join("\n"), /REDACTED/);
+    assert.equal(bundle.training.included_raw, false);
+    assert.equal(bundle.training.traces[0].raw, null);
+    assert.ok(bundle.training.traces[0].sha256);
+    assert.match(bundle.jobs[0].command, /REDACTED_LONG_COMMAND/);
+    assert.ok(bundle.jobs[0].command.length < 4200);
+  } finally {
     await rm(root, { recursive: true, force: true });
   }
 });
@@ -1317,6 +1382,10 @@ test("NanoClaw aliases can own distinct Telegram bot tokens", async () => {
     assert.equal(second.ok, true);
     assert.equal(first.armorer_vault.secret_keys.TELEGRAM_BOT_TOKEN, "NANO_ONE__TELEGRAM_BOT_TOKEN");
     assert.equal(second.armorer_vault.secret_keys.TELEGRAM_BOT_TOKEN, "NANO_TWO__TELEGRAM_BOT_TOKEN");
+    const nanoOneEnv = await readFile(join(nanoOneDir, ".env"), "utf8");
+    const nanoTwoEnv = await readFile(join(nanoTwoDir, ".env"), "utf8");
+    assert.match(nanoOneEnv, /ARMORER_NANOCLAW_SKIP_ONECLI_GATEWAY=1/);
+    assert.match(nanoTwoEnv, /ARMORER_NANOCLAW_SKIP_ONECLI_GATEWAY=1/);
 
     const registry = await readRegistry(configDir);
     assert.equal(registry["nano-one"].armorer_vault.secret_keys.TELEGRAM_BOT_TOKEN, "NANO_ONE__TELEGRAM_BOT_TOKEN");

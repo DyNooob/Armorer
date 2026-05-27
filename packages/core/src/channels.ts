@@ -17,6 +17,7 @@ export type ChannelOwner =
 interface ChannelOwnerOptions extends ArmorerConfigStoreOptions {
   storage?: ArmorerCoreStorage;
   waitForCompletion?: boolean;
+  waitForPairingCodeMs?: number;
 }
 
 export interface ChannelCredentialField {

@@ -1930,11 +1930,11 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
           draft: Type.Optional(Type.Any()),
           user_confirmed_review: Type.Optional(Type.Boolean())
         }),
-        execute: async (args) => toolJson(await this.setupWorkflow(
+        execute: async (args) => this.toolResult(await this.setupWorkflow(
           requiredArg(args, "agent"),
           recordArg(args, "draft"),
           booleanArg(args, "user_confirmed_review", false)
-        ))
+        ), runId)
       },
       {
         name: "armorer_apply_openclaw_setup",
@@ -2220,11 +2220,12 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
         };
       }
       const pairingResult = channel === "telegram"
-        ? await startChannelPairingForOwner(owner, "telegram", { ...this.setupOptions(), waitForCompletion: true })
+        ? await startChannelPairingForOwner(owner, "telegram", { ...this.setupOptions(), waitForCompletion: false, waitForPairingCodeMs: 15000 })
         : { ok: false, message: `${channel} pairing is not supported yet.` };
       const pairingJson = recordLike(pairingResult);
       const pairingRecord = recordLike(pairingJson.pairing);
       const code = stringValue(pairingJson.pairing_code || pairingRecord.code);
+      const jobId = stringValue(pairingJson.job_id || pairingRecord.job_id);
       const pairedGroups = setupStringArray(pairingJson.paired_groups);
       const state = stringValue(pairingJson.pairing_state || pairingRecord.status || (pairingJson.paired ? "paired" : "pending"));
       return {
@@ -2236,10 +2237,13 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
         channel,
         owner,
         target_app: agentId,
+        waiting_for_user: Boolean(code) || pairingJson.waiting_for_user === true,
+        job_id: jobId,
+        job_type: stringValue(pairingJson.job_type || pairingJson.type) || (jobId ? `${agentId}_telegram_pairing` : ""),
         pairing: {
           code,
           code_expires_at: stringValue(pairingJson.code_expires_at || pairingRecord.expires_at),
-          job_id: stringValue(pairingJson.job_id),
+          job_id: jobId,
           paired_groups: pairedGroups,
           state
         },

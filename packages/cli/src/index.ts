@@ -9,6 +9,7 @@ import {
   armorerGuardFeedbackExport,
   armorerGuardFeedbackRecord,
   armorerGuardFeedbackStats,
+  createDebugBundle,
   armorerGuardStatus,
   ensureArmorerGuard,
   jobsListResponse,
@@ -102,6 +103,18 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
     const response = await jobsListResponse(storage);
     const jobs = listData(response.data, "jobs");
     process.stdout.write(JSON.stringify({ ok: true, count: jobs.length, jobs }, null, 2) + "\n");
+    return;
+  }
+  if (command === "debug" && subcommand === "bundle") {
+    const result = await createDebugBundle({
+      configDir: storage.paths.configDir,
+      agent: stringArg(argv, "--agent"),
+      runId: stringArg(argv, "--run-id"),
+      since: stringArg(argv, "--since"),
+      includeTraining: argv.includes("--include-training"),
+      outPath: stringArg(argv, "--out")
+    });
+    process.stdout.write(JSON.stringify({ ok: true, path: result.path }, null, 2) + "\n");
     return;
   }
   if (command === "recovery" && subcommand === "simulate") {
@@ -246,6 +259,7 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
       "  guard feedback-export [--reviewed-only]",
       "  list",
       "  jobs list",
+      "  debug bundle [--agent <alias>] [--run-id <id>] [--since 24h] [--include-training] [--out <path>]",
       "  recovery simulate --signal <fixture.json>",
       "  inbox list",
       "  agents list",

@@ -32,6 +32,7 @@ interface SetupOptions {
   configDir?: string;
   storage?: ArmorerCoreStorage;
   waitForCompletion?: boolean;
+  waitForPairingCodeMs?: number;
 }
 
 type NanoclawTelegramAuthorization = { needs_repair: boolean; reason: string };
@@ -617,7 +618,10 @@ export async function applyNanoclawSetup(agent: string, payload: JsonRecord, opt
       source: "nanoclaw"
     })
   };
-  if (provider === "codex") envWrites.CODEX_MODEL = model;
+  if (provider === "codex") {
+    envWrites.CODEX_MODEL = model;
+    envWrites.ARMORER_NANOCLAW_SKIP_ONECLI_GATEWAY = "1";
+  }
   const channelSecretPayloadKeys = {
     telegramBotToken: "TELEGRAM_BOT_TOKEN",
     slackBotToken: "SLACK_BOT_TOKEN",
@@ -670,6 +674,7 @@ export async function applyNanoclawSetup(agent: string, payload: JsonRecord, opt
     agentName: envWrites.NANOCLAW_AGENT_NAME,
     provider,
     model,
+    runtime_auth_mode: provider === "codex" ? "codex-auth-mount-v1" : "onecli-gateway-v1",
     credentialGateway,
     timezone: envWrites.TZ,
     webhookPort: envWrites.WEBHOOK_PORT,
@@ -947,6 +952,11 @@ export async function startNanoclawTelegramPairing(agent: string, options: Setup
   const started = await runNanoclawTelegramPairingJob(agent, resolved, storage, resolvedConfigDir, options);
   if (started.response) return { ...started.response, ...nanoclawOwnerFields(agent, true), ...diagnosticFields };
   const job = started.job;
+  const codeWaitMs = options.waitForPairingCodeMs;
+  if (!options.waitForCompletion && codeWaitMs !== undefined && codeWaitMs > 0) {
+    const codeResult = await waitForNanoclawTelegramPairingCode(agent, resolved.installDir, job, storage, codeWaitMs);
+    if (codeResult) return codeResult;
+  }
   if (options.waitForCompletion) {
     const postPending = await nanoclawTelegramPendingPairing(resolved.installDir);
     const postStatus = await nanoclawTelegramPairingStatus(resolved.installDir);
@@ -995,6 +1005,68 @@ export async function startNanoclawTelegramPairing(agent: string, options: Setup
     diagnostics: diagnostics.diagnostics,
     can_retry: false
   };
+}
+
+async function waitForNanoclawTelegramPairingCode(
+  agent: string,
+  installDir: string,
+  initialJob: JobRecord,
+  storage: ArmorerCoreStorage,
+  timeoutMs: number
+): Promise<JsonRecord | null> {
+  const deadline = Date.now() + Math.max(0, timeoutMs);
+  let latestJob = initialJob;
+  while (Date.now() <= deadline) {
+    const [pending, status] = await Promise.all([
+      nanoclawTelegramPendingPairing(installDir).catch(() => null),
+      nanoclawTelegramPairingStatus(installDir).catch(() => ({ paired: false, paired_groups: 0 }))
+    ]);
+    latestJob = await storage.readJob(initialJob.job_id).catch(() => null) || latestJob;
+    const outputState = nanoclawTelegramPairingStateFromJob(latestJob);
+    const code = stringValue(pending?.code || outputState.pairing_code);
+    if (pending || code) {
+      const pairing = pending || { code };
+      const diagnostics = await nanoclawTelegramPairingDiagnostics(
+        installDir,
+        pairing,
+        { needs_repair: false, reason: "not_paired" },
+        status
+      );
+      return nanoclawTelegramPendingResponse(
+        agent,
+        pairing,
+        "NanoClaw Telegram pairing is waiting for you to send the code to the bot.",
+        latestJob,
+        {
+          ...nanoclawTelegramDiagnosticFields(diagnostics),
+          pairing_state: "waiting_for_user",
+          can_retry: true,
+          bot_username: stringValue(outputState.bot_username)
+        }
+      );
+    }
+    if (status.paired) {
+      const authorization = await nanoclawTelegramAuthorizationStatus(installDir).catch(() => ({ needs_repair: false, reason: "" }));
+      const diagnostics = await nanoclawTelegramPairingDiagnostics(installDir, null, authorization, status);
+      return {
+        ok: true,
+        message: authorization.needs_repair
+          ? "NanoClaw Telegram paired; authorization repair may still be needed."
+          : "NanoClaw Telegram pairing completed.",
+        job_id: latestJob.job_id,
+        agent,
+        ...nanoclawOwnerFields(agent, authorization.needs_repair, authorization.needs_repair ? ["telegram"] : []),
+        paired: true,
+        paired_groups: status.paired_groups,
+        authorization_repair_started: authorization.needs_repair,
+        authorization_repair_reason: authorization.reason,
+        ...nanoclawTelegramDiagnosticFields(diagnostics)
+      };
+    }
+    if (Date.now() >= deadline) break;
+    await sleep(Math.min(500, Math.max(50, deadline - Date.now())));
+  }
+  return null;
 }
 
 async function runNanoclawTelegramAdapterRepairJob(
@@ -1455,6 +1527,10 @@ function stringValue(value: unknown): string {
   return typeof value === "string" || typeof value === "number" || typeof value === "boolean" ? String(value).trim() : "";
 }
 
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 function normalizeNanoclawSetupPayload(payload: JsonRecord): JsonRecord {
   const aliases: Record<string, string> = {
     display_name: "displayName",
@@ -1791,6 +1867,7 @@ async function nanoclawRuntimeEnvForEntry(entry: AppRegistryEntry, storage?: Arm
     "PROVIDER",
     "MODEL",
     "CODEX_MODEL",
+    "ARMORER_NANOCLAW_SKIP_ONECLI_GATEWAY",
     "ARMORER_OBSERVABILITY_ENDPOINT",
     "ARMORER_AGENT_ID",
     "ARMORER_AGENT_ALIAS",
@@ -2035,19 +2112,31 @@ function nanoclawProviderAddonScript(provider: string): string {
     "  }",
     "  fs.writeFileSync(path, text);",
     "}",
-    "function ensureArmorerVaultOneCliBypassPatch() {",
+    "function ensureManagedCodexGatewayPatch() {",
     "  const path = 'src/container-runner.ts';",
     "  let text = fs.readFileSync(path, 'utf8');",
-    "  if (text.includes('ARMORER_VAULT_ONECLI_BYPASS_PATCH')) return;",
-    "  const before = \"  if (agentIdentifier) {\\n    await onecli.ensureAgent({ name: agentGroup.name, identifier: agentIdentifier });\\n  }\\n  const onecliApplied = await onecli.applyContainerConfig(args, { addHostMapping: false, agent: agentIdentifier });\\n  if (!onecliApplied) {\\n    throw new Error('OneCLI gateway not applied — refusing to spawn container without credentials');\\n  }\\n  relocateOneCliCertMounts(args);\\n  log.info('OneCLI gateway applied', { containerName });\";",
-    "  const after = \"  // ARMORER_VAULT_ONECLI_BYPASS_PATCH\\n  const armorerVaultGateway = process.env.NANOCLAW_CREDENTIAL_GATEWAY === 'armorer_vault' || process.env.ARMORER_NANOCLAW_CREDENTIAL_GATEWAY === 'armorer_vault';\\n  const shouldUseOneCliGateway = !(provider === 'codex' && armorerVaultGateway);\\n  if (shouldUseOneCliGateway) {\\n    if (agentIdentifier) {\\n      await onecli.ensureAgent({ name: agentGroup.name, identifier: agentIdentifier });\\n    }\\n    const onecliApplied = await onecli.applyContainerConfig(args, { addHostMapping: false, agent: agentIdentifier });\\n    if (!onecliApplied) {\\n      throw new Error('OneCLI gateway not applied — refusing to spawn container without credentials');\\n    }\\n    relocateOneCliCertMounts(args);\\n    log.info('OneCLI gateway applied', { containerName });\\n  } else {\\n    log.info('OneCLI gateway skipped for Armorer Vault Codex setup', { containerName, provider });\\n  }\";",
-    "  const legacyBefore = \"  const onecliApplied = await onecli.applyContainerConfig(args, { addHostMapping: false, agent: agentIdentifier });\\n  if (!onecliApplied) {\\n    throw new Error('OneCLI gateway not applied — refusing to spawn container without credentials');\\n  }\\n  relocateOneCliCertMounts(args);\";",
-    "  if (text.includes(before)) {",
-    "    text = text.replace(before, after);",
-    "  } else if (text.includes(legacyBefore)) {",
-    "    text = text.replace(legacyBefore, after);",
-    "  } else {",
-    "    throw new Error(`Could not find OneCLI gateway block in ${path}`);",
+    "  if (!text.includes('ARMORER_CODEX_ONECLI_GATEWAY_SKIP_PATCH')) {",
+    "    const helper = String.raw`",
+    "// ARMORER_CODEX_ONECLI_GATEWAY_SKIP_PATCH",
+    "function shouldSkipOneCliGatewayForCodex(provider: string, providerContribution: ProviderContainerContribution): boolean {",
+    "  if (process.env.ARMORER_NANOCLAW_SKIP_ONECLI_GATEWAY !== '1') return false;",
+    "  if (provider !== 'codex') return false;",
+    "  return Boolean(providerContribution.mounts?.some((mount) => mount.containerPath === '/home/node/.codex'));",
+    "}",
+    "`;",
+    "    const marker = 'async function buildContainerArgs(';",
+    "    if (!text.includes(marker)) throw new Error(`Could not find ${marker} in ${path}`);",
+    "    text = text.replace(marker, `${helper}\\n\\n${marker}`);",
+    "  }",
+    "  const legacyBlock = \"  if (agentIdentifier) {\\n    await onecli.ensureAgent({ name: agentGroup.name, identifier: agentIdentifier });\\n  }\\n  const onecliApplied = await onecli.applyContainerConfig(args, { addHostMapping: false, agent: agentIdentifier });\\n  if (!onecliApplied) {\\n    throw new Error('OneCLI gateway not applied — refusing to spawn container without credentials');\\n  }\\n  relocateOneCliCertMounts(args);\\n  log.info('OneCLI gateway applied', { containerName });\";",
+    "  const legacyBlockWithoutLog = \"  if (agentIdentifier) {\\n    await onecli.ensureAgent({ name: agentGroup.name, identifier: agentIdentifier });\\n  }\\n  const onecliApplied = await onecli.applyContainerConfig(args, { addHostMapping: false, agent: agentIdentifier });\\n  if (!onecliApplied) {\\n    throw new Error('OneCLI gateway not applied — refusing to spawn container without credentials');\\n  }\\n  relocateOneCliCertMounts(args);\";",
+    "  const legacyApplyOnlyBlock = \"  const onecliApplied = await onecli.applyContainerConfig(args, { addHostMapping: false, agent: agentIdentifier });\\n  if (!onecliApplied) {\\n    throw new Error('OneCLI gateway not applied — refusing to spawn container without credentials');\\n  }\\n  relocateOneCliCertMounts(args);\";",
+    "  const patchedBlock = \"  if (shouldSkipOneCliGatewayForCodex(provider, providerContribution)) {\\n    log.info('Skipping OneCLI gateway for Codex provider; using mounted Codex auth instead.', { containerName, provider });\\n  } else {\\n    if (agentIdentifier) {\\n      await onecli.ensureAgent({ name: agentGroup.name, identifier: agentIdentifier });\\n    }\\n    const onecliApplied = await onecli.applyContainerConfig(args, { addHostMapping: false, agent: agentIdentifier });\\n    if (!onecliApplied) {\\n      throw new Error('OneCLI gateway not applied — refusing to spawn container without credentials');\\n    }\\n    relocateOneCliCertMounts(args);\\n    log.info('OneCLI gateway applied', { containerName });\\n  }\";",
+    "  if (!text.includes(patchedBlock)) {",
+    "    if (text.includes(legacyBlock)) text = text.replace(legacyBlock, patchedBlock);",
+    "    else if (text.includes(legacyBlockWithoutLog)) text = text.replace(legacyBlockWithoutLog, patchedBlock);",
+    "    else if (text.includes(legacyApplyOnlyBlock)) text = text.replace(legacyApplyOnlyBlock, patchedBlock);",
+    "    else throw new Error(`Could not find OneCLI gateway block in ${path}`);",
     "  }",
     "  fs.writeFileSync(path, text);",
     "}",
@@ -2153,7 +2242,7 @@ function nanoclawProviderAddonScript(provider: string): string {
     "ensureVendoredBunDockerfilePatch();",
     "ensureCodexHomeAuthPatch();",
     "ensureOneCliCertRelocationPatch();",
-    "ensureArmorerVaultOneCliBypassPatch();",
+    "ensureManagedCodexGatewayPatch();",
     "ensureDockerMountRealpathPatch();",
     "ensureProviderErrorVisibilityPatch();",
     "NODE",

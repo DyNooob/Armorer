@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { ArmorerConfigStore, ArmorerCoreStorage, listAgentRunEvents, readAgentRun } from "@armorer/core";
+import { ArmorerConfigStore, ArmorerCoreStorage, createAgentRun, listAgentRunEvents, readAgentRun } from "@armorer/core";
 import {
   applyLearningProposal,
   armorerAgentToolNames,
@@ -236,8 +236,23 @@ test("NanoClaw setup workflow gates completion on Telegram pairing", async () =>
     assert.equal(pair.owner.type, "installed_agent");
     assert.equal(pair.owner.alias, "nanoclaw");
     assert.equal(pair.channel, "telegram");
+    assert.equal(pair.waiting_for_user, true);
+    assert.equal(pair.job_id, "running-nanoclaw-telegram-pair");
+    assert.equal(pair.job_type, "nanoclaw_telegram_pairing");
     assert.equal(pair.pairing.code, "4421");
     assert.match(pair.waiting_message, /Send code 4421/);
+
+    const run = createAgentRun({ configDir: root, runId: "setup-workflow-run", surface: "manager", sessionId: "session-1", prompt: "setup nanoclaw" });
+    const mode = selectAgentMode({ session: { id: "session-1", source: "web", metadata: { surface: "manager" } }, prompt: "setup nanoclaw" });
+    const workflowTool = agent.tools(mode, run.run_id).find((tool) => tool.name === "armorer_agent_setup_workflow");
+    assert.ok(workflowTool);
+    const toolPayload = JSON.parse(await workflowTool.execute({ agent: "nanoclaw", draft, user_confirmed_review: true }));
+    assert.equal(toolPayload.next_action, "pair_channel");
+    assert.equal(toolPayload.next, "track_job");
+    assert.equal(toolPayload.job_id, "running-nanoclaw-telegram-pair");
+    const linkedRun = readAgentRun(run.run_id, { configDir: root });
+    assert.equal(linkedRun.jobs[0].job_id, "running-nanoclaw-telegram-pair");
+    assert.equal(linkedRun.jobs[0].job_type, "nanoclaw_telegram_pairing");
 
     await seedAuthorizedTelegramPairing(dataDir);
     const complete = await agent.setupWorkflow("nanoclaw", draft, true);
