@@ -145,6 +145,10 @@ test("creates NanoClaw short socket directories before background start", async 
     projectRoot: fixture.projectRoot
   });
   assert.equal(stop.ok, true);
+  const stopJob = await fixture.storage.readJob(stop.job_id);
+  const stopCommand = JSON.stringify(stopJob.command);
+  assert.match(stopCommand, /dist\\*\/index/);
+  assert.equal(stopCommand.includes("/proc"), true);
 });
 
 test("NanoClaw short socket helper rebuilds stale compiled socket files", async () => {
@@ -154,7 +158,7 @@ test("NanoClaw short socket helper rebuilds stale compiled socket files", async 
     await mkdir(join(root, "src", "cli"), { recursive: true });
     await mkdir(join(root, "dist", "channels"), { recursive: true });
     await mkdir(join(root, "dist", "cli"), { recursive: true });
-    await writeFile(join(root, "package.json"), JSON.stringify({ scripts: { build: "node build.mjs" } }));
+    await writeFile(join(root, "package.json"), JSON.stringify({ packageManager: "pnpm@10.18.3", scripts: { build: "node build.mjs" } }));
     await writeFile(
       join(root, "build.mjs"),
       [

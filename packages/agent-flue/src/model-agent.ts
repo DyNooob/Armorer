@@ -2240,6 +2240,7 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
         waiting_for_user: Boolean(code) || pairingJson.waiting_for_user === true,
         job_id: jobId,
         job_type: stringValue(pairingJson.job_type || pairingJson.type) || (jobId ? `${agentId}_telegram_pairing` : ""),
+        next: jobId ? "track_job" : "",
         pairing: {
           code,
           code_expires_at: stringValue(pairingJson.code_expires_at || pairingRecord.expires_at),

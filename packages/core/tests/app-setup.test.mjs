@@ -495,12 +495,24 @@ test("NanoClaw Codex add-on patches buildMounts across upstream layout shifts", 
 
     const shiftedLayoutDir = join(root, "shifted-layout");
     await writeNanoclawProviderAddonFixture(shiftedLayoutDir, shiftedBuildMountsLayout());
+    await writeFile(
+      join(shiftedLayoutDir, "container", "Dockerfile"),
+      [
+        "ARG BUN_VERSION=1.3.0",
+        "ENV PATH=\"/root/.bun/bin:${PATH}\"",
+        "RUN echo ready",
+        ""
+      ].join("\n")
+    );
     await runNodePatchScript(shiftedLayoutDir, patchScript);
     patched = await readFile(join(shiftedLayoutDir, "src", "container-runner.ts"), "utf8");
     assert.match(patched, /ARMORER_CODEX_ONECLI_GATEWAY_SKIP_PATCH/);
     assert.match(patched, /if \(shouldSkipOneCliGatewayForCodex\(provider, providerContribution\)\)/);
     assert.match(patched, /ARMORER_DOCKER_MOUNT_REALPATH_PATCH/);
     assert.match(patched, /return mounts\.map\(\(mount\) => \(\{ \.\.\.mount, hostPath: canonicalHostMountPath\(mount\.hostPath\) \}\)\);/);
+    const shiftedDockerfile = await readFile(join(shiftedLayoutDir, "container", "Dockerfile"), "utf8");
+    assert.match(shiftedDockerfile, /ARG CODEX_VERSION=0\.124\.0/);
+    assert.match(shiftedDockerfile, /@openai\/codex@\$\{CODEX_VERSION\}/);
   } finally {
     await sleep(100);
     await rm(root, { recursive: true, force: true });
@@ -631,7 +643,7 @@ test("NanoClaw Telegram pairing restarts runtime with token before scrubbing loc
     assert.ok(command.indexOf("Patched NanoClaw Telegram runtime pairing interceptor") < spawnIndex);
     assert.ok(command.indexOf("Materialized NanoClaw Telegram token for startup") < command.indexOf("bash setup/add-telegram.sh"));
     assert.ok(spawnIndex < postStartScrubIndex);
-    const createPairingCodeIndex = command.indexOf("import { createPairing }");
+    const createPairingCodeIndex = command.indexOf("const { createPairing } = fromModule");
     const waitWireIndex = command.lastIndexOf("Wired Telegram");
     assert.ok(createPairingCodeIndex > -1, "pairing code creation script not found");
     assert.ok(postStartScrubIndex < createPairingCodeIndex);
@@ -685,6 +697,8 @@ test("NanoClaw Telegram pairing reuses an active pairing job", async () => {
     assert.equal(started.reused_existing_job, true);
     assert.equal(started.waiting_for_user, true);
     assert.equal(started.job_id, "running-telegram-pairing");
+    assert.equal(started.job_type, "nanoclaw_telegram_pairing");
+    assert.equal(started.next, "track_job");
     assert.equal(started.pairing_code, "2473");
     assert.equal(started.bot_username, "armorerbot");
     assert.equal((await storage.listJobs()).length, 1);
@@ -736,6 +750,8 @@ test("NanoClaw Telegram pairing restarts watcher for an existing pending code", 
     assert.equal(started.pairing_state, "waiting_for_user");
     assert.equal(started.can_retry, true);
     assert.equal(started.restarted_watcher, true);
+    assert.equal(started.job_type, "nanoclaw_telegram_pairing");
+    assert.equal(started.next, "track_job");
     assert.ok(started.job_id);
     assert.equal((await storage.listJobs()).length, 1);
     const job = await storage.readJob(started.job_id);
@@ -1971,6 +1987,7 @@ async function writeNanoclawRepairFixture(installDir) {
   await mkdir(join(installDir, "dist", "modules", "permissions", "db"), { recursive: true });
   await mkdir(join(installDir, "node_modules"), { recursive: true });
   await symlink(dirname(nodeRequire.resolve("better-sqlite3/package.json")), join(installDir, "node_modules", "better-sqlite3"), "dir");
+  await writeFile(join(installDir, "package.json"), JSON.stringify({ type: "module" }));
   await writeFile(join(installDir, "dist", "config.js"), "export const DATA_DIR = new URL('../data/', import.meta.url).pathname;\n");
   await writeFile(
     join(installDir, "dist", "db", "connection.js"),

@@ -166,7 +166,27 @@ async function startStopJob(options: LifecycleJobOptions): Promise<CommandJobRes
       "pid=''",
       "[ -f \"$pid_file\" ] && pid=\"$(cat \"$pid_file\" || true)\"",
       "if [ -z \"$pid\" ] && [ -f \"$state_file\" ]; then pid=\"$(node -e \"try{console.log(JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')).pid||'')}catch{}\" \"$state_file\")\"; fi",
-      "if [ -n \"$pid\" ] && kill -0 \"$pid\" 2>/dev/null; then kill \"$pid\" || true; fi",
+      "pids=\"$pid\"",
+      ...(isNanoclawApp(app)
+        ? [
+            "pids=\"$pids $(node --input-type=commonjs - <<'NODE'",
+            "const fs = require('node:fs');",
+            "const cwd = process.cwd();",
+            "let pids = [];",
+            "try { pids = fs.readdirSync('/proc').filter((name) => /^\\d+$/.test(name)); } catch { process.exit(0); }",
+            "for (const pid of pids) {",
+            "  try {",
+            "    const cmd = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').replace(/\\0/g, ' ').trim();",
+            "    const pcwd = fs.readlinkSync(`/proc/${pid}/cwd`);",
+            "    const isRuntime = pcwd === cwd && /(^|\\s)(?:\\S*\\/)?node\\s+dist\\/index\\.js(?:\\s|$)/.test(cmd);",
+            "    if (isRuntime) console.log(pid);",
+            "  } catch {}",
+            "}",
+            "NODE",
+            ")\""
+          ]
+        : []),
+      "for candidate in $pids; do if [ -n \"$candidate\" ] && kill -0 \"$candidate\" 2>/dev/null; then kill \"$candidate\" || true; fi; done",
       "rm -f \"$pid_file\" \"$state_file\"",
       `printf '%s\\n' ${sh(`[armorer-ts] Stopped ${app.name}`)}`
     ].join("\n");

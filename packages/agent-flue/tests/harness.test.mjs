@@ -239,6 +239,7 @@ test("NanoClaw setup workflow gates completion on Telegram pairing", async () =>
     assert.equal(pair.waiting_for_user, true);
     assert.equal(pair.job_id, "running-nanoclaw-telegram-pair");
     assert.equal(pair.job_type, "nanoclaw_telegram_pairing");
+    assert.equal(pair.next, "track_job");
     assert.equal(pair.pairing.code, "4421");
     assert.match(pair.waiting_message, /Send code 4421/);
 
