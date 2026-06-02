@@ -1645,6 +1645,7 @@ export function AgentHome() {
         if (runtimeNotice) {
           showRuntimeNotice(runtimeNotice);
           updateManagerSessionMessages(targetSessionId, (messages) => [...messages, { role: "system", text: runtimeNotice.detail }], { persist: false });
+          window.setTimeout(finish, 0);
           return;
         }
         updateWorkstream("Finished.", true);
@@ -1652,6 +1653,7 @@ export function AgentHome() {
           assistantTextSoFar = message;
           updateAssistantStream(message);
         }
+        window.setTimeout(finish, 0);
       } else if (category === "tool_result") {
         if (progress) appendProgress(progress);
       } else if (progress) {
@@ -1703,7 +1705,7 @@ export function AgentHome() {
       const status = String(payload?.run?.status || "").toLowerCase();
       const isLive = Boolean(runId && payload?.active?.active && !payload?.run?.completed_at && !isTerminalAgentRunStatus(status));
       if (!isLive) {
-        if (managerActiveRunIds[target] && managerActiveRunIds[target] === runId) {
+        if (managerActiveRunIds[target] && (!runId || managerActiveRunIds[target] === runId)) {
           setManagerSessionBusy(target, false);
           setManagerSessionActiveRun(target, null);
         }
