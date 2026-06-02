@@ -834,7 +834,7 @@ export async function startNanoclawTelegramPairing(agent: string, options: Setup
   if (!resolved.ok) return resolved;
   const storage = options.storage || new ArmorerCoreStorage({ configDir: options.configDir });
   const resolvedConfigDir = options.configDir || storage.paths.configDir;
-  const activePairingJob = await activeNanoclawJobForInstall(storage, resolved.installDir, ["nanoclaw_telegram_pairing", "nanoclaw_telegram_pairing_repair"]);
+  let activePairingJob = await activeNanoclawJobForInstall(storage, resolved.installDir, ["nanoclaw_telegram_pairing", "nanoclaw_telegram_pairing_repair"]);
   const pendingPairing = await nanoclawTelegramPendingPairing(resolved.installDir);
   const pairingStatus = await nanoclawTelegramPairingStatus(resolved.installDir);
   const authorization = pairingStatus.paired
@@ -842,6 +842,18 @@ export async function startNanoclawTelegramPairing(agent: string, options: Setup
     : { needs_repair: false, reason: "not_paired" };
   const diagnostics = await nanoclawTelegramPairingDiagnostics(resolved.installDir, pendingPairing, authorization, pairingStatus);
   const diagnosticFields = nanoclawTelegramDiagnosticFields(diagnostics);
+  if (activePairingJob && pendingPairing) {
+    const activeCode = stringValue(nanoclawTelegramPairingStateFromJob(activePairingJob).pairing_code);
+    const pendingCode = stringValue(pendingPairing.code);
+    if (activeCode && pendingCode && activeCode !== pendingCode) {
+      await retireNanoclawPairingJob(storage, activePairingJob, "NanoClaw Telegram pairing job advertised a stale code; restarting the watcher for the pending code.");
+      activePairingJob = null;
+    }
+  }
+  if (activePairingJob && !pairingStatus.paired && !pendingPairing && diagnostics.can_retry) {
+    await retireNanoclawPairingJob(storage, activePairingJob, "NanoClaw Telegram pairing was invalidated; starting a fresh pairing job.");
+    activePairingJob = null;
+  }
   if (pairingStatus.paired) {
     if (!diagnostics.adapter_ready) {
       if (activePairingJob) {
@@ -1113,6 +1125,7 @@ async function runNanoclawTelegramAdapterRepairJob(
     nanoclawPersistTelegramBotUsernameScript(),
     nanoclawPatchTelegramPairingRuntimeScript(),
     nanoclawShortSocketPatchAndBuildScript(),
+    nanoclawFlushTelegramBacklogScript(),
     nanoclawManagedRuntimeScript({
       alias: agent,
       hostStateDir,
@@ -1344,6 +1357,30 @@ async function activeNanoclawJobForInstall(storage: ArmorerCoreStorage, installD
   return latestNanoclawJobForInstall(storage, installDir, types, (job) => ["queued", "running"].includes(String(job.status).toLowerCase()));
 }
 
+async function retireNanoclawPairingJob(storage: ArmorerCoreStorage, job: JobRecord, reason: string): Promise<void> {
+  const pid = Number(job.worker_pid || 0);
+  if (pid > 0) {
+    try {
+      process.kill(pid, "SIGTERM");
+    } catch {
+      // The worker may already have exited; the job record still needs to stop blocking retries.
+    }
+  }
+  await storage.writeJob({
+    ...job,
+    status: "failed",
+    phase: "cancelled",
+    message: reason,
+    returncode: job.returncode ?? 1,
+    recent_output: [...(job.recent_output || []), `[armorer] ${reason}`].slice(-60),
+    result: {
+      ok: false,
+      error: "pairing_invalidated",
+      reason
+    }
+  });
+}
+
 async function latestNanoclawJobForInstall(storage: ArmorerCoreStorage, installDir: string, types: string[], predicate: (job: JobRecord) => boolean = () => true): Promise<JobRecord | null> {
   const wanted = new Set(types.map((type) => String(type || "").toLowerCase()));
   const jobs = await storage.listJobs().catch(() => []);
@@ -1372,7 +1409,8 @@ function nanoclawSetupJobReuseResponse(agent: string, job: JobRecord, message: s
 
 function nanoclawTelegramPairingReuseResponse(agent: string, job: JobRecord, pending: JsonRecord | null, message: string, extra: JsonRecord = {}): JsonRecord {
   const outputState = nanoclawTelegramPairingStateFromJob(job);
-  const pairingCode = stringValue(pending?.code) || stringValue(outputState.pairing_code);
+  const pairingState = stringValue(extra.pairing_state);
+  const pairingCode = stringValue(pending?.code) || (pairingState !== "invalidated" ? stringValue(outputState.pairing_code) : "");
   return {
     ok: true,
     message,
@@ -1685,8 +1723,15 @@ async function nanoclawTelegramPairingDiagnostics(
   const store = await readJsonIfExists(join(installDir, "data", "telegram-pairings.json"));
   const pairings = Array.isArray(store.pairings) ? store.pairings : [];
   const latestPending = pending || [...pairings].reverse().map(recordValue).find((item) => String(item?.status || "").toLowerCase() === "pending") || null;
+  const latestInvalidated = !latestPending
+    ? [...pairings].reverse().map(recordValue).find((item) => String(item?.status || "").toLowerCase() === "invalidated") || null
+    : null;
   const pendingAttempts = latestPending && Array.isArray(latestPending.attempts) ? latestPending.attempts : [];
-  const missedAttempts = pendingAttempts.filter((item) => recordValue(item)?.matched === false).length;
+  const invalidatedAttempts = latestInvalidated && Array.isArray(latestInvalidated.attempts) ? latestInvalidated.attempts : [];
+  const missedAttempts = [
+    ...pendingAttempts,
+    ...invalidatedAttempts
+  ].filter((item) => recordValue(item)?.matched === false).length;
   const consumed = status.paired || pairings.some((item) => String(recordValue(item)?.status || "").toLowerCase() === "consumed");
   const inboundObserved = /Inbound (DM|message) received|Telegram pairing candidate|Channel registration skipped|no_agent_wired/i.test(logTail)
     || await nanoclawTelegramUnregisteredSenderObserved(installDir);
@@ -1706,24 +1751,29 @@ async function nanoclawTelegramPairingDiagnostics(
   if (missedAttempts > 0) {
     diagnostics.push("A 4-digit Telegram pairing candidate was observed but did not match the pending code.");
   }
+  if (latestInvalidated && !consumed) {
+    diagnostics.push("The latest Telegram pairing code was invalidated by a stale or wrong Telegram update; start a fresh pairing code.");
+  }
   return {
-    pairing_state: nanoclawTelegramPairingState(status, latestPending, authorization),
+    pairing_state: nanoclawTelegramPairingState(status, latestPending, latestInvalidated, authorization),
     adapter_ready: adapterReady,
     authorization_ready: status.paired && !authorization.needs_repair,
     diagnostics: [...new Set(diagnostics)],
-    can_retry: Boolean(latestPending && !status.paired)
+    can_retry: Boolean((latestPending || latestInvalidated) && !status.paired)
   };
 }
 
 function nanoclawTelegramPairingState(
   status: { paired: boolean },
   pending: JsonRecord | null,
+  invalidated: JsonRecord | null,
   authorization: NanoclawTelegramAuthorization
 ): string {
   if (status.paired) {
     return authorization.needs_repair ? "paired_needs_repair" : "paired";
   }
   if (pending) return "waiting_for_user";
+  if (invalidated) return "invalidated";
   return "not_started";
 }
 
@@ -2565,6 +2615,43 @@ function nanoclawPersistTelegramBotUsernameScript(): string {
     "  console.log('[armorer] Persisted NanoClaw Telegram bot username for pairing.');",
     "} else {",
     "  console.log('[armorer] Telegram bot username lookup unavailable; NanoClaw will still accept exact 4-digit private-DM pairing codes.');",
+    "}",
+    "NODE"
+  ].join("\n");
+}
+
+function nanoclawFlushTelegramBacklogScript(): string {
+  return [
+    '"${ARMORER_NANOCLAW_NODE_RESOLVED:-node}" --input-type=module <<\'NODE\'',
+    "const token = String(process.env.TELEGRAM_BOT_TOKEN || '').trim();",
+    "if (!token) {",
+    "  console.log('[armorer] Telegram backlog flush skipped; no bot token is available.');",
+    "  process.exit(0);",
+    "}",
+    "async function telegram(method, params = {}) {",
+    "  const url = new URL(`https://api.telegram.org/bot${token}/${method}`);",
+    "  for (const [key, value] of Object.entries(params)) url.searchParams.set(key, String(value));",
+    "  const controller = new AbortController();",
+    "  const timer = setTimeout(() => controller.abort(), 10000);",
+    "  try {",
+    "    const res = await fetch(url, { signal: controller.signal });",
+    "    return await res.json();",
+    "  } finally {",
+    "    clearTimeout(timer);",
+    "  }",
+    "}",
+    "try {",
+    "  const snapshot = await telegram('getUpdates', { timeout: 0, limit: 100 });",
+    "  const updates = Array.isArray(snapshot?.result) ? snapshot.result : [];",
+    "  const maxUpdateId = updates.reduce((max, item) => Math.max(max, Number(item?.update_id || -1)), -1);",
+    "  if (maxUpdateId >= 0) {",
+    "    await telegram('getUpdates', { timeout: 0, offset: maxUpdateId + 1, limit: 1 });",
+    "    console.log(`[armorer] Flushed ${updates.length} stale Telegram update(s) before creating a fresh NanoClaw pairing code.`);",
+    "  } else {",
+    "    console.log('[armorer] No stale Telegram updates to flush before creating a fresh NanoClaw pairing code.');",
+    "  }",
+    "} catch (err) {",
+    "  console.log(`[armorer] Telegram backlog flush was unavailable (${err instanceof Error ? err.name : typeof err}); continuing with pairing.`);",
     "}",
     "NODE"
   ].join("\n");

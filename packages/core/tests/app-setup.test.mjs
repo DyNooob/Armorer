@@ -797,6 +797,76 @@ test("NanoClaw Telegram pairing restarts watcher for an existing pending code", 
   }
 });
 
+test("NanoClaw Telegram pairing retires active jobs that advertise stale codes", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-nanoclaw-telegram-stale-active-"));
+  try {
+    const configDir = join(root, "config");
+    const installDir = join(root, "nanoclaw");
+    await mkdir(configDir, { recursive: true });
+    await mkdir(join(installDir, "data"), { recursive: true });
+    await writeFile(
+      join(configDir, "registry.json"),
+      JSON.stringify({
+        nanoclaw: {
+          name: "nanoclaw",
+          install_path: installDir,
+          agent_id: "nanoclaw",
+          install_type: "host-process",
+          app_config_state: { enabled_channels: ["telegram"] },
+          vault_provider: "armorer",
+          armorer_vault: {
+            secret_keys: { TELEGRAM_BOT_TOKEN: "NANOCLAW__TELEGRAM_BOT_TOKEN" }
+          }
+        }
+      })
+    );
+    await writeFile(
+      join(installDir, "data", "telegram-pairings.json"),
+      JSON.stringify({ pairings: [{ code: "0997", intent: "main", status: "pending", createdAt: "2026-06-02T18:23:46.264Z" }] })
+    );
+
+    const storage = new ArmorerCoreStorage({ configDir });
+    const store = new ArmorerConfigStore({ configDir });
+    await store.saveToVault("NANOCLAW__TELEGRAM_BOT_TOKEN", "123456:abcdefghijklmnopqrstuvwxyzABCDEFGHI", {
+      description: "NanoClaw Telegram token",
+      aliases: ["TELEGRAM_BOT_TOKEN"]
+    });
+    await storage.writeJob({
+      job_id: "stale-telegram-pairing",
+      type: "nanoclaw_telegram_pairing",
+      status: "running",
+      phase: "running",
+      message: "Waiting for stale Telegram pairing.",
+      cwd: installDir,
+      worker_pid: 999999999,
+      started_at: Date.now() / 1000,
+      recent_output: [
+        "BOT_USERNAME: armorerbot",
+        "=== NANOCLAW SETUP: PAIR_TELEGRAM_CODE ===",
+        "CODE: 1799",
+        "=== END ==="
+      ]
+    });
+
+    const started = await startNanoclawTelegramPairing("nanoclaw", { configDir, storage });
+    assert.equal(started.ok, true);
+    assert.equal(started.waiting_for_user, true);
+    assert.equal(started.pairing_code, "0997");
+    assert.equal(started.pairing_state, "waiting_for_user");
+    assert.equal(started.restarted_watcher, true);
+    assert.notEqual(started.job_id, "stale-telegram-pairing");
+
+    const stale = await storage.readJob("stale-telegram-pairing");
+    assert.equal(stale.status, "failed");
+    assert.equal(stale.phase, "cancelled");
+    assert.equal(stale.result.error, "pairing_invalidated");
+    assert.match(stale.message, /stale code/);
+  } finally {
+    await sleep(100);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("NanoClaw Telegram pairing reports observed DMs that did not consume a pending code", async () => {
   const root = await mkdtemp(join(tmpdir(), "armorer-nanoclaw-telegram-diagnostic-"));
   try {
