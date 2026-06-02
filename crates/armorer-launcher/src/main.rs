@@ -296,6 +296,11 @@ fn run_container(config: &Config, socket: &DockerSocketMount) -> Result<String, 
         "ARMORER_CONFIG_DIR=/root/.armorer".to_string(),
         "-e".to_string(),
         format!("ARMORER_HOST_CONFIG_DIR={}", config.data_dir.display()),
+        "-e".to_string(),
+        format!(
+            "ARMORER_HOST_INSTALL_ROOT={}",
+            config.installed_dir().display()
+        ),
         "-v".to_string(),
         format!("{}:/root/.armorer", config.data_dir.display()),
         "-v".to_string(),

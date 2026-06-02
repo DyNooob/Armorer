@@ -363,6 +363,10 @@ async function runtimeEnvForApp(app: AppRegistryEntry, storage?: ArmorerCoreStor
   const dockerEnv = dockerClientEnv();
   Object.assign(env, nanoclawSocketEnv(app.name));
   Object.assign(env, dockerEnv);
+  const hostInstallRoot = String(process.env.ARMORER_HOST_INSTALL_ROOT || "").trim()
+    || (process.env.ARMORER_HOST_CONFIG_DIR ? join(process.env.ARMORER_HOST_CONFIG_DIR, "installed") : "");
+  if (hostInstallRoot) env.ARMORER_HOST_INSTALL_ROOT = hostInstallRoot;
+  if (process.env.ARMORER_INSTALL_ROOT) env.ARMORER_INSTALL_ROOT = process.env.ARMORER_INSTALL_ROOT;
   env.CI = "true";
   env.COREPACK_ENABLE_DOWNLOAD_PROMPT = "0";
   env.PNPM_CONFIG_CONFIRM_MODULES_PURGE = "false";
