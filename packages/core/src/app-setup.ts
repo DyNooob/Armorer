@@ -1099,32 +1099,7 @@ async function runNanoclawTelegramAdapterRepairJob(
   const logPath = join(resolved.installDir, ".armorer-run.log");
   const pidPath = join(resolved.installDir, ".armorer-run.pid");
   const script = [
-    "set -euo pipefail",
-    "read_env(){ node -e \"const fs=require('fs'); const key=process.argv[1]; const raw=fs.existsSync('.env')?fs.readFileSync('.env','utf8'):''; const m=raw.match(new RegExp('^'+key+'=(.*)$','m')); if(m) console.log(m[1].trim())\" \"$1\"; }",
-    "export TELEGRAM_BOT_TOKEN=\"${TELEGRAM_BOT_TOKEN:-$(read_env TELEGRAM_BOT_TOKEN)}\"",
-    "[ -n \"$TELEGRAM_BOT_TOKEN\" ] || { printf '%s\\n' '[armorer] TELEGRAM_BOT_TOKEN is missing.' >&2; exit 2; }",
-    "export WEBHOOK_PORT=\"${WEBHOOK_PORT:-$(read_env WEBHOOK_PORT)}\"",
-    "export NANOCLAW_CREDENTIAL_GATEWAY=\"${NANOCLAW_CREDENTIAL_GATEWAY:-$(read_env NANOCLAW_CREDENTIAL_GATEWAY)}\"",
-    "export ARMORER_NANOCLAW_CREDENTIAL_GATEWAY=\"${ARMORER_NANOCLAW_CREDENTIAL_GATEWAY:-$(read_env ARMORER_NANOCLAW_CREDENTIAL_GATEWAY)}\"",
-    "export NANOCLAW_PROVIDER=\"${NANOCLAW_PROVIDER:-$(read_env NANOCLAW_PROVIDER)}\"",
-    "export PROVIDER=\"${NANOCLAW_PROVIDER:-$(read_env PROVIDER)}\"",
-    "export NANOCLAW_MODEL=\"${NANOCLAW_MODEL:-$(read_env NANOCLAW_MODEL)}\"",
-    "export MODEL=\"${NANOCLAW_MODEL:-$(read_env MODEL)}\"",
-    "export CODEX_MODEL=\"${CODEX_MODEL:-$(read_env CODEX_MODEL)}\"",
-    "export ARMORER_OBSERVABILITY_ENDPOINT=\"${ARMORER_OBSERVABILITY_ENDPOINT:-$(read_env ARMORER_OBSERVABILITY_ENDPOINT)}\"",
-    "export ARMORER_AGENT_ID=\"${ARMORER_AGENT_ID:-$(read_env ARMORER_AGENT_ID)}\"",
-    "export ARMORER_AGENT_ALIAS=\"${ARMORER_AGENT_ALIAS:-$(read_env ARMORER_AGENT_ALIAS)}\"",
-    "export ARMORER_SESSION_ID=\"${ARMORER_SESSION_ID:-$(read_env ARMORER_SESSION_ID)}\"",
-    "export ARMORER_TRACE_SOURCE=\"${ARMORER_TRACE_SOURCE:-$(read_env ARMORER_TRACE_SOURCE)}\"",
-    "nanoclaw_scrub_local_secrets(){",
-    nanoclawScrubLocalSecretsScript(),
-    "}",
-    "trap nanoclaw_scrub_local_secrets EXIT",
-    nanoclawMaterializeLocalSecretsScript(),
-    "bash setup/add-telegram.sh",
-    nanoclawPersistTelegramBotUsernameScript(),
-    nanoclawPatchTelegramPairingRuntimeScript(),
-    nanoclawShortSocketPatchAndBuildScript(),
+    ...nanoclawTelegramRuntimeBootstrapScript(),
     nanoclawFlushTelegramBacklogScript(),
     nanoclawManagedRuntimeScript({
       alias: agent,
@@ -1199,32 +1174,7 @@ async function runNanoclawTelegramPairingJob(
   const logPath = join(resolved.installDir, ".armorer-run.log");
   const pidPath = join(resolved.installDir, ".armorer-run.pid");
   const script = [
-    "set -euo pipefail",
-    "read_env(){ node -e \"const fs=require('fs'); const key=process.argv[1]; const raw=fs.existsSync('.env')?fs.readFileSync('.env','utf8'):''; const m=raw.match(new RegExp('^'+key+'=(.*)$','m')); if(m) console.log(m[1].trim())\" \"$1\"; }",
-    "export TELEGRAM_BOT_TOKEN=\"${TELEGRAM_BOT_TOKEN:-$(read_env TELEGRAM_BOT_TOKEN)}\"",
-    "[ -n \"$TELEGRAM_BOT_TOKEN\" ] || { printf '%s\\n' '[armorer] TELEGRAM_BOT_TOKEN is missing.' >&2; exit 2; }",
-    "export WEBHOOK_PORT=\"${WEBHOOK_PORT:-$(read_env WEBHOOK_PORT)}\"",
-    "export NANOCLAW_CREDENTIAL_GATEWAY=\"${NANOCLAW_CREDENTIAL_GATEWAY:-$(read_env NANOCLAW_CREDENTIAL_GATEWAY)}\"",
-    "export ARMORER_NANOCLAW_CREDENTIAL_GATEWAY=\"${ARMORER_NANOCLAW_CREDENTIAL_GATEWAY:-$(read_env ARMORER_NANOCLAW_CREDENTIAL_GATEWAY)}\"",
-    "export NANOCLAW_PROVIDER=\"${NANOCLAW_PROVIDER:-$(read_env NANOCLAW_PROVIDER)}\"",
-    "export PROVIDER=\"${NANOCLAW_PROVIDER:-$(read_env PROVIDER)}\"",
-    "export NANOCLAW_MODEL=\"${NANOCLAW_MODEL:-$(read_env NANOCLAW_MODEL)}\"",
-    "export MODEL=\"${NANOCLAW_MODEL:-$(read_env MODEL)}\"",
-    "export CODEX_MODEL=\"${CODEX_MODEL:-$(read_env CODEX_MODEL)}\"",
-    "export ARMORER_OBSERVABILITY_ENDPOINT=\"${ARMORER_OBSERVABILITY_ENDPOINT:-$(read_env ARMORER_OBSERVABILITY_ENDPOINT)}\"",
-    "export ARMORER_AGENT_ID=\"${ARMORER_AGENT_ID:-$(read_env ARMORER_AGENT_ID)}\"",
-    "export ARMORER_AGENT_ALIAS=\"${ARMORER_AGENT_ALIAS:-$(read_env ARMORER_AGENT_ALIAS)}\"",
-    "export ARMORER_SESSION_ID=\"${ARMORER_SESSION_ID:-$(read_env ARMORER_SESSION_ID)}\"",
-    "export ARMORER_TRACE_SOURCE=\"${ARMORER_TRACE_SOURCE:-$(read_env ARMORER_TRACE_SOURCE)}\"",
-    "nanoclaw_scrub_local_secrets(){",
-    nanoclawScrubLocalSecretsScript(),
-    "}",
-    "trap nanoclaw_scrub_local_secrets EXIT",
-    nanoclawMaterializeLocalSecretsScript(),
-    "bash setup/add-telegram.sh",
-    nanoclawPersistTelegramBotUsernameScript(),
-    nanoclawPatchTelegramPairingRuntimeScript(),
-    nanoclawShortSocketPatchAndBuildScript(),
+    ...nanoclawTelegramRuntimeBootstrapScript(),
     nanoclawManagedRuntimeScript({
       alias: agent,
       hostStateDir,
@@ -1271,6 +1221,37 @@ async function runNanoclawTelegramPairingJob(
     recent_output: []
   } as JobRecord);
   return { job };
+}
+
+function nanoclawTelegramRuntimeBootstrapScript(): string[] {
+  return [
+    "set -euo pipefail",
+    "read_env(){ node -e \"const fs=require('fs'); const key=process.argv[1]; const raw=fs.existsSync('.env')?fs.readFileSync('.env','utf8'):''; const m=raw.match(new RegExp('^'+key+'=(.*)$','m')); if(m) console.log(m[1].trim())\" \"$1\"; }",
+    "export TELEGRAM_BOT_TOKEN=\"${TELEGRAM_BOT_TOKEN:-$(read_env TELEGRAM_BOT_TOKEN)}\"",
+    "[ -n \"$TELEGRAM_BOT_TOKEN\" ] || { printf '%s\\n' '[armorer] TELEGRAM_BOT_TOKEN is missing.' >&2; exit 2; }",
+    "export WEBHOOK_PORT=\"${WEBHOOK_PORT:-$(read_env WEBHOOK_PORT)}\"",
+    "export NANOCLAW_CREDENTIAL_GATEWAY=\"${NANOCLAW_CREDENTIAL_GATEWAY:-$(read_env NANOCLAW_CREDENTIAL_GATEWAY)}\"",
+    "export ARMORER_NANOCLAW_CREDENTIAL_GATEWAY=\"${ARMORER_NANOCLAW_CREDENTIAL_GATEWAY:-$(read_env ARMORER_NANOCLAW_CREDENTIAL_GATEWAY)}\"",
+    "export NANOCLAW_PROVIDER=\"${NANOCLAW_PROVIDER:-$(read_env NANOCLAW_PROVIDER)}\"",
+    "export PROVIDER=\"${NANOCLAW_PROVIDER:-$(read_env PROVIDER)}\"",
+    "export NANOCLAW_MODEL=\"${NANOCLAW_MODEL:-$(read_env NANOCLAW_MODEL)}\"",
+    "export MODEL=\"${NANOCLAW_MODEL:-$(read_env MODEL)}\"",
+    "export CODEX_MODEL=\"${CODEX_MODEL:-$(read_env CODEX_MODEL)}\"",
+    "export ARMORER_OBSERVABILITY_ENDPOINT=\"${ARMORER_OBSERVABILITY_ENDPOINT:-$(read_env ARMORER_OBSERVABILITY_ENDPOINT)}\"",
+    "export ARMORER_AGENT_ID=\"${ARMORER_AGENT_ID:-$(read_env ARMORER_AGENT_ID)}\"",
+    "export ARMORER_AGENT_ALIAS=\"${ARMORER_AGENT_ALIAS:-$(read_env ARMORER_AGENT_ALIAS)}\"",
+    "export ARMORER_SESSION_ID=\"${ARMORER_SESSION_ID:-$(read_env ARMORER_SESSION_ID)}\"",
+    "export ARMORER_TRACE_SOURCE=\"${ARMORER_TRACE_SOURCE:-$(read_env ARMORER_TRACE_SOURCE)}\"",
+    "nanoclaw_scrub_local_secrets(){",
+    nanoclawScrubLocalSecretsScript(),
+    "}",
+    "trap nanoclaw_scrub_local_secrets EXIT",
+    nanoclawMaterializeLocalSecretsScript(),
+    "bash setup/add-telegram.sh",
+    nanoclawPersistTelegramBotUsernameScript(),
+    nanoclawPatchTelegramPairingRuntimeScript(),
+    nanoclawShortSocketPatchAndBuildScript()
+  ];
 }
 
 async function resolveNanoclawWebhookPort(installDir: string, preferred?: unknown): Promise<number> {
