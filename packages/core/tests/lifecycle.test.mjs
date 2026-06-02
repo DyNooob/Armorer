@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import test from "node:test";
 
 import { ArmorerConfigStore, ArmorerCoreStorage, listInstalledAgents, readRegistry, resolveInstallRoot, startLifecycleJob } from "../dist/index.js";
-import { nanoclawShortSocketPatchAndBuildScript } from "../dist/nanoclaw-runtime.js";
+import { nanoclawPinnedPnpmInstallCommand, nanoclawShortSocketPatchAndBuildScript } from "../dist/nanoclaw-runtime.js";
 
 const execFileAsync = promisify(execFile);
 process.env.ARMORER_OBSERVABILITY_AUTOSTART = "0";
@@ -199,6 +199,45 @@ test("NanoClaw short socket helper rebuilds stale compiled socket files", async 
     assert.match(await readFile(join(root, "dist", "cli", "socket-client.js"), "utf8"), /NANOCLAW_SOCKET_PATH/);
   } finally {
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("NanoClaw pinned pnpm bootstrap is idempotent when the requested pnpm is already active", async () => {
+  const fixture = await makePnpmBootstrapFixture("10.18.3");
+  try {
+    await runPnpmBootstrapFixture(fixture.root);
+
+    assert.equal(await readFile(join(fixture.root, "pnpm-version"), "utf8"), "10.18.3");
+    await assert.rejects(readFile(join(fixture.root, "corepack.log"), "utf8"), /ENOENT/);
+    await assert.rejects(readFile(join(fixture.root, "npm.log"), "utf8"), /ENOENT/);
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test("NanoClaw pinned pnpm bootstrap activates the package-manager version with Corepack first", async () => {
+  const fixture = await makePnpmBootstrapFixture("10.0.0");
+  try {
+    await runPnpmBootstrapFixture(fixture.root);
+
+    assert.equal(await readFile(join(fixture.root, "pnpm-version"), "utf8"), "10.18.3");
+    assert.match(await readFile(join(fixture.root, "corepack.log"), "utf8"), /prepare pnpm@10\.18\.3 --activate/);
+    await assert.rejects(readFile(join(fixture.root, "npm.log"), "utf8"), /ENOENT/);
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test("NanoClaw pinned pnpm bootstrap falls back to forced npm global install for existing shims", async () => {
+  const fixture = await makePnpmBootstrapFixture("10.0.0", { corepackFails: true });
+  try {
+    await runPnpmBootstrapFixture(fixture.root);
+
+    assert.equal(await readFile(join(fixture.root, "pnpm-version"), "utf8"), "10.18.3");
+    assert.match(await readFile(join(fixture.root, "corepack.log"), "utf8"), /prepare pnpm@10\.18\.3 --activate/);
+    assert.match(await readFile(join(fixture.root, "npm.log"), "utf8"), /install --global --force pnpm@10\.18\.3/);
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
   }
 });
 
@@ -511,6 +550,72 @@ async function stopNanoclawFixture(fixture) {
       waitForCompletion: true
     }).catch(() => undefined);
   }
+}
+
+async function makePnpmBootstrapFixture(initialVersion, options = {}) {
+  const root = await mkdtemp(join(tmpdir(), "armorer-nanoclaw-pnpm-bootstrap-"));
+  const binDir = join(root, "bin");
+  await mkdir(binDir, { recursive: true });
+  await writeFile(join(root, "package.json"), JSON.stringify({ packageManager: "pnpm@10.18.3" }));
+  await writeFile(join(root, "pnpm-version"), initialVersion);
+  if (options.corepackFails) await writeFile(join(root, "corepack-fails"), "1");
+
+  await writeExecutable(
+    join(binDir, "node"),
+    ["#!/bin/sh", `exec ${JSON.stringify(process.execPath)} "$@"`, ""].join("\n")
+  );
+  await writeExecutable(
+    join(binDir, "pnpm"),
+    ["#!/bin/sh", `cat ${JSON.stringify(join(root, "pnpm-version"))}`, ""].join("\n")
+  );
+  await writeExecutable(
+    join(binDir, "corepack"),
+    [
+      "#!/bin/sh",
+      `echo "$@" >> ${JSON.stringify(join(root, "corepack.log"))}`,
+      `[ -f ${JSON.stringify(join(root, "corepack-fails"))} ] && exit 1`,
+      "case \"$1 $2 $3\" in",
+      "  \"prepare pnpm@\"*) version=\"${2#pnpm@}\"; printf '%s' \"$version\" > " + JSON.stringify(join(root, "pnpm-version")) + " ;;",
+      "esac",
+      ""
+    ].join("\n")
+  );
+  await writeExecutable(
+    join(binDir, "npm"),
+    [
+      "#!/bin/sh",
+      `echo "$@" >> ${JSON.stringify(join(root, "npm.log"))}`,
+      "saw_force=0",
+      "last=''",
+      "for arg in \"$@\"; do",
+      "  [ \"$arg\" = \"--force\" ] && saw_force=1",
+      "  last=\"$arg\"",
+      "done",
+      "[ \"$saw_force\" = \"1\" ] || exit 42",
+      "case \"$last\" in",
+      "  pnpm@*) printf '%s' \"${last#pnpm@}\" > " + JSON.stringify(join(root, "pnpm-version")) + " ;;",
+      "  *) exit 43 ;;",
+      "esac",
+      ""
+    ].join("\n")
+  );
+  return { root, binDir };
+}
+
+async function writeExecutable(path, content) {
+  await writeFile(path, content);
+  await chmod(path, 0o755);
+}
+
+async function runPnpmBootstrapFixture(root) {
+  await execFileAsync("bash", ["-c", nanoclawPinnedPnpmInstallCommand()], {
+    cwd: root,
+    env: {
+      PATH: `${join(root, "bin")}:/usr/bin:/bin`,
+      COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+    },
+    timeout: 30000
+  });
 }
 
 function nanoclawSocketServerCommand(extra = "") {

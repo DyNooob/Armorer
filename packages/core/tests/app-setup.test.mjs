@@ -448,7 +448,9 @@ test("NanoClaw Codex add-on patches OneCLI cert mounts and provider errors befor
     assert.match(command, /scripts\/chat\.ts/);
     assert.match(command, /ARMORER_NANOCLAW_BUN_ARCHIVE/);
     assert.match(command, /ARMORER_VENDORED_BUN_PATCH/);
-    assert.match(command, /pnpm@\$\(cat \.armorer-pnpm-version\)/);
+    assert.match(command, /corepack prepare \\?"pnpm@/);
+    assert.match(command, /npm install --global --force \\?"pnpm@/);
+    assert.match(command, /pnpm --version \| grep -Fx/);
     assert.match(command, /pnpm rebuild better-sqlite3/);
     assert.doesNotMatch(command, /corepack pnpm/);
     assert.ok(command.indexOf("ensureOneCliCertRelocationPatch();") < command.indexOf("pnpm run build"));

@@ -18,12 +18,24 @@ export function nanoclawSocketEnv(alias: string): Record<string, string> {
 }
 
 export function nanoclawPinnedPnpmInstallCommand(): string {
+  const resolvePinnedVersion = [
+    "const fallback = '10.18.3';",
+    "const raw = String(require('./package.json').packageManager || '');",
+    "const match = /^pnpm@(\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z.-]+)?)(?:\\+.*)?$/.exec(raw);",
+    "process.stdout.write(match ? match[1] : fallback);"
+  ].join(" ");
   return [
-    "node -e \"const fs=require('fs'); const fallback='10.18.3'; const raw=String(require('./package.json').packageManager||''); const match=/^pnpm@(\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z.-]+)?)(?:\\+.*)?$/.exec(raw); fs.writeFileSync('.armorer-pnpm-version', match ? match[1] : fallback);\"",
-    "npm install --global \"pnpm@$(cat .armorer-pnpm-version)\"",
-    "rm -f .armorer-pnpm-version",
-    "pnpm --version"
-  ].join(" && ");
+    `_armorer_pnpm_version="$(node -e ${sh(resolvePinnedVersion)})"`,
+    "_armorer_pnpm_current=\"$(pnpm --version 2>/dev/null || true)\"",
+    "if [ \"$_armorer_pnpm_current\" != \"$_armorer_pnpm_version\" ]; then",
+    "  if command -v corepack >/dev/null 2>&1; then",
+    "    COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack prepare \"pnpm@$_armorer_pnpm_version\" --activate || true",
+    "  fi",
+    "fi",
+    "_armorer_pnpm_current=\"$(pnpm --version 2>/dev/null || true)\"",
+    "if [ \"$_armorer_pnpm_current\" != \"$_armorer_pnpm_version\" ]; then npm install --global --force \"pnpm@$_armorer_pnpm_version\"; fi",
+    "pnpm --version | grep -Fx \"$_armorer_pnpm_version\""
+  ].join("\n");
 }
 
 export interface NanoclawManagedRuntimeScriptOptions {
