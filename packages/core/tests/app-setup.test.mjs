@@ -428,6 +428,8 @@ test("NanoClaw Codex add-on patches OneCLI cert mounts and provider errors befor
     assert.match(command, /ARMORER_CODEX_HOME_AUTH_PATCH/);
     assert.match(command, /ctx\.hostEnv\.ARMORER_HOST_CODEX_DIR/);
     assert.match(command, /ctx\.hostEnv\.CODEX_HOME/);
+    assert.match(command, /copiedCodexAuth/);
+    assert.match(command, /NanoClaw Codex auth missing/);
     assert.match(command, /parseOneCliCertVolumeSpec/);
     assert.match(command, /relocateOneCliCertMounts\(args\);/);
     assert.match(command, /ARMORER_CODEX_ONECLI_GATEWAY_SKIP_PATCH/);
@@ -436,20 +438,27 @@ test("NanoClaw Codex add-on patches OneCLI cert mounts and provider errors befor
     assert.match(command, /Skipping OneCLI gateway for Codex provider/);
     assert.match(command, /ARMORER_DOCKER_MOUNT_REALPATH_PATCH/);
     assert.match(command, /canonicalHostMountPath/);
+    assert.match(command, /ARMORER_WORKER_LOG_CAPTURE_PATCH/);
+    assert.match(command, /redactWorkerContainerLogChunk/);
+    assert.match(command, /appendWorkerContainerLog/);
+    assert.match(command, /ARMORER_NANOCLAW_KEEP_WORKER/);
     assert.match(command, /ARMORER_PROVIDER_ERROR_VISIBILITY_PATCH/);
     assert.match(command, /dispatchProviderError\(event, routing\);/);
     assert.match(command, /NANOCLAW_CLI_SOCKET_PATH/);
     assert.match(command, /scripts\/chat\.ts/);
     assert.match(command, /ARMORER_NANOCLAW_BUN_ARCHIVE/);
     assert.match(command, /ARMORER_VENDORED_BUN_PATCH/);
-    assert.match(command, /corepack pnpm rebuild better-sqlite3/);
-    assert.ok(command.indexOf("ensureOneCliCertRelocationPatch();") < command.indexOf("corepack pnpm run build"));
-    assert.ok(command.indexOf("ensureManagedCodexGatewayPatch();") < command.indexOf("corepack pnpm run build"));
-    assert.ok(command.indexOf("ensureDockerMountRealpathPatch();") < command.indexOf("corepack pnpm run build"));
-    assert.ok(command.indexOf("ensureCodexHomeAuthPatch();") < command.indexOf("corepack pnpm run build"));
-    assert.ok(command.indexOf("ensureProviderErrorVisibilityPatch();") < command.indexOf("corepack pnpm run build"));
-    assert.ok(command.indexOf("NANOCLAW_CLI_SOCKET_PATH") < command.indexOf("corepack pnpm run build"));
-    assert.ok(command.indexOf("ensureVendoredBunDockerfilePatch();") < command.indexOf("corepack pnpm run build"));
+    assert.match(command, /pnpm@\$\(cat \.armorer-pnpm-version\)/);
+    assert.match(command, /pnpm rebuild better-sqlite3/);
+    assert.doesNotMatch(command, /corepack pnpm/);
+    assert.ok(command.indexOf("ensureOneCliCertRelocationPatch();") < command.indexOf("pnpm run build"));
+    assert.ok(command.indexOf("ensureManagedCodexGatewayPatch();") < command.indexOf("pnpm run build"));
+    assert.ok(command.indexOf("ensureDockerMountRealpathPatch();") < command.indexOf("pnpm run build"));
+    assert.ok(command.indexOf("ensureCodexHomeAuthPatch();") < command.indexOf("pnpm run build"));
+    assert.ok(command.indexOf("ensureWorkerContainerLogCapturePatch();") < command.indexOf("pnpm run build"));
+    assert.ok(command.indexOf("ensureProviderErrorVisibilityPatch();") < command.indexOf("pnpm run build"));
+    assert.ok(command.indexOf("NANOCLAW_CLI_SOCKET_PATH") < command.indexOf("pnpm run build"));
+    assert.ok(command.indexOf("ensureVendoredBunDockerfilePatch();") < command.indexOf("pnpm run build"));
   } finally {
     await sleep(100);
     await rm(root, { recursive: true, force: true });
@@ -492,6 +501,24 @@ test("NanoClaw Codex add-on patches buildMounts across upstream layout shifts", 
     assert.match(patched, /if \(shouldSkipOneCliGatewayForCodex\(provider, providerContribution\)\)/);
     assert.match(patched, /ARMORER_DOCKER_MOUNT_REALPATH_PATCH/);
     assert.match(patched, /return mounts\.map\(\(mount\) => \(\{ \.\.\.mount, hostPath: canonicalHostMountPath\(mount\.hostPath\) \}\)\);/);
+    assert.match(patched, /ARMORER_WORKER_LOG_CAPTURE_PATCH/);
+    assert.match(patched, /redactWorkerContainerLogChunk\(data\.toString\(\)\)/);
+    assert.match(patched, /redacted-telegram-token/);
+    assert.match(patched, /appendWorkerContainerLog\(containerName, 'stdout', data\)/);
+    assert.match(patched, /appendWorkerContainerLog\(containerName, 'stderr', data\)/);
+    assert.match(patched, /log\.warn\(line, \{ container: agentGroup\.folder, containerName, workerLog \}\)/);
+    assert.match(patched, /Worker container exited with non-zero code/);
+    assert.match(patched, /workerLog: workerContainerLogPath\(containerName\)/);
+    assert.match(patched, /ARMORER_NANOCLAW_KEEP_WORKER === '1'/);
+    assert.match(patched, /args\.splice\(rmIndex, 1\)/);
+    const oldCodexProvider = await readFile(join(oldLayoutDir, "src", "providers", "codex.ts"), "utf8");
+    assert.match(oldCodexProvider, /copiedCodexAuth/);
+    assert.match(oldCodexProvider, /NanoClaw Codex auth missing/);
+    assert.match(oldCodexProvider, /hostCodexDirs\.join\(', '\)/);
+    const patchedBeforeSecondRun = patched;
+    await runNodePatchScript(oldLayoutDir, patchScript);
+    patched = await readFile(join(oldLayoutDir, "src", "container-runner.ts"), "utf8");
+    assert.equal(patched, patchedBeforeSecondRun);
 
     const shiftedLayoutDir = join(root, "shifted-layout");
     await writeNanoclawProviderAddonFixture(shiftedLayoutDir, shiftedBuildMountsLayout());
@@ -508,7 +535,9 @@ test("NanoClaw Codex add-on patches buildMounts across upstream layout shifts", 
     patched = await readFile(join(shiftedLayoutDir, "src", "container-runner.ts"), "utf8");
     assert.match(patched, /ARMORER_CODEX_ONECLI_GATEWAY_SKIP_PATCH/);
     assert.match(patched, /if \(shouldSkipOneCliGatewayForCodex\(provider, providerContribution\)\)/);
+    assert.doesNotMatch(patched, /OneCLI gateway not applied — container will have no credentials/);
     assert.match(patched, /ARMORER_DOCKER_MOUNT_REALPATH_PATCH/);
+    assert.match(patched, /ARMORER_WORKER_LOG_CAPTURE_PATCH/);
     assert.match(patched, /return mounts\.map\(\(mount\) => \(\{ \.\.\.mount, hostPath: canonicalHostMountPath\(mount\.hostPath\) \}\)\);/);
     const shiftedDockerfile = await readFile(join(shiftedLayoutDir, "container", "Dockerfile"), "utf8");
     assert.match(shiftedDockerfile, /ARG CODEX_VERSION=0\.124\.0/);
@@ -1402,6 +1431,14 @@ test("NanoClaw aliases can own distinct Telegram bot tokens", async () => {
     const nanoTwoEnv = await readFile(join(nanoTwoDir, ".env"), "utf8");
     assert.match(nanoOneEnv, /ARMORER_NANOCLAW_SKIP_ONECLI_GATEWAY=1/);
     assert.match(nanoTwoEnv, /ARMORER_NANOCLAW_SKIP_ONECLI_GATEWAY=1/);
+    assert.match(nanoOneEnv, /CODEX_MODEL=gpt-5\.4/);
+    assert.match(nanoOneEnv, /LOG_LEVEL=debug/);
+    assert.match(nanoOneEnv, /ARMORER_NANOCLAW_DEBUG_WORKER=1/);
+    assert.doesNotMatch(nanoOneEnv, /ARMORER_NANOCLAW_KEEP_WORKER/);
+    assert.match(nanoTwoEnv, /CODEX_MODEL=gpt-5\.4/);
+    assert.match(nanoTwoEnv, /LOG_LEVEL=debug/);
+    assert.match(nanoTwoEnv, /ARMORER_NANOCLAW_DEBUG_WORKER=1/);
+    assert.doesNotMatch(nanoTwoEnv, /ARMORER_NANOCLAW_KEEP_WORKER/);
 
     const registry = await readRegistry(configDir);
     assert.equal(registry["nano-one"].armorer_vault.secret_keys.TELEGRAM_BOT_TOKEN, "NANO_ONE__TELEGRAM_BOT_TOKEN");
@@ -1905,13 +1942,53 @@ async function writeNanoclawProviderAddonFixture(installDir, containerRunnerSour
   );
 }
 
+function workerContainerHarnessLines(functionDeclaration = "export async function startContainer(session, agentGroup) {") {
+  return [
+    "const CONTAINER_INSTALL_LABEL = 'armorer-test';",
+    "const activeContainers = new Map();",
+    "function markContainerRunning(_id: string) {}",
+    "function markContainerStopped(_id: string) {}",
+    "function stopTypingRefresh(_id: string) {}",
+    functionDeclaration,
+    "  const containerName = 'worker-test';",
+    "  const container = {",
+    "    stderr: { on(_event, _callback) {} },",
+    "    stdout: { on(_event, _callback) {} },",
+    "    on(_event, _callback) {}",
+    "  };",
+    "",
+    "  activeContainers.set(session.id, { process: container, containerName });",
+    "  markContainerRunning(session.id);",
+    "",
+    "  // Log stderr",
+    "  container.stderr?.on('data', (data) => {",
+    "    for (const line of data.toString().trim().split('\\n')) {",
+    "      if (line) log.debug(line, { container: agentGroup.folder });",
+    "    }",
+    "  });",
+    "",
+    "  // stdout is unused in v2 (all IO is via session DB)",
+    "  container.stdout?.on('data', () => {});",
+    "",
+    "  container.on('close', (code) => {",
+    "    activeContainers.delete(session.id);",
+    "    markContainerStopped(session.id);",
+    "    stopTypingRefresh(session.id);",
+    "    log.info('Container exited', { sessionId: session.id, code, containerName });",
+    "  });",
+    "}",
+    ""
+  ];
+}
+
 function oldBuildMountsLayout() {
   return [
     "import fs from 'node:fs';",
     "import path from 'node:path';",
     "const DATA_DIR = '/tmp/nanoclaw-data';",
-    "const log = { info() {} };",
+    "const log = { info() {}, debug() {}, warn() {} };",
     "const onecli = { applyContainerConfig: async () => true };",
+    ...workerContainerHarnessLines(),
     "export async function buildMounts() {",
     "  const mounts = [];",
     "  return mounts;",
@@ -1922,7 +1999,8 @@ function oldBuildMountsLayout() {
     " */",
     "async function syncSkillSymlinks() {}",
     "async function buildContainerArgs(agentIdentifier: string) {",
-    "  const args = [];",
+    "  const containerName = 'worker-test';",
+    "  const args: string[] = ['run', '--rm', '--name', containerName, '--label', CONTAINER_INSTALL_LABEL];",
     "  const onecliApplied = await onecli.applyContainerConfig(args, { addHostMapping: false, agent: agentIdentifier });",
     "  if (!onecliApplied) {",
     "    throw new Error('OneCLI gateway not applied \u2014 refusing to spawn container without credentials');",
@@ -1938,8 +2016,9 @@ function shiftedBuildMountsLayout() {
     "import fs from 'node:fs';",
     "import path from 'node:path';",
     "const DATA_DIR = '/tmp/nanoclaw-data';",
-    "const log = { info() {} };",
+    "const log = { info() {}, debug() {}, warn() {} };",
     "const onecli = { applyContainerConfig: async () => true };",
+    ...workerContainerHarnessLines("async function spawnContainer(session, agentGroup) {"),
     "function buildMounts(config: unknown) {",
     "  const mounts = [];",
     "  if (config) {",
@@ -1950,11 +2029,20 @@ function shiftedBuildMountsLayout() {
     "}",
     "",
     "const afterBuildMounts = true;",
-    "async function buildContainerArgs(agentIdentifier: string) {",
-    "  const args = [];",
-    "  const onecliApplied = await onecli.applyContainerConfig(args, { addHostMapping: false, agent: agentIdentifier });",
-    "  if (!onecliApplied) {",
-    "    throw new Error('OneCLI gateway not applied \u2014 refusing to spawn container without credentials');",
+    "async function buildContainerArgs(_mounts, containerName: string, agentGroup, _containerConfig, provider: string, providerContribution, agentIdentifier?: string) {",
+    "  const args: string[] = ['run', '--rm', '--name', containerName, '--label', CONTAINER_INSTALL_LABEL];",
+    "  try {",
+    "    if (agentIdentifier) {",
+    "      await onecli.ensureAgent({ name: agentGroup.name, identifier: agentIdentifier });",
+    "    }",
+    "    const onecliApplied = await onecli.applyContainerConfig(args, { addHostMapping: false, agent: agentIdentifier });",
+    "    if (onecliApplied) {",
+    "      log.info('OneCLI gateway applied', { containerName });",
+    "    } else {",
+    "      log.warn('OneCLI gateway not applied \u2014 container will have no credentials', { containerName });",
+    "    }",
+    "  } catch (err) {",
+    "    log.warn('OneCLI gateway error \u2014 container will have no credentials', { containerName, err });",
     "  }",
     "  return args;",
     "}",

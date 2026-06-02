@@ -5,6 +5,8 @@ import YAML from "yaml";
 
 import type { JsonObject } from "@armorer/shared";
 
+import { nanoclawPinnedPnpmInstallCommand } from "./nanoclaw-runtime.js";
+
 export interface PlaybookCommand {
   label?: string;
   command: string;
@@ -56,10 +58,14 @@ const NANOCLAW_APP_SKILL: ArmorerPlaybook = {
   setup: {
     env_copies: [],
     commands: [
-      { label: "Check Corepack pnpm", command: "corepack --version && corepack pnpm --version", cwd: "." },
-      { label: "Install NanoClaw dependencies", command: "corepack pnpm install --frozen-lockfile", cwd: "." },
-      { label: "Rebuild NanoClaw native dependencies", command: "node -e \"require('better-sqlite3')\" || corepack pnpm rebuild better-sqlite3", cwd: "." },
-      { label: "Build NanoClaw", command: "corepack pnpm run build", cwd: "." }
+      {
+        label: "Install pinned pnpm",
+        command: nanoclawPinnedPnpmInstallCommand(),
+        cwd: "."
+      },
+      { label: "Install NanoClaw dependencies", command: "pnpm install --frozen-lockfile", cwd: "." },
+      { label: "Rebuild NanoClaw native dependencies", command: "node -e \"require('better-sqlite3')\" || pnpm rebuild better-sqlite3", cwd: "." },
+      { label: "Build NanoClaw", command: "pnpm run build", cwd: "." }
     ]
   },
   run: {
@@ -82,14 +88,14 @@ const NANOCLAW_APP_SKILL: ArmorerPlaybook = {
       {
         label: "NanoClaw CLI",
         service: "host",
-        command: "corepack pnpm run ncl",
+        command: "pnpm run ncl",
         category: "run",
         description: "Run the NanoClaw CLI."
       },
       {
         label: "Typecheck",
         service: "host",
-        command: "corepack pnpm run typecheck",
+        command: "pnpm run typecheck",
         category: "run",
         description: "Run NanoClaw's type checks."
       }

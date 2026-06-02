@@ -331,7 +331,7 @@ test("running the same NanoClaw alias twice reuses the existing daemon", async (
 test("NanoClaw custom commands receive the alias-scoped socket and gateway environment", async () => {
   const fixture = await makeNanoclawRuntimeFixture("custom-socket", ["nano-one"], { withTelegram: false });
   try {
-    const script = "require('fs').writeFileSync('socket-env.json', JSON.stringify({socket:process.env.NANOCLAW_CLI_SOCKET_PATH||'', gateway:process.env.NANOCLAW_CREDENTIAL_GATEWAY||'', armorerGateway:process.env.ARMORER_NANOCLAW_CREDENTIAL_GATEWAY||'', skip:process.env.ARMORER_NANOCLAW_SKIP_ONECLI_GATEWAY||''}))";
+    const script = "require('fs').writeFileSync('socket-env.json', JSON.stringify({socket:process.env.NANOCLAW_CLI_SOCKET_PATH||'', gateway:process.env.NANOCLAW_CREDENTIAL_GATEWAY||'', armorerGateway:process.env.ARMORER_NANOCLAW_CREDENTIAL_GATEWAY||'', skip:process.env.ARMORER_NANOCLAW_SKIP_ONECLI_GATEWAY||'', logLevel:process.env.LOG_LEVEL||'', debugWorker:process.env.ARMORER_NANOCLAW_DEBUG_WORKER||'', keepWorker:process.env.ARMORER_NANOCLAW_KEEP_WORKER||''}))";
     const run = await startLifecycleJob({
       action: "run",
       agent: "nano-one",
@@ -347,6 +347,9 @@ test("NanoClaw custom commands receive the alias-scoped socket and gateway envir
     assert.equal(observed.gateway, "armorer_vault");
     assert.equal(observed.armorerGateway, "armorer_vault");
     assert.equal(observed.skip, "1");
+    assert.equal(observed.logLevel, "debug");
+    assert.equal(observed.debugWorker, "1");
+    assert.equal(observed.keepWorker, "1");
   } finally {
     await rm(fixture.root, { recursive: true, force: true });
   }
@@ -449,6 +452,9 @@ async function makeNanoclawRuntimeFixture(name, aliases, options = {}) {
         "NANOCLAW_PROVIDER=codex",
         "NANOCLAW_MODEL=gpt-5.4",
         "ARMORER_NANOCLAW_SKIP_ONECLI_GATEWAY=1",
+        "LOG_LEVEL=debug",
+        "ARMORER_NANOCLAW_DEBUG_WORKER=1",
+        "ARMORER_NANOCLAW_KEEP_WORKER=1",
         ""
       ].join("\n")
     );

@@ -17,6 +17,15 @@ export function nanoclawSocketEnv(alias: string): Record<string, string> {
   };
 }
 
+export function nanoclawPinnedPnpmInstallCommand(): string {
+  return [
+    "node -e \"const fs=require('fs'); const fallback='10.18.3'; const raw=String(require('./package.json').packageManager||''); const match=/^pnpm@(\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z.-]+)?)(?:\\+.*)?$/.exec(raw); fs.writeFileSync('.armorer-pnpm-version', match ? match[1] : fallback);\"",
+    "npm install --global \"pnpm@$(cat .armorer-pnpm-version)\"",
+    "rm -f .armorer-pnpm-version",
+    "pnpm --version"
+  ].join(" && ");
+}
+
 export interface NanoclawManagedRuntimeScriptOptions {
   alias: string;
   hostStateDir: string;
@@ -185,7 +194,7 @@ export function nanoclawManagedRuntimeScript(options: NanoclawManagedRuntimeScri
           '  local mod="$1"',
           '  "$_armorer_node" -e "require(\'$mod\')" 2>/dev/null && return 0',
           "  printf '[armorer-ts] Native module %s missing; rebuilding...\\n' \"$mod\" >&2",
-          '  PATH="$_armorer_node_dir:$PATH" corepack pnpm rebuild "$mod" 2>&1 || true',
+          '  PATH="$_armorer_node_dir:$PATH" pnpm rebuild "$mod" 2>&1 || true',
           "}",
           ...options.nativeModules.map((mod) => `armorer_verify_native ${sh(mod)}`)
         ]
@@ -257,7 +266,7 @@ export function nanoclawShortSocketPatchAndBuildScript(): string {
     "if [ \"$armorer_nanoclaw_socket_needs_build\" = \"build\" ]; then",
     "  printf '%s\\n' '[armorer] Rebuilding NanoClaw so short socket patch is present in dist/.'",
     "  case \"$_armorer_nanoclaw_node\" in */*) PATH=\"$(dirname \"$_armorer_nanoclaw_node\"):$PATH\";; esac",
-    "  corepack pnpm run build",
+    "  pnpm run build",
     "  export ARMORER_NANOCLAW_FORCE_RESTART=1",
     "elif [ \"$armorer_nanoclaw_socket_needs_build\" = \"restart\" ]; then",
     "  export ARMORER_NANOCLAW_FORCE_RESTART=1",
