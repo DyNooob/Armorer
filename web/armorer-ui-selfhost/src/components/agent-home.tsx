@@ -643,6 +643,7 @@ function agentRunProgressLine(event: AgentRunEventPayload): string {
   if (category === "debug") return agentRunDebugLine(event);
   if (category === "tool_start") return toolStartLine(toolName);
   if (category === "tool_result") {
+    if (toolName === "armorer_job_wait" && isError) return "Still checking job progress.";
     if (isError) return `${humanToolName(toolName)} needs attention.`;
     if (jobId) return `Started ${humanJobType(jobType)}${agent ? ` for ${agent}` : ""}; tracking job ${jobId}.`;
     return "";

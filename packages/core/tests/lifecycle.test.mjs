@@ -328,10 +328,10 @@ test("running the same NanoClaw alias twice reuses the existing daemon", async (
   }
 });
 
-test("NanoClaw custom commands receive the alias-scoped socket environment", async () => {
+test("NanoClaw custom commands receive the alias-scoped socket and gateway environment", async () => {
   const fixture = await makeNanoclawRuntimeFixture("custom-socket", ["nano-one"], { withTelegram: false });
   try {
-    const script = "require('fs').writeFileSync('socket-env.txt', process.env.NANOCLAW_CLI_SOCKET_PATH || '')";
+    const script = "require('fs').writeFileSync('socket-env.json', JSON.stringify({socket:process.env.NANOCLAW_CLI_SOCKET_PATH||'', gateway:process.env.NANOCLAW_CREDENTIAL_GATEWAY||'', armorerGateway:process.env.ARMORER_NANOCLAW_CREDENTIAL_GATEWAY||'', skip:process.env.ARMORER_NANOCLAW_SKIP_ONECLI_GATEWAY||''}))";
     const run = await startLifecycleJob({
       action: "run",
       agent: "nano-one",
@@ -342,7 +342,11 @@ test("NanoClaw custom commands receive the alias-scoped socket environment", asy
     });
 
     assert.equal(run.ok, true);
-    assert.match(await readFile(join(fixture.installDirs["nano-one"], "socket-env.txt"), "utf8"), /armorer-nanoclaw-nano-one\/cli\.sock$/);
+    const observed = JSON.parse(await readFile(join(fixture.installDirs["nano-one"], "socket-env.json"), "utf8"));
+    assert.match(observed.socket, /armorer-nanoclaw-nano-one\/cli\.sock$/);
+    assert.equal(observed.gateway, "armorer_vault");
+    assert.equal(observed.armorerGateway, "armorer_vault");
+    assert.equal(observed.skip, "1");
   } finally {
     await rm(fixture.root, { recursive: true, force: true });
   }
@@ -436,7 +440,18 @@ async function makeNanoclawRuntimeFixture(name, aliases, options = {}) {
     installDirs[alias] = installDir;
     await mkdir(join(installDir, "src", "channels"), { recursive: true });
     await mkdir(join(installDir, "src", "cli"), { recursive: true });
-    await writeFile(join(installDir, ".env"), "NANOCLAW_DISPLAY_NAME=Operator\nNANOCLAW_PROVIDER=codex\nNANOCLAW_MODEL=gpt-5.4\n");
+    await writeFile(
+      join(installDir, ".env"),
+      [
+        "NANOCLAW_DISPLAY_NAME=Operator",
+        "NANOCLAW_CREDENTIAL_GATEWAY=armorer_vault",
+        "ARMORER_NANOCLAW_CREDENTIAL_GATEWAY=armorer_vault",
+        "NANOCLAW_PROVIDER=codex",
+        "NANOCLAW_MODEL=gpt-5.4",
+        "ARMORER_NANOCLAW_SKIP_ONECLI_GATEWAY=1",
+        ""
+      ].join("\n")
+    );
     await writeFile(
       join(installDir, "src", "channels", "cli.ts"),
       "import path from 'node:path';\nconst DATA_DIR = 'data';\nexport function socketPath() {\n  return path.join(DATA_DIR, 'cli.sock');\n}\n"
