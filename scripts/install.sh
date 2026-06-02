@@ -217,6 +217,17 @@ docker_with_socket_works() {
     HOME="$HOST_HOME" DOCKER_HOST="unix://$sock" DOCKER_CONTEXT= docker compose version >/dev/null 2>&1
 }
 
+try_explicit_runtime() {
+  [ -n "${ARMORER_DOCKER_SOCKET:-}" ] || return 1
+  if docker_with_socket_works "$ARMORER_DOCKER_SOCKET"; then
+    log "Using Armorer Docker socket override: $ARMORER_DOCKER_SOCKET"
+    export DOCKER_HOST="unix://$ARMORER_DOCKER_SOCKET"
+    export DOCKER_CONTEXT=
+    return 0
+  fi
+  fail "ARMORER_DOCKER_SOCKET is set but Docker is unavailable at $ARMORER_DOCKER_SOCKET"
+}
+
 try_existing_macos_runtime() {
   [ "$OS" = "darwin" ] || return 1
   seen_home=""
@@ -267,7 +278,7 @@ wait_for_colima_socket() {
 }
 
 ensure_macos_runtime() {
-  if try_existing_macos_runtime || colima_docker_works || docker_works; then
+  if try_explicit_runtime || try_existing_macos_runtime || colima_docker_works || docker_works; then
     return 0
   fi
 
@@ -286,7 +297,7 @@ ensure_macos_runtime() {
 }
 
 ensure_linux_runtime() {
-  if docker_works; then
+  if try_explicit_runtime || docker_works; then
     return 0
   fi
   cat >&2 <<'LINUX_DOCKER'

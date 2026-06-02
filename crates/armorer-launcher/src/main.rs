@@ -964,15 +964,13 @@ fn command_error(stdout: &[u8], stderr: &[u8]) -> String {
 
 fn docker_command() -> Command {
     let mut command = Command::new("docker");
-    if env::var_os("DOCKER_HOST").is_none() {
-        if let Some(socket) = env::var("ARMORER_DOCKER_SOCKET")
-            .ok()
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-        {
-            command.env("DOCKER_HOST", format!("unix://{socket}"));
-            command.env_remove("DOCKER_CONTEXT");
-        }
+    if let Some(socket) = env::var("ARMORER_DOCKER_SOCKET")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+    {
+        command.env("DOCKER_HOST", format!("unix://{socket}"));
+        command.env_remove("DOCKER_CONTEXT");
     }
     command
 }
