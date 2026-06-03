@@ -96,8 +96,7 @@ test("NanoClaw setup stores provider credentials in Armorer Vault", async () => 
     const vaultFile = await readFile(join(configDir, "armorer-vault.json"), "utf8");
     assert.doesNotMatch(vaultFile, /sk-ant-test/);
   } finally {
-    await sleep(100);
-    await rm(root, { recursive: true, force: true });
+    await cleanupTempRoot(root);
   }
 });
 
@@ -1750,8 +1749,7 @@ test("NanoClaw setup persists explicit no-channel intent", async () => {
     assert.deepEqual(after.setup.pending_pairing_channels, []);
     assert.deepEqual(after.channels.pairing_summary.pending, []);
   } finally {
-    await sleep(100);
-    await rm(root, { recursive: true, force: true });
+    await cleanupTempRoot(root);
   }
 });
 
@@ -2330,4 +2328,18 @@ async function seedNanoclawAuthorizedTelegramPairing(dataDir) {
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function cleanupTempRoot(root) {
+  let lastError;
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    try {
+      await sleep(100);
+      await rm(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      return;
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw lastError;
 }
