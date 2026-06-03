@@ -33,6 +33,7 @@ import {
 import { isTerminalAgentRunStatus } from "@armorer/shared";
 import { authorizedFetch } from "@/lib/authed-fetch";
 import { CodexLoginCard } from "@/components/codex-login-card";
+import { RecoveryCapsule, type RecoveryChain } from "@/components/chat/RecoveryCapsule";
 import { loadInitialUiToken } from "@/lib/ui-token";
 
 const CHAT_SESSION_KEY = "armorer.chatSessionId";
@@ -58,9 +59,11 @@ type ChatMessage = {
   role: "user" | "assistant" | "system";
   text: string;
   streamId?: string;
-  kind?: "thinking" | "workstream";
+  kind?: "thinking" | "workstream" | "recovery";
   details?: string;
   done?: boolean;
+  recoveryRunId?: string;
+  recoveryChain?: RecoveryChain;
 };
 
 type UiAction = {
@@ -68,7 +71,7 @@ type UiAction = {
   run_id?: string;
   message?: string;
   prompt?: string;
-  options?: string[];
+  options?: Array<string | { title?: string; label?: string; value?: string; description?: string }>;
   choices?: Array<string | { title?: string; label?: string; value?: string; description?: string }>;
   sensitive?: boolean;
   title?: string;
@@ -77,12 +80,23 @@ type UiAction = {
   items?: Array<{ label?: string; value?: string; status?: string }>;
   confirmLabel?: string;
   cancelLabel?: string;
+  setupAgent?: string;
+  setupNextAction?: string;
+  setupDraft?: Record<string, unknown>;
+};
+
+type UiActionChoice = {
+  key: string;
+  label: string;
+  value: string;
+  description?: string;
 };
 
 type ChatIntent = {
   type: string;
   agent?: string;
   alias?: string;
+  [key: string]: unknown;
 };
 
 type SendManagerPromptOptions = {
@@ -92,6 +106,14 @@ type SendManagerPromptOptions = {
     label: string;
     value: string;
   };
+  appendUserMessage?: boolean;
+  fromQueue?: boolean;
+};
+
+type QueuedManagerPrompt = {
+  prompt: string;
+  displayText: string;
+  intent?: ChatIntent;
 };
 
 type ChatResponse = {
@@ -101,12 +123,30 @@ type ChatResponse = {
   ui_action?: UiAction;
   status?: string;
   data?: { run_id?: string };
+  recovery_chain?: RecoveryChain;
   runtime?: {
     node?: string;
     exec_path?: string;
     managed_node?: string;
     repair?: string;
   };
+};
+
+type ActiveRunLookupPayload = {
+  ok?: boolean;
+  run?: {
+    run_id?: string;
+    status?: string;
+    message?: string;
+    completed_at?: number | null;
+  } | null;
+  active?: {
+    active?: boolean;
+    run_id?: string;
+    started_at?: number | null;
+    steering_count?: number;
+  } | null;
+  message?: string;
 };
 
 type RuntimeNotice = {
@@ -144,44 +184,13 @@ type FirstRunSettingsPayload = {
       required_key?: string;
       credential_present?: boolean;
       codex_auth_present?: boolean;
+      codex_auth_usable?: boolean;
+      codex_auth_reason?: string;
       codex_login_home?: string;
       codex_auth_dir?: string;
       provider_model_choices?: Record<string, string[]>;
       provider_default_models?: Record<string, string>;
     };
-  };
-};
-
-type NanoClawSetupPayload = {
-  ok?: boolean;
-  agent?: string;
-  setup?: {
-    requires_setup?: boolean;
-    cli_agent_ready?: boolean;
-  };
-  model_config?: {
-    provider?: string;
-    model?: string;
-    provider_credential_present?: boolean;
-  };
-  environment?: {
-    env_file_present?: boolean;
-    timezone?: string;
-  };
-  channels?: {
-    enabled?: string[];
-    options?: Array<{ key?: string; name?: string; configured?: boolean; paired?: boolean }>;
-  };
-  options?: {
-    providers?: string[];
-    provider_models?: Record<string, string[]>;
-    provider_default_models?: Record<string, string>;
-  };
-  defaults?: {
-    provider?: string;
-    model?: string;
-    enabled_channels?: string[];
-    timezone?: string;
   };
 };
 
@@ -570,154 +579,42 @@ function actionMessage(action: UiAction | null): string {
   return String(action?.message || action?.prompt || "Provide input");
 }
 
-function actionChoices(action: UiAction | null): string[] {
-  const options = action?.options || action?.choices || [];
-  return options
-    .map((entry) => typeof entry === "string" ? entry : String(entry.value || entry.label || entry.title || "").trim())
-    .filter(Boolean);
+function choiceKey(label: string, value: string, index: number): string {
+  const source = `${label}\u0000${value}`;
+  let hash = 0;
+  for (let i = 0; i < source.length; i += 1) {
+    hash = ((hash << 5) - hash + source.charCodeAt(i)) | 0;
+  }
+  return `choice-${index}-${Math.abs(hash).toString(36)}`;
 }
 
-function providerFromNanoClawPrompt(text: string): string {
-  const lower = text.toLowerCase();
-  const patterns: Array<[RegExp, string]> = [
-    [/\bcodex\b/, "codex"],
-    [/\bclaude\b|\banthropic\b/, "claude"],
-    [/\bopenai\b/, "openai"],
-    [/\bopenrouter\b/, "openrouter"],
-    [/\bgemini\b|\bgoogle\b/, "gemini"],
-    [/\bgroq\b/, "groq"],
-    [/\bxai\b|\bgrok\b/, "xai"],
-    [/\bmistral\b/, "mistral"],
-    [/\bcerebras\b/, "cerebras"],
-    [/\bminimax\b/, "minimax"],
-  ];
-  for (const [pattern, provider] of patterns) {
-    if (pattern.test(lower)) return provider;
-  }
-  return "";
-}
+function actionChoices(action: UiAction | null): UiActionChoice[] {
+  const options = action?.options?.length ? action.options : action?.choices || [];
+  const seen = new Set<string>();
+  const choices: UiActionChoice[] = [];
 
-function labelForProvider(provider: string): string {
-  const normalized = provider.trim().toLowerCase();
-  if (normalized === "codex") return "Codex";
-  if (normalized === "claude" || normalized === "anthropic") return "Claude";
-  if (normalized === "openai") return "OpenAI";
-  if (normalized === "openrouter") return "OpenRouter";
-  if (normalized === "gemini" || normalized === "google") return "Gemini";
-  if (normalized === "xai") return "xAI";
-  return normalized ? normalized[0].toUpperCase() + normalized.slice(1) : "provider";
-}
+  options.forEach((entry, index) => {
+    const label = typeof entry === "string"
+      ? entry.trim()
+      : String(entry.title || entry.label || entry.value || "").trim();
+    const value = typeof entry === "string"
+      ? entry.trim()
+      : String(entry.value || entry.label || entry.title || "").trim();
+    const description = typeof entry === "string" ? "" : String(entry.description || "").trim();
+    if (!label || !value) return;
 
-function guidedNanoClawSetupAction(text: string, setup: NanoClawSetupPayload | null | undefined): UiAction | null {
-  const clean = text.replace(/\s+/g, " ").trim();
-  const lower = clean.toLowerCase();
-  if (!clean || setup?.ok === false || setup?.setup?.requires_setup === false) return null;
-  const promptProvider = providerFromNanoClawPrompt(clean);
-  const provider = String(promptProvider || setup?.model_config?.provider || setup?.defaults?.provider || setup?.options?.providers?.[0] || "").trim();
+    const dedupeKey = `${label}\u0000${value}`;
+    if (seen.has(dedupeKey)) return;
+    seen.add(dedupeKey);
+    choices.push({
+      key: choiceKey(label, value, index),
+      label,
+      value,
+      ...(description ? { description } : {}),
+    });
+  });
 
-  if (/\breview nanoclaw setup\b/.test(lower) || (/\bapply setup\b/.test(lower) && /\bchange something\b/.test(lower))) {
-    return {
-      type: "select",
-      prompt: "Review NanoClaw setup.",
-      options: ["Apply setup", "Change something"]
-    };
-  }
-
-  if (provider === "codex" && /\b(authenticate|credential|api key|secret|token|codex auth)\b/.test(lower)) {
-    return {
-      type: "select",
-      prompt: "Use Armorer's existing Codex auth for NanoClaw?",
-      options: ["Reuse Armorer Codex auth", "Choose another provider"]
-    };
-  }
-
-  if (/\btelegram\b/.test(lower) && /\b(bot token|botfather|token)\b/.test(lower)) {
-    if (/\breuse\b/.test(lower) && /\bexisting\b/.test(lower)) {
-      return {
-        type: "select",
-        prompt: "Use an existing Telegram bot token or enter a new one?",
-        options: ["Reuse existing Telegram bot token", "Enter new Telegram bot token", "Choose channels again"]
-      };
-    }
-    return {
-      type: "secret_input",
-      sensitive: true,
-      prompt: "Paste the Telegram bot token from BotFather."
-    };
-  }
-
-  if (
-    setup?.setup?.requires_setup &&
-    /\b(missing|credential|api key|secret|token|still needed|setup is not complete|not complete|required)\b/.test(lower)
-  ) {
-    const providers = (setup?.options?.providers || []).map((entry) => String(entry).trim()).filter(Boolean);
-    if (providers.length) {
-      return {
-        type: "select",
-        prompt: "Choose NanoClaw's model provider before adding credentials.",
-        options: providers
-      };
-    }
-  }
-
-  if (/\b(api key|credential|secret|token)\b/.test(lower)) {
-    return {
-      type: "text_input",
-      sensitive: true,
-      prompt: "Paste the provider credential for NanoClaw."
-    };
-  }
-
-  if (/\b(provider|model provider)\b/.test(lower)) {
-    const providers = (setup?.options?.providers || []).map((entry) => String(entry).trim()).filter(Boolean);
-    if (providers.length) {
-      return {
-        type: "select",
-        prompt: "Choose NanoClaw's model provider.",
-        options: providers
-      };
-    }
-  }
-
-  if (/\b(model|model id)\b/.test(lower)) {
-    const defaultProvider = String(setup?.defaults?.provider || "").trim().toLowerCase();
-    const defaultModel = provider && defaultProvider === provider ? setup?.defaults?.model : "";
-    const models = [
-      ...(provider ? setup?.options?.provider_models?.[provider] || [] : []),
-      ...(provider && setup?.options?.provider_default_models?.[provider] ? [setup.options.provider_default_models[provider]] : []),
-      ...(defaultModel ? [defaultModel] : [])
-    ].map((entry) => String(entry).trim()).filter(Boolean);
-    const uniqueModels = [...new Set(models)];
-    if (uniqueModels.length) {
-      return {
-        type: "select",
-        prompt: `Choose NanoClaw's ${labelForProvider(provider)} model.`,
-        options: uniqueModels
-      };
-    }
-  }
-
-  if (/\b(channel|telegram|slack|discord)\b/.test(lower)) {
-    const channels = (setup?.channels?.options || []).map((entry) => String(entry.key || entry.name || "").trim()).filter(Boolean);
-    const options = [...new Set([...channels, "none"])];
-    if (options.length > 1) {
-      return {
-        type: "select",
-        prompt: "Choose the channel to enable for NanoClaw.",
-        options
-      };
-    }
-  }
-
-  if (/\b(timezone|time zone)\b/.test(lower)) {
-    return {
-      type: "select",
-      prompt: "Choose NanoClaw's timezone.",
-      options: [...new Set([Intl.DateTimeFormat().resolvedOptions().timeZone || "", setup?.defaults?.timezone || "UTC", "UTC"].filter(Boolean))]
-    };
-  }
-
-  return null;
+  return choices;
 }
 
 function redactedHistory(messages: ChatMessage[]) {
@@ -742,8 +639,11 @@ function agentRunProgressLine(event: AgentRunEventPayload): string {
   const status = String(payload.status || result.status || "").trim().toLowerCase();
   const isError = Boolean(payload.isError || result.error || result.ok === false);
 
+  if (category === "transport_error") return message || "Flue transport failed.";
+  if (category === "debug") return agentRunDebugLine(event);
   if (category === "tool_start") return toolStartLine(toolName);
   if (category === "tool_result") {
+    if (toolName === "armorer_job_wait" && isError) return "Still checking job progress.";
     if (isError) return `${humanToolName(toolName)} needs attention.`;
     if (jobId) return `Started ${humanJobType(jobType)}${agent ? ` for ${agent}` : ""}; tracking job ${jobId}.`;
     return "";
@@ -767,6 +667,23 @@ function agentRunProgressLine(event: AgentRunEventPayload): string {
     return "";
   }
   return "";
+}
+
+function agentRunDebugLine(event: AgentRunEventPayload): string {
+  const payload = event.payload && typeof event.payload === "object" ? event.payload : {};
+  const stage = String(payload.stage || "").trim();
+  const message = String(event.message || "").trim();
+  if (!stage) return message ? `Debug: ${message}` : "Recorded debug details.";
+  return `Debug: ${stage.replace(/_/g, " ")}.`;
+}
+
+function agentRunDiagnosticDetail(event: AgentRunEventPayload): string {
+  const message = String(event.message || "").trim();
+  const payload = event.payload && typeof event.payload === "object" ? event.payload : {};
+  const json = JSON.stringify(payload, null, 2);
+  const body = json.length > 6000 ? `${json.slice(0, 6000)}\n... truncated` : json;
+  if (!body || body === "{}") return message;
+  return `${message || "Diagnostic event"}\n\n\`\`\`json\n${body}\n\`\`\``;
 }
 
 function agentRunThinkingLine(event: AgentRunEventPayload): string {
@@ -830,14 +747,12 @@ function installIntentPrompt(agent: string, alias: string) {
     `Install and set up ${agent} as ${alias}.`,
     "This request came from the Discover page's Install with Armorer action.",
     "The initial click authorizes starting the install job for this selected agent.",
-    "Interview me for missing setup choices using the setup summary and setup workflow tools as the source of truth.",
+    "Interview me for missing setup choices using setup summary facts as context.",
     "After the install job completes, inspect setup for the installed alias and continue the setup interview if setup is required.",
-    "Then call the setup workflow and follow its next_action, question, choices, review, and apply_allowed fields.",
     "Do not stop at installation complete when the installed app still needs setup.",
     "If setup already appears complete, show the detected provider, model, channels, credential readiness, and runtime state, then ask whether to keep it or reconfigure provider/model/channels before claiming the install flow is fully done.",
-    "For NanoClaw, always offer channel choices during install/setup even when no channel is required.",
-    "Follow this order: alias, provider, exact model id, credential reuse or new credential, channels, skills, identity/timezone, and Telegram pairing if selected.",
-    "Before applying setup or starting the agent, show a final review summary and ask for confirmation. Only apply setup after the setup workflow says apply_allowed=true.",
+    "Choose the next setup question yourself from the structured setup summary instead of following a hardcoded route.",
+    "Before applying setup or starting the agent, show a final review summary and ask for confirmation. Only apply setup after explicit user confirmation.",
     "After any long-running job, read the tracked job status before claiming progress.",
   ].join("\n");
 }
@@ -872,6 +787,10 @@ export function AgentHome() {
   const [managerSessions, setManagerSessions] = useState<SavedSession[]>([]);
   const [managerPrompt, setManagerPrompt] = useState("");
   const [managerBusySessionIds, setManagerBusySessionIds] = useState<string[]>([]);
+  const [managerActiveRunIds, setManagerActiveRunIds] = useState<Record<string, string>>({});
+  const [managerSteeringDrafts, setManagerSteeringDrafts] = useState<Record<string, string>>({});
+  const [managerRunControlBusy, setManagerRunControlBusy] = useState<Record<string, "interrupt" | "steer">>({});
+  const [managerQueuedPrompts, setManagerQueuedPrompts] = useState<Record<string, QueuedManagerPrompt[]>>({});
   const [managerPendingActions, setManagerPendingActions] = useState<Record<string, UiAction>>({});
   const [runtimeNotice, setRuntimeNotice] = useState<RuntimeNotice | null>(null);
   const [newMessagesBelow, setNewMessagesBelow] = useState(false);
@@ -917,6 +836,9 @@ export function AgentHome() {
   const actionLabel = normalizeActionType(pendingAction);
   const actionOptions = actionChoices(pendingAction);
   const actionPrompt = actionMessage(pendingAction);
+  const managerActiveRunId = sessionId ? managerActiveRunIds[sessionId] || "" : "";
+  const managerRunBusyKind = managerActiveRunId ? managerRunControlBusy[managerActiveRunId] || "" : "";
+  const managerQueuedPromptCount = sessionId ? managerQueuedPrompts[sessionId]?.length || 0 : 0;
   const runtimeReadinessKnown = vaultRuntime !== null;
   const setupRequired = vaultRuntime?.model?.ready === false;
   const showSetupBanner = vaultRuntime?.model?.ready === false;
@@ -1030,6 +952,39 @@ export function AgentHome() {
     });
   };
 
+  const setManagerSessionActiveRun = (targetSessionId: string, runId: string | null) => {
+    const target = targetSessionId.trim();
+    if (!target) return;
+    setManagerActiveRunIds((current) => {
+      if (runId) return { ...current, [target]: runId };
+      const next = { ...current };
+      delete next[target];
+      return next;
+    });
+    if (!runId) {
+      setManagerSteeringDrafts((current) => {
+        const next = { ...current };
+        delete next[target];
+        return next;
+      });
+    }
+  };
+
+  const queueManagerPrompt = (targetSessionId: string, item: QueuedManagerPrompt) => {
+    const target = targetSessionId.trim();
+    if (!target) return;
+    setManagerQueuedPrompts((current) => ({
+      ...current,
+      [target]: [...(current[target] || []), item].slice(-8),
+    }));
+    forceNextScrollRef.current = true;
+    updateManagerSessionMessages(target, (messages) => [
+      ...messages,
+      { role: "user", text: item.displayText },
+      { role: "system", text: "Queued for after the active Armorer run." },
+    ], { forceScroll: true });
+  };
+
   const setManagerSessionAction = (targetSessionId: string, action: UiAction | null) => {
     const target = targetSessionId.trim();
     if (!target) return;
@@ -1039,19 +994,6 @@ export function AgentHome() {
       delete next[target];
       return next;
     });
-  };
-
-  const maybeOfferNanoClawSetupChoices = async (targetSessionId: string, assistantText: string) => {
-    const target = targetSessionId.trim();
-    const text = assistantText.trim();
-    if (!target || !text || !/\bnanoclaw\b/i.test(text)) return;
-    if (!/\b(provider|model|model id|channel|telegram|slack|discord|credential|api key|secret|token|timezone|time zone)\b/i.test(text)) return;
-    try {
-      const res = await authorizedFetch("/api/nanoclaw/setup?agent=nanoclaw", { cache: "no-store" }, { token, onTokenChange: setToken });
-      const setup = await res.json().catch(() => null) as NanoClawSetupPayload | null;
-      const action = guidedNanoClawSetupAction(text, setup);
-      if (action) setManagerSessionAction(target, action);
-    } catch {}
   };
 
   const showRuntimeNotice = (notice: RuntimeNotice) => {
@@ -1600,6 +1542,7 @@ export function AgentHome() {
     const targetSessionId = originSessionId.trim();
     if (!id || !targetSessionId || activeRunWatchers.current.has(id)) return;
     setManagerSessionBusy(targetSessionId, true);
+    setManagerSessionActiveRun(targetSessionId, id);
     let lastEventId = 0;
     let assistantBuffer = "";
     let assistantTextSoFar = "";
@@ -1624,15 +1567,16 @@ export function AgentHome() {
       flushBuffers();
       stop();
       setManagerSessionBusy(targetSessionId, false);
+      setManagerSessionActiveRun(targetSessionId, null);
       void loadOperationalContext();
     };
     activeRunWatchers.current.set(id, stop);
 
-    const appendProgress = (text: string) => {
+    const appendProgress = (text: string, detail?: string) => {
       const clean = text.replace(/\s+/g, " ").trim();
       if (!clean || clean === lastProgressLine) return;
       lastProgressLine = clean;
-      updateWorkstream(clean);
+      updateWorkstream(clean, false, detail);
     };
     const updateAssistantStream = (text: string) => {
       const clean = text.trim();
@@ -1645,10 +1589,11 @@ export function AgentHome() {
         return next;
       });
     };
-    const updateWorkstream = (line: string, done = false) => {
+    const updateWorkstream = (line: string, done = false, detail?: string) => {
       const clean = line.replace(/\s+/g, " ").trim();
       if (!clean) return;
-      if (!workstreamDetails.includes(clean)) workstreamDetails = [...workstreamDetails, clean].slice(-12);
+      const detailText = (detail || clean).trim();
+      if (detailText && !workstreamDetails.includes(detailText)) workstreamDetails = [...workstreamDetails, detailText].slice(-12);
       const details = workstreamDetails.join("\n");
       updateManagerSessionMessages(targetSessionId, (messages) => {
         const index = messages.findIndex((message) => message.streamId === workstreamStreamId);
@@ -1691,17 +1636,26 @@ export function AgentHome() {
       }
       flushBuffers();
       const progress = agentRunProgressLine(event);
+      if (category === "transport_error" || category === "debug") {
+        if (progress) appendProgress(progress, agentRunDiagnosticDetail(event));
+        return;
+      }
       if (category === "final") {
         const runtimeNotice = codexSessionRuntimeNotice(message);
         if (runtimeNotice) {
           showRuntimeNotice(runtimeNotice);
           updateManagerSessionMessages(targetSessionId, (messages) => [...messages, { role: "system", text: runtimeNotice.detail }], { persist: false });
+          window.setTimeout(finish, 0);
           return;
         }
         updateWorkstream("Finished.", true);
-        assistantTextSoFar = message;
-        updateAssistantStream(message);
-        void maybeOfferNanoClawSetupChoices(targetSessionId, message);
+        if (!assistantTextSoFar.trim() || message.length > assistantTextSoFar.trim().length) {
+          assistantTextSoFar = message;
+          updateAssistantStream(message);
+        }
+        window.setTimeout(finish, 0);
+      } else if (category === "tool_result") {
+        if (progress) appendProgress(progress);
       } else if (progress) {
         appendProgress(progress);
       }
@@ -1714,7 +1668,7 @@ export function AgentHome() {
         const payload = await res.json();
         if (stopped) return;
         if (Array.isArray(payload?.events)) payload.events.forEach(handleEvent);
-        if (isTerminalAgentRunStatus(String(payload?.status || ""))) {
+        if (payload?.terminal || payload?.completed_at || isTerminalAgentRunStatus(String(payload?.status || ""))) {
           finish();
           return;
         }
@@ -1741,19 +1695,78 @@ export function AgentHome() {
     }
   };
 
+  const reattachManagerRun = async (targetSessionId: string) => {
+    const target = targetSessionId.trim();
+    if (!target) return;
+    try {
+      const res = await authorizedFetch(`/api/active-agent-run?surface=manager&sessionId=${encodeURIComponent(target)}`, { cache: "no-store" }, { token, onTokenChange: setToken });
+      const payload = await safeJsonResponse<ActiveRunLookupPayload>(res, "Could not inspect active Armorer run.");
+      const runId = String(payload?.run?.run_id || payload?.active?.run_id || "").trim();
+      const status = String(payload?.run?.status || "").toLowerCase();
+      const isLive = Boolean(runId && payload?.active?.active && !payload?.run?.completed_at && !isTerminalAgentRunStatus(status));
+      if (!isLive) {
+        if (managerActiveRunIds[target] && (!runId || managerActiveRunIds[target] === runId)) {
+          setManagerSessionBusy(target, false);
+          setManagerSessionActiveRun(target, null);
+        }
+        return;
+      }
+      if (activeRunWatchers.current.has(runId)) return;
+      setManagerSessionBusy(target, true);
+      setManagerSessionActiveRun(target, runId);
+      updateManagerSessionMessages(target, (messages) => {
+        const text = `Reconnected to active run ${shortRunId(runId)}.`;
+        return messages.some((message) => message.role === "system" && message.text === text)
+          ? messages
+          : [...messages, { role: "system", text }];
+      }, { persist: false });
+      watchManagerRun(runId, target);
+    } catch {
+      // Active-run recovery is best-effort; normal chat history still loads.
+    }
+  };
+
+  useEffect(() => {
+    if (!sessionId || selectedSurface !== "manager") return;
+    void reattachManagerRun(sessionId);
+  }, [sessionId, selectedSurface, token]);
+
   const sendManagerPrompt = async (nextPrompt: string, options: SendManagerPromptOptions = {}) => {
     const trimmed = nextPrompt.trim();
-    if (!trimmed || managerBusy) return;
+    if (!trimmed) return;
     const originSessionId = sessionIdRef.current || sessionId;
     if (!originSessionId) return;
     const displayText = String(options.displayText || trimmed).trim();
+    if (managerBusy && !options.fromQueue) {
+      if (options.sensitiveInput) {
+        updateManagerSessionMessages(originSessionId, (messages) => [
+          ...messages,
+          { role: "system", text: "Armorer is still working. Submit the requested sensitive value after the current run finishes." },
+        ], { persist: false });
+        return;
+      }
+      queueManagerPrompt(originSessionId, { prompt: trimmed, displayText, intent: options.intent });
+      setManagerPrompt("");
+      revealContextAfterUserMessage();
+      return;
+    }
+    if (managerBusy) return;
     const history = originSessionId === sessionIdRef.current
       ? managerMessagesRef.current
       : managerSessionsRef.current.find((entry) => entry.id === originSessionId)?.messages || [];
+    const recoveryRunId = typeof crypto !== "undefined" && "randomUUID" in crypto
+      ? crypto.randomUUID()
+      : `recovery-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
 
     setManagerSessionBusy(originSessionId, true);
     forceNextScrollRef.current = true;
-    updateManagerSessionMessages(originSessionId, (messages) => [...messages, { role: "user", text: displayText }], { forceScroll: true });
+    if (options.appendUserMessage !== false) {
+      updateManagerSessionMessages(originSessionId, (messages) => [
+        ...messages,
+        { role: "user", text: displayText },
+        { role: "system", kind: "recovery", text: "", recoveryRunId, streamId: `recovery:${recoveryRunId}` },
+      ], { forceScroll: true });
+    }
     setManagerPrompt("");
     revealContextAfterUserMessage();
 
@@ -1766,6 +1779,7 @@ export function AgentHome() {
           displayText,
           surface: "manager",
           sessionId: originSessionId,
+          runId: recoveryRunId,
           history: redactedHistory(history),
           ...(options.intent ? { intent: options.intent } : {}),
           ...(options.sensitiveInput ? { sensitiveInput: options.sensitiveInput } : {}),
@@ -1784,6 +1798,15 @@ export function AgentHome() {
         return;
       }
       const runId = String(data?.ui_action?.run_id || data?.data?.run_id || "").trim();
+      if (data?.recovery_chain?.triggered) {
+        updateManagerSessionMessages(originSessionId, (messages) => {
+          const index = messages.findIndex((message) => message.streamId === `recovery:${recoveryRunId}`);
+          if (index === -1) return [...messages, { role: "system", kind: "recovery", text: "", recoveryRunId, recoveryChain: data.recovery_chain }];
+          const next = [...messages];
+          next[index] = { ...next[index], recoveryChain: data.recovery_chain };
+          return next;
+        }, { persist: false });
+      }
       if (runId) {
         setManagerSessionAction(originSessionId, null);
         watchManagerRun(runId, originSessionId);
@@ -1792,7 +1815,6 @@ export function AgentHome() {
       const reply = data?.message || (res.ok ? "No response." : "Chat request failed.");
       updateManagerSessionMessages(originSessionId, (messages) => [...messages, { role: "assistant", text: reply }]);
       setManagerSessionAction(originSessionId, isPendingUiAction(data?.ui_action) ? data.ui_action : null);
-      if (!isPendingUiAction(data?.ui_action)) void maybeOfferNanoClawSetupChoices(originSessionId, reply);
       setManagerSessionBusy(originSessionId, false);
     } catch (error) {
       const detail = error instanceof Error ? error.message : "Chat request failed.";
@@ -1800,6 +1822,102 @@ export function AgentHome() {
       setManagerSessionBusy(originSessionId, false);
     }
   };
+
+  const interruptManagerRun = async (targetSessionId: string, runId: string) => {
+    const target = targetSessionId.trim();
+    const id = runId.trim();
+    if (!target || !id || managerRunControlBusy[id]) return;
+    const reason = "Interrupted from Armorer UI.";
+    setManagerRunControlBusy((current) => ({ ...current, [id]: "interrupt" }));
+    try {
+      const res = await authorizedFetch(`/api/agent-runs/${encodeURIComponent(id)}/interrupt`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ reason }),
+      }, { token, onTokenChange: setToken });
+      const data = await safeJsonResponse<{ ok?: boolean; message?: string }>(res, "Interrupt request failed.");
+      activeRunWatchers.current.get(id)?.();
+      setManagerSessionBusy(target, false);
+      setManagerSessionActiveRun(target, null);
+      updateManagerSessionMessages(target, (messages) => [
+        ...messages,
+        { role: "system", text: data?.message || reason },
+      ]);
+      void loadOperationalContext();
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : "Interrupt request failed.";
+      updateManagerSessionMessages(target, (messages) => [...messages, { role: "system", text: detail }], { persist: false });
+    } finally {
+      setManagerRunControlBusy((current) => {
+        const next = { ...current };
+        delete next[id];
+        return next;
+      });
+    }
+  };
+
+  const steerManagerRun = async (
+    targetSessionId: string,
+    runId: string,
+    guidanceOverride?: string,
+    options: { appendUserMessage?: boolean } = {},
+  ) => {
+    const target = targetSessionId.trim();
+    const id = runId.trim();
+    const guidance = String(guidanceOverride ?? managerSteeringDrafts[target] ?? "").trim();
+    if (!target || !id || !guidance || managerRunControlBusy[id]) return;
+    setManagerRunControlBusy((current) => ({ ...current, [id]: "steer" }));
+    try {
+      const res = await authorizedFetch(`/api/agent-runs/${encodeURIComponent(id)}/steer`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ guidance }),
+      }, { token, onTokenChange: setToken });
+      const data = await safeJsonResponse<{ ok?: boolean; message?: string }>(res, "Steering request failed.");
+      if (!res.ok || data?.ok === false) throw new Error(data?.message || "Steering request failed.");
+      setManagerSteeringDrafts((current) => ({ ...current, [target]: "" }));
+      if (guidanceOverride !== undefined) setManagerPrompt("");
+      forceNextScrollRef.current = true;
+      updateManagerSessionMessages(target, (messages) => {
+        const nextMessages = options.appendUserMessage === false
+          ? messages
+          : [...messages, { role: "user" as const, text: guidance }];
+        return [
+          ...nextMessages,
+          { role: "system", text: data?.message || "Steering guidance was recorded." },
+        ];
+      }, { persist: false, forceScroll: true });
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : "Steering request failed.";
+      updateManagerSessionMessages(target, (messages) => [...messages, { role: "system", text: detail }], { persist: false });
+    } finally {
+      setManagerRunControlBusy((current) => {
+        const next = { ...current };
+        delete next[id];
+        return next;
+      });
+    }
+  };
+
+  useEffect(() => {
+    if (!sessionId || selectedSurface !== "manager" || managerBusy) return;
+    const queue = managerQueuedPrompts[sessionId] || [];
+    const next = queue[0];
+    if (!next) return;
+    setManagerQueuedPrompts((current) => {
+      const remaining = (current[sessionId] || []).slice(1);
+      const updated = { ...current };
+      if (remaining.length) updated[sessionId] = remaining;
+      else delete updated[sessionId];
+      return updated;
+    });
+    void sendManagerPrompt(next.prompt, {
+      displayText: next.displayText,
+      intent: next.intent,
+      appendUserMessage: false,
+      fromQueue: true,
+    });
+  }, [managerBusy, managerQueuedPrompts, selectedSurface, sessionId]);
 
   useEffect(() => {
     if (!sessionId || managerBusy) return;
@@ -2137,13 +2255,17 @@ export function AgentHome() {
               actionLabel={actionLabel}
               actionPrompt={actionPrompt}
               actionOptions={actionOptions}
-              onSelect={(option) => {
+              onSelect={(choice) => {
                 setManagerSessionAction(sessionIdRef.current || sessionId, null);
-                void sendManagerPrompt(`UI selection: ${option}`);
+                void sendManagerPrompt(`UI setup selection: ${choice.label}`, {
+                  displayText: `UI selection: ${choice.label}`,
+                });
               }}
               onConfirm={(accepted) => {
                 setManagerSessionAction(sessionIdRef.current || sessionId, null);
-                void sendManagerPrompt(`UI confirmation: ${accepted ? "yes" : "no"}`);
+                void sendManagerPrompt(`UI setup confirmation: ${accepted ? "yes" : "no"}`, {
+                  displayText: `UI confirmation: ${accepted ? "yes" : "no"}`,
+                });
               }}
               onSecretSubmit={(value) => {
                 setManagerSessionAction(sessionIdRef.current || sessionId, null);
@@ -2156,11 +2278,22 @@ export function AgentHome() {
           ) : null}
           {managerBusy ? <TypingEvent speaker="Armorer" /> : null}
         </AgentWorkstream>
+        {managerActiveRunId ? (
+          <ActiveRunStatusStrip
+            runId={managerActiveRunId}
+            queuedCount={managerQueuedPromptCount}
+          />
+        ) : null}
         <Composer
           value={managerPrompt}
           onChange={setManagerPrompt}
           onSubmit={() => void sendManagerPrompt(managerPrompt)}
           busy={managerBusy}
+          activeRunId={managerActiveRunId}
+          busyKind={managerRunBusyKind}
+          queuedCount={managerQueuedPromptCount}
+          onStop={() => void interruptManagerRun(sessionIdRef.current || sessionId, managerActiveRunId)}
+          onSteerNow={() => void steerManagerRun(sessionIdRef.current || sessionId, managerActiveRunId, managerPrompt, { appendUserMessage: true })}
           disabled={!managerPrompt.trim()}
           placeholder={actionLabel === "text_input" ? "Type the value Armorer requested..." : "Ask Armorer to inspect, configure, repair, or coordinate..."}
           submitLabel={actionLabel === "text_input" ? "Submit" : "Send"}
@@ -2435,7 +2568,9 @@ function FirstRunSetupGate({
   const llmSettings = settings?.sections?.llm || {};
   const isCodex = llm.provider === "openai-codex";
   const credentialReady = Boolean(llmSettings.credential_present);
-  const codexReady = Boolean(llmSettings.codex_auth_present);
+  const codexReady = Boolean(llmSettings.codex_auth_usable ?? llmSettings.credential_present);
+  const codexAuthPresent = Boolean(llmSettings.codex_auth_present);
+  const codexAuthReason = String(llmSettings.codex_auth_reason || "").trim();
   const authReady = isCodex ? codexReady : validationRequired ? validation.status === "valid" : true;
   const canValidate = Boolean(settings && llm.provider && llm.model && validationRequired && !busy);
   const canSave = Boolean(llm.provider && llm.model && authReady);
@@ -2507,7 +2642,7 @@ function FirstRunSetupGate({
                   autoComplete="new-password"
                   value={credential}
                   onChange={(event) => onCredentialChange(event.target.value)}
-                  placeholder={isCodex ? (codexReady ? "Codex auth detected" : "Codex auth is not detected in this appliance") : validationRequired ? credentialReady ? "Credential already saved" : "Paste credential" : "No hosted key required"}
+                  placeholder={isCodex ? (codexReady ? "Codex auth detected" : codexAuthPresent ? "Codex auth needs refresh" : "Codex auth is not detected in this appliance") : validationRequired ? credentialReady ? "Credential already saved" : "Paste credential" : "No hosted key required"}
                   disabled={isCodex || !validationRequired || busy}
                 />
               </FirstRunField>
@@ -2532,7 +2667,7 @@ function FirstRunSetupGate({
                   "Codex auth is connected. No API key is needed."
                 ) : (
                   <div className="space-y-3">
-                    <p>Codex needs device auth. Start it here, then use the code shown below.</p>
+                    <p>{codexAuthPresent ? codexAuthReason || "Codex auth needs to be refreshed." : "Codex needs device auth. Start it here, then use the code shown below."}</p>
                     <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
                       <button
                         type="button"
@@ -3149,6 +3284,7 @@ function MarkdownMessage({ text, darkText = false }: { text: string; darkText?: 
 }
 
 function MessageEvent({ message, speaker }: { message: ChatMessage; speaker: string }) {
+  if (message.kind === "recovery") return <RecoveryCapsule runId={message.recoveryRunId || ""} initialChain={message.recoveryChain} />;
   if (message.kind === "workstream") return <WorkstreamDisclosure message={message} />;
   if (message.kind === "thinking") return <ThinkingDisclosure message={message} />;
   if (message.role === "system") return <SystemDisclosure message={message} />;
@@ -3299,8 +3435,8 @@ function PendingActionPanel({
   action: UiAction;
   actionLabel: string;
   actionPrompt: string;
-  actionOptions: string[];
-  onSelect: (option: string) => void;
+  actionOptions: UiActionChoice[];
+  onSelect: (choice: UiActionChoice) => void;
   onConfirm: (accepted: boolean) => void;
   onSecretSubmit: (value: string) => void;
 }) {
@@ -3338,9 +3474,10 @@ function PendingActionPanel({
       ) : null}
       {isChoice ? (
         <div className="mt-4 flex flex-wrap gap-2">
-          {actionOptions.map((option) => (
-            <button key={option} type="button" onClick={() => onSelect(option)} className="rounded-full bg-emerald-200 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-100">
-              {option}
+          {actionOptions.map((choice) => (
+            <button key={choice.key} type="button" onClick={() => onSelect(choice)} className="rounded-2xl bg-emerald-200 px-4 py-2 text-left text-xs font-semibold text-zinc-950 hover:bg-emerald-100">
+              <span className="block">{choice.label}</span>
+              {choice.description ? <span className="mt-1 block max-w-64 text-[11px] font-medium leading-4 text-zinc-700">{choice.description}</span> : null}
             </button>
           ))}
         </div>
@@ -3348,10 +3485,10 @@ function PendingActionPanel({
       {actionLabel === "confirm" || isSetupReview ? (
         <div className="mt-4 flex flex-wrap gap-2">
           <button type="button" onClick={() => onConfirm(true)} className="rounded-full bg-emerald-200 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-100">
-            Confirm
+            {isSetupReview ? actionOptions[0]?.label || "Apply setup" : "Confirm"}
           </button>
           <button type="button" onClick={() => onConfirm(false)} className="rounded-full border border-zinc-700 px-4 py-2 text-xs font-semibold text-zinc-100 hover:bg-zinc-900">
-            Not yet
+            {isSetupReview ? actionOptions[1]?.label || "Change something" : "Not yet"}
           </button>
         </div>
       ) : null}
@@ -3400,11 +3537,41 @@ function TypingEvent({ speaker, label = "Thinking" }: { speaker: string; label?:
   );
 }
 
+function ActiveRunStatusStrip({
+  runId,
+  queuedCount,
+}: {
+  runId: string;
+  queuedCount: number;
+}) {
+  return (
+    <div className="border-t border-zinc-800/70 bg-zinc-950/95 px-3 py-2 sm:px-6">
+      <div className="flex min-w-0 items-center justify-between gap-3 rounded-2xl border border-zinc-800 bg-zinc-900/60 px-3 py-2 text-xs text-zinc-400">
+        <div className="flex min-w-0 items-center gap-2">
+          <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-emerald-400" />
+          <span className="truncate">Run {shortRunId(runId)} active. Enter queues a follow-up; Steer sends it now.</span>
+        </div>
+        {queuedCount ? <span className="shrink-0 rounded-full border border-zinc-800 px-2 py-1 text-zinc-300">{queuedCount} queued</span> : null}
+      </div>
+    </div>
+  );
+}
+
+function shortRunId(runId: string): string {
+  const clean = runId.trim();
+  return clean.length > 8 ? clean.slice(0, 8) : clean || "unknown";
+}
+
 function Composer({
   value,
   onChange,
   onSubmit,
   busy,
+  activeRunId = "",
+  busyKind = "",
+  queuedCount = 0,
+  onStop,
+  onSteerNow,
   disabled,
   placeholder,
   submitLabel,
@@ -3417,6 +3584,11 @@ function Composer({
   onChange: (value: string) => void;
   onSubmit: () => void;
   busy: boolean;
+  activeRunId?: string;
+  busyKind?: string;
+  queuedCount?: number;
+  onStop?: () => void;
+  onSteerNow?: () => void;
   disabled: boolean;
   placeholder: string;
   submitLabel: string;
@@ -3425,6 +3597,15 @@ function Composer({
   suggestions?: string[];
   onSuggestion?: (prompt: string) => void;
 }) {
+  const activeRun = Boolean(activeRunId);
+  const steerDisabled = !activeRun || !value.trim() || Boolean(busyKind);
+  const stopDisabled = !activeRun || Boolean(busyKind);
+  const sendDisabled = disabled || (!activeRun && busy);
+  const hint = activeRun
+    ? queuedCount
+      ? `Enter queues next. ${queuedCount} already queued.`
+      : "Enter queues. Steer sends now."
+    : "Enter sends. Shift+Enter adds a new line.";
   return (
     <div className={`border-t border-zinc-800/70 bg-zinc-950/92 px-3 ${compact ? "py-2 sm:px-6" : "py-2 sm:px-6 sm:py-3"}`}>
       <div className="w-full">
@@ -3446,7 +3627,7 @@ function Composer({
         <form
           onSubmit={(event) => {
             event.preventDefault();
-            onSubmit();
+            if (!sendDisabled) onSubmit();
           }}
         >
           <div className={composerShellClass()}>
@@ -3458,20 +3639,49 @@ function Composer({
               onKeyDown={(event) => {
                 if (event.key === "Enter" && !event.shiftKey) {
                   event.preventDefault();
-                  if (!busy) onSubmit();
+                  if (!sendDisabled) onSubmit();
                 }
               }}
               placeholder={placeholder}
             />
             <div className="mt-2 flex items-center justify-between gap-3">
-              <p className="hidden text-xs text-zinc-500 sm:block">Enter sends. Shift+Enter adds a new line.</p>
-              <button
-                disabled={busy || disabled}
-                className="inline-flex h-9 items-center gap-2 rounded-full bg-emerald-500 px-3.5 text-sm font-semibold text-zinc-950 hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                {busy ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
-                {busy ? "Working" : submitLabel}
-              </button>
+              <p className="hidden text-xs text-zinc-500 sm:block">{hint}</p>
+              <div className="flex items-center gap-2">
+                {activeRun ? (
+                  <button
+                    type="button"
+                    onClick={onSteerNow}
+                    disabled={steerDisabled}
+                    className="inline-flex h-9 items-center gap-2 rounded-full border border-zinc-800 bg-zinc-900 px-3.5 text-sm font-semibold text-zinc-200 transition hover:border-emerald-500/45 hover:text-white disabled:cursor-not-allowed disabled:opacity-50"
+                    aria-label="Steer active Armorer run now"
+                    title="Send this message into the active run now"
+                  >
+                    {busyKind === "steer" ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
+                    Steer
+                  </button>
+                ) : null}
+                {activeRun ? (
+                  <button
+                    type="button"
+                    onClick={onStop}
+                    disabled={stopDisabled}
+                    className="inline-flex h-9 items-center gap-2 rounded-full bg-rose-500 px-3.5 text-sm font-semibold text-white transition hover:bg-rose-400 disabled:cursor-not-allowed disabled:opacity-50"
+                    aria-label="Stop active Armorer run"
+                    title="Stop active run"
+                  >
+                    {busyKind === "interrupt" ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <X className="h-4 w-4" />}
+                    Stop
+                  </button>
+                ) : (
+                  <button
+                    disabled={sendDisabled}
+                    className="inline-flex h-9 items-center gap-2 rounded-full bg-emerald-500 px-3.5 text-sm font-semibold text-zinc-950 hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {busy ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
+                    {busy ? "Working" : submitLabel}
+                  </button>
+                )}
+              </div>
             </div>
           </div>
         </form>

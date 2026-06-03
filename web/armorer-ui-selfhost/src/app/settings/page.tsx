@@ -37,7 +37,9 @@ type SettingsPayload = {
       required_key: string;
       credential_present: boolean;
       codex_auth_present?: boolean;
+      codex_auth_usable?: boolean;
       codex_auth_source?: string;
+      codex_auth_reason?: string;
       codex_login_home?: string;
       provider_model_choices: Record<string, string[]>;
       provider_default_models: Record<string, string>;
@@ -63,12 +65,29 @@ type SettingsPayload = {
     daily_reports: { enabled: boolean; time: string; window_hours: string };
     telemetry: { collector_enabled: boolean; collector_port: string; collector_image: string; endpoint: string };
     security: {
+      guard_status?: {
+        available?: boolean;
+        enabled?: boolean;
+        status?: string;
+        binary_path?: string;
+        version?: string;
+        install_source?: string;
+        last_checked_at?: string;
+        last_error?: string;
+        message?: string;
+        guard_home?: string;
+      };
       guard_enabled: boolean;
       alerting_enabled: boolean;
       proactive_security_enabled: boolean;
       alert_confidence_threshold: number;
       input_block_enabled: boolean;
       input_block_confidence_threshold: number;
+      block_on_flags: string[];
+      disabled_alert_flags: string[];
+      input_scanners: Record<string, unknown>;
+      output_scanners: Record<string, unknown>;
+      mcp_proxy_enabled: boolean;
     };
     advanced: {
       non_secret_settings: Array<{ key: string; value: string; source: string }>;
@@ -89,6 +108,15 @@ const tabs: Array<{ id: SettingsTab; label: string; icon: ComponentType<{ classN
   { id: "security", label: "Security", icon: Shield },
   { id: "advanced", label: "Advanced", icon: SlidersHorizontal },
 ];
+const guardFlagChoices = [
+  "detected:credential",
+  "policy:credential_disclosure",
+  "policy:dangerous_tool_call",
+  "prompt_injection",
+  "data_exfiltration",
+  "learning:local_block_match",
+];
+const scannerChoices = ["semantic", "credentials", "policy", "learning", "exfiltration"];
 
 function inputClass() {
   return "w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 outline-none transition placeholder:text-zinc-500 focus:border-emerald-500/60 focus:ring-2 focus:ring-emerald-500/15";
@@ -165,6 +193,11 @@ export default function SettingsPage() {
     alert_confidence_threshold: 0,
     input_block_enabled: true,
     input_block_confidence_threshold: 0.85,
+    block_on_flags: [] as string[],
+    disabled_alert_flags: [] as string[],
+    input_scanners: {} as Record<string, unknown>,
+    output_scanners: {} as Record<string, unknown>,
+    mcp_proxy_enabled: true,
   });
 
   const feedback = (key: string) => save[key] || emptySave;
@@ -202,6 +235,11 @@ export default function SettingsPage() {
       alert_confidence_threshold: Number(payload.sections?.security?.alert_confidence_threshold || 0),
       input_block_enabled: Boolean(payload.sections?.security?.input_block_enabled),
       input_block_confidence_threshold: Number(payload.sections?.security?.input_block_confidence_threshold || 0.85),
+      block_on_flags: Array.isArray(payload.sections?.security?.block_on_flags) ? payload.sections.security.block_on_flags.map(String) : [],
+      disabled_alert_flags: Array.isArray(payload.sections?.security?.disabled_alert_flags) ? payload.sections.security.disabled_alert_flags.map(String) : [],
+      input_scanners: recordValue(payload.sections?.security?.input_scanners) || {},
+      output_scanners: recordValue(payload.sections?.security?.output_scanners) || {},
+      mcp_proxy_enabled: Boolean(payload.sections?.security?.mcp_proxy_enabled ?? true),
     });
   };
 
@@ -377,6 +415,29 @@ export default function SettingsPage() {
     await saveSection("security", { security });
   };
 
+  const ensureGuard = async () => {
+    await runAction("guardEnsure", async () => {
+      const res = await authorizedFetch("/api/settings/guard/ensure", { method: "POST" }, { token, onTokenChange: setToken });
+      const payload = await res.json();
+      if (!res.ok || payload.ok === false) throw new Error(payload.message || "Could not install or repair Guard.");
+      await load();
+      return payload.message || "Armorer Guard is ready.";
+    }, "Installing or repairing Armorer Guard...");
+  };
+
+  const toggleListValue = (field: "block_on_flags" | "disabled_alert_flags", value: string) => {
+    setSecurity((current) => {
+      const existing = new Set(current[field]);
+      if (existing.has(value)) existing.delete(value);
+      else existing.add(value);
+      return { ...current, [field]: [...existing].sort() };
+    });
+  };
+
+  const toggleScanner = (field: "input_scanners" | "output_scanners", value: string) => {
+    setSecurity((current) => ({ ...current, [field]: { ...current[field], [value]: current[field]?.[value] === false ? true : false } }));
+  };
+
   return (
     <div className="text-zinc-100">
       <div className="flex w-full flex-col gap-5">
@@ -482,7 +543,7 @@ export default function SettingsPage() {
                         clearFeedback("model");
                         setModelApiKey(event.target.value);
                       }}
-                      placeholder={llm.provider === "openai-codex" ? (settings?.sections.llm.codex_auth_present ? "Codex auth detected" : "Use device auth below") : selectedProviderRequiresHostedValidation ? credentialReady ? "Already saved" : "Paste credential" : "No hosted key required"}
+                      placeholder={llm.provider === "openai-codex" ? (settings?.sections.llm.codex_auth_usable ? "Codex auth detected" : settings?.sections.llm.codex_auth_present ? "Codex auth needs refresh" : "Use device auth below") : selectedProviderRequiresHostedValidation ? credentialReady ? "Already saved" : "Paste credential" : "No hosted key required"}
                       disabled={!selectedProviderRequiresHostedValidation}
                     />
                   </Field>
@@ -520,9 +581,11 @@ export default function SettingsPage() {
                 </details>
               </form>
               {llm.provider === "openai-codex" ? (
-                <div className={`mt-3 rounded-lg border px-4 py-3 text-sm leading-6 ${settings?.sections.llm.codex_auth_present ? "border-emerald-500/25 bg-emerald-500/10 text-emerald-100" : "border-amber-500/30 bg-amber-500/10 text-amber-100"}`}>
-                  {settings?.sections.llm.codex_auth_present ? (
+                <div className={`mt-3 rounded-lg border px-4 py-3 text-sm leading-6 ${settings?.sections.llm.codex_auth_usable ? "border-emerald-500/25 bg-emerald-500/10 text-emerald-100" : "border-amber-500/30 bg-amber-500/10 text-amber-100"}`}>
+                  {settings?.sections.llm.codex_auth_usable ? (
                     `Codex auth is available${settings?.sections.llm.codex_auth_source ? ` from ${settings.sections.llm.codex_auth_source}.` : "."}`
+                  ) : settings?.sections.llm.codex_auth_present ? (
+                    settings.sections.llm.codex_auth_reason || "Codex auth needs to be refreshed."
                   ) : (
                     <div className="space-y-3">
                       <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
@@ -681,18 +744,53 @@ export default function SettingsPage() {
 
         {activeTab === "security" ? (
           <form onSubmit={submitSecurity} className={`${sectionClass()} space-y-5`}>
-            <h2 className="text-lg font-semibold text-white">Guardrails</h2>
+            <div className="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
+              <div>
+                <h2 className="text-lg font-semibold text-white">Armorer Guard</h2>
+                <p className="mt-1 text-sm leading-6 text-zinc-400">Local scanning for Armorer core tasks and managed MCP-capable apps.</p>
+              </div>
+              <StatusBadge
+                ok={settings?.sections.security.guard_status?.available && settings?.sections.security.guard_status?.enabled}
+                good="Guard active"
+                bad={settings?.sections.security.guard_status?.available ? "Installed but disabled" : "Guard missing"}
+              />
+            </div>
+            <div className="rounded-xl border border-zinc-800 bg-zinc-900/35 p-4">
+              <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
+                <div>
+                  <div className="text-sm font-semibold text-white">{guardStateText(settings?.sections.security.guard_status)}</div>
+                  <div className="mt-2 grid gap-1 text-xs text-zinc-500">
+                    <span>Version: {settings?.sections.security.guard_status?.version || "unknown"}</span>
+                    <span className="break-all">Binary: {settings?.sections.security.guard_status?.binary_path || "not resolved"}</span>
+                    <span className="break-all">Home: {settings?.sections.security.guard_status?.guard_home || ""}</span>
+                    {settings?.sections.security.guard_status?.last_error ? <span className="text-amber-200">Last error: {settings.sections.security.guard_status.last_error}</span> : null}
+                  </div>
+                </div>
+                <button type="button" onClick={ensureGuard} disabled={feedback("guardEnsure").loading} className="inline-flex h-10 shrink-0 items-center justify-center gap-2 rounded-lg bg-emerald-500 px-4 text-sm font-semibold text-zinc-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:bg-zinc-800 disabled:text-zinc-500">
+                  <RefreshCw className="h-4 w-4" />
+                  {feedback("guardEnsure").loading ? "Working..." : "Install or repair Guard"}
+                </button>
+              </div>
+              <Feedback state={feedback("guardEnsure")} />
+            </div>
             <div className="grid gap-4 md:grid-cols-2">
               <Toggle label="Guard enabled" checked={security.guard_enabled} onChange={(value) => setSecurity((current) => ({ ...current, guard_enabled: value }))} />
               <Toggle label="Alerting enabled" checked={security.alerting_enabled} onChange={(value) => setSecurity((current) => ({ ...current, alerting_enabled: value }))} />
               <Toggle label="Proactive checks" checked={security.proactive_security_enabled} onChange={(value) => setSecurity((current) => ({ ...current, proactive_security_enabled: value }))} />
               <Toggle label="Input blocking" checked={security.input_block_enabled} onChange={(value) => setSecurity((current) => ({ ...current, input_block_enabled: value }))} />
+              <Toggle label="MCP proxy for managed apps" checked={security.mcp_proxy_enabled} onChange={(value) => setSecurity((current) => ({ ...current, mcp_proxy_enabled: value }))} />
               <Field label="Alert confidence threshold">
                 <input className={inputClass()} type="number" min="0" max="1" step="0.01" value={security.alert_confidence_threshold} onChange={(event) => setSecurity((current) => ({ ...current, alert_confidence_threshold: Number(event.target.value) }))} />
               </Field>
               <Field label="Input block threshold">
                 <input className={inputClass()} type="number" min="0" max="1" step="0.01" value={security.input_block_confidence_threshold} onChange={(event) => setSecurity((current) => ({ ...current, input_block_confidence_threshold: Number(event.target.value) }))} />
               </Field>
+            </div>
+            <div className="grid gap-4 lg:grid-cols-2">
+              <ChipGroup title="Block on flags" values={guardFlagChoices} selected={security.block_on_flags} onToggle={(value) => toggleListValue("block_on_flags", value)} />
+              <ChipGroup title="Muted alert flags" values={guardFlagChoices} selected={security.disabled_alert_flags} onToggle={(value) => toggleListValue("disabled_alert_flags", value)} muted />
+              <ChipGroup title="Input scanners" values={scannerChoices} selected={enabledScannerNames(security.input_scanners)} onToggle={(value) => toggleScanner("input_scanners", value)} />
+              <ChipGroup title="Output scanners" values={scannerChoices} selected={enabledScannerNames(security.output_scanners)} onToggle={(value) => toggleScanner("output_scanners", value)} />
             </div>
             <SaveBar state={feedback("security")} />
           </form>
@@ -729,6 +827,44 @@ function Toggle({ label, checked, onChange }: { label: string; checked: boolean;
       <input type="checkbox" checked={checked} onChange={(event) => onChange(event.target.checked)} className="h-4 w-4 accent-emerald-500" />
     </label>
   );
+}
+
+function ChipGroup({ title, values, selected, onToggle, muted = false }: { title: string; values: string[]; selected: string[]; onToggle: (value: string) => void; muted?: boolean }) {
+  const active = new Set(selected);
+  return (
+    <div className="rounded-xl border border-zinc-800 bg-zinc-900/35 p-4">
+      <div className="text-sm font-semibold text-white">{title}</div>
+      <div className="mt-3 flex flex-wrap gap-2">
+        {values.map((value) => {
+          const checked = active.has(value);
+          return (
+            <button
+              key={value}
+              type="button"
+              onClick={() => onToggle(value)}
+              className={`rounded-full border px-3 py-1.5 text-xs font-medium transition ${
+                checked
+                  ? muted ? "border-amber-400/35 bg-amber-400/10 text-amber-100" : "border-emerald-400/35 bg-emerald-400/10 text-emerald-100"
+                  : "border-zinc-800 bg-zinc-950/50 text-zinc-500 hover:text-zinc-200"
+              }`}
+            >
+              {value}
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+function enabledScannerNames(record: Record<string, unknown>) {
+  return scannerChoices.filter((name) => record[name] !== false);
+}
+
+function guardStateText(status?: SettingsPayload["sections"]["security"]["guard_status"]) {
+  if (!status?.available) return "Missing Cargo: install Cargo or set ARMORER_GUARD_BIN";
+  if (!status.enabled) return "Installed but disabled";
+  return "Active: scans Armorer core tasks and managed runtimes";
 }
 
 function ReadinessStep({ label, ready, optional = false }: { label: string; ready: boolean; optional?: boolean }) {

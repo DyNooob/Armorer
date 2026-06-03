@@ -1,15 +1,27 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import test from "node:test";
 
-import { ArmorerConfigStore, ArmorerCoreStorage, listInstalledAgents, readRegistry, startLifecycleJob } from "../dist/index.js";
+import { ArmorerConfigStore, ArmorerCoreStorage, listInstalledAgents, readRegistry, resolveInstallRoot, startLifecycleJob } from "../dist/index.js";
+import { nanoclawPinnedPnpmInstallCommand, nanoclawShortSocketPatchAndBuildScript } from "../dist/nanoclaw-runtime.js";
 
 const execFileAsync = promisify(execFile);
 process.env.ARMORER_OBSERVABILITY_AUTOSTART = "0";
+
+test("install root honors appliance and explicit environment overrides", async () => {
+  const previous = process.env.ARMORER_INSTALL_ROOT;
+  try {
+    process.env.ARMORER_INSTALL_ROOT = "/tmp/armorer-mounted-installed";
+    assert.equal(resolveInstallRoot("/app/web/armorer-ui-selfhost"), "/tmp/armorer-mounted-installed");
+  } finally {
+    if (previous === undefined) delete process.env.ARMORER_INSTALL_ROOT;
+    else process.env.ARMORER_INSTALL_ROOT = previous;
+  }
+});
 
 test("installs from a playbook through the TypeScript lifecycle", async () => {
   const fixture = await makeLifecycleFixture("install");
@@ -95,6 +107,138 @@ test("runs, stops, and uninstalls a host-process app through TypeScript", async 
   assert.equal(uninstall.ok, true);
   const after = await readRegistry(fixture.configDir);
   assert.equal(after["demo-two"], undefined);
+});
+
+test("creates NanoClaw short socket directories before background start", async () => {
+  const fixture = await makeLifecycleFixture("nanoclaw-socket-dir");
+  await startLifecycleJob({
+    action: "install",
+    agent: "demo",
+    alias: "nanoclaw-socket-dir",
+    storage: fixture.storage,
+    projectRoot: fixture.projectRoot
+  });
+  const registryPath = join(fixture.configDir, "registry.json");
+  const registry = JSON.parse(await readFile(registryPath, "utf8"));
+  registry["nanoclaw-socket-dir"].agent_id = "nanoclaw";
+  registry["nanoclaw-socket-dir"].run_commands = [{
+    label: "Start NanoClaw",
+    service: "host",
+    command: nanoclawSocketServerCommand("fs.writeFileSync('socket-dir-exists.txt', String(fs.existsSync(path.dirname(sock))));"),
+    category: "run"
+  }];
+  await writeFile(registryPath, JSON.stringify(registry));
+
+  const run = await startLifecycleJob({
+    action: "run",
+    agent: "nanoclaw-socket-dir",
+    storage: fixture.storage,
+    projectRoot: fixture.projectRoot
+  });
+  assert.equal(run.ok, true);
+  assert.equal(await readFile(join(fixture.installRoot, "nanoclaw-socket-dir", "socket-dir-exists.txt"), "utf8"), "true");
+
+  const stop = await startLifecycleJob({
+    action: "stop",
+    agent: "nanoclaw-socket-dir",
+    storage: fixture.storage,
+    projectRoot: fixture.projectRoot
+  });
+  assert.equal(stop.ok, true);
+  const stopJob = await fixture.storage.readJob(stop.job_id);
+  const stopCommand = JSON.stringify(stopJob.command);
+  assert.match(stopCommand, /dist\\*\/index/);
+  assert.equal(stopCommand.includes("/proc"), true);
+});
+
+test("NanoClaw short socket helper rebuilds stale compiled socket files", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-nanoclaw-socket-build-"));
+  try {
+    await mkdir(join(root, "src", "channels"), { recursive: true });
+    await mkdir(join(root, "src", "cli"), { recursive: true });
+    await mkdir(join(root, "dist", "channels"), { recursive: true });
+    await mkdir(join(root, "dist", "cli"), { recursive: true });
+    await writeFile(join(root, "package.json"), JSON.stringify({ packageManager: "pnpm@10.18.3", scripts: { build: "node build.mjs" } }));
+    await writeFile(
+      join(root, "build.mjs"),
+      [
+        "import fs from 'node:fs';",
+        "fs.mkdirSync('dist/channels', { recursive: true });",
+        "fs.mkdirSync('dist/cli', { recursive: true });",
+        "fs.writeFileSync('dist/channels/cli.js', fs.readFileSync('src/channels/cli.ts', 'utf8'));",
+        "fs.writeFileSync('dist/cli/socket-client.js', fs.readFileSync('src/cli/socket-client.ts', 'utf8'));",
+        "fs.writeFileSync('build-ran.txt', '1');"
+      ].join("\n")
+    );
+    await writeFile(join(root, "dist", "channels", "cli.js"), "return path.join(DATA_DIR, 'cli.sock');\n");
+    await writeFile(join(root, "dist", "cli", "socket-client.js"), "export const DEFAULT_SOCKET_PATH = path.join(DATA_DIR, 'ncl.sock');\n");
+    await writeFile(
+      join(root, "src", "channels", "cli.ts"),
+      "import path from 'node:path';\nconst DATA_DIR = 'data';\nexport function socketPath() { return path.join(DATA_DIR, 'cli.sock'); }\n"
+    );
+    await writeFile(
+      join(root, "src", "cli", "socket-client.ts"),
+      "import path from 'node:path';\nconst DATA_DIR = 'data';\nexport const DEFAULT_SOCKET_PATH = path.join(DATA_DIR, 'ncl.sock');\n"
+    );
+    const old = new Date(Date.now() - 60_000);
+    await utimes(join(root, "dist", "channels", "cli.js"), old, old);
+    await utimes(join(root, "dist", "cli", "socket-client.js"), old, old);
+
+    await execFileAsync("bash", ["-lc", nanoclawShortSocketPatchAndBuildScript()], {
+      cwd: root,
+      env: {
+        ...process.env,
+        ARMORER_NANOCLAW_NODE_RESOLVED: process.execPath,
+        COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+      },
+      timeout: 30000
+    });
+
+    assert.equal(await readFile(join(root, "build-ran.txt"), "utf8"), "1");
+    assert.match(await readFile(join(root, "dist", "channels", "cli.js"), "utf8"), /NANOCLAW_CLI_SOCKET_PATH/);
+    assert.match(await readFile(join(root, "dist", "cli", "socket-client.js"), "utf8"), /NANOCLAW_SOCKET_PATH/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("NanoClaw pinned pnpm bootstrap is idempotent when the requested pnpm is already active", async () => {
+  const fixture = await makePnpmBootstrapFixture("10.18.3");
+  try {
+    await runPnpmBootstrapFixture(fixture.root);
+
+    assert.equal(await readFile(join(fixture.root, "pnpm-version"), "utf8"), "10.18.3");
+    await assert.rejects(readFile(join(fixture.root, "corepack.log"), "utf8"), /ENOENT/);
+    await assert.rejects(readFile(join(fixture.root, "npm.log"), "utf8"), /ENOENT/);
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test("NanoClaw pinned pnpm bootstrap activates the package-manager version with Corepack first", async () => {
+  const fixture = await makePnpmBootstrapFixture("10.0.0");
+  try {
+    await runPnpmBootstrapFixture(fixture.root);
+
+    assert.equal(await readFile(join(fixture.root, "pnpm-version"), "utf8"), "10.18.3");
+    assert.match(await readFile(join(fixture.root, "corepack.log"), "utf8"), /prepare pnpm@10\.18\.3 --activate/);
+    await assert.rejects(readFile(join(fixture.root, "npm.log"), "utf8"), /ENOENT/);
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test("NanoClaw pinned pnpm bootstrap falls back to forced npm global install for existing shims", async () => {
+  const fixture = await makePnpmBootstrapFixture("10.0.0", { corepackFails: true });
+  try {
+    await runPnpmBootstrapFixture(fixture.root);
+
+    assert.equal(await readFile(join(fixture.root, "pnpm-version"), "utf8"), "10.18.3");
+    assert.match(await readFile(join(fixture.root, "corepack.log"), "utf8"), /prepare pnpm@10\.18\.3 --activate/);
+    assert.match(await readFile(join(fixture.root, "npm.log"), "utf8"), /install --global --force pnpm@10\.18\.3/);
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
 });
 
 test("host-process status does not report running when install path is gone", async () => {
@@ -223,10 +367,10 @@ test("running the same NanoClaw alias twice reuses the existing daemon", async (
   }
 });
 
-test("NanoClaw custom commands receive the alias-scoped socket environment", async () => {
+test("NanoClaw custom commands receive the alias-scoped socket and gateway environment", async () => {
   const fixture = await makeNanoclawRuntimeFixture("custom-socket", ["nano-one"], { withTelegram: false });
   try {
-    const script = "require('fs').writeFileSync('socket-env.txt', process.env.NANOCLAW_CLI_SOCKET_PATH || '')";
+    const script = "require('fs').writeFileSync('socket-env.json', JSON.stringify({socket:process.env.NANOCLAW_CLI_SOCKET_PATH||'', gateway:process.env.NANOCLAW_CREDENTIAL_GATEWAY||'', armorerGateway:process.env.ARMORER_NANOCLAW_CREDENTIAL_GATEWAY||'', skip:process.env.ARMORER_NANOCLAW_SKIP_ONECLI_GATEWAY||'', logLevel:process.env.LOG_LEVEL||'', debugWorker:process.env.ARMORER_NANOCLAW_DEBUG_WORKER||'', keepWorker:process.env.ARMORER_NANOCLAW_KEEP_WORKER||''}))";
     const run = await startLifecycleJob({
       action: "run",
       agent: "nano-one",
@@ -237,10 +381,47 @@ test("NanoClaw custom commands receive the alias-scoped socket environment", asy
     });
 
     assert.equal(run.ok, true);
-    assert.match(await readFile(join(fixture.installDirs["nano-one"], "socket-env.txt"), "utf8"), /armorer-nanoclaw-nano-one\/cli\.sock$/);
+    const observed = JSON.parse(await readFile(join(fixture.installDirs["nano-one"], "socket-env.json"), "utf8"));
+    assert.match(observed.socket, /armorer-nanoclaw-nano-one\/cli\.sock$/);
+    assert.equal(observed.gateway, "armorer_vault");
+    assert.equal(observed.armorerGateway, "armorer_vault");
+    assert.equal(observed.skip, "1");
+    assert.equal(observed.logLevel, "debug");
+    assert.equal(observed.debugWorker, "1");
+    assert.equal(observed.keepWorker, "1");
   } finally {
     await rm(fixture.root, { recursive: true, force: true });
   }
+});
+
+test("redacts credential-shaped NanoClaw chat command arguments before execution", async () => {
+  const fixture = await makeLifecycleFixture("nanoclaw-command-redaction");
+  await startLifecycleJob({
+    action: "install",
+    agent: "demo",
+    alias: "nanoclaw-redact",
+    storage: fixture.storage,
+    projectRoot: fixture.projectRoot
+  });
+  const registryPath = join(fixture.configDir, "registry.json");
+  const registry = JSON.parse(await readFile(registryPath, "utf8"));
+  registry["nanoclaw-redact"].agent_id = "nanoclaw";
+  await writeFile(registryPath, JSON.stringify(registry));
+
+  const script = "require('fs').writeFileSync('redacted-command.txt', process.argv.slice(1).join(' '))";
+  const run = await startLifecycleJob({
+    action: "run",
+    agent: "nanoclaw-redact",
+    command: ["node", "-e", script, "chat", "echo sk-test-abcdefghijklmnopqrstuvwxyz123456"],
+    mode: "foreground",
+    waitForCompletion: true,
+    storage: fixture.storage,
+    projectRoot: fixture.projectRoot
+  });
+  assert.equal(run.ok, true);
+  const observed = await readFile(join(fixture.installRoot, "nanoclaw-redact", "redacted-command.txt"), "utf8");
+  assert.match(observed, /echo \[REDACTED_OPENAI_KEY\]/);
+  assert.doesNotMatch(observed, /sk-test-abcdefghijklmnopqrstuvwxyz123456/);
 });
 
 async function makeLifecycleFixture(name) {
@@ -301,7 +482,21 @@ async function makeNanoclawRuntimeFixture(name, aliases, options = {}) {
     installDirs[alias] = installDir;
     await mkdir(join(installDir, "src", "channels"), { recursive: true });
     await mkdir(join(installDir, "src", "cli"), { recursive: true });
-    await writeFile(join(installDir, ".env"), "NANOCLAW_DISPLAY_NAME=Operator\nNANOCLAW_PROVIDER=codex\nNANOCLAW_MODEL=gpt-5.4\n");
+    await writeFile(
+      join(installDir, ".env"),
+      [
+        "NANOCLAW_DISPLAY_NAME=Operator",
+        "NANOCLAW_CREDENTIAL_GATEWAY=armorer_vault",
+        "ARMORER_NANOCLAW_CREDENTIAL_GATEWAY=armorer_vault",
+        "NANOCLAW_PROVIDER=codex",
+        "NANOCLAW_MODEL=gpt-5.4",
+        "ARMORER_NANOCLAW_SKIP_ONECLI_GATEWAY=1",
+        "LOG_LEVEL=debug",
+        "ARMORER_NANOCLAW_DEBUG_WORKER=1",
+        "ARMORER_NANOCLAW_KEEP_WORKER=1",
+        ""
+      ].join("\n")
+    );
     await writeFile(
       join(installDir, "src", "channels", "cli.ts"),
       "import path from 'node:path';\nconst DATA_DIR = 'data';\nexport function socketPath() {\n  return path.join(DATA_DIR, 'cli.sock');\n}\n"
@@ -330,7 +525,7 @@ async function makeNanoclawRuntimeFixture(name, aliases, options = {}) {
         {
           category: "run",
           service: "host",
-          command: "node -e \"setInterval(() => {}, 1000)\""
+          command: nanoclawSocketServerCommand()
         }
       ],
       app_config_state: options.withTelegram === false ? {} : { enabled_channels: ["telegram"] },
@@ -355,4 +550,88 @@ async function stopNanoclawFixture(fixture) {
       waitForCompletion: true
     }).catch(() => undefined);
   }
+}
+
+async function makePnpmBootstrapFixture(initialVersion, options = {}) {
+  const root = await mkdtemp(join(tmpdir(), "armorer-nanoclaw-pnpm-bootstrap-"));
+  const binDir = join(root, "bin");
+  await mkdir(binDir, { recursive: true });
+  await writeFile(join(root, "package.json"), JSON.stringify({ packageManager: "pnpm@10.18.3" }));
+  await writeFile(join(root, "pnpm-version"), initialVersion);
+  if (options.corepackFails) await writeFile(join(root, "corepack-fails"), "1");
+
+  await writeExecutable(
+    join(binDir, "node"),
+    ["#!/bin/sh", `exec ${JSON.stringify(process.execPath)} "$@"`, ""].join("\n")
+  );
+  await writeExecutable(
+    join(binDir, "pnpm"),
+    ["#!/bin/sh", `cat ${JSON.stringify(join(root, "pnpm-version"))}`, ""].join("\n")
+  );
+  await writeExecutable(
+    join(binDir, "corepack"),
+    [
+      "#!/bin/sh",
+      `echo "$@" >> ${JSON.stringify(join(root, "corepack.log"))}`,
+      `[ -f ${JSON.stringify(join(root, "corepack-fails"))} ] && exit 1`,
+      "case \"$1 $2 $3\" in",
+      "  \"prepare pnpm@\"*) version=\"${2#pnpm@}\"; printf '%s' \"$version\" > " + JSON.stringify(join(root, "pnpm-version")) + " ;;",
+      "esac",
+      ""
+    ].join("\n")
+  );
+  await writeExecutable(
+    join(binDir, "npm"),
+    [
+      "#!/bin/sh",
+      `echo "$@" >> ${JSON.stringify(join(root, "npm.log"))}`,
+      "saw_force=0",
+      "last=''",
+      "for arg in \"$@\"; do",
+      "  [ \"$arg\" = \"--force\" ] && saw_force=1",
+      "  last=\"$arg\"",
+      "done",
+      "[ \"$saw_force\" = \"1\" ] || exit 42",
+      "case \"$last\" in",
+      "  pnpm@*) printf '%s' \"${last#pnpm@}\" > " + JSON.stringify(join(root, "pnpm-version")) + " ;;",
+      "  *) exit 43 ;;",
+      "esac",
+      ""
+    ].join("\n")
+  );
+  return { root, binDir };
+}
+
+async function writeExecutable(path, content) {
+  await writeFile(path, content);
+  await chmod(path, 0o755);
+}
+
+async function runPnpmBootstrapFixture(root) {
+  await execFileAsync("bash", ["-c", nanoclawPinnedPnpmInstallCommand()], {
+    cwd: root,
+    env: {
+      PATH: `${join(root, "bin")}:/usr/bin:/bin`,
+      COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+    },
+    timeout: 30000
+  });
+}
+
+function nanoclawSocketServerCommand(extra = "") {
+  const code = [
+    "const fs=require('fs');",
+    "const net=require('net');",
+    "const path=require('path');",
+    "const sock=process.env.NANOCLAW_CLI_SOCKET_PATH;",
+    "if(!sock) throw new Error('NANOCLAW_CLI_SOCKET_PATH is required');",
+    "fs.mkdirSync(path.dirname(sock),{recursive:true});",
+    "try{fs.unlinkSync(sock)}catch{}",
+    extra,
+    "const server=net.createServer((socket)=>socket.end());",
+    "server.listen(sock);",
+    "process.on('SIGTERM',()=>server.close(()=>process.exit(0)));",
+    "setInterval(()=>{},1000);"
+  ].filter(Boolean).join("");
+  return `node -e ${JSON.stringify(code)}`;
 }

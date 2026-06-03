@@ -12,7 +12,7 @@ permissions:
   id-token: write
 
 jobs:
-  launcher-artifacts:
+  launcher_artifacts:
     name: Launcher ${{ matrix.artifact }}
     strategy:
       fail-fast: false
@@ -56,10 +56,12 @@ jobs:
           name: armorer-${{ matrix.artifact }}
           path: dist-artifacts/armorer-${{ matrix.artifact }}.tar.gz
 
-  release:
+  build_release:
     needs:
-      - launcher-artifacts
+      - launcher_artifacts
     runs-on: ubuntu-latest
+    outputs:
+      candidate_image: ${{ steps.meta.outputs.image }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -106,6 +108,15 @@ jobs:
           path: dist-artifacts
           merge-multiple: true
 
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-artifacts
+          path: dist-artifacts/*
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
@@ -116,20 +127,155 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push container image
+      - name: Prepare image metadata
+        id: meta
+        run: |
+          echo "image=ghcr.io/armorerlabs/armorer/appliance:release-${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+          echo "build_time=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push release candidate image
         uses: docker/build-push-action@v6
         with:
           context: .
           file: ./Dockerfile
           push: true
           platforms: linux/amd64,linux/arm64
-          tags: |
-            ghcr.io/armorerlabs/armorer/appliance:${{ github.ref_name }}
-            ghcr.io/armorerlabs/armorer/appliance:stable
+          tags: ${{ steps.meta.outputs.image }}
+          build-args: |
+            GIT_SHA=${{ github.sha }}
+            BUILD_TIME=${{ steps.meta.outputs.build_time }}
           labels: |
             org.opencontainers.image.source=https://github.com/ArmorerLabs/Armorer
             org.opencontainers.image.description=Armorer local appliance
             org.opencontainers.image.licenses=MIT
+
+  appliance_smoke:
+    needs:
+      - build_release
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            name: amd64
+          - platform: linux/arm64
+            name: arm64
+    steps:
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Smoke test appliance
+        env:
+          IMAGE: ${{ needs.build_release.outputs.candidate_image }}
+          PLATFORM: ${{ matrix.platform }}
+          NAME: armorer-release-smoke-${{ matrix.name }}
+        run: |
+          set -euo pipefail
+          rm -rf .armorer-smoke
+          mkdir -p .armorer-smoke
+          docker pull --platform "$PLATFORM" "$IMAGE"
+          docker rm -f "$NAME" >/dev/null 2>&1 || true
+          docker run -d \
+            --platform "$PLATFORM" \
+            --name "$NAME" \
+            -p 127.0.0.1:3000:3000 \
+            -e DOCKER_HOST=unix:///var/run/docker.sock \
+            -v "$PWD/.armorer-smoke:/root/.armorer" \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            "$IMAGE"
+          for _ in $(seq 1 90); do
+            status="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$NAME" 2>/dev/null || true)"
+            if curl -fsS http://127.0.0.1:3000/api/healthz >/tmp/armorer-health.json 2>/dev/null && { [ "$status" = "healthy" ] || [ "$status" = "none" ]; }; then
+              cat /tmp/armorer-health.json
+              docker rm -f "$NAME"
+              exit 0
+            fi
+            if [ "$status" = "unhealthy" ]; then
+              break
+            fi
+            sleep 2
+          done
+          docker logs --tail 120 "$NAME" || true
+          docker inspect "$NAME" || true
+          cat /tmp/armorer-health.json 2>/dev/null || true
+          docker rm -f "$NAME" || true
+          exit 1
+
+  launcher_release_smoke:
+    needs:
+      - launcher_artifacts
+      - build_release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Linux launcher
+        uses: actions/download-artifact@v4
+        with:
+          name: armorer-linux-amd64
+          path: launcher
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Smoke test launcher with release candidate appliance
+        env:
+          IMAGE: ${{ needs.build_release.outputs.candidate_image }}
+          ARMORER_HOME: ${{ github.workspace }}/.armorer-launcher-smoke
+          ARMORER_CONTAINER: armorer-release-launcher-smoke
+          ARMORER_UI_PORT: "3010"
+        run: |
+          set -euo pipefail
+          tar -xzf launcher/armorer-linux-amd64.tar.gz -C launcher
+          chmod +x launcher/armorer
+          rm -rf "$ARMORER_HOME"
+          mkdir -p "$ARMORER_HOME"
+          docker rm -f "$ARMORER_CONTAINER" >/dev/null 2>&1 || true
+          ./launcher/armorer start --image "$IMAGE" --port "$ARMORER_UI_PORT"
+          curl -fsS "http://127.0.0.1:${ARMORER_UI_PORT}/api/healthz"
+          curl -fsS "http://127.0.0.1:${ARMORER_UI_PORT}/api/readyz"
+          ./launcher/armorer status --image "$IMAGE" --port "$ARMORER_UI_PORT"
+          docker rm -f "$ARMORER_CONTAINER"
+
+  publish_release:
+    needs:
+      - build_release
+      - appliance_smoke
+      - launcher_release_smoke
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-artifacts
+          path: dist-artifacts
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Promote release candidate image
+        run: |
+          docker buildx imagetools create \
+            --tag ghcr.io/armorerlabs/armorer/appliance:${{ github.ref_name }} \
+            --tag ghcr.io/armorerlabs/armorer/appliance:stable \
+            "${{ needs.build_release.outputs.candidate_image }}"
 
       - name: Create GitHub release
         uses: softprops/action-gh-release@v2

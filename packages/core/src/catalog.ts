@@ -5,6 +5,8 @@ import YAML from "yaml";
 
 import type { JsonObject } from "@armorer/shared";
 
+import { nanoclawPinnedPnpmInstallCommand } from "./nanoclaw-runtime.js";
+
 export interface PlaybookCommand {
   label?: string;
   command: string;
@@ -56,10 +58,14 @@ const NANOCLAW_APP_SKILL: ArmorerPlaybook = {
   setup: {
     env_copies: [],
     commands: [
-      { label: "Check Corepack pnpm", command: "corepack --version && corepack pnpm --version", cwd: "." },
-      { label: "Install NanoClaw dependencies", command: "corepack pnpm install --frozen-lockfile", cwd: "." },
-      { label: "Rebuild NanoClaw native dependencies", command: "node -e \"require('better-sqlite3')\" || corepack pnpm rebuild better-sqlite3", cwd: "." },
-      { label: "Build NanoClaw", command: "corepack pnpm run build", cwd: "." }
+      {
+        label: "Install pinned pnpm",
+        command: nanoclawPinnedPnpmInstallCommand(),
+        cwd: "."
+      },
+      { label: "Install NanoClaw dependencies", command: "pnpm install --frozen-lockfile", cwd: "." },
+      { label: "Rebuild NanoClaw native dependencies", command: "node -e \"require('better-sqlite3')\" || pnpm rebuild better-sqlite3", cwd: "." },
+      { label: "Build NanoClaw", command: "pnpm run build", cwd: "." }
     ]
   },
   run: {
@@ -82,14 +88,14 @@ const NANOCLAW_APP_SKILL: ArmorerPlaybook = {
       {
         label: "NanoClaw CLI",
         service: "host",
-        command: "corepack pnpm run ncl",
+        command: "pnpm run ncl",
         category: "run",
         description: "Run the NanoClaw CLI."
       },
       {
         label: "Typecheck",
         service: "host",
-        command: "corepack pnpm run typecheck",
+        command: "pnpm run typecheck",
         category: "run",
         description: "Run NanoClaw's type checks."
       }
@@ -189,7 +195,13 @@ function readDirSafe(path: string): string[] {
 }
 
 export function resolveInstallRoot(projectRoot = process.cwd(), explicit?: string): string {
-  return resolve(explicit || process.env.ARMORER_INSTALL_ROOT || join(projectRoot, "installed"));
+  return resolve(explicit || process.env.ARMORER_INSTALL_ROOT || defaultInstallRoot(projectRoot));
+}
+
+function defaultInstallRoot(projectRoot: string): string {
+  const root = resolve(projectRoot);
+  if ((root === "/app" || root.startsWith("/app/")) && existsSync("/app/installed")) return "/app/installed";
+  return join(root, "installed");
 }
 
 function objectAt(value: unknown): Record<string, unknown> {

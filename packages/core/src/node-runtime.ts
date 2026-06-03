@@ -1,11 +1,27 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 
+// Range shared with scripts/managed-node.mjs (20-24). TypeScript cannot import
+// a .mjs directly, so the values are mirrored here. Update both together.
 const COMPATIBLE_NODE_MIN_MAJOR = 20;
 const COMPATIBLE_NODE_MAX_MAJOR = 24;
 const NODE_EXE = process.platform === "win32" ? "node.exe" : "node";
+
+function armorerConfigManagedNodePath(): string {
+  try {
+    const configPath = join(
+      process.env.ARMORER_HOME || join(homedir(), ".armorer"),
+      "config.json"
+    );
+    if (!existsSync(configPath)) return "";
+    const config = JSON.parse(readFileSync(configPath, "utf8"));
+    return String(config?.managed_node_path || "").trim();
+  } catch {
+    return "";
+  }
+}
 
 export function compatibleManagedNodeEnv(basePath = process.env.PATH || ""): Record<string, string> {
   const node = findCompatibleManagedNodeBinary();
@@ -47,8 +63,15 @@ export function findCompatibleManagedNodeBinary(): string | null {
 
 function nodeCandidates(): string[] {
   return [
+    // Explicit overrides (highest priority).
     process.env.ARMORER_MANAGED_NODE || "",
     process.env.ARMORER_NANOCLAW_NODE || "",
+    // Armorer's own bundled/downloaded managed Node (written by install-managed-node.mjs).
+    armorerConfigManagedNodePath(),
+    // Already-resolved env vars from a prior Armorer bootstrap.
+    process.env.ARMORER_MANAGED_NODE_RESOLVED || "",
+    process.env.ARMORER_NANOCLAW_NODE_RESOLVED || "",
+    // Current runtime if it happens to be compatible.
     isCompatibleMajor(Number(process.versions.node.split(".")[0]) || 0) ? process.execPath : "",
     process.env.NVM_SYMLINK ? join(process.env.NVM_SYMLINK, NODE_EXE) : "",
     ...pathNodeCandidates(),

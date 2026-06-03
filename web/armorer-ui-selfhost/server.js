@@ -16,6 +16,21 @@ const nativeRoutes = [
   { prefix: "/native/influencerpy/", upstreamPrefix: "/api/influencerpy/dashboard/" },
 ];
 
+function logFatal(label, error) {
+  const message = error && error.stack ? error.stack : String(error || "unknown error");
+  console.error(`[armorer-ui] ${label}: ${message}`);
+}
+
+process.on("uncaughtException", (error) => {
+  logFatal("uncaught exception", error);
+  process.exit(1);
+});
+
+process.on("unhandledRejection", (error) => {
+  logFatal("unhandled rejection", error);
+  process.exit(1);
+});
+
 const app = next({ dev, hostname, port });
 const handle = app.getRequestHandler();
 const proxy = httpProxy.createProxyServer({
@@ -106,6 +121,12 @@ app
     });
     server.on("upgrade", (req, socket, head) => {
       void proxyWs(req, socket, head);
+    });
+    server.on("error", (error) => {
+      logFatal("server error", error);
+    });
+    server.on("close", () => {
+      console.error("[armorer-ui] server closed");
     });
     server.listen(port, hostname, () => {
       console.log(`> Ready on http://${hostname}:${port}`);

@@ -86,6 +86,14 @@ type InstalledAgent = {
   remote_host?: string;
   remote_magicdns_name?: string;
   tailscale?: TailscaleState | null;
+  guard?: {
+    available?: boolean;
+    enabled?: boolean;
+    mcp_proxy_enabled?: boolean;
+    binary_path?: string;
+    version?: string;
+    last_error?: string;
+  };
   setup?: InstalledAgentSetupState;
 };
 
@@ -1507,6 +1515,10 @@ export function InstalledAgentsWorkspace({ detailAlias = "" }: InstalledAgentsWo
                 </div>
                 <div className="flex flex-wrap justify-end gap-2">
                   {statusPill(statusLabel, statusTone)}
+                  {agent.guard?.available && agent.guard?.enabled ? statusPill("Guard active", "good") : null}
+                  {agent.guard?.available && agent.guard?.mcp_proxy_enabled ? statusPill("MCP proxy active", "good") : null}
+                  {agent.guard && !agent.guard.available ? statusPill("Guard missing", "warn") : null}
+                  {agent.guard?.available && agent.guard.enabled === false ? statusPill("Guard disabled", "warn") : null}
                   {isOpenClaw || isNanoClaw
                     ? statusPill(
                         isUninstalling ? "Removing" : isInstalling ? "Install in progress" : setupRequired ? "Setup required" : "Configured",

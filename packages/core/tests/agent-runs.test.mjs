@@ -11,6 +11,7 @@ import {
   deleteArmorerFlueSessionsForUserSession,
   ensureAgentRunTables,
   linkAgentRunJob,
+  latestIncompleteAgentRunForSession,
   listAgentRunEvents,
   readAgentRun,
   updateAgentRun
@@ -23,6 +24,49 @@ test("agent run SQLite migrations are idempotent", async () => {
     ensureAgentRunTables(root);
     const run = createAgentRun({ configDir: root, surface: "manager", sessionId: "s1", prompt: "install nanoclaw" });
     assert.equal(run.status, "queued");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("agent run prompts redact sensitive setup values before persistence", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-agent-run-prompt-redaction-"));
+  try {
+    const prompt = [
+      "Sensitive input supplied for Telegram token.",
+      "Use it only for the requested credential or setup tool call.",
+      "Never repeat or print this value in the response, logs, review summary, or tool output.",
+      "Sensitive value: 123456789:ABCdefGHIjklMNOpqrstUVwxYZ",
+      "",
+      "Current user message:",
+      "Sensitive value provided for: Telegram token"
+    ].join("\n");
+    const run = createAgentRun({ configDir: root, surface: "manager", sessionId: "s1", prompt });
+    const loaded = readAgentRun(run.run_id, { configDir: root });
+
+    assert.match(loaded.prompt, /Sensitive value: \[REDACTED_SECRET_VALUE\]/);
+    assert.doesNotMatch(loaded.prompt, /123456789:ABCdefGHIjklMNOpqrstUVwxYZ/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("agent run text redaction covers camelCase secret labels", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-agent-run-camel-redaction-"));
+  try {
+    const run = createAgentRun({ configDir: root, surface: "manager", sessionId: "s1", prompt: "review" });
+    updateAgentRun({
+      configDir: root,
+      runId: run.run_id,
+      status: "completed",
+      message: "telegramBotToken: plain-test-token",
+      finalMessage: "providerApiKey=plain-provider-key",
+      completed: true
+    });
+    const loaded = readAgentRun(run.run_id, { configDir: root });
+
+    assert.equal(loaded.message, "telegramBotToken:[REDACTED_SECRET_VALUE]");
+    assert.equal(loaded.final_message, "providerApiKey=[REDACTED_SECRET_VALUE]");
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -43,6 +87,33 @@ test("agent run store links jobs and returns ordered event deltas", async () => 
     const delta = listAgentRunEvents({ configDir: root, runId: run.run_id, after: first.id });
     assert.equal(delta.some((event) => event.id === second.id), true);
     assert.equal(delta.some((event) => event.id === first.id), false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("latest incomplete agent run lookup ignores completed and waiting runs", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-agent-run-latest-"));
+  try {
+    const completed = createAgentRun({ configDir: root, surface: "manager", sessionId: "s1", prompt: "done" });
+    updateAgentRun({ configDir: root, runId: completed.run_id, status: "completed", message: "Done.", finalMessage: "Done.", completed: true });
+
+    const waiting = createAgentRun({ configDir: root, surface: "manager", sessionId: "s1", prompt: "wait" });
+    updateAgentRun({ configDir: root, runId: waiting.run_id, status: "waiting_for_user", message: "Waiting.", finalMessage: "Waiting.", completed: true });
+
+    const active = createAgentRun({ configDir: root, surface: "manager", sessionId: "s1", prompt: "repair" });
+    updateAgentRun({ configDir: root, runId: active.run_id, status: "repairing", message: "Repairing." });
+
+    const otherSession = createAgentRun({ configDir: root, surface: "manager", sessionId: "s2", prompt: "other" });
+    updateAgentRun({ configDir: root, runId: otherSession.run_id, status: "running", message: "Other." });
+
+    const loaded = latestIncompleteAgentRunForSession({ configDir: root, surface: "manager", sessionId: "s1" });
+    assert.equal(loaded.run_id, active.run_id);
+    assert.equal(loaded.status, "repairing");
+
+    updateAgentRun({ configDir: root, runId: active.run_id, status: "cancelled", message: "Stopped.", finalMessage: "Stopped.", completed: true });
+    assert.equal(latestIncompleteAgentRunForSession({ configDir: root, surface: "manager", sessionId: "s1" }), null);
+    assert.equal(latestIncompleteAgentRunForSession({ configDir: root, surface: "manager", sessionId: "s2" }).run_id, otherSession.run_id);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

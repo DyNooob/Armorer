@@ -3,13 +3,14 @@ import type { JobRecord, JsonValue } from "@armorer/shared";
 export function sanitizeTextForDisplay(value: string): string {
   return String(value ?? "")
     .replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "")
+    .replace(/(Sensitive value:\s*)([\s\S]+?)(?=\n\n|$)/gi, "$1[REDACTED_SECRET_VALUE]")
     .replace(/\b\d{5,}:[A-Za-z0-9_-]{20,}\b/g, "[REDACTED_TELEGRAM_TOKEN]")
     .replace(/\bgh[pousr]_[A-Za-z0-9_]{20,}\b/g, "[REDACTED_GITHUB_TOKEN]")
     .replace(/\bsk-or-v1-[A-Za-z0-9]{32,}\b/gi, "[REDACTED_OPENROUTER_KEY]")
     .replace(/\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b/gi, "[REDACTED_OPENAI_KEY]")
     .replace(/\bAIza[0-9A-Za-z_-]{20,}\b/gi, "[REDACTED_GEMINI_KEY]")
     .replace(
-      /\b([A-Z][A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD)[A-Z0-9_]*)\b\s*([=:])\s*([^\s,;'"`]+)/g,
+      /\b([A-Za-z][A-Za-z0-9_ -]*(?:key|token|secret|password)[A-Za-z0-9_ -]*)\b\s*([=:])\s*([^\s,;'"`]+)/gi,
       "$1$2[REDACTED_SECRET_VALUE]"
     );
 }

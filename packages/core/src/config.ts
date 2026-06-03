@@ -2,13 +2,18 @@ import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
-import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join } from "node:path";
 import { promisify } from "node:util";
-import { fileURLToPath } from "node:url";
 
 import { armorerChannelsSummary, startArmorerChannelPairing, unpairArmorerChannel, updateArmorerChannels } from "./channels.js";
+import { codexAuthStatus } from "./codex-auth.js";
 import { ensureObservabilityGatewayRuntime } from "./observability.js";
+import {
+  armorerGuardStatus,
+  defaultArmorerGuardSettings,
+  loadArmorerGuardSettings,
+  saveArmorerGuardSettings
+} from "./guard.js";
 import {
   armorerVaultConnectionsSummary,
   completeArmorerConnectionOAuth,
@@ -22,8 +27,8 @@ import {
   upsertArmorerConnectionToken
 } from "./connections.js";
 import { resolveArmorerConfigDir, writeJsonAtomic } from "./storage.js";
-import { ArmorerVaultStore, armorerVaultCustomSecretKey } from "./vault.js";
 import { readRegistry } from "./registry.js";
+import { ArmorerVaultStore, armorerGatewayBinaryPath, armorerVaultCustomSecretKey } from "./vault.js";
 
 type JsonRecord = Record<string, unknown>;
 type FetchLike = (
@@ -73,6 +78,7 @@ export interface VaultPayload {
 
 export const ARMORER_TELEGRAM_BOT_TOKEN_KEY = "ARMORER_TELEGRAM_BOT_TOKEN";
 export const LEGACY_TELEGRAM_BOT_TOKEN_KEY = "TELEGRAM_BOT_TOKEN";
+export const ARMORER_RECOVERY_ENABLED_KEY = "ARMORER_RECOVERY_ENABLED";
 export const TELEGRAM_TOKEN_ALREADY_OWNED = "telegram_token_already_owned";
 
 export type TelegramTokenOwnerType = "armorer" | "installed_agent";
@@ -158,37 +164,6 @@ const OPENAI_COMPATIBLE_VALIDATION_BASE_URLS: Record<string, string> = {
 
 const envWriteLocks = new Map<string, Promise<void>>();
 
-function codexAuthPresent(): boolean {
-  return Boolean(codexAuthSource());
-}
-
-function codexAuthSource(): string {
-  if (existsSync(join(homedir(), ".codex", "auth.json"))) return "auth_file";
-  const hostCodexDir = String(process.env.ARMORER_HOST_CODEX_DIR || "").trim();
-  if (hostCodexDir && existsSync(join(hostCodexDir, "auth.json"))) return "ARMORER_HOST_CODEX_DIR";
-  const hostCodexHome = String(process.env.ARMORER_HOST_CODEX_LOGIN_HOME || "").trim();
-  if (hostCodexHome && existsSync(join(hostCodexHome, ".codex", "auth.json"))) return "ARMORER_HOST_CODEX_LOGIN_HOME";
-  if (String(process.env.CODEX_ACCESS_TOKEN || "").trim()) return "CODEX_ACCESS_TOKEN";
-  if (String(process.env.OPENAI_API_KEY || "").trim()) return "OPENAI_API_KEY";
-  return "";
-}
-
-function repoRoot(): string {
-  return resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
-}
-
-function armorerGatewayBinaryPath(): string {
-  const configured = String(process.env.ARMORER_GATEWAY_BIN || "").trim();
-  if (configured) return configured;
-  const binaryName = process.platform === "win32" ? "armorer-gateway.exe" : "armorer-gateway";
-  const candidates = [
-    join("/usr/local/bin", binaryName),
-    join(repoRoot(), "target", "debug", binaryName),
-    join(repoRoot(), "target", "release", binaryName)
-  ];
-  return candidates.find((candidate) => existsSync(candidate)) || candidates[0];
-}
-
 export class ArmorerConfigStore {
   readonly configDir: string;
   readonly envPath: string;
@@ -210,6 +185,28 @@ export class ArmorerConfigStore {
     if (!existsSync(this.envPath)) await writeFile(this.envPath, "# Armorer Configuration\n", "utf8");
     if (!existsSync(this.vaultPath)) await writeJsonAtomic(this.vaultPath, emptyVault());
     await this.armorerVault.ensureFiles();
+    await this.ensureDefaultModelSettings();
+  }
+
+  private async ensureDefaultModelSettings(): Promise<void> {
+    const env = parseEnv(await readFile(this.envPath, "utf8"));
+    let changed = false;
+    if (!env.MODEL_PROVIDER && !process.env.MODEL_PROVIDER) {
+      env.MODEL_PROVIDER = "openai-codex";
+      changed = true;
+    }
+    const provider = canonicalProvider(env.MODEL_PROVIDER || process.env.MODEL_PROVIDER || "openai-codex");
+    const defaultModel = DEFAULT_MODELS[provider] || DEFAULT_MODELS["openai-codex"];
+    if (!env.Armorer_MODEL && !env.ARMORER_MODEL && !process.env.Armorer_MODEL && !process.env.ARMORER_MODEL) {
+      env.Armorer_MODEL = defaultModel;
+      env.ARMORER_MODEL = defaultModel;
+      changed = true;
+    }
+    if (!env[ARMORER_RECOVERY_ENABLED_KEY] && process.env[ARMORER_RECOVERY_ENABLED_KEY] === undefined) {
+      env[ARMORER_RECOVERY_ENABLED_KEY] = "1";
+      changed = true;
+    }
+    if (changed) await writeEnvFile(this.envPath, env);
   }
 
   async loadEnv(): Promise<Record<string, string>> {
@@ -462,7 +459,7 @@ export async function settingsSummary(options: ArmorerConfigStoreOptions = {}): 
     });
   }
 
-  const guardSettings = await loadGuardSettings(store.configDir);
+  const guardSettings = await loadArmorerGuardSettings(store.configDir);
   const armorerVault = await store.armorerVault.summary();
   return {
     ok: true,
@@ -505,10 +502,12 @@ export async function verifyLlmConnection(payload: JsonRecord, options: VerifyLl
   const providedKey = String(payload.api_key || "").trim();
   const configuredKey = requiredKey ? await new ArmorerConfigStore(options).getKey(requiredKey) : "";
   const apiKey = providedKey || configuredKey;
-  if (provider === "openai-codex" && !codexAuthPresent()) {
+  const codexStatus = provider === "openai-codex" ? codexAuthStatus() : null;
+  if (provider === "openai-codex" && !codexStatus?.usable) {
     return {
       ok: false,
-      message: "Codex uses local Codex auth. Run `codex login` so ~/.codex/auth.json exists, then retry."
+      message: codexStatus?.reason || "Codex uses local Codex auth. Run `codex login` so ~/.codex/auth.json exists, then retry.",
+      codex_auth: codexStatus
     };
   }
   if (requiredKey && !apiKey) {
@@ -606,18 +605,21 @@ export async function armorerVaultRuntimeSummary(options: ArmorerConfigStoreOpti
   const store = new ArmorerConfigStore(options);
   const provider = canonicalProvider(await store.getKey("MODEL_PROVIDER"));
   const requiredKey = PROVIDER_KEY_MAP[provider] || "";
+  const codexStatus = provider === "openai-codex" ? codexAuthStatus() : null;
   const modelReady = provider === "openai-codex"
-    ? codexAuthPresent()
+    ? Boolean(codexStatus?.usable)
     : Boolean(provider && (!requiredKey || await store.getKey(requiredKey)));
   const channels = await armorerChannelsSummary(options);
   const catalog = Array.isArray(channels.catalog) ? channels.catalog as JsonRecord[] : [];
   const telegram = catalog.find((entry) => entry.key === "telegram");
   const gateway = await armorerGatewayHealth(store.configDir);
-  return store.armorerVault.runtimeSummary({
+  const runtime = await store.armorerVault.runtimeSummary({
     modelReady,
     telegramReady: Boolean(telegram?.configured && telegram?.paired),
     gateway
   });
+  if (codexStatus) runtime.model = { ...(recordValue(runtime.model) || {}), codex_auth: codexStatus };
+  return runtime;
 }
 
 export async function updateArmorerVaultModelCredential(payload: JsonRecord, options: VerifyLlmConnectionOptions = {}): Promise<JsonRecord> {
@@ -800,7 +802,7 @@ export async function unpairArmorerVaultTelegram(options: ArmorerConfigStoreOpti
 
 export async function updateSettings(payload: JsonRecord, options: UpdateSettingsOptions = {}): Promise<JsonRecord> {
   const store = new ArmorerConfigStore(options);
-  const guardSettings = await loadGuardSettings(store.configDir);
+  const guardSettings = await loadArmorerGuardSettings(store.configDir);
   const llm = recordValue(payload.llm);
   if (llm) {
     if (!options.skipLlmValidation) {
@@ -907,12 +909,14 @@ export async function updateSettings(payload: JsonRecord, options: UpdateSetting
       "block_on_flags",
       "disabled_alert_flags",
       "input_scanners",
-      "output_scanners"
+      "output_scanners",
+      "mcp_proxy_enabled",
+      "binary_path"
     ]) {
       if (key in security) guardSettings[key] = security[key];
     }
   }
-  await saveGuardSettings(store.configDir, guardSettings);
+  await saveArmorerGuardSettings(guardSettings, store.configDir);
   const summary = await settingsSummary(options);
   if (telegramRestartRequired) {
     summary.message = "Telegram settings were saved. Restart the Telegram gateway for the change to take effect.";
@@ -966,7 +970,25 @@ async function structuredSettingsPayload(
   );
   const telegramToken = await store.getArmorerTelegramBotToken();
   const telegramShortcuts = telegramShortcutCommands();
-  const codexAuthenticated = codexAuthPresent();
+  const codexStatus = codexAuthStatus();
+  const codexAuthenticated = codexStatus.usable;
+  const guardDefaults = defaultArmorerGuardSettings();
+  const effectiveGuardSettings = { ...guardDefaults, ...guardSettings };
+  const guardStatus = await armorerGuardStatus({ configDir: store.configDir }).catch((error) => ({
+    ok: false,
+    available: false,
+    enabled: false,
+    status: "error",
+    binary_path: String(effectiveGuardSettings.binary_path || process.env.ARMORER_GUARD_BIN || ""),
+    version: String(effectiveGuardSettings.version || ""),
+    required_version: "0.2.4",
+    install_source: String(effectiveGuardSettings.install_source || ""),
+    last_checked_at: String(effectiveGuardSettings.last_checked_at || ""),
+    last_error: error instanceof Error ? error.message : String(error),
+    message: "Armorer Guard status check failed.",
+    config_dir: store.configDir,
+    guard_home: ""
+  }));
   return {
     llm: {
       provider,
@@ -980,10 +1002,14 @@ async function structuredSettingsPayload(
       custom_api_format: (await store.getKey("CUSTOM_LLM_API_FORMAT")) || "openai",
       required_key: requiredKey,
       credential_present: Boolean(provider && model && (provider === "openai-codex" ? codexAuthenticated : requiredKey ? await store.getKey(requiredKey) : true)),
-      codex_auth_present: codexAuthenticated,
-      codex_auth_source: codexAuthSource(),
-      codex_login_home: String(process.env.ARMORER_HOST_CODEX_LOGIN_HOME || "").trim(),
-      codex_auth_dir: String(process.env.ARMORER_HOST_CODEX_DIR || "").trim(),
+      codex_auth_present: codexStatus.present,
+      codex_auth_usable: codexStatus.usable,
+      codex_auth_source: codexStatus.source,
+      codex_auth_status: codexStatus.usable ? "usable" : codexStatus.present ? "stale" : "missing",
+      codex_auth_reason: codexStatus.reason,
+      codex_auth_expires_at: codexStatus.expires_at,
+      codex_login_home: String(process.env.ARMORER_CODEX_LOGIN_HOME || process.env.ARMORER_HOST_CODEX_LOGIN_HOME || "").trim(),
+      codex_auth_dir: String(process.env.ARMORER_CODEX_DIR || process.env.ARMORER_HOST_CODEX_DIR || "").trim(),
       model_choices: modelChoices,
       provider_model_choices: providerModelChoices,
       provider_default_models: providerDefaultModels,
@@ -1016,16 +1042,18 @@ async function structuredSettingsPayload(
     },
     channels: await armorerChannelsSummary({ configDir: store.configDir }),
     security: {
-      guard_enabled: Boolean(guardSettings.guard_enabled ?? guardSettings.alerting_enabled ?? true),
-      alerting_enabled: Boolean(guardSettings.alerting_enabled ?? true),
-      proactive_security_enabled: Boolean(guardSettings.proactive_security_enabled ?? false),
-      alert_confidence_threshold: guardSettings.alert_confidence_threshold ?? 0.0,
-      input_block_enabled: Boolean(guardSettings.input_block_enabled ?? true),
-      input_block_confidence_threshold: guardSettings.input_block_confidence_threshold ?? 0.85,
-      block_on_flags: Array.isArray(guardSettings.block_on_flags) ? guardSettings.block_on_flags : [],
-      disabled_alert_flags: Array.isArray(guardSettings.disabled_alert_flags) ? guardSettings.disabled_alert_flags : [],
-      input_scanners: recordValue(guardSettings.input_scanners) || {},
-      output_scanners: recordValue(guardSettings.output_scanners) || {}
+      guard_status: guardStatus,
+      guard_enabled: Boolean(effectiveGuardSettings.guard_enabled ?? effectiveGuardSettings.alerting_enabled ?? true),
+      alerting_enabled: Boolean(effectiveGuardSettings.alerting_enabled ?? true),
+      proactive_security_enabled: Boolean(effectiveGuardSettings.proactive_security_enabled ?? false),
+      alert_confidence_threshold: effectiveGuardSettings.alert_confidence_threshold ?? 0.0,
+      input_block_enabled: Boolean(effectiveGuardSettings.input_block_enabled ?? true),
+      input_block_confidence_threshold: effectiveGuardSettings.input_block_confidence_threshold ?? 0.85,
+      block_on_flags: Array.isArray(effectiveGuardSettings.block_on_flags) ? effectiveGuardSettings.block_on_flags : [],
+      disabled_alert_flags: Array.isArray(effectiveGuardSettings.disabled_alert_flags) ? effectiveGuardSettings.disabled_alert_flags : [],
+      input_scanners: recordValue(effectiveGuardSettings.input_scanners) || {},
+      output_scanners: recordValue(effectiveGuardSettings.output_scanners) || {},
+      mcp_proxy_enabled: Boolean(effectiveGuardSettings.mcp_proxy_enabled ?? true)
     },
     advanced: {
       non_secret_settings: nonSecretSettings,
@@ -1044,6 +1072,11 @@ function parseEnv(contents: string): Record<string, string> {
     values[key.trim()] = rest.join("=").trim();
   }
   return values;
+}
+
+async function writeEnvFile(path: string, values: Record<string, string>): Promise<void> {
+  const lines = Object.entries(values).map(([key, value]) => `${key}=${value}`);
+  await writeTextAtomic(path, `${lines.join("\n")}${lines.length ? "\n" : ""}`);
 }
 
 function normalizeVault(raw: unknown): VaultPayload {
@@ -1071,20 +1104,6 @@ function normalizeVault(raw: unknown): VaultPayload {
 
 function emptyVault(): VaultPayload {
   return { keys: {}, secrets: {}, secret_refs: {}, secret_sources: {} };
-}
-
-async function loadGuardSettings(configDir: string): Promise<JsonRecord> {
-  const path = join(configDir, "guard_settings.json");
-  if (!existsSync(path)) return {};
-  try {
-    return recordValue(JSON.parse(await readFile(path, "utf8"))) || {};
-  } catch {
-    return {};
-  }
-}
-
-async function saveGuardSettings(configDir: string, settings: JsonRecord): Promise<void> {
-  await writeJsonAtomic(join(configDir, "guard_settings.json"), settings);
 }
 
 async function validateLlmSettingsMutation(
@@ -1316,6 +1335,10 @@ function boolSetting(value: unknown, defaultValue = false): boolean {
   if (value === undefined || value === null || value === "") return defaultValue;
   if (typeof value === "boolean") return value;
   return !["0", "false", "off", "no", ""].includes(String(value).trim().toLowerCase());
+}
+
+export function armorerRecoveryEnabled(value = process.env[ARMORER_RECOVERY_ENABLED_KEY]): boolean {
+  return boolSetting(value ?? "1", true);
 }
 
 function splitList(value: unknown): string[] {

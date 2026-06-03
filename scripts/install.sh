@@ -5,6 +5,8 @@ REPO_URL="${ARMORER_REPO_URL:-https://github.com/ArmorerLabs/Armorer.git}"
 BRANCH="${ARMORER_BRANCH:-main}"
 INSTALL_DIR="${ARMORER_INSTALL_DIR:-$HOME/.armorer/source}"
 VERSION="${ARMORER_VERSION:-stable}"
+VERSION_EXPLICIT="0"
+[ "${ARMORER_VERSION+x}" = "x" ] && VERSION_EXPLICIT="1"
 IMAGE="${ARMORER_IMAGE:-}"
 BIN_DIR="${ARMORER_BIN_DIR:-$HOME/.local/bin}"
 YES="0"
@@ -33,7 +35,7 @@ Usage:
 
 Options:
   --yes          Use safe defaults and avoid prompts.
-  --version V    Launcher/image version. Defaults to stable. Use vX.Y.Z for pinned releases.
+  --version V    Launcher/image version. Defaults to stable. Use beta for the beta channel or vX.Y.Z for pinned releases.
   --image IMAGE  Container image override. Defaults to ghcr.io/armorerlabs/armorer/appliance:<version>.
   --bin-dir DIR  Install the native launcher here. Defaults to ~/.local/bin.
   --port PORT    Local UI port. Defaults to 3000.
@@ -44,6 +46,9 @@ Options:
   --repo URL     Dev source repository.
   --branch NAME  Dev source branch.
   --dir PATH     Dev source checkout directory.
+
+Environment:
+  ARMORER_DOCKER_SOCKET=/path/to/docker.sock overrides automatic Docker socket detection.
 USAGE
 }
 
@@ -56,6 +61,7 @@ while [ "$#" -gt 0 ]; do
       shift
       [ "$#" -gt 0 ] || fail "--version needs a value"
       VERSION="$1"
+      VERSION_EXPLICIT="1"
       ;;
     --image)
       shift
@@ -110,6 +116,15 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 
+if [ "$VERSION_EXPLICIT" = "0" ] && [ -n "$IMAGE" ]; then
+  case "$IMAGE" in
+    *:beta|*:experimental|*:experimental-*)
+      VERSION="beta"
+      log "Inferred launcher channel beta from ARMORER_IMAGE=$IMAGE"
+      ;;
+  esac
+fi
+
 case "$(uname -s)" in
   Darwin)
     OS="darwin"
@@ -162,6 +177,23 @@ have() {
   command -v "$1" >/dev/null 2>&1
 }
 
+detect_user_home() {
+  user="$(id -un 2>/dev/null || printf '')"
+  detected=""
+  if [ -n "$user" ] && [ "$OS" = "darwin" ] && have dscl; then
+    detected="$(dscl . -read "/Users/$user" NFSHomeDirectory 2>/dev/null | awk '{print $2}' || true)"
+  elif [ -n "$user" ] && have getent; then
+    detected="$(getent passwd "$user" 2>/dev/null | cut -d: -f6 || true)"
+  fi
+  if [ -n "$detected" ]; then
+    printf '%s\n' "$detected"
+  else
+    printf '%s\n' "$HOME"
+  fi
+}
+
+HOST_HOME="${ARMORER_HOST_HOME:-$(detect_user_home)}"
+
 ensure_homebrew() {
   if have brew; then
     return 0
@@ -175,18 +207,78 @@ ensure_homebrew() {
 }
 
 docker_works() {
-  docker version >/dev/null 2>&1 && docker compose version >/dev/null 2>&1
+  docker version >/dev/null 2>&1 && HOME="$HOST_HOME" docker compose version >/dev/null 2>&1
+}
+
+docker_with_socket_works() {
+  sock="$1"
+  [ -S "$sock" ] || return 1
+  DOCKER_HOST="unix://$sock" DOCKER_CONTEXT= docker version >/dev/null 2>&1 &&
+    HOME="$HOST_HOME" DOCKER_HOST="unix://$sock" DOCKER_CONTEXT= docker compose version >/dev/null 2>&1
+}
+
+try_explicit_runtime() {
+  [ -n "${ARMORER_DOCKER_SOCKET:-}" ] || return 1
+  if docker_with_socket_works "$ARMORER_DOCKER_SOCKET"; then
+    log "Using Armorer Docker socket override: $ARMORER_DOCKER_SOCKET"
+    export DOCKER_HOST="unix://$ARMORER_DOCKER_SOCKET"
+    export DOCKER_CONTEXT=
+    return 0
+  fi
+  fail "ARMORER_DOCKER_SOCKET is set but Docker is unavailable at $ARMORER_DOCKER_SOCKET"
+}
+
+try_existing_macos_runtime() {
+  [ "$OS" = "darwin" ] || return 1
+  seen_home=""
+  for runtime_home in "$HOME" "$HOST_HOME"; do
+    [ -n "$runtime_home" ] || continue
+    [ "$runtime_home" = "$seen_home" ] && continue
+    seen_home="$runtime_home"
+    for sock in \
+      "$runtime_home/.orbstack/run/docker.sock" \
+      "$runtime_home/.docker/run/docker.sock" \
+      "$runtime_home/.rd/docker.sock" \
+      "$runtime_home/.colima/default/docker.sock"
+    do
+      if docker_with_socket_works "$sock"; then
+        log "Using existing Docker-compatible runtime socket: $sock"
+        export DOCKER_HOST="unix://$sock"
+        export DOCKER_CONTEXT=
+        return 0
+      fi
+    done
+  done
+  return 1
 }
 
 colima_docker_works() {
   have colima || return 1
-  colima status >/dev/null 2>&1 || return 1
-  docker context use colima >/dev/null 2>&1 || return 1
-  docker_works
+  HOME="$HOST_HOME" colima status >/dev/null 2>&1 || return 1
+  sock="$HOST_HOME/.colima/default/docker.sock"
+  if docker_with_socket_works "$sock"; then
+    log "Using existing Colima runtime socket: $sock"
+    export DOCKER_HOST="unix://$sock"
+    export DOCKER_CONTEXT=
+    return 0
+  fi
+  HOME="$HOST_HOME" docker context use colima >/dev/null 2>&1 || return 1
+  HOME="$HOST_HOME" docker_works
+}
+
+wait_for_colima_socket() {
+  sock="$HOST_HOME/.colima/default/docker.sock"
+  i=0
+  while [ "$i" -lt 30 ]; do
+    [ -S "$sock" ] && return 0
+    i=$((i + 1))
+    sleep 1
+  done
+  fail "Colima started but $sock did not appear"
 }
 
 ensure_macos_runtime() {
-  if docker_works || colima_docker_works; then
+  if try_explicit_runtime || try_existing_macos_runtime || colima_docker_works || docker_works; then
     return 0
   fi
 
@@ -194,17 +286,18 @@ ensure_macos_runtime() {
   log "Installing Armorer's macOS container runtime: Colima..."
   brew install colima docker docker-compose
 
-  if ! colima status >/dev/null 2>&1; then
+  if ! HOME="$HOST_HOME" colima status >/dev/null 2>&1; then
     log "Starting Colima..."
-    colima start --cpu "${ARMORER_COLIMA_CPU:-4}" --memory "${ARMORER_COLIMA_MEMORY:-8}" --disk "${ARMORER_COLIMA_DISK:-40}"
+    HOME="$HOST_HOME" colima start --cpu "${ARMORER_COLIMA_CPU:-4}" --memory "${ARMORER_COLIMA_MEMORY:-8}" --disk "${ARMORER_COLIMA_DISK:-40}"
   fi
+  wait_for_colima_socket
 
-  docker context use colima >/dev/null 2>&1 || true
+  HOME="$HOST_HOME" docker context use colima >/dev/null 2>&1 || true
   colima_docker_works || fail "Docker is still unavailable after starting Colima"
 }
 
 ensure_linux_runtime() {
-  if docker_works; then
+  if try_explicit_runtime || docker_works; then
     return 0
   fi
   cat >&2 <<'LINUX_DOCKER'
@@ -253,21 +346,78 @@ image_exists_locally() {
 start_appliance() {
   image="$1"
   if [ "$NO_PULL" = "1" ]; then
-    "$BIN_DIR/armorer" start --image "$image" --port "$PORT" --no-pull
-    return
+    if "$BIN_DIR/armorer" start --image "$image" --port "$PORT" --no-pull; then
+      return 0
+    fi
+    print_appliance_diagnostics
+    fail "could not start local image $image"
   fi
 
   if "$BIN_DIR/armorer" start --image "$image" --port "$PORT"; then
-    return
+    return 0
   fi
 
   if image_exists_locally "$image"; then
     log "Image pull failed, but $image exists locally. Retrying without pulling..."
-    "$BIN_DIR/armorer" start --image "$image" --port "$PORT" --no-pull
-    return
+    if "$BIN_DIR/armorer" start --image "$image" --port "$PORT" --no-pull; then
+      return 0
+    fi
   fi
 
-  fail "could not pull $image and no local copy is available"
+  print_appliance_diagnostics
+  fail "could not start $image"
+}
+
+verify_appliance_health() {
+  port="$1"
+  container="${ARMORER_CONTAINER:-armorer}"
+  tmp="$(mktemp)"
+  i=0
+  consecutive=0
+  last_restart_count=""
+  warned_legacy_readyz="0"
+  while [ "$i" -lt 60 ]; do
+    health_tmp="$tmp.health"
+    ready_tmp="$tmp.ready"
+    ready_code="000"
+    if curl -fsS "http://127.0.0.1:$port/api/healthz" -o "$health_tmp" >/dev/null 2>&1; then
+      ready_code="$(curl -sS "http://127.0.0.1:$port/api/readyz" -o "$ready_tmp" -w '%{http_code}' 2>/dev/null || printf '000')"
+    fi
+    if [ "$ready_code" = "200" ] || [ "$ready_code" = "404" ]; then
+      if [ "$ready_code" = "404" ] && [ "$warned_legacy_readyz" = "0" ]; then
+        log "Warning: /api/readyz is not available on this appliance version; using /api/healthz compatibility mode."
+        warned_legacy_readyz="1"
+      fi
+      restart_count="$(docker inspect -f '{{.RestartCount}}' "$container" 2>/dev/null || printf 'unknown')"
+      if [ "$restart_count" = "$last_restart_count" ]; then
+        consecutive=$((consecutive + 1))
+      else
+        consecutive=1
+        last_restart_count="$restart_count"
+      fi
+      if [ "$consecutive" -ge 2 ]; then
+        rm -f "$tmp" "$health_tmp" "$ready_tmp"
+        return 0
+      fi
+    else
+      consecutive=0
+      cat "$health_tmp" "$ready_tmp" > "$tmp" 2>/dev/null || true
+    fi
+    rm -f "$health_tmp" "$ready_tmp"
+    i=$((i + 1))
+    sleep 1
+  done
+  if [ -s "$tmp" ]; then
+    cat "$tmp" >&2
+  fi
+  rm -f "$tmp"
+  return 1
+}
+
+print_appliance_diagnostics() {
+  log "Armorer appliance diagnostics:"
+  "$BIN_DIR/armorer" logs --tail 100 2>/dev/null || true
+  "$BIN_DIR/armorer" doctor 2>/dev/null || true
 }
 
 install_launcher() {
@@ -304,17 +454,39 @@ ensure_git() {
 }
 
 ensure_node() {
-  if have node && have corepack; then
+  # We need *some* Node to bootstrap the managed-node installer.
+  # Any version is fine here; the installer will download pinned Node 22.
+  if have node; then
     return 0
   fi
   if [ "$OS" = "darwin" ]; then
     ensure_homebrew
-    log "Installing Node.js for the local Armorer development UI..."
+    log "Installing Node.js (bootstrap only; Armorer will manage its own pinned runtime)..."
     brew install node
-    have node && have corepack || fail "Node.js install did not put node/corepack on PATH"
+    have node || fail "Node.js install did not put node on PATH"
     return 0
   fi
-  fail "Node.js 22+ with corepack is required for --dev. Install Node.js, then rerun this installer."
+  fail "Node.js is required to bootstrap the Armorer installer. Install any Node.js version, then rerun."
+}
+
+ensure_managed_node() {
+  ensure_node
+  log "Ensuring Armorer managed Node runtime..."
+  node "$INSTALL_DIR/scripts/install-managed-node.mjs"
+  managed_node_path="$(node "$INSTALL_DIR/scripts/install-managed-node.mjs" --print-path 2>/dev/null || true)"
+  if [ -n "$managed_node_path" ] && [ -x "$managed_node_path" ]; then
+    export ARMORER_MANAGED_NODE="$managed_node_path"
+    log "Armorer managed Node ready: $managed_node_path"
+  else
+    log "Warning: managed Node install succeeded but binary not found; falling back to system Node."
+  fi
+  # Ensure corepack is available (from managed Node or system Node).
+  if ! have corepack; then
+    if [ -n "$managed_node_path" ]; then
+      "$(dirname "$managed_node_path")/corepack" enable 2>/dev/null || true
+    fi
+    have corepack || log "Warning: corepack not found; pnpm may not be available."
+  fi
 }
 
 ensure_rust() {
@@ -350,7 +522,7 @@ dev_install() {
   log "Installing Armorer from source for development..."
   ensure_git
   ensure_runtime
-  ensure_node
+  ensure_managed_node
   ensure_rust
   sync_source
 
@@ -393,6 +565,10 @@ main() {
     ARMORER_IMAGE_VALUE="$(default_image)"
     log "Starting Armorer appliance with $ARMORER_IMAGE_VALUE..."
     start_appliance "$ARMORER_IMAGE_VALUE"
+    if ! verify_appliance_health "$PORT"; then
+      print_appliance_diagnostics
+      fail "Armorer appliance did not become healthy at http://127.0.0.1:$PORT/api/healthz"
+    fi
     if [ "$OPEN_UI" = "1" ]; then
       "$BIN_DIR/armorer" open --port "$PORT" || true
     fi

@@ -2,17 +2,11 @@
 
 import {
   ArmorerCoreStorage,
-  routeDeterministicCorePrompt,
   type JobObservabilityParent
 } from "@armorer/core";
 import type { CoreResponse, JsonObject } from "@armorer/shared";
 
-import {
-  armorerAgentToolNames,
-  createModelBackedArmorerAgent,
-  flueBuiltinToolNames,
-  includeFlueEventsInResponse
-} from "./model-agent.js";
+import { createModelBackedArmorerAgent } from "./model-agent.js";
 
 export interface FlueHarnessSession {
   id: string;
@@ -53,25 +47,12 @@ export class ArmorerFlueHarness implements FlueHarness {
   }
 
   async runTurn(turn: FlueHarnessTurn): Promise<CoreResponse> {
-    const deterministic = await this.tryDeterministicTool(turn);
-    if (deterministic) return deterministic;
     return this.fallbackAgent.run(turn);
   }
 
   async startRun(turn: FlueHarnessTurn): Promise<CoreResponse> {
-    const deterministic = await this.tryDeterministicTool(turn);
-    if (deterministic) return deterministic;
     if (this.fallbackAgent.startRun) return this.fallbackAgent.startRun(turn);
     return this.fallbackAgent.run(turn);
-  }
-
-  private async tryDeterministicTool(turn: FlueHarnessTurn): Promise<CoreResponse | null> {
-    return routeDeterministicCorePrompt(turn.prompt, this.storage, {
-      capabilities: () => ({
-        tools: armorerAgentToolNames(),
-        flueBuiltinTools: flueBuiltinToolNames()
-      })
-    });
   }
 }
 
@@ -80,17 +61,35 @@ export function createArmorerFlueHarness(options: ArmorerFlueHarnessOptions = {}
 }
 
 export {
+  activeArmorerRunStatus,
   armorerAgentToolNames,
   armorerDefaultBaseUrlFor,
   armorerFlueProviderFor,
+  applyLearningProposal,
+  clearActiveArmorerRun,
   createModelBackedArmorerAgent,
+  createLearningProposal,
+  dismissLearningProposal,
+  flueBuiltinToolAllowedForAgentMode,
   flueBuiltinToolNames,
+  flueSandboxForAgentMode,
   includeFlueEventsInResponse,
+  interruptActiveArmorerRun,
+  linkedJobFromToolResult,
+  listLearningProposals,
+  loadArmorerSkills,
   ModelBackedArmorerAgent,
+  nanoclawTelegramPairingWaitMessage,
+  nanoclawTelegramPairingWaitingForUser,
+  registerActiveArmorerRun,
   resolveArmorerModelProviderConfig,
+  searchArmorerMemories,
+  selectAgentMode,
+  steerActiveArmorerRun,
+  toolNamesForAgentMode,
   unresolvedFailedLinkedJobId
 } from "./model-agent.js";
-export type { LinkedJobSnapshot, ResolvedArmorerModelProviderConfig } from "./model-agent.js";
+export type { AgentMode, AgentModeName, AgentThinkingLevel, LearningProposal, LinkedJobSnapshot, ResolvedArmorerModelProviderConfig } from "./model-agent.js";
 
 export interface ArmorerFlueCliTurn {
   prompt?: unknown;
@@ -156,8 +155,11 @@ function writeStdout(value: string): Promise<void> {
 
 if (process.argv[1]?.endsWith("/index.js") || process.argv[1]?.endsWith("\\index.js")) {
   main()
+    .then(() => {
+      process.exit(0);
+    })
     .catch((error) => {
       process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
-      process.exitCode = 1;
+      process.exit(1);
     });
 }

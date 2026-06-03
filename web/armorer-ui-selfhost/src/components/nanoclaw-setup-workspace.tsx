@@ -54,6 +54,11 @@ type NanoClawSetupPayload = {
       configured: boolean;
       paired?: boolean;
       paired_groups?: number;
+      pairing_state?: string;
+      adapter_ready?: boolean;
+      authorization_ready?: boolean;
+      diagnostics?: string[];
+      can_retry?: boolean;
       setup_mode: string;
     }>;
   };
@@ -127,6 +132,8 @@ type NanoClawSetupForm = {
   setupService: boolean;
 };
 
+type ProviderAddon = NonNullable<NanoClawSetupPayload["options"]["provider_addons"]>[number];
+
 type WizardStep = 1 | 2 | 3 | 4 | 5;
 type Tone = "good" | "warn" | "neutral" | "error";
 
@@ -140,6 +147,16 @@ type JobPayload = {
   started_at?: number;
   updated_at?: number;
   recent_output?: string[];
+  reused_existing_job?: boolean;
+  waiting_for_user?: boolean;
+  pairing_code?: string;
+  bot_username?: string;
+  paired?: boolean;
+  pairing_state?: string;
+  adapter_ready?: boolean;
+  authorization_ready?: boolean;
+  diagnostics?: string[];
+  can_retry?: boolean;
 };
 
 type JobsPayload = {
@@ -188,6 +205,8 @@ function tonePill(label: string, tone: Tone = "neutral") {
 }
 
 function extractTelegramPairingCode(job: JobPayload | null): string {
+  const direct = String(job?.pairing_code || "").trim();
+  if (direct) return direct;
   let inCodeBlock = false;
   let code = "";
   for (const rawLine of job?.recent_output || []) {
@@ -208,6 +227,8 @@ function extractTelegramPairingCode(job: JobPayload | null): string {
 }
 
 function extractTelegramBotUsername(job: JobPayload | null): string {
+  const direct = String(job?.bot_username || "").trim().replace(/^@+/, "");
+  if (direct) return direct;
   for (const rawLine of job?.recent_output || []) {
     const line = String(rawLine || "").trim();
     if (!line.startsWith("BOT_USERNAME:")) continue;
@@ -222,7 +243,6 @@ function isTerminalJobStatus(status?: string) {
 }
 
 function jobBelongsToNanoClawAlias(job: JobPayload, alias: string) {
-  if (String(job.type || "") !== "nanoclaw_setup") return false;
   const normalizedAlias = alias.trim().toLowerCase();
   const cwd = String(job.cwd || "").toLowerCase();
   return cwd.endsWith(`/installed/${normalizedAlias}`) || cwd.endsWith(`/${normalizedAlias}`);
@@ -230,9 +250,70 @@ function jobBelongsToNanoClawAlias(job: JobPayload, alias: string) {
 
 function latestNanoClawSetupJob(jobs: JobPayload[], alias: string) {
   return jobs
-    .filter((job) => jobBelongsToNanoClawAlias(job, alias))
+    .filter((job) => String(job.type || "") === "nanoclaw_setup" && jobBelongsToNanoClawAlias(job, alias))
     .filter((job) => !isTerminalJobStatus(job.status))
     .sort((left, right) => Number(right.updated_at || right.started_at || 0) - Number(left.updated_at || left.started_at || 0))[0] || null;
+}
+
+function latestNanoClawPairingJob(jobs: JobPayload[], alias: string) {
+  return jobs
+    .filter((job) => ["nanoclaw_telegram_pairing", "nanoclaw_telegram_pairing_repair"].includes(String(job.type || "")) && jobBelongsToNanoClawAlias(job, alias))
+    .filter((job) => !isTerminalJobStatus(job.status) || Boolean(extractTelegramPairingCode(job)))
+    .sort((left, right) => Number(right.updated_at || right.started_at || 0) - Number(left.updated_at || left.started_at || 0))[0] || null;
+}
+
+function providerAddonCardClass(addon: ProviderAddon): string {
+  if (addon.installed) return "border-emerald-500/25 bg-emerald-500/10";
+  if (addon.available) return "border-amber-500/20 bg-amber-500/10";
+  return "border-zinc-800 bg-black/20";
+}
+
+function providerAddonStatus(addon: ProviderAddon, installing: boolean): { label: string; tone: Tone } {
+  if (addon.installed) return { label: "Installed", tone: "good" };
+  if (installing) return { label: "Installing", tone: "warn" };
+  if (addon.available) return { label: "Available", tone: "warn" };
+  return { label: "Missing skill", tone: "neutral" };
+}
+
+function providerAddonButtonLabel(addon: ProviderAddon, installing: boolean): string {
+  if (addon.installed) return "Installed";
+  if (installing) return `Installing ${addon.name}`;
+  if (addon.key === "ollama") return "Check local setup";
+  return `Install ${addon.name}`;
+}
+
+function telegramStatus(selected: boolean, paired: boolean, configured: boolean, tokenDrafted: boolean): { label: string; tone: Tone } {
+  if (!selected) return { label: "Skipped", tone: "good" };
+  if (paired) return { label: "Paired", tone: "good" };
+  if (configured) return { label: "Ready to pair", tone: "warn" };
+  if (tokenDrafted) return { label: "Apply setup first", tone: "neutral" };
+  return { label: "Not configured", tone: "neutral" };
+}
+
+function telegramPairingStatusLabel(job: JobPayload | null, waitingForUser: boolean): string {
+  if (waitingForUser) return "Waiting for Telegram code";
+  if (isTerminalJobStatus(job?.status)) return "Pairing job finished";
+  return "Pairing is starting";
+}
+
+function telegramPairingActionLabel(
+  paired: boolean,
+  waitingForUser: boolean,
+  canRetry: boolean,
+  jobRunning: boolean,
+  configured: boolean
+): string {
+  if (paired) return "Telegram paired";
+  if (waitingForUser) return canRetry ? "Check pairing / retry" : "Waiting for Telegram code";
+  if (jobRunning) return "Pairing in progress";
+  if (configured) return "Start Telegram pairing";
+  return "Apply setup before pairing";
+}
+
+function telegramPairingFooterActionLabel(waitingForUser: boolean, canRetry: boolean, configured: boolean): string {
+  if (waitingForUser && canRetry) return "Check pairing / retry";
+  if (configured) return "Start pairing";
+  return "Apply setup first";
 }
 
 function newNanoClawSetupForm(payload: NanoClawSetupPayload): NanoClawSetupForm {
@@ -393,6 +474,26 @@ export function NanoClawSetupWorkspace({ alias }: { alias: string }) {
     return job;
   };
 
+  const recoverPairingJob = async () => {
+    const res = await authorizedFetch("/api/jobs", { cache: "no-store" }, { token, onTokenChange: setToken });
+    if (!res.ok) return null;
+    const data = (await res.json().catch(() => null)) as JobsPayload | null;
+    const job = latestNanoClawPairingJob(data?.jobs || [], alias);
+    if (!job) return null;
+    setPairingJob({ jobId: job.job_id });
+    setPairingJobPayload(job);
+    setCurrentStep(5);
+    const code = extractTelegramPairingCode(job);
+    if (code) {
+      setPairingMessage("Waiting for Telegram code. Open the bot DM and send only the code shown here.");
+      setPairingMessageTone("good");
+    } else {
+      setPairingMessage(job.message || "Telegram pairing is running.");
+      setPairingMessageTone("good");
+    }
+    return job;
+  };
+
   useEffect(() => {
     void loadInitialUiToken().then((value) => setToken(value));
   }, []);
@@ -405,8 +506,9 @@ export function NanoClawSetupWorkspace({ alias }: { alias: string }) {
       try {
         await reloadSetup(token);
         const recoveredJob = await recoverSetupJob();
+        const recoveredPairingJob = await recoverPairingJob();
         if (!cancelled) {
-          if (!recoveredJob) {
+          if (!recoveredJob && !recoveredPairingJob) {
             setMessage("");
             setMessageTone("neutral");
           }
@@ -534,13 +636,21 @@ export function NanoClawSetupWorkspace({ alias }: { alias: string }) {
         setPairingJobPayload(data);
         const status = String(data.status || "").toLowerCase();
         if (status === "completed") {
-          setMessage("Telegram pairing completed. NanoClaw can now receive messages from the paired chat.");
-          setMessageTone("good");
+          const code = extractTelegramPairingCode(data);
           try {
-            await reloadSetup(token);
+            const nextPayload = await reloadSetup(token);
+            const telegram = nextPayload.channels.options.find((option) => option.key === "telegram");
+            if (code && !telegram?.paired) {
+              setPairingJobPayload({ ...data, waiting_for_user: true, can_retry: true });
+              setPairingMessage("Telegram pairing is still waiting for the code. Send the exact code, or use Check pairing / retry to restart the watcher.");
+              setPairingMessageTone("warn");
+              return;
+            }
           } catch {
             // Non-fatal; the next refresh will pick up paired state.
           }
+          setMessage("Telegram pairing completed. NanoClaw can now receive messages from the paired chat.");
+          setMessageTone("good");
           return;
         }
         if (status === "failed") {
@@ -617,7 +727,16 @@ export function NanoClawSetupWorkspace({ alias }: { alias: string }) {
   const telegramPaired = Boolean(telegramChannel?.paired);
   const showTelegramTokenInput = !telegramConfigured || replaceTelegramBotToken || telegramTokenDrafted;
   const setupJobRunning = Boolean(setupJob && !isTerminalJobStatus(setupJobPayload?.status));
-  const pairingJobRunning = Boolean(pairingJob && !isTerminalJobStatus(pairingJobPayload?.status));
+  const telegramPairingCode = extractTelegramPairingCode(pairingJobPayload);
+  const telegramBotUsername = extractTelegramBotUsername(pairingJobPayload);
+  const telegramPairingWaitingForUser = Boolean(pairingJobPayload?.waiting_for_user || telegramPairingCode);
+  const telegramPairingCanRetry = Boolean(pairingJobPayload?.can_retry || (telegramPairingWaitingForUser && telegramChannel?.can_retry));
+  const telegramPairingDiagnostics = [
+    ...(pairingJobPayload?.diagnostics || []),
+    ...(telegramChannel?.diagnostics || []),
+  ].map((item) => String(item || "").trim()).filter(Boolean);
+  const pairingJobRunning = Boolean(pairingJob && !isTerminalJobStatus(pairingJobPayload?.status) && !telegramPairingWaitingForUser);
+  const pairingVisible = Boolean(pairingJob || telegramPairingWaitingForUser);
   const selectedProviderInstalled = installedProviders.has(form.provider);
   const selectedProviderAddon = payload.options.provider_addons?.find((addon) => addon.key === form.provider);
   const selectedProviderDisplayName = selectedProviderAddon?.name || form.provider;
@@ -633,6 +752,7 @@ export function NanoClawSetupWorkspace({ alias }: { alias: string }) {
   };
   const selectedChannelsReady = form.enabledChannels.every(channelHasCredential);
   const telegramSelected = form.enabledChannels.includes("telegram");
+  const telegramStatusState = telegramStatus(telegramSelected, telegramPaired, telegramConfigured, telegramTokenDrafted);
   const noChannelsSelected = form.enabledChannels.length === 0;
   const stepCompletion: Record<WizardStep, boolean> = {
     1: Boolean(form.provider && form.model && selectedProviderInstalled),
@@ -649,8 +769,6 @@ export function NanoClawSetupWorkspace({ alias }: { alias: string }) {
       ? "border-amber-500/20 bg-amber-500/10 text-amber-200"
       : "border-emerald-500/20 bg-emerald-500/10 text-emerald-200";
   const showContextAside = currentStep >= 3 && currentStep <= 4;
-  const telegramPairingCode = extractTelegramPairingCode(pairingJobPayload);
-  const telegramBotUsername = extractTelegramBotUsername(pairingJobPayload);
 
   const applySetup = async () => {
     setBusy(true);
@@ -733,16 +851,25 @@ export function NanoClawSetupWorkspace({ alias }: { alias: string }) {
         setPairingMessageTone("error");
         return;
       }
-      if (data?.job_id) {
-        localStorage.setItem("armorer.activeJobId", data.job_id);
-        setPairingJob({ jobId: data.job_id });
+      if (data?.job_id || data?.pairing_code || data?.waiting_for_user) {
+        if (data?.job_id) localStorage.setItem("armorer.activeJobId", data.job_id);
+        if (data?.job_id) setPairingJob({ jobId: data.job_id });
         setPairingJobPayload({
-          job_id: data.job_id,
-          status: "running",
-          phase: "telegram-pairing",
+          job_id: data.job_id || "pending-telegram-pairing",
+          status: data?.job_status || (data?.waiting_for_user ? "running" : "running"),
+          phase: data?.job_phase || (data?.waiting_for_user ? "waiting_for_user" : "telegram-pairing"),
           message: data?.message || "Telegram pairing is running.",
+          waiting_for_user: Boolean(data?.waiting_for_user),
+          pairing_code: data?.pairing_code,
+          bot_username: data?.bot_username,
+          paired: Boolean(data?.paired),
+          pairing_state: data?.pairing_state,
+          adapter_ready: Boolean(data?.adapter_ready),
+          authorization_ready: Boolean(data?.authorization_ready),
+          diagnostics: Array.isArray(data?.diagnostics) ? data.diagnostics : [],
+          can_retry: Boolean(data?.can_retry),
         });
-        setPairingMessage(data?.message || "Telegram pairing started. Open the bot DM and send only the code shown here.");
+        setPairingMessage(data?.message || "Waiting for Telegram code. Open the bot DM and send only the code shown here.");
         setPairingMessageTone("good");
       }
     } catch (error) {
@@ -1045,20 +1172,15 @@ export function NanoClawSetupWorkspace({ alias }: { alias: string }) {
                   <div className="mt-4 grid gap-3 md:grid-cols-3">
                     {payload.options.provider_addons.map((addon) => {
                       const addonInstalling = installingProvider === addon.key || (providerAddonRunning && providerAddonJob?.provider === addon.key);
+                      const addonStatus = providerAddonStatus(addon, addonInstalling);
                       return (
                         <div
                           key={addon.key}
-                          className={`rounded-2xl border p-4 ${
-                            addon.installed
-                              ? "border-emerald-500/25 bg-emerald-500/10"
-                              : addon.available
-                                ? "border-amber-500/20 bg-amber-500/10"
-                                : "border-zinc-800 bg-black/20"
-                          }`}
+                          className={`rounded-2xl border p-4 ${providerAddonCardClass(addon)}`}
                         >
                           <div className="flex items-start justify-between gap-3">
                             <div className="font-medium text-zinc-100">{addon.name}</div>
-                            {tonePill(addon.installed ? "Installed" : addonInstalling ? "Installing" : addon.available ? "Available" : "Missing skill", addon.installed ? "good" : addonInstalling ? "warn" : addon.available ? "warn" : "neutral")}
+                            {tonePill(addonStatus.label, addonStatus.tone)}
                           </div>
                           <p className="mt-2 text-xs leading-5 text-zinc-400">{addon.summary}</p>
                           <p className="mt-3 text-xs leading-5 text-zinc-500">{addon.credential_hint}</p>
@@ -1072,7 +1194,7 @@ export function NanoClawSetupWorkspace({ alias }: { alias: string }) {
                             className="mt-3 inline-flex w-full items-center justify-center gap-2 rounded-2xl border border-emerald-500/25 bg-emerald-500/10 px-4 py-2.5 text-sm font-medium text-emerald-100 hover:bg-emerald-500/15 disabled:cursor-not-allowed disabled:border-zinc-800 disabled:bg-zinc-900/60 disabled:text-zinc-500"
                           >
                             {addonInstalling ? <LoaderCircle className="h-4 w-4 animate-spin" /> : null}
-                            {addon.installed ? "Installed" : addonInstalling ? `Installing ${addon.name}` : addon.key === "ollama" ? "Check local setup" : `Install ${addon.name}`}
+                            {providerAddonButtonLabel(addon, addonInstalling)}
                           </button>
                         </div>
                       );
@@ -1417,24 +1539,23 @@ export function NanoClawSetupWorkspace({ alias }: { alias: string }) {
                         : "No messaging channels are selected. NanoClaw setup can finish without Telegram, Slack, or Discord credentials."}
                     </p>
                   </div>
-                  {tonePill(
-                    !telegramSelected ? "Skipped" : telegramPaired ? "Paired" : telegramConfigured ? "Ready to pair" : telegramTokenDrafted ? "Apply setup first" : "Not configured",
-                    !telegramSelected || telegramPaired ? "good" : telegramConfigured ? "warn" : "neutral",
-                  )}
+                  {tonePill(telegramStatusState.label, telegramStatusState.tone)}
                 </div>
               </div>
-              {pairingJob ? (
+              {pairingVisible ? (
                 <div className="mt-5 rounded-[22px] border border-emerald-500/20 bg-emerald-500/[0.07] p-4">
                   <div className="flex flex-wrap items-center justify-between gap-3">
                     <div className="text-sm font-medium text-emerald-100">
-                      {isTerminalJobStatus(pairingJobPayload?.status) ? "Pairing job finished" : "Pairing is waiting"}
+                      {telegramPairingStatusLabel(pairingJobPayload, telegramPairingWaitingForUser)}
                     </div>
-                    <Link
-                      href={`/jobs/${encodeURIComponent(pairingJob.jobId)}`}
-                      className="text-xs font-medium text-emerald-200 hover:text-emerald-100"
-                    >
-                      View job details
-                    </Link>
+                    {pairingJob?.jobId ? (
+                      <Link
+                        href={`/jobs/${encodeURIComponent(pairingJob.jobId)}`}
+                        className="text-xs font-medium text-emerald-200 hover:text-emerald-100"
+                      >
+                        View job details
+                      </Link>
+                    ) : null}
                   </div>
                   {telegramPairingCode ? (
                     <div className="mt-4 rounded-2xl border border-emerald-400/25 bg-black/30 p-4">
@@ -1462,23 +1583,30 @@ export function NanoClawSetupWorkspace({ alias }: { alias: string }) {
                       {pairingJobPayload?.message || "Waiting for NanoClaw to emit a pairing code."}
                     </p>
                   )}
+                  {telegramPairingDiagnostics.length ? (
+                    <div className="mt-4 space-y-2 rounded-2xl border border-amber-500/20 bg-amber-500/10 px-4 py-3 text-sm leading-6 text-amber-100">
+                      {[...new Set(telegramPairingDiagnostics)].slice(0, 3).map((diagnostic) => (
+                        <div key={diagnostic}>{diagnostic}</div>
+                      ))}
+                    </div>
+                  ) : null}
                 </div>
               ) : null}
               {telegramSelected ? (
                 <button
                   type="button"
-                  disabled={busy || telegramPaired || setupJobRunning || pairingJobRunning}
+                  disabled={busy || telegramPaired || setupJobRunning || pairingJobRunning || (telegramPairingWaitingForUser && !telegramPairingCanRetry)}
                   onClick={() => void startTelegramPairing()}
                   className="mt-5 inline-flex w-full items-center justify-center gap-2 rounded-2xl border border-emerald-500/25 bg-emerald-500/10 px-4 py-3 text-sm font-semibold text-emerald-100 hover:bg-emerald-500/15 disabled:cursor-not-allowed disabled:border-zinc-800 disabled:bg-zinc-900/60 disabled:text-zinc-500"
                 >
                   {(busy && !pairingJob) || pairingJobRunning ? <LoaderCircle className="h-4 w-4 animate-spin" /> : null}
-                  {telegramPaired
-                    ? "Telegram paired"
-                    : pairingJobRunning
-                      ? "Pairing in progress"
-                      : telegramConfigured
-                        ? "Start Telegram pairing"
-                        : "Apply setup before pairing"}
+                  {telegramPairingActionLabel(
+                    telegramPaired,
+                    telegramPairingWaitingForUser,
+                    telegramPairingCanRetry,
+                    pairingJobRunning,
+                    telegramConfigured
+                  )}
                 </button>
               ) : null}
               {!telegramSelected || telegramPaired ? (
@@ -1587,7 +1715,7 @@ export function NanoClawSetupWorkspace({ alias }: { alias: string }) {
                   className="inline-flex items-center gap-2 rounded-2xl bg-emerald-500 px-5 py-3 text-sm font-semibold text-zinc-950 hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-60"
                 >
                   {busy ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <RadioTower className="h-4 w-4" />}
-                  {telegramConfigured ? "Start pairing" : "Apply setup first"}
+                  {telegramPairingFooterActionLabel(telegramPairingWaitingForUser, telegramPairingCanRetry, telegramConfigured)}
                 </button>
               )
             )}

@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -8,8 +8,10 @@ import {
   armorerChannelRuntimeStatus,
   armorerChannelsSummary,
   ensureArmorerChannelRuntime,
+  readRegistry,
   startArmorerChannelPairing,
   syncArmorerChannelPairings,
+  updateChannelsForOwner,
   updateArmorerChannels,
   ArmorerConfigStore
 } from "../dist/index.js";
@@ -50,6 +52,7 @@ test("Armorer channel runtime reports live Telegram adapter parity", async () =>
   const runtime = ensureArmorerChannelRuntime({ configDir: await mkdtemp(join(tmpdir(), "armorer-channel-runtime-")), secretBackend: "local" });
   try {
     assert.equal(runtime.started, true);
+    if (typeof runtime.timer?.hasRef === "function") assert.equal(runtime.timer.hasRef(), false);
     const status = armorerChannelRuntimeStatus();
     assert.deepEqual(status.live_adapters, ["telegram"]);
   } finally {
@@ -156,3 +159,114 @@ test("Armorer Telegram token cannot reuse an installed agent token", async () =>
     await rm(configDir, { recursive: true, force: true });
   }
 });
+
+test("owner-aware channel update writes NanoClaw scoped Telegram token only", async () => {
+  const configDir = await mkdtemp(join(tmpdir(), "armorer-channel-owner-nanoclaw-"));
+  try {
+    clearTelegramOwnerTestEnv();
+    const installDir = join(configDir, "nanoclaw");
+    await mkdir(installDir, { recursive: true });
+    await writeFile(
+      join(configDir, "registry.json"),
+      JSON.stringify({
+        nanoclaw: {
+          name: "nanoclaw",
+          install_path: installDir,
+          agent_id: "nanoclaw",
+          install_type: "host-process",
+          app_config_state: {}
+        }
+      })
+    );
+    const token = "123456:nanoclawOwnerScopedTokenABCDE";
+
+    const result = await updateChannelsForOwner(
+      { type: "installed_agent", alias: "nanoclaw" },
+      { credentials: { telegram: { bot_token: token } } },
+      { configDir, secretBackend: "local" }
+    );
+
+    const store = new ArmorerConfigStore({ configDir, secretBackend: "local" });
+    assert.equal(result.ok, true);
+    assert.equal(result.owner_alias, "nanoclaw");
+    assert.equal(result.target_app, "nanoclaw");
+    assert.equal(result.pairing_required, true);
+    assert.equal(await store.getKey("NANOCLAW__TELEGRAM_BOT_TOKEN"), token);
+    assert.equal(await store.getKey("ARMORER_TELEGRAM_BOT_TOKEN"), "");
+    const summary = await readRegistry(configDir);
+    assert.deepEqual(summary.nanoclaw.channels_enabled, ["telegram"]);
+    assert.equal(summary.nanoclaw.armorer_vault.secret_keys.TELEGRAM_BOT_TOKEN, "NANOCLAW__TELEGRAM_BOT_TOKEN");
+  } finally {
+    clearTelegramOwnerTestEnv();
+    await rm(configDir, { recursive: true, force: true });
+  }
+});
+
+test("owner-aware channel update writes Armorer global Telegram token only", async () => {
+  const configDir = await mkdtemp(join(tmpdir(), "armorer-channel-owner-armorer-"));
+  try {
+    clearTelegramOwnerTestEnv();
+    const token = "123456:armorerOwnerGlobalTokenABCDE";
+    const result = await updateChannelsForOwner(
+      { type: "armorer", alias: "armorer" },
+      { enabled: ["telegram"], credentials: { telegram: { bot_token: token } } },
+      { configDir, secretBackend: "local" }
+    );
+
+    const store = new ArmorerConfigStore({ configDir, secretBackend: "local" });
+    assert.equal(result.ok, true);
+    assert.equal(result.owner_alias, "armorer");
+    assert.equal(result.target_app, "armorer");
+    assert.equal(await store.getKey("ARMORER_TELEGRAM_BOT_TOKEN"), token);
+    assert.equal(await store.getKey("NANOCLAW__TELEGRAM_BOT_TOKEN"), "");
+  } finally {
+    clearTelegramOwnerTestEnv();
+    await rm(configDir, { recursive: true, force: true });
+  }
+});
+
+test("owner-aware NanoClaw channel update rejects cross-owner Telegram token reuse", async () => {
+  const configDir = await mkdtemp(join(tmpdir(), "armorer-channel-owner-conflict-"));
+  try {
+    clearTelegramOwnerTestEnv();
+    const installDir = join(configDir, "nanoclaw");
+    await mkdir(installDir, { recursive: true });
+    await writeFile(
+      join(configDir, "registry.json"),
+      JSON.stringify({
+        nanoclaw: {
+          name: "nanoclaw",
+          install_path: installDir,
+          agent_id: "nanoclaw",
+          install_type: "host-process",
+          app_config_state: {}
+        }
+      })
+    );
+    const token = "123456:armorerOwnedCannotBeNanoABCDE";
+    const store = new ArmorerConfigStore({ configDir, secretBackend: "local" });
+    await store.setArmorerTelegramBotToken(token);
+
+    const result = await updateChannelsForOwner(
+      { type: "installed_agent", alias: "nanoclaw" },
+      { enabled: ["telegram"], credentials: { telegram: { bot_token: token } } },
+      { configDir, secretBackend: "local" }
+    );
+
+    assert.equal(result.ok, false);
+    assert.equal(result.conflict, "telegram_token_already_owned");
+    assert.equal(result.owner_type, "armorer");
+    assert.equal(result.conflict_owner_alias, "armorer");
+    assert.equal(result.owner.type, "installed_agent");
+    assert.equal(result.owner.alias, "nanoclaw");
+  } finally {
+    clearTelegramOwnerTestEnv();
+    await rm(configDir, { recursive: true, force: true });
+  }
+});
+
+function clearTelegramOwnerTestEnv() {
+  delete process.env.ARMORER_TELEGRAM_BOT_TOKEN;
+  delete process.env.TELEGRAM_BOT_TOKEN;
+  delete process.env.NANOCLAW__TELEGRAM_BOT_TOKEN;
+}

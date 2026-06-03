@@ -255,6 +255,12 @@ export default function ObservabilityPage() {
     setSelectedSpanId("");
   }, [selectedTrace?.trace_id]);
 
+  const selectLinkedTrace = (id: string) => {
+    setQuery("");
+    setActiveType("all");
+    setSelectedTraceId(id);
+  };
+
   return (
     <main className="h-[calc(100svh-4rem)] overflow-hidden bg-[#070708] text-zinc-100 lg:min-h-[38rem]">
       <div className="flex h-full w-full min-w-0 flex-col overflow-hidden">
@@ -360,7 +366,7 @@ export default function ObservabilityPage() {
           </main>
 
           <aside className="hidden min-h-0 min-w-0 flex-col overflow-hidden border-l border-zinc-800/75 bg-[#09090b] xl:flex">
-            <DetailPane trace={selectedTrace} span={selectedSpan} events={selectedEvents} traces={traces} onSelectTrace={setSelectedTraceId} />
+            <DetailPane trace={selectedTrace} span={selectedSpan} events={selectedEvents} traces={traces} onSelectTrace={selectLinkedTrace} />
           </aside>
         </section>
       </div>
@@ -416,6 +422,7 @@ function DetailPane({
   const json = target ? JSON.stringify(target, null, 2) : "";
   const linkedJobTraceId = span ? linkedJobTraceIdFromSpan(span) : "";
   const linkedTrace = linkedJobTraceId ? traces.find((row) => row.trace_id === linkedJobTraceId) : undefined;
+  const linkedTraceIsSelected = Boolean(linkedJobTraceId && linkedJobTraceId === trace?.trace_id);
   return (
     <>
       <div className="shrink-0 border-b border-zinc-800/80 p-4">
@@ -433,7 +440,11 @@ function DetailPane({
               <div className="rounded-2xl border border-emerald-400/25 bg-emerald-400/[0.07] p-3">
                 <div className="text-[11px] font-semibold uppercase tracking-[0.2em] text-emerald-200/80">Linked job trace</div>
                 <div className="mt-1 break-all font-mono text-xs text-emerald-100">{linkedJobTraceId}</div>
-                {linkedTrace ? (
+                {linkedTraceIsSelected ? (
+                  <div className="mt-3 inline-flex rounded-lg border border-emerald-400/20 bg-emerald-400/[0.06] px-3 py-2 text-xs font-semibold text-emerald-100/75">
+                    Viewing full job trace
+                  </div>
+                ) : linkedTrace ? (
                   <button
                     type="button"
                     onClick={() => onSelectTrace(linkedTrace.id)}
@@ -476,6 +487,7 @@ function linkedJobTraceIdFromSpan(span: SpanRow): string {
   const payload = recordValue(span.payload);
   const direct = String(payload?.job_trace_id || "").trim();
   if (direct) return direct;
+  if (String(span.span_type || "").toLowerCase() !== "linked_job") return "";
   const jobId = String(payload?.job_id || "").trim();
   return jobId ? `job:${jobId}` : "";
 }

@@ -1,13 +1,20 @@
 import { createHash } from "node:crypto";
+import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { promisify } from "node:util";
 
 import {
   ArmorerConfigStore,
   ArmorerCoreStorage,
   ArmorerJobRunner,
+  armorerRecoveryEnabled,
+  armorerGuardAlertsPayload,
+  armorerGuardFeedbackRecord,
+  ensureArmorerGuard,
   appendChatMessages,
+  applianceHealthPayload,
   applyNanoclawSetup,
   applyOpenclawSetup,
   completeArmorerVaultConnectionOAuth,
@@ -19,7 +26,9 @@ import {
   deleteArmorerVaultCustomSecret,
   deleteChatSession,
   deleteArmorerVaultModelCredential,
+  codexAuthStatus,
   ensureArmorerChannelRuntime,
+  ensureAgentRunTables,
   fetchProviderModels,
   getInstalledAgentDetails,
   installNanoclawProviderAddon,
@@ -35,8 +44,12 @@ import {
   openclawProviderAuthAction,
   openclawProviderAuthStatus,
   openclawSetupSummary,
+  latestIncompleteAgentRunForSession,
   readAgentRun,
+  recoveryAlertsPayload as coreRecoveryAlertsPayload,
+  recoveryEventsForRun,
   recordTrainingTrace,
+  getRecoveryOrchestrator,
   listAgentRunEvents,
   listChatSessions,
   listArmorerAppSpecs,
@@ -66,7 +79,11 @@ import {
   upsertChatSession,
   updateSettings,
   verifyLlmConnection,
+  runWithRecovery,
 } from "@armorer/core";
+import type { JsonObject } from "@armorer/shared";
+
+const execFileAsync = promisify(execFile);
 
 type ActionName = "install" | "run" | "stop" | "uninstall";
 
@@ -109,16 +126,10 @@ export async function statusPayload() {
   const llmProvider = String((await config.getKey("MODEL_PROVIDER")) || process.env.MODEL_PROVIDER || "openai-codex").trim().toLowerCase();
   const llmModel = String((await config.getKey("Armorer_MODEL")) || (await config.getKey("ARMORER_MODEL")) || process.env.ARMORER_MODEL || "").trim();
   const requiredKey = STATUS_PROVIDER_KEYS[llmProvider] || "";
-  const codexAuthPresent = Boolean(
-    existsSync(join(homedir(), ".codex", "auth.json"))
-    || (process.env.ARMORER_HOST_CODEX_DIR && existsSync(join(String(process.env.ARMORER_HOST_CODEX_DIR), "auth.json")))
-    || (process.env.ARMORER_HOST_CODEX_LOGIN_HOME && existsSync(join(String(process.env.ARMORER_HOST_CODEX_LOGIN_HOME), ".codex", "auth.json")))
-    || String(process.env.CODEX_ACCESS_TOKEN || "").trim()
-    || String(process.env.OPENAI_API_KEY || "").trim()
-  );
+  const codexStatus = codexAuthStatus();
   const llmCredentialPresent = Boolean(
     llmProvider &&
-      (llmProvider === "openai-codex" ? codexAuthPresent : !requiredKey || (await config.getKey(requiredKey)))
+      (llmProvider === "openai-codex" ? codexStatus.usable : !requiredKey || (await config.getKey(requiredKey)))
   );
   return {
     ok: true,
@@ -136,6 +147,14 @@ export async function statusPayload() {
       credential_present: llmCredentialPresent,
       provider: llmProvider || "unconfigured",
       model: llmModel,
+      ...(llmProvider === "openai-codex" ? {
+        codex_auth_present: codexStatus.present,
+        codex_auth_usable: codexStatus.usable,
+        codex_auth_status: codexStatus.usable ? "usable" : codexStatus.present ? "stale" : "missing",
+        codex_auth_reason: codexStatus.reason,
+        codex_auth_source: codexStatus.source,
+        codex_auth_expires_at: codexStatus.expires_at
+      } : {}),
     },
     telegram: {
       enabled: Boolean(process.env.TELEGRAM_BOT_TOKEN),
@@ -153,6 +172,57 @@ export async function statusPayload() {
       count: jobs.length,
       active: jobs.filter((job) => ["queued", "running"].includes(String(job.status).toLowerCase())).length,
     },
+  };
+}
+
+export async function healthzPayload() {
+  const storage = coreStorage();
+  return applianceHealthPayload({ configDir: storage.paths.configDir });
+}
+
+export async function readyzPayload() {
+  const storage = coreStorage();
+  await storage.ensureDirs();
+  const checks: Record<string, JsonObject> = {};
+  const warnings: JsonObject[] = [];
+  try {
+    const status = await statusPayload();
+    checks.status = { ok: Boolean(status.ok), status: status.ok ? "ready" : "error", message: "Status payload loaded." };
+  } catch (error) {
+    checks.status = { ok: false, status: "error", message: error instanceof Error ? error.message : String(error) };
+  }
+  try {
+    const runtime = await armorerVaultRuntimeSummary({ configDir: storage.paths.configDir });
+    const storageReady = Boolean((runtime.storage as JsonObject | undefined)?.healthy);
+    const gatewayReady = Boolean((runtime.gateway as JsonObject | undefined)?.ready);
+    checks.runtime = {
+      ok: storageReady && gatewayReady,
+      status: storageReady && gatewayReady ? "ready" : "degraded",
+      message: "Vault storage and gateway runtime loaded.",
+      model_ready: Boolean((runtime.model as JsonObject | undefined)?.ready)
+    };
+    if (!(runtime.model as JsonObject | undefined)?.ready) {
+      warnings.push({ check: "model", ok: false, status: "setup_required", message: "Model auth is not ready; UI can show first-run setup." });
+    }
+  } catch (error) {
+    checks.runtime = { ok: false, status: "error", message: error instanceof Error ? error.message : String(error) };
+  }
+  try {
+    ensureAgentRunTables(storage.paths.configDir);
+    checks.database = { ok: true, status: "ready", message: "Armorer database is ready." };
+  } catch (error) {
+    checks.database = { ok: false, status: "error", message: error instanceof Error ? error.message : String(error) };
+  }
+  checks.bootstrap = {
+    ok: true,
+    status: "ready",
+    message: "UI token bootstrap route is available in this process.",
+    configured: Boolean(String(process.env.ARMORER_UI_API_TOKEN || process.env.ARMORER_UI_DEFAULT_TOKEN || "").trim())
+  };
+  return {
+    ok: Object.values(checks).every((check) => check.ok !== false),
+    checks,
+    warnings
   };
 }
 
@@ -203,7 +273,20 @@ export async function jobPayload(jobId: string) {
 export async function agentRunPayload(runId: string) {
   const run = readAgentRun(runId, { configDir: coreStorage().paths.configDir });
   if (!run) return null;
-  return { ok: true, run };
+  const { activeArmorerRunStatus } = await import("@armorer/agent-flue");
+  return { ok: true, run, active: activeArmorerRunStatus(runId) };
+}
+
+export async function activeAgentRunForSessionPayload(searchParams: URLSearchParams) {
+  const surface = String(searchParams.get("surface") || "manager").trim() || "manager";
+  const sessionId = String(searchParams.get("sessionId") || searchParams.get("session_id") || "").trim();
+  if (!sessionId) return { ok: false, message: "Missing session id.", run: null, active: null };
+  const run = latestIncompleteAgentRunForSession({ configDir: coreStorage().paths.configDir, surface, sessionId });
+  if (!run) return { ok: true, run: null, active: null };
+  const { activeArmorerRunStatus } = await import("@armorer/agent-flue");
+  const active = activeArmorerRunStatus(run.run_id);
+  if (!active.active) return { ok: true, run: null, active: null };
+  return { ok: true, run, active };
 }
 
 export async function agentRunEventsPayload(runId: string, searchParams: URLSearchParams) {
@@ -212,7 +295,93 @@ export async function agentRunEventsPayload(runId: string, searchParams: URLSear
   const events = listAgentRunEvents({ configDir: coreStorage().paths.configDir, runId, after, limit });
   const run = readAgentRun(runId, { configDir: coreStorage().paths.configDir });
   if (!run) return { ok: false, message: "Agent run not found.", events: [] };
-  return { ok: true, run_id: runId, status: run.status, events };
+  return { ok: true, run_id: runId, status: run.status, completed_at: run.completed_at, terminal: Boolean(run.completed_at), events };
+}
+
+export async function activeAgentRunPayload(runId: string) {
+  const run = readAgentRun(runId, { configDir: coreStorage().paths.configDir });
+  if (!run) return null;
+  const { activeArmorerRunStatus } = await import("@armorer/agent-flue");
+  return { ok: true, run, active: activeArmorerRunStatus(runId) };
+}
+
+export async function interruptAgentRunPayload(runId: string, body: Record<string, unknown>) {
+  const { interruptActiveArmorerRun } = await import("@armorer/agent-flue");
+  return interruptActiveArmorerRun({
+    configDir: coreStorage().paths.configDir,
+    runId,
+    reason: String(body.reason || "").trim() || undefined,
+  });
+}
+
+export async function steerAgentRunPayload(runId: string, body: Record<string, unknown>) {
+  const { steerActiveArmorerRun } = await import("@armorer/agent-flue");
+  return steerActiveArmorerRun({
+    configDir: coreStorage().paths.configDir,
+    runId,
+    guidance: String(body.guidance || body.message || "").trim(),
+  });
+}
+
+export async function learningProposalsPayload(searchParams: URLSearchParams) {
+  const { listLearningProposals } = await import("@armorer/agent-flue");
+  const status = String(searchParams.get("status") || "pending").trim() as "pending" | "applied" | "dismissed" | "all";
+  const proposals = await listLearningProposals({ configDir: coreStorage().paths.configDir, status });
+  return { ok: true, proposals };
+}
+
+export async function createLearningProposalPayload(body: Record<string, unknown>) {
+  const { createLearningProposal } = await import("@armorer/agent-flue");
+  const kind = String(body.kind || "").trim() === "skill" ? "skill" : "memory";
+  const proposalPayload = (recordValue(body.proposal) || {
+    ...(kind === "skill"
+      ? { name: String(body.name || "").trim(), content: String(body.content || "").trim() }
+      : { target: String(body.target || "MEMORY").trim(), content: String(body.content || "").trim() }),
+    rationale: String(body.rationale || "").trim(),
+  }) as JsonObject;
+  const proposal = await createLearningProposal({
+    configDir: coreStorage().paths.configDir,
+    kind,
+    title: String(body.title || `${kind} proposal`).trim(),
+    sessionId: String(body.sessionId || body.session_id || "").trim() || undefined,
+    runId: String(body.runId || body.run_id || "").trim() || undefined,
+    proposal: proposalPayload,
+  });
+  return { ok: true, proposal };
+}
+
+export async function relevantMemoryPayload(searchParams: URLSearchParams) {
+  const { searchArmorerMemories } = await import("@armorer/agent-flue");
+  const payload = await searchArmorerMemories(
+    { configDir: coreStorage().paths.configDir },
+    String(searchParams.get("query") || ""),
+    Number(searchParams.get("limit") || 6)
+  );
+  return { ok: true, ...payload };
+}
+
+export async function relevantSkillsPayload(searchParams: URLSearchParams) {
+  const { loadArmorerSkills } = await import("@armorer/agent-flue");
+  const payload = await loadArmorerSkills(
+    { configDir: coreStorage().paths.configDir },
+    String(searchParams.get("query") || ""),
+    Number(searchParams.get("limit") || 4)
+  );
+  return { ok: true, ...payload };
+}
+
+export async function applyLearningProposalPayload(id: string) {
+  const { applyLearningProposal } = await import("@armorer/agent-flue");
+  const proposal = await applyLearningProposal({ configDir: coreStorage().paths.configDir, id });
+  if (!proposal) return { ok: false, message: "Learning proposal not found." };
+  return { ok: true, proposal };
+}
+
+export async function dismissLearningProposalPayload(id: string) {
+  const { dismissLearningProposal } = await import("@armorer/agent-flue");
+  const proposal = await dismissLearningProposal({ configDir: coreStorage().paths.configDir, id });
+  if (!proposal) return { ok: false, message: "Learning proposal not found." };
+  return { ok: true, proposal };
 }
 
 export async function actionPayload(action: ActionName, body: Record<string, unknown>) {
@@ -325,8 +494,11 @@ function setupStateFromPayload(payload: unknown): SetupState | null {
 }
 
 export async function alertsPayload() {
-  const alerts: unknown[] = [];
-  return { ok: true, recent_alert_count: 0, alerts, items: alerts };
+  return armorerGuardAlertsPayload({ configDir: coreStorage().paths.configDir, limit: 100 });
+}
+
+export async function recoveryAlertsPayload() {
+  return coreRecoveryAlertsPayload({ configDir: coreStorage().paths.configDir, limit: 100 });
 }
 
 export async function runtimeEventsPayload(searchParams: URLSearchParams) {
@@ -365,6 +537,35 @@ export async function updateSettingsPayload(body: Record<string, unknown>) {
   const payload = await updateSettings(body);
   ensureArmorerChannelRuntime();
   return payload;
+}
+
+export async function guardEnsurePayload() {
+  const storage = coreStorage();
+  return ensureArmorerGuard({ configDir: storage.paths.configDir });
+}
+
+export async function guardFeedbackPayload(body: Record<string, unknown>) {
+  const storage = coreStorage();
+  const label = String(body.label || "").trim();
+  const desiredAction = String(body.desired_action || body.desiredAction || "").trim();
+  if (!["false_positive", "false_negative", "correct_block", "correct_allow"].includes(label)) {
+    return { ok: false, message: "Feedback label is required." };
+  }
+  if (!["allow", "warn", "require_review", "block", "redact"].includes(desiredAction)) {
+    return { ok: false, message: "Desired action is required." };
+  }
+  const record = {
+    label,
+    desired_action: desiredAction,
+    scan_id: String(body.scan_id || "").trim(),
+    reason: String(body.reason || "").trim(),
+    sanitized_excerpt: String(body.sanitized_excerpt || body.sanitizedText || "").slice(0, 1000),
+    source: "armorer-ui-alerts",
+    can_train: false,
+    reviewed: false,
+  };
+  const output = await armorerGuardFeedbackRecord(JSON.stringify(record), { configDir: storage.paths.configDir });
+  return { ok: true, output };
 }
 
 export async function channelPairPayload(body: Record<string, unknown>) {
@@ -411,13 +612,27 @@ export async function verifyLlmPayload(body: Record<string, unknown>) {
 
 export async function startCodexLoginPayload() {
   const storage = new ArmorerCoreStorage();
-  const loginHome = String(process.env.ARMORER_HOST_CODEX_LOGIN_HOME || process.env.HOME || homedir()).trim() || homedir();
+  const loginHome = String(process.env.ARMORER_CODEX_LOGIN_HOME || process.env.HOME || homedir()).trim() || homedir();
+  const codexHome = String(process.env.ARMORER_CODEX_DIR || join(loginHome, ".codex")).trim();
   const codexBin = String(process.env.ARMORER_CODEX_BIN || "codex").trim() || "codex";
+  try {
+    await execFileAsync(codexBin, ["--version"], {
+      env: { ...process.env, HOME: loginHome, CODEX_HOME: codexHome },
+      timeout: 5000
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return {
+      ok: false,
+      auth_url: "https://auth.openai.com/codex/device",
+      message: `Codex CLI is not available in this Armorer appliance. Reinstall the latest beta image and try again. (${message})`
+    };
+  }
   const result = await new ArmorerJobRunner(storage).runCommandJob({
     type: "codex_login",
     command: [codexBin, "login", "--device-auth"],
     description: "Starting Codex device authentication.",
-    env: { HOME: loginHome },
+    env: { HOME: loginHome, CODEX_HOME: codexHome },
     waitForCompletion: false,
   });
   return {
@@ -779,15 +994,13 @@ function installIntentLines(value: unknown): string[] {
     `Selected agent: ${agent}.`,
     `Requested alias: ${alias || agent}.`,
     "The user clicked Install with Armorer, which authorizes starting the install job for this selected agent.",
-    "Use the existing Armorer setup summary and setup workflow tools as the source of truth; do not invent a separate setup schema.",
+    "Use Armorer setup summary tools for facts about readiness, options, defaults, and credentials; do not invent unsupported setup fields.",
     "After the install job completes, immediately inspect setup for the installed alias.",
-    "Then call the setup workflow tool and follow its next_action/question/choices/apply_allowed fields.",
-    "If setup is required, continue into the guided setup interview in chat instead of reporting that install alone is done.",
-    "Do not treat setup defaults as user choices. Ask the user to choose the model provider first, even if the setup summary shows a default provider or a missing default credential.",
+    "If setup is required, continue into an agent-led setup interview in chat instead of reporting that install alone is done.",
+    "Do not treat setup defaults as user choices; decide the next useful setup question from the structured setup summary.",
     "Only ask for a provider credential after the user has explicitly selected that provider and model.",
-    "For NanoClaw, offer provider choices before credential questions, then model choices, then channel choices.",
     "Ask one setup question at a time and explain what value is needed.",
-    "Before applying setup or starting the agent, present a final review and ask for confirmation. Only apply setup after the setup workflow says apply_allowed=true.",
+    "Before applying setup or starting the agent, present a final review and ask for confirmation. Only apply setup after explicit user confirmation.",
   ];
 }
 
@@ -830,6 +1043,7 @@ export async function chatPayload(body: Record<string, unknown>) {
   const redactedEffectivePrompt = redactLikelySecrets(effectivePrompt, secret?.value || "");
   const traceId = stableTraceId("armorer-chat", surface, sessionId, String(startedAt));
   const rootSpanId = stableTraceId(traceId, "agent-turn");
+  const recoveryRunId = String(body.runId || body.run_id || stableTraceId("recovery", sessionId, String(startedAt))).trim();
   const { armorerAgentToolNames, createArmorerFlueHarness } = await import("@armorer/agent-flue");
   const harness = createArmorerFlueHarness({
     storage,
@@ -841,14 +1055,32 @@ export async function chatPayload(body: Record<string, unknown>) {
       emitLinkSpan: false,
     },
   });
-  const response = await harness.startRun({
+  const sessionMetadata = JSON.parse(JSON.stringify({
+    ...(recordValue(body.intent) || {}),
+    surface,
+    recovery_run_id: recoveryRunId
+  }));
+  const startRun = () => harness.startRun({
     session: {
       id: sessionId,
       source: "web",
-      metadata: JSON.parse(JSON.stringify({ ...(recordValue(body.intent) || {}), surface })),
+      metadata: sessionMetadata,
     },
     prompt: effectivePrompt,
   });
+  const response = armorerRecoveryEnabled()
+    ? await runWithRecovery(
+        getRecoveryOrchestrator({ storage }),
+        recoveryRunId,
+        "nanoclaw",
+        startRun,
+        {
+          alias: "nanoclaw",
+          source: "chatPayload",
+          metadata: { surface, session_id: sessionId }
+        }
+      )
+    : await startRun();
   const message = redactLikelySecrets(String(response.message || "").trim(), secret?.value || "");
   const safeResponse = redactUnknown({
     ...response,
@@ -956,9 +1188,21 @@ export async function chatPayload(body: Record<string, unknown>) {
     ],
     metadata: JSON.parse(JSON.stringify(recordValue(body.intent) || {})),
   });
+  const recoveryEvents = armorerRecoveryEnabled()
+    ? await recoveryEventsForRun(recoveryRunId, storage.paths.configDir).catch(() => [])
+    : [];
+  const recoveryChain = recoveryEvents.length
+    ? {
+        triggered: true,
+        run_id: recoveryRunId,
+        events: recoveryEvents,
+        finalStatus: recoveryEvents[recoveryEvents.length - 1]?.status || "observed",
+      }
+    : undefined;
   return {
     ok: true,
     task_id: `ts-chat:${sessionId}`,
+    ...(recoveryChain ? { recovery_chain: recoveryChain } : {}),
     ...safeResponse,
   };
 }

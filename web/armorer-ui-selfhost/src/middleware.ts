@@ -1,9 +1,13 @@
 import { NextRequest, NextResponse } from "next/server";
 
 const UI_TOKEN_HEADER = "x-armorer-ui-token";
+const UI_TOKEN_COOKIE = "armorer_ui_token";
+const RECOVERY_STREAM_PATH = "/api/chat/recovery-stream";
 
 const PUBLIC_API_PATHS = new Set([
   "/api/bootstrap",
+  "/api/healthz",
+  "/api/readyz",
   "/api/vault/connections/oauth/callback",
 ]);
 
@@ -16,7 +20,7 @@ export function middleware(req: NextRequest) {
   const expected = configuredUiToken();
   if (!expected) return NextResponse.next();
 
-  const supplied = req.headers.get(UI_TOKEN_HEADER) || "";
+  const supplied = req.headers.get(UI_TOKEN_HEADER) || recoveryStreamCookieToken(req);
   if (constantTimeEqual(supplied, expected)) return NextResponse.next();
 
   return NextResponse.json(
@@ -31,6 +35,11 @@ export const config = {
 
 function configuredUiToken(): string {
   return String(process.env.ARMORER_UI_API_TOKEN || process.env.ARMORER_UI_DEFAULT_TOKEN || "").trim();
+}
+
+function recoveryStreamCookieToken(req: NextRequest): string {
+  if (req.nextUrl.pathname !== RECOVERY_STREAM_PATH) return "";
+  return req.cookies.get(UI_TOKEN_COOKIE)?.value || "";
 }
 
 function constantTimeEqual(left: string, right: string): boolean {

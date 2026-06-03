@@ -99,6 +99,7 @@ export type AgentRunStatus =
   | "monitoring_job"
   | "repairing"
   | "waiting_input"
+  | "waiting_for_user"
   | "completed"
   | "failed"
   | "cancelled"
@@ -108,7 +109,8 @@ export const TERMINAL_AGENT_RUN_STATUSES: readonly AgentRunStatus[] = [
   "completed",
   "failed",
   "cancelled",
-  "waiting_input"
+  "waiting_input",
+  "waiting_for_user"
 ];
 
 export function isTerminalAgentRunStatus(status: unknown): boolean {
@@ -213,6 +215,7 @@ export interface AppRegistryEntry {
   vault_provider?: VaultProvider;
   credential_refs?: Record<string, string>;
   armorer_vault?: JsonObject;
+  guard?: JsonObject;
 }
 
 export type AppRegistryFile = Record<string, AppRegistryEntry>;

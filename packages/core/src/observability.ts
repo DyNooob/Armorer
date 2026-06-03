@@ -1,18 +1,16 @@
-import { execFile, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { existsSync, openSync, readFileSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
+import { join } from "node:path";
 
 import type { JsonValue } from "@armorer/shared";
+import Database from "better-sqlite3";
 
 import { sanitizeJsonForDisplay } from "./redaction.js";
 import { resolveArmorerConfigDir } from "./storage.js";
-
-const execFileAsync = promisify(execFile);
+import { armorerGatewayBinaryPath } from "./vault.js";
 
 export interface ObservabilityEnvOptions {
   configDir?: string;
@@ -344,15 +342,16 @@ export async function observabilitySummary(options: ObservabilityQueryOptions = 
       events: [],
       metrics: emptyMetrics(),
       adapters: [],
-      message: `Observability database is present, but sqlite3 could not read it: ${error instanceof Error ? error.message : String(error)}`
+      message: `Observability database is present, but Armorer could not read it: ${error instanceof Error ? error.message : String(error)}`
     };
   }
 }
 
-export async function observabilityGatewayStatus(): Promise<Record<string, unknown>> {
-  const runtime = await ensureObservabilityGatewayRuntime();
+export async function observabilityGatewayStatus(options: ObservabilityRuntimeOptions = {}): Promise<Record<string, unknown>> {
+  const runtime = await ensureObservabilityGatewayRuntime(options);
+  const endpoint = String(runtime.endpoint || armorerObservabilityEndpoint()).trim();
   try {
-    const response = await fetch(`${armorerObservabilityEndpoint()}/status`, { cache: "no-store", signal: AbortSignal.timeout(1200) });
+    const response = await fetch(`${endpoint}/status`, { cache: "no-store", signal: AbortSignal.timeout(1200) });
     const payload = await response.json().catch(() => ({}));
     const record = payload && typeof payload === "object" && !Array.isArray(payload) ? payload as Record<string, unknown> : {};
     return { ok: response.ok, runtime, ...record };
@@ -530,18 +529,24 @@ function filterWhere(options: ObservabilityQueryOptions, fields: string[], baseC
 
 async function sqliteJson(dbPath: string, query: string): Promise<unknown[]> {
   let lastError: unknown = null;
+  const statement = query.trim().replace(/;+\s*$/, "");
   for (let attempt = 0; attempt < 4; attempt += 1) {
+    let db: Database.Database | null = null;
     try {
-      const { stdout } = await execFileAsync("sqlite3", ["-cmd", "PRAGMA busy_timeout = 5000;", "-json", dbPath, query], {
-        timeout: 15000,
-        maxBuffer: 10 * 1024 * 1024
-      });
-      return parseSqliteJsonOutput(stdout);
+      db = new Database(dbPath, { readonly: true, fileMustExist: true });
+      db.pragma("busy_timeout = 5000");
+      return db.prepare(statement).all() as unknown[];
     } catch (error) {
       lastError = error;
       const message = error instanceof Error ? error.message : String(error);
-      if (!/database is locked|SQLITE_BUSY/i.test(message) || attempt === 3) break;
+      if (!isSqliteBusyError(error, message) || attempt === 3) break;
       await sleep(120 * (attempt + 1));
+    } finally {
+      try {
+        db?.close();
+      } catch {
+        // Ignore close failures after a read error; the original error is more useful.
+      }
     }
   }
   throw lastError instanceof Error ? lastError : new Error(String(lastError || "sqlite read failed"));
@@ -567,33 +572,9 @@ function sqliteJsonProjection(column: string, maxBytes: number): string {
   `;
 }
 
-function parseSqliteJsonOutput(stdout: string): unknown[] {
-  const trimmed = stdout.trim();
-  if (!trimmed) return [];
-  const arrayStart = trimmed.indexOf("[");
-  if (arrayStart > 0) {
-    try {
-      const parsed = JSON.parse(trimmed.slice(arrayStart));
-      return Array.isArray(parsed) ? parsed : [];
-    } catch {
-      // Fall through to the more defensive parsing below.
-    }
-  }
-  try {
-    const parsed = JSON.parse(trimmed);
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    const lines = trimmed.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
-    for (const line of [...lines].reverse()) {
-      try {
-        const parsed = JSON.parse(line);
-        return Array.isArray(parsed) ? parsed : [];
-      } catch {
-        // Keep scanning.
-      }
-    }
-    throw new Error(`sqlite3 returned invalid JSON: ${trimmed.slice(0, 200)}`);
-  }
+function isSqliteBusyError(error: unknown, message: string): boolean {
+  const code = error && typeof error === "object" && "code" in error ? String((error as { code?: unknown }).code || "") : "";
+  return code === "SQLITE_BUSY" || /database is locked|SQLITE_BUSY/i.test(message);
 }
 
 function rowsToJson(rows: unknown[], key: string): unknown[] {
@@ -642,13 +623,6 @@ function emptyMetrics(): Record<string, unknown> {
     active_sources: [],
     agents: []
   };
-}
-
-function armorerGatewayBinaryPath(): string {
-  const explicit = String(process.env.ARMORER_GATEWAY_BIN || "").trim();
-  if (explicit) return explicit;
-  const current = dirname(fileURLToPath(import.meta.url));
-  return resolve(current, "..", "..", "..", "target", "debug", process.platform === "win32" ? "armorer-gateway.exe" : "armorer-gateway");
 }
 
 async function resolveGatewayPort(): Promise<number> {

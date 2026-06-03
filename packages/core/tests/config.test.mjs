@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -6,6 +6,8 @@ import assert from "node:assert/strict";
 
 import {
   ArmorerConfigStore,
+  codexHostAuthEnv,
+  codexAuthStatus,
   revealSecretValue,
   settingsSummary,
   updateArmorerVaultModelCredential,
@@ -13,17 +15,201 @@ import {
   verifyLlmConnection
 } from "../dist/index.js";
 
+function jwtWithExp(exp) {
+  const encode = (value) => Buffer.from(JSON.stringify(value)).toString("base64url");
+  return `${encode({ alg: "none", typ: "JWT" })}.${encode({ exp })}.sig`;
+}
+
+async function withCodexHome(auth, fn) {
+  const root = await mkdtemp(join(tmpdir(), "armorer-codex-auth-"));
+  const previous = {
+    HOME: process.env.HOME,
+    CODEX_HOME: process.env.CODEX_HOME,
+    ARMORER_CODEX_DIR: process.env.ARMORER_CODEX_DIR,
+    ARMORER_CODEX_LOGIN_HOME: process.env.ARMORER_CODEX_LOGIN_HOME,
+    ARMORER_HOST_CODEX_DIR: process.env.ARMORER_HOST_CODEX_DIR,
+    ARMORER_HOST_CODEX_LOGIN_HOME: process.env.ARMORER_HOST_CODEX_LOGIN_HOME,
+    CODEX_ACCESS_TOKEN: process.env.CODEX_ACCESS_TOKEN,
+    OPENAI_API_KEY: process.env.OPENAI_API_KEY
+  };
+  try {
+    await mkdir(root, { recursive: true });
+    await writeFile(join(root, "auth.json"), JSON.stringify(auth), "utf8");
+    process.env.HOME = join(root, "home");
+    process.env.CODEX_HOME = root;
+    delete process.env.ARMORER_CODEX_DIR;
+    delete process.env.ARMORER_CODEX_LOGIN_HOME;
+    delete process.env.ARMORER_HOST_CODEX_DIR;
+    delete process.env.ARMORER_HOST_CODEX_LOGIN_HOME;
+    delete process.env.CODEX_ACCESS_TOKEN;
+    delete process.env.OPENAI_API_KEY;
+    return await fn(root);
+  } finally {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
+async function withCodexEnv(env, fn) {
+  const previous = {
+    CODEX_HOME: process.env.CODEX_HOME,
+    ARMORER_CODEX_DIR: process.env.ARMORER_CODEX_DIR,
+    ARMORER_CODEX_LOGIN_HOME: process.env.ARMORER_CODEX_LOGIN_HOME,
+    ARMORER_HOST_CODEX_DIR: process.env.ARMORER_HOST_CODEX_DIR,
+    ARMORER_HOST_CODEX_LOGIN_HOME: process.env.ARMORER_HOST_CODEX_LOGIN_HOME,
+    CODEX_ACCESS_TOKEN: process.env.CODEX_ACCESS_TOKEN,
+    OPENAI_API_KEY: process.env.OPENAI_API_KEY
+  };
+  try {
+    for (const [key, value] of Object.entries(env)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    delete process.env.CODEX_ACCESS_TOKEN;
+    delete process.env.OPENAI_API_KEY;
+    return await fn();
+  } finally {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
+
 test("settings defaults to Codex as the first Armorer provider option", async () => {
   const configDir = await mkdtemp(join(tmpdir(), "armorer-config-codex-default-"));
   try {
     const summary = await settingsSummary({ configDir, secretBackend: "local" });
     const providerChoices = Object.keys(summary.sections.llm.provider_model_choices);
+    const env = await readFile(join(configDir, ".env"), "utf8");
     assert.equal(summary.sections.llm.provider, "openai-codex");
+    assert.equal(summary.sections.llm.provider_persisted, true);
+    assert.equal(summary.sections.llm.model, "gpt-5.5");
+    assert.equal(summary.sections.llm.model_persisted, true);
     assert.equal(providerChoices[0], "openai-codex");
     assert.equal(summary.sections.llm.provider_default_models["openai-codex"], "gpt-5.5");
+    assert.match(env, /MODEL_PROVIDER=openai-codex/);
+    assert.match(env, /Armorer_MODEL=gpt-5\.5/);
+    assert.match(env, /ARMORER_MODEL=gpt-5\.5/);
   } finally {
     await rm(configDir, { recursive: true, force: true });
   }
+});
+
+test("Codex auth status treats expired local auth as present but unusable", async () => {
+  await withCodexHome({ tokens: { access_token: jwtWithExp(1) } }, async (codexHome) => {
+    const status = codexAuthStatus();
+    assert.equal(status.present, true);
+    assert.equal(status.usable, false);
+    assert.equal(status.source, "CODEX_HOME");
+    assert.equal(status.source_path, join(codexHome, "auth.json"));
+    assert.match(status.reason, /expired/i);
+  });
+});
+
+test("Codex auth status lets an explicit API key override stale local auth", async () => {
+  await withCodexHome({ tokens: { access_token: jwtWithExp(1) } }, async () => {
+    process.env.OPENAI_API_KEY = "sk-test-codex-fallback";
+    const status = codexAuthStatus();
+    assert.equal(status.present, true);
+    assert.equal(status.usable, true);
+    assert.equal(status.source, "OPENAI_API_KEY");
+    assert.equal(status.token_kind, "api_key");
+  });
+});
+
+test("Codex auth status falls back when host-path env points outside the container", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-codex-container-"));
+  try {
+    const codexDir = join(root, ".codex");
+    await mkdir(codexDir, { recursive: true });
+    await writeFile(join(codexDir, "auth.json"), JSON.stringify({ tokens: { access_token: jwtWithExp(4102444800) } }), "utf8");
+    await withCodexEnv({
+      HOME: root,
+      ARMORER_HOST_CODEX_DIR: join(root, "missing-host-addons", "codex", ".codex"),
+      ARMORER_HOST_CODEX_LOGIN_HOME: join(root, "missing-host-addons", "codex"),
+      CODEX_HOME: undefined,
+      ARMORER_CODEX_DIR: undefined,
+      ARMORER_CODEX_LOGIN_HOME: undefined
+    }, async () => {
+      const status = codexAuthStatus();
+      assert.equal(status.present, true);
+      assert.equal(status.usable, true);
+      assert.equal(status.source, "auth_file");
+      assert.equal(status.source_path, join(codexDir, "auth.json"));
+    });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Codex auth status prefers container Codex dir over stale host add-on auth", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-codex-prefer-container-"));
+  try {
+    const containerDir = join(root, "container-codex");
+    const staleHostDir = join(root, "host-codex");
+    await mkdir(containerDir, { recursive: true });
+    await mkdir(staleHostDir, { recursive: true });
+    await writeFile(join(containerDir, "auth.json"), JSON.stringify({ tokens: { access_token: jwtWithExp(4102444800) } }), "utf8");
+    await writeFile(join(staleHostDir, "auth.json"), JSON.stringify({ tokens: { access_token: jwtWithExp(1) } }), "utf8");
+    await withCodexEnv({
+      HOME: join(root, "home"),
+      ARMORER_CODEX_DIR: containerDir,
+      ARMORER_HOST_CODEX_DIR: staleHostDir,
+      CODEX_HOME: staleHostDir
+    }, async () => {
+      const status = codexAuthStatus();
+      assert.equal(status.present, true);
+      assert.equal(status.usable, true);
+      assert.equal(status.source, "ARMORER_CODEX_DIR");
+      assert.equal(status.source_path, join(containerDir, "auth.json"));
+    });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Codex host auth env preserves host add-on paths when container auth is selected", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-codex-host-env-"));
+  try {
+    const containerDir = join(root, "container-codex");
+    await mkdir(containerDir, { recursive: true });
+    await writeFile(join(containerDir, "auth.json"), JSON.stringify({ tokens: { access_token: jwtWithExp(4102444800) } }), "utf8");
+    await withCodexEnv({
+      ARMORER_CODEX_DIR: containerDir,
+      ARMORER_HOST_CODEX_DIR: "/host/addons/codex/.codex",
+      ARMORER_HOST_CODEX_LOGIN_HOME: "/host/addons/codex",
+      CODEX_HOME: undefined
+    }, async () => {
+      const env = codexHostAuthEnv();
+      assert.equal(env.ARMORER_HOST_CODEX_DIR, "/host/addons/codex/.codex");
+      assert.equal(env.ARMORER_HOST_CODEX_LOGIN_HOME, "/host/addons/codex");
+      assert.equal(env.CODEX_HOME, containerDir);
+    });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("settings does not mark expired Codex auth as a usable model credential", async () => {
+  await withCodexHome({ tokens: { access_token: jwtWithExp(1) } }, async () => {
+    const configDir = await mkdtemp(join(tmpdir(), "armorer-config-expired-codex-"));
+    try {
+      const summary = await settingsSummary({ configDir, secretBackend: "local" });
+      assert.equal(summary.sections.llm.provider, "openai-codex");
+      assert.equal(summary.sections.llm.codex_auth_present, true);
+      assert.equal(summary.sections.llm.codex_auth_usable, false);
+      assert.equal(summary.sections.llm.credential_present, false);
+      const validation = await verifyLlmConnection({ provider: "openai-codex", model: "gpt-5.5" }, { configDir, secretBackend: "local" });
+      assert.equal(validation.ok, false);
+      assert.match(validation.message, /expired/i);
+    } finally {
+      await rm(configDir, { recursive: true, force: true });
+    }
+  });
 });
 
 test("settings writes non-secrets to env and secrets to vault", async () => {
