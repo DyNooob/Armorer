@@ -13,6 +13,7 @@ import { ArmorerJobRunner, type CommandJobResult, type JobObservabilityParent } 
 import {
   nanoclawManagedRuntimeScript,
   nanoclawMaterializeLocalSecretsScript,
+  nanoclawNormalizeRuntimePermissionsScript,
   nanoclawScrubLocalSecretsScript,
   nanoclawShortSocketPatchAndBuildScript,
   nanoclawShortSocketPatchScript,
@@ -271,6 +272,7 @@ async function startHostProcessRunJob(app: AppRegistryEntry, options: LifecycleJ
   const nanoclawBackgroundPrep = nanoclaw
     ? [
         nanoclawRunsCompiledDist ? nanoclawShortSocketPatchAndBuildScript() : nanoclawShortSocketPatchScript(),
+        nanoclawNormalizeRuntimePermissionsScript(),
         runtimeEnv.TELEGRAM_BOT_TOKEN ? "nanoclaw_scrub_local_secrets(){\n" + nanoclawScrubLocalSecretsScript() + "\n}\ntrap nanoclaw_scrub_local_secrets EXIT" : "",
         runtimeEnv.TELEGRAM_BOT_TOKEN ? nanoclawMaterializeLocalSecretsScript() : "",
         nanoclawManagedRuntimeScript({
@@ -350,6 +352,8 @@ async function runtimeEnvForApp(app: AppRegistryEntry, storage?: ArmorerCoreStor
     "LOG_LEVEL",
     "ARMORER_NANOCLAW_DEBUG_WORKER",
     "ARMORER_NANOCLAW_KEEP_WORKER",
+    "ARMORER_NANOCLAW_WORKER_UID",
+    "ARMORER_NANOCLAW_WORKER_GID",
     "ARMORER_OBSERVABILITY_ENDPOINT",
     "ARMORER_AGENT_ID",
     "ARMORER_AGENT_ALIAS",
@@ -519,8 +523,24 @@ function registryEntryForInstall(alias: string, installDir: string, playbook: Ar
 }
 
 async function registryEntryForInstallWithGuard(alias: string, installDir: string, playbook: ArmorerPlaybook, configDir?: string): Promise<AppRegistryEntry> {
+  const fresh = registryEntryForInstall(alias, installDir, playbook);
+  const registry = await readRegistry(configDir).catch(() => ({} as Record<string, AppRegistryEntry>));
+  const existing = registry[alias];
+  const sameApp = existing && String(existing.agent_id || existing.name || "").trim().toLowerCase() === playbook.id.toLowerCase();
+  const existingState = sameApp ? recordValue(existing.app_config_state) : null;
+  const existingVault = sameApp ? recordValue(existing.armorer_vault) : null;
   return {
-    ...registryEntryForInstall(alias, installDir, playbook),
+    ...fresh,
+    channels_enabled: sameApp ? stringArray(existing.channels_enabled, fresh.channels_enabled || []) : fresh.channels_enabled,
+    skills_enabled: sameApp ? stringArray(existing.skills_enabled, fresh.skills_enabled || []) : fresh.skills_enabled,
+    app_config_state: existingState ? { ...fresh.app_config_state, ...existingState } as JsonObject : fresh.app_config_state,
+    vault_provider: sameApp && existing.vault_provider ? existing.vault_provider : fresh.vault_provider,
+    armorer_vault: existingVault ? existingVault as JsonObject : fresh.armorer_vault,
+    config_files: sameApp && recordValue(existing.config_files) ? existing.config_files : fresh.config_files,
+    injected_keys: sameApp && Array.isArray(existing.injected_keys) ? existing.injected_keys : fresh.injected_keys,
+    injected_skills: sameApp && Array.isArray(existing.injected_skills) ? existing.injected_skills : fresh.injected_skills,
+    capabilities: sameApp && Array.isArray(existing.capabilities) ? existing.capabilities : fresh.capabilities,
+    managed_files: sameApp && Array.isArray(existing.managed_files) ? existing.managed_files : fresh.managed_files,
     guard: await guardStateForRegistry(configDir) as JsonObject
   };
 }
@@ -556,6 +576,11 @@ function startupServices(_app: AppRegistryEntry): string[] {
 
 function recordValue(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
+}
+
+function stringArray(value: unknown, fallback: string[] = []): string[] {
+  const raw = Array.isArray(value) ? value : fallback;
+  return [...new Set(raw.map((item) => String(item || "").trim()).filter(Boolean))];
 }
 
 function commandScriptLine(command: PlaybookCommand, baseCwd: string): string {

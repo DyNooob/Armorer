@@ -40,6 +40,50 @@ test("installs from a playbook through the TypeScript lifecycle", async () => {
   assert.match(await readFile(join(fixture.installRoot, "demo-one", "setup.txt"), "utf8"), /setup ran/);
 });
 
+test("reinstall preserves configured registry channels and Armorer Vault metadata", async () => {
+  const fixture = await makeLifecycleFixture("reinstall-preserve");
+  const first = await startLifecycleJob({
+    action: "install",
+    agent: "demo",
+    alias: "demo-preserve",
+    storage: fixture.storage,
+    projectRoot: fixture.projectRoot
+  });
+  assert.equal(first.ok, true);
+
+  const registryPath = join(fixture.configDir, "registry.json");
+  const registry = JSON.parse(await readFile(registryPath, "utf8"));
+  registry["demo-preserve"].channels_enabled = ["telegram"];
+  registry["demo-preserve"].skills_enabled = ["memory"];
+  registry["demo-preserve"].app_config_state = {
+    enabled_channels: ["telegram"],
+    credential_gateway: "armorer_vault"
+  };
+  registry["demo-preserve"].vault_provider = "armorer";
+  registry["demo-preserve"].armorer_vault = {
+    provider: "armorer",
+    secret_keys: { TELEGRAM_BOT_TOKEN: "DEMO_PRESERVE__TELEGRAM_BOT_TOKEN" }
+  };
+  await writeFile(registryPath, JSON.stringify(registry));
+
+  const second = await startLifecycleJob({
+    action: "install",
+    agent: "demo",
+    alias: "demo-preserve",
+    storage: fixture.storage,
+    projectRoot: fixture.projectRoot
+  });
+  assert.equal(second.ok, true);
+
+  const after = await readRegistry(fixture.configDir);
+  assert.deepEqual(after["demo-preserve"].channels_enabled, ["telegram"]);
+  assert.deepEqual(after["demo-preserve"].skills_enabled, ["memory"]);
+  assert.deepEqual(after["demo-preserve"].app_config_state.enabled_channels, ["telegram"]);
+  assert.equal(after["demo-preserve"].app_config_state.credential_gateway, "armorer_vault");
+  assert.equal(after["demo-preserve"].vault_provider, "armorer");
+  assert.equal(after["demo-preserve"].armorer_vault.secret_keys.TELEGRAM_BOT_TOKEN, "DEMO_PRESERVE__TELEGRAM_BOT_TOKEN");
+});
+
 test("lifecycle jobs persist observability parent context", async () => {
   const fixture = await makeLifecycleFixture("parent");
   const result = await startLifecycleJob({
@@ -165,8 +209,10 @@ test("NanoClaw short socket helper rebuilds stale compiled socket files", async 
         "import fs from 'node:fs';",
         "fs.mkdirSync('dist/channels', { recursive: true });",
         "fs.mkdirSync('dist/cli', { recursive: true });",
+        "fs.mkdirSync('dist', { recursive: true });",
         "fs.writeFileSync('dist/channels/cli.js', fs.readFileSync('src/channels/cli.ts', 'utf8'));",
         "fs.writeFileSync('dist/cli/socket-client.js', fs.readFileSync('src/cli/socket-client.ts', 'utf8'));",
+        "fs.writeFileSync('dist/container-runner.js', fs.readFileSync('src/container-runner.ts', 'utf8'));",
         "fs.writeFileSync('build-ran.txt', '1');"
       ].join("\n")
     );
@@ -180,9 +226,30 @@ test("NanoClaw short socket helper rebuilds stale compiled socket files", async 
       join(root, "src", "cli", "socket-client.ts"),
       "import path from 'node:path';\nconst DATA_DIR = 'data';\nexport const DEFAULT_SOCKET_PATH = path.join(DATA_DIR, 'ncl.sock');\n"
     );
+    await writeFile(
+      join(root, "src", "container-runner.ts"),
+      [
+        "import fs from 'node:fs';",
+        "import path from 'node:path';",
+        "const DATA_DIR = 'data';",
+        "const GROUPS_DIR = 'groups';",
+        "const log = { warn() {} };",
+        "type VolumeMount = { hostPath: string; readonly?: boolean };",
+        "function buildMounts(): VolumeMount[] {",
+        "  const mounts: VolumeMount[] = [{ hostPath: path.join(DATA_DIR, 'v2-sessions', 'group', 'session'), readonly: false }];",
+        "  return mounts;",
+        "}",
+        "async function buildContainerArgs(): Promise<string[]> {",
+        "  return [];",
+        "}",
+        "void buildMounts;"
+      ].join("\n")
+    );
+    await writeFile(join(root, "dist", "container-runner.js"), "function buildMounts(){return mounts;}\n");
     const old = new Date(Date.now() - 60_000);
     await utimes(join(root, "dist", "channels", "cli.js"), old, old);
     await utimes(join(root, "dist", "cli", "socket-client.js"), old, old);
+    await utimes(join(root, "dist", "container-runner.js"), old, old);
 
     await execFileAsync("bash", ["-lc", nanoclawShortSocketPatchAndBuildScript()], {
       cwd: root,
@@ -197,6 +264,8 @@ test("NanoClaw short socket helper rebuilds stale compiled socket files", async 
     assert.equal(await readFile(join(root, "build-ran.txt"), "utf8"), "1");
     assert.match(await readFile(join(root, "dist", "channels", "cli.js"), "utf8"), /NANOCLAW_CLI_SOCKET_PATH/);
     assert.match(await readFile(join(root, "dist", "cli", "socket-client.js"), "utf8"), /NANOCLAW_SOCKET_PATH/);
+    assert.match(await readFile(join(root, "dist", "container-runner.js"), "utf8"), /ARMORER_WORKER_WRITABLE_MOUNTS_PATCH/);
+    assert.match(await readFile(join(root, "dist", "container-runner.js"), "utf8"), /armorerEnsureWorkerWritableMounts\(mounts\);/);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -318,6 +387,8 @@ test("NanoClaw aliases get isolated socket paths, pid state, and scrubbed Telegr
     assert.doesNotMatch(secondJob.command, /armorer-nanoclaw-nano-one\/cli\.sock/);
     assert.match(firstJob.result.stdout_tail, /Materialized NanoClaw Telegram token for startup/);
     assert.match(firstJob.result.stdout_tail, /Scrubbed local NanoClaw secret files/);
+    assert.match(firstJob.command, /ARMORER_WORKER_WRITABLE_MOUNTS_PATCH/);
+    assert.match(firstJob.command, /Normalized NanoClaw runtime permissions/);
     assert.doesNotMatch(firstJob.command, /telegramTokenForNanoOne/);
 
     const firstPid = Number((await readFile(join(fixture.installDirs["nano-one"], ".armorer-run.pid"), "utf8")).trim());

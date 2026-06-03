@@ -17,6 +17,7 @@ import { runCommandJob } from "./jobs.js";
 import {
   nanoclawManagedRuntimeScript,
   nanoclawMaterializeLocalSecretsScript,
+  nanoclawNormalizeRuntimePermissionsScript,
   nanoclawPinnedPnpmInstallCommand,
   nanoclawScrubLocalSecretsScript,
   nanoclawShortSocketPatchAndBuildScript,
@@ -755,6 +756,7 @@ export async function applyNanoclawSetup(agent: string, payload: JsonRecord, opt
       nanoclawEnsureCliAgentScript(displayName, envWrites.NANOCLAW_AGENT_NAME),
       nanoclawSyncProviderScript(provider, model, envWrites.NANOCLAW_AGENT_NAME),
       nanoclawShortSocketPatchAndBuildScript(),
+      nanoclawNormalizeRuntimePermissionsScript(),
       nanoclawManagedRuntimeScript({
         alias: agent,
         hostStateDir,
@@ -812,7 +814,10 @@ export async function installNanoclawProviderAddon(agent: string, provider: stri
   if (!["codex", "opencode", "ollama"].includes(normalized)) return { ok: false, message: `NanoClaw provider add-on '${normalized}' is not supported.` };
   const job = await runCommandJob({
     type: "nanoclaw_provider_addon",
-    command: ["bash", "-lc", nanoclawProviderAddonScript(normalized)],
+    command: ["bash", "-lc", [
+      nanoclawProviderAddonScript(normalized),
+      nanoclawNormalizeRuntimePermissionsScript()
+    ].join("\n")],
     cwd: resolved.installDir,
     description: `Installing NanoClaw ${normalized} provider add-on.`,
     env: nanoclawProcessEnv(),
@@ -1242,6 +1247,8 @@ function nanoclawTelegramRuntimeBootstrapScript(): string[] {
     "export ARMORER_AGENT_ALIAS=\"${ARMORER_AGENT_ALIAS:-$(read_env ARMORER_AGENT_ALIAS)}\"",
     "export ARMORER_SESSION_ID=\"${ARMORER_SESSION_ID:-$(read_env ARMORER_SESSION_ID)}\"",
     "export ARMORER_TRACE_SOURCE=\"${ARMORER_TRACE_SOURCE:-$(read_env ARMORER_TRACE_SOURCE)}\"",
+    "export ARMORER_NANOCLAW_WORKER_UID=\"${ARMORER_NANOCLAW_WORKER_UID:-$(read_env ARMORER_NANOCLAW_WORKER_UID)}\"",
+    "export ARMORER_NANOCLAW_WORKER_GID=\"${ARMORER_NANOCLAW_WORKER_GID:-$(read_env ARMORER_NANOCLAW_WORKER_GID)}\"",
     "nanoclaw_scrub_local_secrets(){",
     nanoclawScrubLocalSecretsScript(),
     "}",
@@ -1250,7 +1257,8 @@ function nanoclawTelegramRuntimeBootstrapScript(): string[] {
     "bash setup/add-telegram.sh",
     nanoclawPersistTelegramBotUsernameScript(),
     nanoclawPatchTelegramPairingRuntimeScript(),
-    nanoclawShortSocketPatchAndBuildScript()
+    nanoclawShortSocketPatchAndBuildScript(),
+    nanoclawNormalizeRuntimePermissionsScript()
   ];
 }
 
@@ -1902,6 +1910,8 @@ async function nanoclawRuntimeEnvForEntry(entry: AppRegistryEntry, storage?: Arm
     "LOG_LEVEL",
     "ARMORER_NANOCLAW_DEBUG_WORKER",
     "ARMORER_NANOCLAW_KEEP_WORKER",
+    "ARMORER_NANOCLAW_WORKER_UID",
+    "ARMORER_NANOCLAW_WORKER_GID",
     "ARMORER_OBSERVABILITY_ENDPOINT",
     "ARMORER_AGENT_ID",
     "ARMORER_AGENT_ALIAS",

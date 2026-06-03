@@ -79,6 +79,8 @@ test("NanoClaw setup stores provider credentials in Armorer Vault", async () => 
     assert.match(setupJob.command, /ARMORER_NANOCLAW_NODE_RESOLVED.*node.*dist\/index\.js/);
     assert.match(setupJob.command, /armorer_verify_native/);
     assert.match(setupJob.command, /\$_armorer_node.*require.*better-sqlite3/);
+    assert.match(setupJob.command, /ARMORER_WORKER_WRITABLE_MOUNTS_PATCH/);
+    assert.match(setupJob.command, /Normalized NanoClaw runtime permissions/);
     assert.match(setupJob.command, /\.armorer-run\.pid/);
     assert.match(setupJob.command, /host_processes\/nanoclaw\.json/);
     assert.match(setupJob.command, /NanoClaw setup verification complete; daemon is running/);
@@ -439,6 +441,8 @@ test("NanoClaw Codex add-on patches OneCLI cert mounts and provider errors befor
     assert.match(command, /ARMORER_DOCKER_MOUNT_REALPATH_PATCH/);
     assert.match(command, /canonicalHostMountPath/);
     assert.match(command, /ARMORER_WORKER_LOG_CAPTURE_PATCH/);
+    assert.match(command, /ARMORER_WORKER_WRITABLE_MOUNTS_PATCH/);
+    assert.match(command, /Normalized NanoClaw runtime permissions/);
     assert.match(command, /redactWorkerContainerLogChunk/);
     assert.match(command, /appendWorkerContainerLog/);
     assert.match(command, /ARMORER_NANOCLAW_KEEP_WORKER/);
@@ -661,6 +665,8 @@ test("NanoClaw Telegram pairing restarts runtime with token before scrubbing loc
     assert.match(command, /trap nanoclaw_scrub_local_secrets EXIT/);
     assert.match(command, /Materialized NanoClaw Telegram token for startup/);
     assert.match(command, /Scrubbed local NanoClaw secret files/);
+    assert.match(command, /ARMORER_WORKER_WRITABLE_MOUNTS_PATCH/);
+    assert.match(command, /Normalized NanoClaw runtime permissions/);
     assert.match(command, /private chat with the bot, send only this 4-digit code/);
     assert.match(command, /groups with privacy enabled, send @botname <code> instead/);
     assert.match(command, /ARMORER_NANOCLAW_TELEGRAM_PAIRING_WAIT_MS \|\| 600000/);
