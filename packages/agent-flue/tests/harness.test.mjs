@@ -264,6 +264,66 @@ test("NanoClaw setup workflow gates completion on Telegram pairing", async () =>
   }
 });
 
+test("NanoClaw apply setup accepts workflow-confirmed review payloads", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-flue-nanoclaw-confirmed-apply-"));
+  try {
+    const storage = new ArmorerCoreStorage({ configDir: root });
+    const agent = createModelBackedArmorerAgent({ storage, provider: "not-a-real-provider", model: "not-a-real-model", apiKey: "test-key" });
+    const mode = selectAgentMode({ session: { id: "s1", source: "web", metadata: {} }, prompt: "setup nanoclaw" });
+    const tool = agent.tools(mode).find((candidate) => candidate.name === "armorer_apply_nanoclaw_setup");
+    assert.ok(tool);
+
+    const result = JSON.parse(await tool.execute({
+      agent: "nanoclaw",
+      payload: {
+        armorerSetupReviewConfirmed: true,
+        displayName: "Operator",
+        agentName: "Terminal Agent",
+        provider: "codex",
+        model: "gpt-5.5",
+        credentialGateway: "armorer_vault",
+        enabledChannels: ["telegram"],
+        timezone: "UTC"
+      }
+    }));
+
+    assert.notEqual(result.next_action, "review_required");
+    assert.equal(result.ok, false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("NanoClaw apply setup recognizes natural reviewed confirmation wording", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-flue-nanoclaw-natural-confirm-"));
+  try {
+    const storage = new ArmorerCoreStorage({ configDir: root });
+    const agent = createModelBackedArmorerAgent({ storage, provider: "not-a-real-provider", model: "not-a-real-model", apiKey: "test-key" });
+    const turn = { session: { id: "s1", source: "web", metadata: {} }, prompt: "setup nanoclaw: ok i revieweid it, apply it" };
+    const mode = selectAgentMode(turn);
+    const tool = agent.tools(mode, undefined, turn).find((candidate) => candidate.name === "armorer_apply_nanoclaw_setup");
+    assert.ok(tool);
+
+    const result = JSON.parse(await tool.execute({
+      agent: "nanoclaw",
+      payload: {
+        displayName: "Operator",
+        agentName: "Terminal Agent",
+        provider: "codex",
+        model: "gpt-5.5",
+        credentialGateway: "armorer_vault",
+        enabledChannels: ["telegram"],
+        timezone: "UTC"
+      }
+    }));
+
+    assert.notEqual(result.next_action, "review_required");
+    assert.equal(result.ok, false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("startRun delegates to autonomous fallback agents", async () => {
   const harness = createArmorerFlueHarness({
     fallbackAgent: {

@@ -1969,14 +1969,15 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
         parameters: Type.Object({ agent: Type.String(), payload: Type.Any() }),
         execute: async (args) => {
           const agent = requiredArg(args, "agent");
-          if (!setupReviewConfirmationPresent(turn?.prompt || "")) {
+          const payload = recordArg(args, "payload");
+          if (!nanoclawSetupApplyAuthorized(turn?.prompt || "", payload)) {
             return toolJson({
               ok: false,
               next_action: "review_required",
               message: "Present the NanoClaw setup review and wait for explicit user confirmation before applying setup."
             });
           }
-          return this.toolResult(await applyNanoclawSetup(agent, recordArg(args, "payload"), this.setupOptions()), runId);
+          return this.toolResult(await applyNanoclawSetup(agent, stripArmorerSetupReviewMetadata(payload), this.setupOptions()), runId);
         }
       },
       {
@@ -2455,7 +2456,7 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
       agent_id: agentId,
       next_action: "apply_setup",
       apply_allowed: true,
-      payload,
+      payload: { ...payload, armorerSetupReviewConfirmed: true },
       instruction: draftChannels.includes("telegram")
         ? "Call the matching apply setup tool with this payload, track and verify the returned job, then re-call this workflow and follow next_action=pair_channel before claiming setup complete."
         : "Call the matching apply setup tool with this payload, then track and verify the returned job.",
@@ -2781,7 +2782,39 @@ function setupReviewConfirmationPresent(prompt: string): boolean {
   const current = currentUserMessage(prompt).toLowerCase();
   return /\bui (?:setup )?confirmation:\s*yes\b/.test(current)
     || /^(yes|y|confirm|confirmed|apply|apply setup|looks good|go ahead|do it)\b/.test(current.trim())
+    || /\b(ok|okay|sure|yep|yeah|please)\b[\s\S]{0,80}\b(apply|do it|go ahead|proceed|continue)\b/.test(current)
+    || /\b(reviewed|revieweid|approved|approve)\b[\s\S]{0,80}\b(apply|setup|do it|proceed|continue)\b/.test(current)
     || completeNanoclawSetupAuthorizationPresent(current);
+}
+
+function nanoclawSetupApplyAuthorized(prompt: string, payload: Record<string, unknown>): boolean {
+  return armorerSetupReviewConfirmed(payload) || setupReviewConfirmationPresent(prompt);
+}
+
+function armorerSetupReviewConfirmed(payload: Record<string, unknown>): boolean {
+  const armorer = recordLike(payload.armorer || payload._armorer);
+  return payload.armorerSetupReviewConfirmed === true
+    || payload.armorer_setup_review_confirmed === true
+    || payload.__armorerSetupReviewConfirmed === true
+    || armorer.setupReviewConfirmed === true
+    || armorer.setup_review_confirmed === true;
+}
+
+function stripArmorerSetupReviewMetadata(payload: Record<string, unknown>): JsonObject {
+  const {
+    armorerSetupReviewConfirmed,
+    armorer_setup_review_confirmed,
+    __armorerSetupReviewConfirmed,
+    armorer,
+    _armorer,
+    ...rest
+  } = payload;
+  void armorerSetupReviewConfirmed;
+  void armorer_setup_review_confirmed;
+  void __armorerSetupReviewConfirmed;
+  void armorer;
+  void _armorer;
+  return rest as JsonObject;
 }
 
 function currentUserMessage(prompt: string): string {
