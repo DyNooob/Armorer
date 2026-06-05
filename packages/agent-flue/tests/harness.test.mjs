@@ -294,7 +294,7 @@ test("NanoClaw apply setup accepts workflow-confirmed review payloads", async ()
   }
 });
 
-test("NanoClaw apply setup recognizes natural reviewed confirmation wording", async () => {
+test("NanoClaw apply setup does not bypass workflow confirmation from raw wording", async () => {
   const root = await mkdtemp(join(tmpdir(), "armorer-flue-nanoclaw-natural-confirm-"));
   try {
     const storage = new ArmorerCoreStorage({ configDir: root });
@@ -317,8 +317,8 @@ test("NanoClaw apply setup recognizes natural reviewed confirmation wording", as
       }
     }));
 
-    assert.notEqual(result.next_action, "review_required");
     assert.equal(result.ok, false);
+    assert.equal(result.next_action, "review_required");
   } finally {
     await rm(root, { recursive: true, force: true });
   }

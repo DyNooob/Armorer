@@ -1970,7 +1970,7 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
         execute: async (args) => {
           const agent = requiredArg(args, "agent");
           const payload = recordArg(args, "payload");
-          if (!nanoclawSetupApplyAuthorized(turn?.prompt || "", payload)) {
+          if (!armorerSetupReviewConfirmed(payload)) {
             return toolJson({
               ok: false,
               next_action: "review_required",
@@ -2778,19 +2778,6 @@ function shouldRunBackgroundReview(mode: AgentMode, turn: FlueHarnessTurn, optio
   return prompt.length > 180 || ["operator", "research", "deep"].includes(mode.mode);
 }
 
-function setupReviewConfirmationPresent(prompt: string): boolean {
-  const current = currentUserMessage(prompt).toLowerCase();
-  return /\bui (?:setup )?confirmation:\s*yes\b/.test(current)
-    || /^(yes|y|confirm|confirmed|apply|apply setup|looks good|go ahead|do it)\b/.test(current.trim())
-    || /\b(ok|okay|sure|yep|yeah|please)\b[\s\S]{0,80}\b(apply|do it|go ahead|proceed|continue)\b/.test(current)
-    || /\b(reviewed|revieweid|approved|approve)\b[\s\S]{0,80}\b(apply|setup|do it|proceed|continue)\b/.test(current)
-    || completeNanoclawSetupAuthorizationPresent(current);
-}
-
-function nanoclawSetupApplyAuthorized(prompt: string, payload: Record<string, unknown>): boolean {
-  return armorerSetupReviewConfirmed(payload) || setupReviewConfirmationPresent(prompt);
-}
-
 function armorerSetupReviewConfirmed(payload: Record<string, unknown>): boolean {
   const armorer = recordLike(payload.armorer || payload._armorer);
   return payload.armorerSetupReviewConfirmed === true
@@ -2815,25 +2802,6 @@ function stripArmorerSetupReviewMetadata(payload: Record<string, unknown>): Json
   void armorer;
   void _armorer;
   return rest as JsonObject;
-}
-
-function currentUserMessage(prompt: string): string {
-  const marker = "Current user message:";
-  const index = prompt.lastIndexOf(marker);
-  return index >= 0 ? prompt.slice(index + marker.length).trim() : prompt.trim();
-}
-
-function completeNanoclawSetupAuthorizationPresent(prompt: string): boolean {
-  const text = prompt.toLowerCase();
-  if (!/\bnanoclaw\b/.test(text)) return false;
-  const hasProvider = /\b(provider|use)\s*[:=]?\s*(codex|claude)\b/.test(text) || /\b(codex|claude)\s*(?:auth|provider|model)\b/.test(text);
-  const hasModel = /\b(gpt-5(?:\.\d+)?(?:-mini)?|claude-[a-z0-9-]+)\b/.test(text);
-  const hasCredentialMode = /\b(reuse|existing|armorer codex auth|armorer vault|credential gateway|auth)\b/.test(text);
-  const hasChannels = /\b(no channels?|channels?\s*[:=]?\s*(none|telegram|slack|discord)|telegram|slack|discord)\b/.test(text);
-  const hasIdentity = /\b(display name|agent name|call me|cli\/user profile|identity|terminal agent)\b/.test(text);
-  const hasTimezone = /\b(timezone|utc|asia\/[a-z_]+|america\/[a-z_]+|europe\/[a-z_]+)\b/.test(text);
-  const hasAuthorization = /\b(apply setup|apply|proceed|go ahead|do it|end[- ]to[- ]end|from scratch|work until|healthy|verify)\b/.test(text);
-  return hasProvider && hasModel && hasCredentialMode && hasChannels && hasIdentity && hasTimezone && hasAuthorization;
 }
 
 function isBlockedBuiltinError(message: string): boolean {
