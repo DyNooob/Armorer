@@ -1517,7 +1517,7 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
       },
       {
         name: "armorer_vault_summary",
-        description: "Read Armorer Vault inventory, redacted secrets, model credentials, custom secret metadata, and channel metadata.",
+        description: "Read Armorer Vault inventory, redacted secrets, model credentials, custom secret metadata, installed-agent scoped credentials, and channel metadata. Use installed_agent_credentials to check whether NanoClaw or another installed agent has service credentials; custom_secrets/connections/grants are separate inventories.",
         parameters: Type.Object({}),
         execute: async () => toolJson(await armorerVaultSummary(this.configOptions()))
       },
@@ -2855,6 +2855,7 @@ function systemPrompt(mode: AgentMode, context: PromptContext): string {
     "Before applying setup or starting the agent, present the workflow review and ask for confirmation for open-ended setup. For explicit end-to-end instructions with complete values, the user's instruction is the confirmation; apply, verify, run, and repair as needed.",
     "Example: user says 'install nanoclaw'. Start install if missing, wait for the install job, call setup summary, call setup workflow, then ask 'Which model provider should NanoClaw use?' with choices. Do not jump to Claude credentials or apply Codex defaults.",
     "Example: user confirms the setup review. Call armorer_agent_setup_workflow again with the gathered draft and user_confirmed_review=true; only then call armorer_apply_nanoclaw_setup with the returned payload.",
+    "For Vault checks, distinguish custom secrets, OAuth connections/grants, model credentials, and installed-agent scoped credentials. Agent-scoped credentials appear in armorer_vault_summary.installed_agent_credentials and are also linked from installed agent setup/registry state; zero custom secrets or zero connection grants does not mean an installed agent has no Vault credentials.",
     "For Vault connections such as Gmail and Notion, list readiness first, request explicit grants before use or injection, and never broaden scopes beyond what the user approved.",
     "When configuring installed agents, inject only connection grants explicitly approved for that agent; do not reuse all connected accounts automatically.",
     localToolsAvailable

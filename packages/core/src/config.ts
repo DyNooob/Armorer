@@ -583,9 +583,71 @@ export async function armorerGatewayHealth(configDir?: string): Promise<JsonReco
   }
 }
 
+async function installedAgentVaultCredentialsSummary(options: ArmorerConfigStoreOptions = {}): Promise<JsonRecord> {
+  const store = new ArmorerConfigStore(options);
+  const registry = await readRegistry(store.configDir);
+  const agents: JsonRecord[] = [];
+  const flat: JsonRecord[] = [];
+  let configuredCount = 0;
+
+  for (const [alias, entry] of Object.entries(registry).sort(([left], [right]) => left.localeCompare(right))) {
+    const secretKeys = recordValue(recordValue(entry.armorer_vault)?.secret_keys) || {};
+    const credentials: JsonRecord[] = [];
+    for (const [envKey, vaultKeyValue] of Object.entries(secretKeys).sort(([left], [right]) => left.localeCompare(right))) {
+      const vaultKey = String(vaultKeyValue || "").trim();
+      if (!vaultKey) continue;
+      const configured = Boolean(await store.getKey(vaultKey));
+      if (configured) configuredCount += 1;
+      const service = inferInstalledAgentCredentialService(envKey);
+      const credential: JsonRecord = {
+        env_key: envKey,
+        vault_key: vaultKey,
+        configured,
+        service,
+        description: `${service} credential stored for ${alias}`
+      };
+      credentials.push(credential);
+      flat.push({
+        agent_alias: alias,
+        agent_id: String(entry.agent_id || ""),
+        ...credential
+      });
+    }
+    if (credentials.length) {
+      agents.push({
+        alias,
+        agent_id: String(entry.agent_id || ""),
+        name: String(entry.name || alias),
+        credentials
+      });
+    }
+  }
+
+  return {
+    count: flat.length,
+    configured_count: configuredCount,
+    agents_with_credentials: agents.length,
+    agents,
+    credentials: flat,
+    note: "Agent-scoped Vault credentials are not counted as custom secrets, connected accounts, or connection grants."
+  };
+}
+
+function inferInstalledAgentCredentialService(envKey: string): string {
+  const normalized = String(envKey || "").trim().toUpperCase();
+  if (normalized.startsWith("REDDIT_")) return "reddit";
+  if (normalized.startsWith("TELEGRAM_")) return "telegram";
+  if (normalized.includes("ANTHROPIC") || normalized.includes("CLAUDE")) return "anthropic";
+  if (normalized.includes("OPENAI") || normalized.includes("CODEX")) return "openai";
+  if (normalized.includes("GEMINI") || normalized.includes("GOOGLE")) return "google";
+  const first = normalized.split("_").find(Boolean);
+  return first ? first.toLowerCase() : "unknown";
+}
+
 export async function armorerVaultSummary(options: ArmorerConfigStoreOptions = {}): Promise<JsonRecord> {
   const summary = await settingsSummary(options);
   const sections = recordValue(summary.sections) || {};
+  const installedAgentCredentials = await installedAgentVaultCredentialsSummary(options);
   return {
     ok: true,
     brand: "Armorer Vault",
@@ -594,6 +656,7 @@ export async function armorerVaultSummary(options: ArmorerConfigStoreOptions = {
     vault_provider: summary.vault_provider,
     vault: summary.vault,
     connections: await armorerVaultConnectionsSummary(options),
+    installed_agent_credentials: installedAgentCredentials,
     llm: sections.llm || {},
     channels: sections.channels || {},
     telegram: sections.telegram || {},

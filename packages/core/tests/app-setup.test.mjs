@@ -2155,6 +2155,7 @@ async function writeNanoclawRepairFixture(installDir) {
   await symlink(dirname(nodeRequire.resolve("better-sqlite3/package.json")), join(installDir, "node_modules", "better-sqlite3"), "dir");
   await writeFile(join(installDir, "package.json"), JSON.stringify({ type: "module" }));
   await writeFile(join(installDir, "dist", "config.js"), "export const DATA_DIR = new URL('../data/', import.meta.url).pathname;\n");
+  await writeFile(join(installDir, "dist", "group-init.js"), "export function initGroupFilesystem() {}\n");
   await writeFile(
     join(installDir, "dist", "db", "connection.js"),
     [

@@ -5,6 +5,8 @@ import { readFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 
 import type { ArmorerConfigStoreOptions } from "./config.js";
+import { inspectManagedChannelMessage } from "./managed-channel-guard.js";
+import { sanitizeTextForDisplay } from "./redaction.js";
 import { readRegistry, writeRegistry } from "./registry.js";
 import { type ArmorerCoreStorage, writeJsonAtomic } from "./storage.js";
 
@@ -783,6 +785,7 @@ async function consumeTelegramMessages(
     const chat = update.message?.chat;
     if (!text || !chat) continue;
     const destination = destinations.find((item) => item.platform_id === String(chat.id));
+    const userId = String(update.message?.from?.id || chat.id);
     inspected.push({
       update_id: update.update_id,
       chat_id: String(chat.id),
@@ -792,21 +795,59 @@ async function consumeTelegramMessages(
     });
     if (!destination) continue;
     if (typeof update.update_id === "number") maxUpdateId = Math.max(maxUpdateId ?? update.update_id, update.update_id);
+    const inputGuard = await inspectManagedChannelMessage({
+      configDir,
+      source: "telegram",
+      app: "armorer",
+      agentAlias: "armorer",
+      channel: "telegram",
+      chatId: String(chat.id),
+      userId,
+      direction: "input",
+      text,
+      metadata: {
+        destination_id: destination.id,
+        display_name: destination.display_name
+      }
+    });
+    if (inputGuard.action === "blocked") {
+      await sendTelegramMessage(token, chat.id, inputGuard.replyText || "Armorer Guard blocked this message before it reached the agent.");
+      if (inputGuard.notificationText) await sendTelegramGuardNotification(token, configDir, inputGuard.notificationText, String(chat.id));
+      handled.push({ channel: "telegram", chat_id: String(chat.id), user_id: userId });
+      continue;
+    }
+    if (inputGuard.notificationText) await sendTelegramGuardNotification(token, configDir, inputGuard.notificationText, String(chat.id));
     await sendTelegramChatAction(token, chat.id, "typing");
     const reply = await runArmorerFlueTurn({
-      prompt: text,
+      prompt: inputGuard.text,
       sessionId: `telegram:${chat.id}`,
       configDir,
       metadata: {
         channel: "telegram",
         chat_id: String(chat.id),
-        user_id: String(update.message?.from?.id || chat.id),
+        user_id: userId,
         destination_id: destination.id,
         display_name: destination.display_name
       }
     });
-    await sendTelegramMessage(token, chat.id, reply);
-    handled.push({ channel: "telegram", chat_id: String(chat.id), user_id: String(update.message?.from?.id || chat.id) });
+    const outputGuard = await inspectManagedChannelMessage({
+      configDir,
+      source: "telegram",
+      app: "armorer",
+      agentAlias: "armorer",
+      channel: "telegram",
+      chatId: String(chat.id),
+      userId,
+      direction: "output",
+      text: reply,
+      metadata: {
+        destination_id: destination.id,
+        display_name: destination.display_name
+      }
+    });
+    if (outputGuard.notificationText) await sendTelegramGuardNotification(token, configDir, outputGuard.notificationText, String(chat.id));
+    await sendTelegramMessage(token, chat.id, outputGuard.text || reply);
+    handled.push({ channel: "telegram", chat_id: String(chat.id), user_id: userId });
   }
   return { handled, inspected, maxUpdateId };
 }
@@ -837,6 +878,19 @@ async function sendTelegramChatAction(token: string, chatId: number | string, ac
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ chat_id: chatId, action })
   }).catch(() => undefined);
+}
+
+async function sendTelegramGuardNotification(token: string, configDir: string, text: string, sourceChatId: string): Promise<void> {
+  const { ArmorerConfigStore } = await import("./config.js");
+  const store = new ArmorerConfigStore({ configDir });
+  const settings = await readJsonIfExists(join(configDir, "guard_settings.json"));
+  const ids = [
+    String(settings.telegram_alert_chat_id || await store.getKey("TELEGRAM_ALERT_CHAT_ID") || "").trim(),
+    ...stringList(settings.telegram_admin_chat_ids),
+    ...stringList(await store.getKey("ARMORER_TELEGRAM_ADMIN_CHAT_IDS"))
+  ].filter((item) => item && item !== sourceChatId);
+  const uniqueIds = [...new Set(ids)];
+  await Promise.allSettled(uniqueIds.map((chatId) => sendTelegramMessage(token, chatId, text.slice(0, 3900))));
 }
 
 async function runArmorerFlueTurn(input: { prompt: string; sessionId: string; configDir: string; metadata: JsonRecord }): Promise<string> {
@@ -952,8 +1006,23 @@ function redactTelegramPairingText(text: string): string {
 }
 
 function redactTelegramMessageText(text: string): string {
-  const normalized = text.trim().replace(/\s+/g, " ");
+  const normalized = sanitizeTextForDisplay(text.trim().replace(/\s+/g, " "));
   return normalized.length > 80 ? `${normalized.slice(0, 77)}...` : normalized;
+}
+
+async function readJsonIfExists(path: string): Promise<JsonRecord> {
+  if (!existsSync(path)) return {};
+  try {
+    const parsed = JSON.parse(await readFile(path, "utf8"));
+    return recordValue(parsed) || {};
+  } catch {
+    return {};
+  }
+}
+
+function stringList(value: unknown): string[] {
+  if (Array.isArray(value)) return value.map(String).map((item) => item.trim()).filter(Boolean);
+  return String(value || "").split(",").map((item) => item.trim()).filter(Boolean);
 }
 
 function normalizeEnabledChannels(value: unknown): string[] {

@@ -7,7 +7,7 @@ import type { AppRegistryEntry, JsonObject } from "@armorer/shared";
 import { resolveArmorerAppSpec, resolveInstallRoot, type ArmorerPlaybook, type PlaybookCommand } from "./catalog.js";
 import { armorerConnectionRuntimeEnvForAgent } from "./connections.js";
 import { codexHostAuthEnv } from "./codex-auth.js";
-import { ArmorerConfigStore } from "./config.js";
+import { assignedCredentialRuntimeEnvForAgentEntry } from "./credential-broker.js";
 import { armorerGuardRuntimeEnv, armorerGuardStatus, defaultArmorerGuardSettings, loadArmorerGuardSettings } from "./guard.js";
 import { ArmorerJobRunner, type CommandJobResult, type JobObservabilityParent } from "./jobs.js";
 import {
@@ -17,7 +17,8 @@ import {
   nanoclawScrubLocalSecretsScript,
   nanoclawShortSocketPatchAndBuildScript,
   nanoclawShortSocketPatchScript,
-  nanoclawSocketEnv
+  nanoclawSocketEnv,
+  nanoclawTelegramGuardRuntimePatchScript
 } from "./nanoclaw-runtime.js";
 import { compatibleManagedNodeEnv, compatibleManagedNodePreflightScript } from "./node-runtime.js";
 import { emitObservabilityEvent, ensureObservabilityGatewayRuntime, observabilityEnvForAgent } from "./observability.js";
@@ -271,6 +272,7 @@ async function startHostProcessRunJob(app: AppRegistryEntry, options: LifecycleJ
   const nanoclawRunsCompiledDist = /\bdist\/index\.js\b/.test(command);
   const nanoclawBackgroundPrep = nanoclaw
     ? [
+        nanoclawTelegramGuardRuntimePatchScript(),
         nanoclawRunsCompiledDist ? nanoclawShortSocketPatchAndBuildScript() : nanoclawShortSocketPatchScript(),
         nanoclawNormalizeRuntimePermissionsScript(),
         runtimeEnv.TELEGRAM_BOT_TOKEN ? "nanoclaw_scrub_local_secrets(){\n" + nanoclawScrubLocalSecretsScript() + "\n}\ntrap nanoclaw_scrub_local_secrets EXIT" : "",
@@ -333,9 +335,6 @@ async function runtimeEnvForApp(app: AppRegistryEntry, storage?: ArmorerCoreStor
   const connectionEnv = await armorerConnectionRuntimeEnvForAgent(app.name, { configDir });
   const guardEnv = await armorerGuardRuntimeEnv(configDir).catch(() => ({}));
   if (!isNanoclawApp(app)) return { ...connectionEnv, ...guardEnv };
-  const vault = recordValue(app.armorer_vault);
-  const secretKeys = recordValue(vault?.secret_keys);
-  const store = new ArmorerConfigStore({ configDir });
   const env: Record<string, string> = { ...connectionEnv, ...guardEnv };
   const appEnv = loadAppEnv(app.install_path);
   for (const key of [
@@ -379,10 +378,7 @@ async function runtimeEnvForApp(app: AppRegistryEntry, storage?: ArmorerCoreStor
   env.PNPM_CONFIG_CONFIRM_MODULES_PURGE = "false";
   Object.assign(env, codexHostAuthEnv());
   Object.assign(env, compatibleManagedNodeEnv(dockerEnv.PATH || process.env.PATH || ""));
-  for (const [envKey, vaultKey] of Object.entries(secretKeys || {})) {
-    const value = await store.getKey(String(vaultKey || ""));
-    if (value) env[String(envKey)] = value;
-  }
+  Object.assign(env, await assignedCredentialRuntimeEnvForAgentEntry(app, { configDir }));
   return env;
 }
 

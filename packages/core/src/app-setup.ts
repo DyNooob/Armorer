@@ -12,8 +12,10 @@ import Database from "better-sqlite3";
 import { grantArmorerVaultConnection } from "./connections.js";
 import { ArmorerConfigStore, findTelegramTokenOwnerConflict } from "./config.js";
 import { codexAuthUsable, codexHostAuthEnv } from "./codex-auth.js";
+import { assignedCredentialRuntimeEnvForAgentEntry } from "./credential-broker.js";
 import { armorerGuardRuntimeEnv, armorerGuardStatus, defaultArmorerGuardSettings, loadArmorerGuardSettings } from "./guard.js";
 import { runCommandJob } from "./jobs.js";
+import { managedChannelGuardState } from "./managed-channel-guard.js";
 import {
   nanoclawManagedRuntimeScript,
   nanoclawMaterializeLocalSecretsScript,
@@ -21,7 +23,8 @@ import {
   nanoclawPinnedPnpmInstallCommand,
   nanoclawScrubLocalSecretsScript,
   nanoclawShortSocketPatchAndBuildScript,
-  nanoclawSocketEnv
+  nanoclawSocketEnv,
+  nanoclawTelegramGuardRuntimePatchScript
 } from "./nanoclaw-runtime.js";
 import { compatibleManagedNodeEnv } from "./node-runtime.js";
 import { ensureObservabilityGatewayRuntime, observabilityEnvForAgent } from "./observability.js";
@@ -451,6 +454,15 @@ export async function nanoclawSetupSummary(agent: string, options: SetupOptions 
     total_paired: runtimePairingChannels.filter((channel) => runtimePairingReady[channel]).length,
     pending: pendingPairingChannels
   };
+  const guardChannelIngress = await managedChannelGuardState(options.configDir).catch((error) => ({
+    status: "unavailable",
+    available: false,
+    enabled: true,
+    block_remote_input: true,
+    alerting_enabled: true,
+    reason: error instanceof Error ? error.message : String(error)
+  }));
+  const guardRequiresAttention = enabledChannels.includes("telegram") && Boolean(guardChannelIngress.enabled) && guardChannelIngress.status === "unavailable";
   const databaseSummary = nanoclawDatabaseSummary(resolved.installDir, env.NANOCLAW_DISPLAY_NAME || "");
   const baseRequiresSetup = !managedProvider || !env.NANOCLAW_DISPLAY_NAME || (providerRoute ? !Boolean(secretKeys[providerRoute.key] || reusableProviderKey) : false);
   return {
@@ -484,6 +496,7 @@ export async function nanoclawSetupSummary(agent: string, options: SetupOptions 
     },
     channels: {
       enabled: enabledChannels,
+      guard_channel_ingress: guardChannelIngress,
       pairing_summary: pairingSummary,
       options: [
         {
@@ -524,7 +537,9 @@ export async function nanoclawSetupSummary(agent: string, options: SetupOptions 
       )
     },
     setup: {
-      requires_setup: baseRequiresSetup || pairingPending,
+      requires_setup: baseRequiresSetup || pairingPending || guardRequiresAttention,
+      guard_channel_ingress: guardChannelIngress.status,
+      guard_requires_attention: guardRequiresAttention,
       cli_agent_ready: Boolean(env.NANOCLAW_DISPLAY_NAME),
       unsupported_provider: managedProvider ? "" : provider,
       pairing_required: pairingPending,
@@ -1260,6 +1275,7 @@ function nanoclawTelegramRuntimeBootstrapScript(): string[] {
     "bash setup/add-telegram.sh",
     nanoclawPersistTelegramBotUsernameScript(),
     nanoclawPatchTelegramPairingRuntimeScript(),
+    nanoclawTelegramGuardRuntimePatchScript(),
     nanoclawShortSocketPatchAndBuildScript(),
     nanoclawNormalizeRuntimePermissionsScript()
   ];
@@ -1984,10 +2000,21 @@ async function nanoclawRuntimeEnvForEntry(entry: AppRegistryEntry, storage?: Arm
   Object.assign(env, await armorerGuardRuntimeEnv(resolvedConfigDir).catch(() => ({})));
   const secretKeys = recordValue(recordValue(entry.armorer_vault)?.secret_keys) || {};
   const store = new ArmorerConfigStore({ configDir: resolvedConfigDir });
+  const telegramIdentity = await armorerTelegramIdentity(store).catch(() => null);
+  if (telegramIdentity) {
+    if (telegramIdentity.alert_chat_id) env.TELEGRAM_ALERT_CHAT_ID = String(telegramIdentity.alert_chat_id);
+    if (Array.isArray(telegramIdentity.admin_chat_ids) && telegramIdentity.admin_chat_ids.length) {
+      env.ARMORER_TELEGRAM_ADMIN_CHAT_IDS = telegramIdentity.admin_chat_ids.map(String).join(",");
+    }
+    if (Array.isArray(telegramIdentity.admin_user_ids) && telegramIdentity.admin_user_ids.length) {
+      env.ARMORER_TELEGRAM_ADMIN_USER_IDS = telegramIdentity.admin_user_ids.map(String).join(",");
+    }
+  }
   for (const [envKey, vaultKey] of Object.entries(secretKeys)) {
     const value = await store.getKey(String(vaultKey || ""));
     if (value) env[String(envKey)] = value;
   }
+  Object.assign(env, await assignedCredentialRuntimeEnvForAgentEntry(entry, { configDir: resolvedConfigDir }));
   return env;
 }
 
@@ -2330,6 +2357,36 @@ function nanoclawProviderAddonScript(provider: string): string {
     "  }",
     "  fs.writeFileSync(path, text);",
     "}",
+    "function ensureAssignedCredentialEnvPassthroughPatch() {",
+    "  const path = 'src/container-runner.ts';",
+    "  let text = fs.readFileSync(path, 'utf8');",
+    "  if (!text.includes('ARMORER_ASSIGNED_CREDENTIAL_ENV_PASSTHROUGH_PATCH')) {",
+    "    const helper = String.raw`",
+    "// ARMORER_ASSIGNED_CREDENTIAL_ENV_PASSTHROUGH_PATCH",
+    "function armorerAssignedCredentialEnv(): Record<string, string> {",
+    "  const marker = 'ARMORER_AGENT_ASSIGNED_CREDENTIAL_ENV_KEYS';",
+    "  const env: Record<string, string> = {};",
+    "  for (const key of String(process.env[marker] || '').split(',')) {",
+    "    const normalized = key.trim();",
+    "    if (!/^[A-Z_][A-Z0-9_]*$/.test(normalized)) continue;",
+    "    const value = process.env[normalized];",
+    "    if (value) env[normalized] = value;",
+    "  }",
+    "  return env;",
+    "}",
+    "`;",
+    "    const marker = 'async function buildContainerArgs(';",
+    "    if (!text.includes(marker)) throw new Error(`Could not find ${marker} in ${path}`);",
+    "    text = text.replace(marker, `${helper}\\n\\n${marker}`);",
+    "  }",
+    "  const needle = \"  // OneCLI gateway — injects HTTPS_PROXY + certs so container API calls\";",
+    "  const injection = \"  // Armorer-managed credentials assigned to this installed agent.\\n  for (const [key, value] of Object.entries(armorerAssignedCredentialEnv())) {\\n    args.push('-e', `${key}=${value}`);\\n  }\\n\\n\";",
+    "  if (!text.includes('Armorer-managed credentials assigned to this installed agent.')) {",
+    "    if (!text.includes(needle)) throw new Error(`Could not find credential passthrough insertion point in ${path}`);",
+    "    text = text.replace(needle, `${injection}${needle}`);",
+    "  }",
+    "  fs.writeFileSync(path, text);",
+    "}",
     "function findFunctionRange(text, name) {",
     "  const pattern = new RegExp(`(?:export\\\\s+)?(?:async\\\\s+)?function\\\\s+${name}\\\\s*\\\\(`);",
     "  const match = pattern.exec(text);",
@@ -2530,6 +2587,7 @@ function nanoclawProviderAddonScript(provider: string): string {
     "ensureCodexHomeAuthPatch();",
     "ensureOneCliCertRelocationPatch();",
     "ensureManagedCodexGatewayPatch();",
+    "ensureAssignedCredentialEnvPassthroughPatch();",
     "ensureDockerMountRealpathPatch();",
     "ensureWorkerContainerLogCapturePatch();",
     "ensureProviderErrorVisibilityPatch();",
@@ -2537,6 +2595,7 @@ function nanoclawProviderAddonScript(provider: string): string {
     nanoclawPinnedPnpmInstallCommand(),
     "pnpm add -D @types/bun",
     "pnpm rebuild better-sqlite3",
+    nanoclawTelegramGuardRuntimePatchScript(),
     nanoclawShortSocketPatchAndBuildScript(),
     "pnpm run build",
     "pnpm exec tsx setup/index.ts --step container",

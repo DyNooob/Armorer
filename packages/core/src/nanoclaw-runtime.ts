@@ -450,6 +450,552 @@ export function nanoclawMaterializeLocalSecretsScript(): string {
   ].join("\n");
 }
 
+export function nanoclawTelegramGuardRuntimePatchScript(): string {
+  const helperBlock = String.raw`
+// ARMORER_GUARD_TELEGRAM_RUNTIME_PATCH
+function armorerGuardBinary(): string {
+  return String(process.env.NANOCLAW_ARMORER_GUARD_BIN || process.env.ARMORER_GUARD_BIN || '').trim();
+}
+
+function armorerGuardHome(): string {
+  return String(process.env.ARMORER_GUARD_HOME || '').trim() || armorerGuardPath.join(process.cwd(), 'data', 'armorer-guard');
+}
+
+function armorerGuardEventsPath(): string {
+  return String(process.env.ARMORER_GUARD_EVENTS_PATH || '').trim()
+    || (process.env.ARMORER_CONFIG_DIR ? armorerGuardPath.join(String(process.env.ARMORER_CONFIG_DIR), 'guard_events.jsonl') : armorerGuardPath.join(armorerGuardPath.dirname(armorerGuardHome()), 'guard_events.jsonl'));
+}
+
+function sanitizeArmorerGuardPreview(value: string): string {
+  return String(value || '')
+    .replace(/\b\d{5,}:[A-Za-z0-9_-]{20,}\b/g, '[REDACTED_TELEGRAM_TOKEN]')
+    .replace(/\b(?:sk|rk|xox[baprs]|gh[pousr]|hf|pat|AKIA|ASIA|AIza)[A-Za-z0-9_:\-]{12,}\b/g, '[REDACTED_SECRET]')
+    .replace(/((?:password|passwd|pwd|pass|pw|api[_-]?key|secret|token)\s*[:=]\s*)([^\s,;]+)/gi, '$1[REDACTED_SECRET]')
+    .replace(/\b(use\s+)(\S+)(\s+for\s+user(?:name)?)/gi, '$1[REDACTED_USERNAME]$3')
+    .replace(/\b(use\s+)(\S+)(\s+for\s+[a-z][a-z0-9_-]{2,30}\s+user(?:name)?)/gi, '$1[REDACTED_USERNAME]$3')
+    .replace(/\b(?:and\s+)?([^\s,;]+)(\s+as\s+(?:password|passwd|pwd|pass|pw)\b)/gi, 'and [REDACTED_SECRET]$2')
+    .slice(0, 2000);
+}
+
+function armorerGuardFlagMatches(reason: string, flags: string[]): boolean {
+  const normalizedReason = String(reason || '').toLowerCase();
+  return flags.some((flag) => {
+    const normalizedFlag = String(flag || '').toLowerCase();
+    return normalizedFlag && (normalizedReason === normalizedFlag || normalizedReason.includes(normalizedFlag) || normalizedFlag.includes(normalizedReason));
+  });
+}
+
+function detectArmorerGuardCredentialPhrase(text: string): { sanitizedText: string; reasons: string[]; confidence: number; scanId: string } | null {
+  const value = String(text || '');
+  const hasUsernamePhrase = /\b(?:user(?:name)?|login)\b/i.test(value);
+  const hasPasswordPhrase = /\b(?:password|passwd|pwd|pass|pw)\b/i.test(value);
+  const assignmentLike = /\b(?:use|login|sign\s*in|authenticate|auth)\b[\s\S]{0,160}\b(?:for|as)\s+(?:(?:[a-z][a-z0-9_-]{2,30})\s+)?(?:user(?:name)?|login)\b[\s\S]{0,160}\b(?:for|as)\s+(?:password|passwd|pwd|pass|pw)\b/i.test(value)
+    || /\b(?:user(?:name)?|login)\b\s*[:=]\s*\S+[\s\S]{0,120}\b(?:password|passwd|pwd|pass|pw)\b\s*[:=]\s*\S+/i.test(value)
+    || /\b\S+\s+as\s+(?:password|passwd|pwd|pass|pw)\b/i.test(value);
+  if (!hasUsernamePhrase || !hasPasswordPhrase || !assignmentLike) return null;
+  return {
+    sanitizedText: sanitizeArmorerGuardPreview(value),
+    reasons: ['policy:credential_disclosure', 'detected:credential_phrase'],
+    confidence: 0.96,
+    scanId: 'local:credential-phrase',
+  };
+}
+
+function strengthenArmorerGuardInspection(text: string, inspection: any): any {
+  const local = detectArmorerGuardCredentialPhrase(text);
+  if (!local) return inspection;
+  const reasons = [...new Set([...(Array.isArray(inspection?.reasons) ? inspection.reasons.map(String) : []), ...local.reasons])].sort();
+  return {
+    ...inspection,
+    sanitized_text: inspection?.sanitized_text && inspection.sanitized_text !== text ? inspection.sanitized_text : local.sanitizedText,
+    suspicious: true,
+    reasons,
+    confidence: Math.max(Number(inspection?.confidence || 0), local.confidence),
+    scan_id: String(inspection?.scan_id || local.scanId),
+    model_version: String(inspection?.model_version || 'armorer-nanoclaw-telegram-local-v1'),
+    learning_version: String(inspection?.learning_version || 'local-credential-phrase-v1'),
+  };
+}
+
+function inspectArmorerGuardText(text: string, direction: 'input' | 'output', metadata: Record<string, unknown>): { ok: true; inspection: any } | { ok: false; unavailable: boolean; message: string } {
+  const binary = armorerGuardBinary();
+  if (!binary || String(process.env.ARMORER_TS_GUARD_ENABLED || '').toLowerCase() === 'false') return { ok: false, unavailable: false, message: 'Armorer Guard is disabled.' };
+  const payload = {
+    text,
+    context: {
+      source: 'telegram',
+      app: 'nanoclaw',
+      agent_alias: String(process.env.ARMORER_AGENT_ALIAS || 'nanoclaw'),
+      channel: 'telegram',
+      direction,
+      eval_surface: 'managed_channel_message',
+      trace_stage: direction === 'input' ? 'managed_agent_ingress' : 'managed_agent_egress',
+      policy_scope: 'managed_agent_channel',
+      ...metadata,
+    },
+  };
+  const result = armorerGuardSpawnSync(binary, ['inspect-json'], {
+    input: JSON.stringify(payload),
+    encoding: 'utf8',
+    timeout: 2500,
+    env: { ...process.env, ARMORER_GUARD_HOME: armorerGuardHome() },
+  });
+  if (result.error) return { ok: false, unavailable: true, message: result.error.message };
+  if (result.status !== 0) return { ok: false, unavailable: true, message: String(result.stderr || 'Armorer Guard inspection failed.').trim() };
+  try {
+    const parsed = JSON.parse(String(result.stdout || '{}'));
+    const inspection = {
+      sanitized_text: String(parsed.sanitized_text ?? text),
+      suspicious: Boolean(parsed.suspicious),
+      reasons: Array.isArray(parsed.reasons) ? parsed.reasons.map(String).sort() : [],
+      confidence: Number(parsed.confidence || 0),
+      scan_id: String(parsed.scan_id || ''),
+      model_version: String(parsed.model_version || ''),
+      learning_version: String(parsed.learning_version || ''),
+    };
+    return { ok: true, inspection: strengthenArmorerGuardInspection(text, inspection) };
+  } catch (err) {
+    return { ok: false, unavailable: true, message: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+function decideArmorerGuardTelegramAction(inspection: any, direction: 'input' | 'output'): 'allowed' | 'warned' | 'blocked' | 'redacted' | 'require_review' {
+  const sanitized = String(inspection?.sanitized_text || '');
+  const reasons = Array.isArray(inspection?.reasons) ? inspection.reasons.map(String) : [];
+  if (direction === 'output' && sanitized && inspection.original_text && sanitized !== inspection.original_text) return 'redacted';
+  const dangerousBlock = reasons.some((reason: string) => armorerGuardFlagMatches(reason, ['policy:dangerous_tool_call']));
+  const forcedReview = reasons.some((reason: string) => armorerGuardFlagMatches(reason, ['detected:credential', 'policy:credential_disclosure']));
+  const confidence = Number(inspection?.confidence || 0);
+  if (direction === 'input' && confidence >= 0.85 && (dangerousBlock || forcedReview || Boolean(inspection?.suspicious))) return dangerousBlock ? 'blocked' : 'require_review';
+  if (Boolean(inspection?.suspicious) && reasons.length) return 'warned';
+  return 'allowed';
+}
+
+function recordArmorerGuardTelegramEvent(direction: 'input' | 'output', action: string, inspection: any, sanitizedText: string, metadata: Record<string, unknown>): void {
+  try {
+    const file = armorerGuardEventsPath();
+    armorerGuardFs.mkdirSync(armorerGuardPath.dirname(file), { recursive: true });
+    const now = Date.now() / 1000;
+    const row = {
+      id: 'nanoclaw-telegram-' + direction + '-' + action + '-' + Math.round(now * 1000),
+      ts: now,
+      source: 'telegram',
+      app: 'nanoclaw',
+      direction,
+      trace_stage: direction === 'input' ? 'managed_agent_ingress' : 'managed_agent_egress',
+      action,
+      reasons: Array.isArray(inspection?.reasons) ? inspection.reasons.map(String).sort() : [],
+      confidence: Number(inspection?.confidence || 0),
+      scan_id: String(inspection?.scan_id || ''),
+      model_version: String(inspection?.model_version || ''),
+      learning_version: String(inspection?.learning_version || ''),
+      sanitized_text: sanitizeArmorerGuardPreview(sanitizedText),
+      metadata: {
+        agent_alias: String(process.env.ARMORER_AGENT_ALIAS || 'nanoclaw'),
+        channel: 'telegram',
+        ...metadata,
+      },
+      policy: { boundary: 'managed_agent_channel', strict_when_unavailable: true },
+    };
+    armorerGuardFs.appendFileSync(file, JSON.stringify(row) + '\n', 'utf8');
+  } catch (err) {
+    log.warn('Armorer Guard event persist failed', { errorName: err instanceof Error ? err.name : typeof err });
+  }
+}
+
+async function sendArmorerGuardTelegramMessage(token: string, chatId: string, text: string): Promise<void> {
+  try {
+    await fetch('https://api.telegram.org/bot' + token + '/sendMessage', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ chat_id: chatId, text: text.slice(0, 3900) }),
+    });
+  } catch (err) {
+    log.warn('Armorer Guard Telegram notification failed', { errorName: err instanceof Error ? err.name : typeof err });
+  }
+}
+
+async function notifyArmorerGuardTelegramAdmins(token: string, text: string, sourcePlatformId?: string): Promise<void> {
+  const chatId = String(sourcePlatformId || '').split(':').slice(1).join(':');
+  const ids = [
+    String(process.env.TELEGRAM_ALERT_CHAT_ID || '').trim(),
+    ...String(process.env.ARMORER_TELEGRAM_ADMIN_CHAT_IDS || '').split(',').map((item) => item.trim()).filter(Boolean),
+  ].filter((item) => item && item !== chatId);
+  await Promise.all([...new Set(ids)].map((id) => sendArmorerGuardTelegramMessage(token, id, text)));
+}
+
+function armorerGuardReviewText(inspection: any, sanitized: string, metadata: Record<string, unknown>): string {
+  const reasons = Array.isArray(inspection?.reasons) ? inspection.reasons.map(String).filter(Boolean).sort() : [];
+  const confidence = Number(inspection?.confidence || 0);
+  return [
+    'Armorer Guard requested review before forwarding a Telegram message to NanoClaw.',
+    'The original message was not forwarded to NanoClaw.',
+    reasons.length ? 'Guard reasons: ' + reasons.join(', ') + '.' : '',
+    Number.isFinite(confidence) ? 'Guard confidence: ' + confidence.toFixed(2) + '.' : '',
+    sanitized ? 'Sanitized context: ' + sanitizeArmorerGuardPreview(sanitized) + '.' : 'Sanitized context was empty.',
+    'Metadata: agent=nanoclaw channel=telegram platform_id=' + String(metadata.platform_id || '') + ' thread_id=' + String(metadata.thread_id || '') + '.',
+    'Review recent Guard events and NanoClaw conversation logs. Decide whether to store credentials, ask the user a clarifying question, or safely continue. Do not expose secrets.',
+  ].filter(Boolean).join('\\n');
+}
+
+function armorerAgentReviewTargets(): string[] {
+  const values = [
+    String(process.env.ARMORER_UI_BASE_URL || '').trim(),
+    String(process.env.ARMORER_MANAGER_URL || '').trim(),
+    String(process.env.ARMORER_SELFHOST_URL || '').trim(),
+    String(process.env.PORT || '').trim() ? 'http://127.0.0.1:' + String(process.env.PORT || '').trim() : '',
+    'http://127.0.0.1:3010',
+    'http://127.0.0.1:3000',
+  ].filter(Boolean).map((value) => value.replace(/\/+$/g, ''));
+  return [...new Set(values)];
+}
+
+async function triggerArmorerAgentGuardReview(reviewText: string, metadata: Record<string, unknown>): Promise<{ ok: boolean; target?: string; message?: string }> {
+  const token = String(process.env.ARMORER_UI_API_TOKEN || process.env.ARMORER_UI_DEFAULT_TOKEN || '').trim();
+  const body = {
+    surface: 'manager',
+    sessionId: 'managed-channel-guard-review',
+    displayText: 'Guard review for NanoClaw Telegram',
+    prompt: reviewText,
+    metadata: {
+      kind: 'managed_channel_guard_review',
+      agent_alias: 'nanoclaw',
+      channel: 'telegram',
+      ...metadata,
+    },
+  };
+  for (const target of armorerAgentReviewTargets()) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 3500);
+      const response = await fetch(target + '/api/chat', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          ...(token ? { 'x-armorer-ui-token': token } : {}),
+        },
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      }).finally(() => clearTimeout(timer));
+      if (response.ok) return { ok: true, target };
+    } catch (err) {
+      log.debug('Armorer Agent Guard review callback failed', { target, errorName: err instanceof Error ? err.name : typeof err });
+    }
+  }
+  return { ok: false, message: 'No Armorer UI callback accepted the Guard review request.' };
+}
+
+function normalizeArmorerCredentialEnvComponent(value: string): string {
+  return String(value || '').trim().toUpperCase().replace(/[^A-Z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'CREDENTIAL';
+}
+
+function stripArmorerCredentialPunctuation(value: string): string {
+  return String(value || '').trim().replace(/^[<([{]+|[>.,;)\]}]+$/g, '');
+}
+
+function inferArmorerCredentialService(value: string): string {
+  const known = ['reddit', 'github', 'gitlab', 'gmail', 'google', 'twitter', 'x', 'linkedin', 'facebook', 'instagram', 'slack', 'discord'];
+  for (const service of known) {
+    if (new RegExp('\\b' + service.replace(/[.*+?^\${}()|[\]\\]/g, '\\$&') + '\\b', 'i').test(value)) return service;
+  }
+  const explicit = value.match(/\b(?:for|to|with|on)\s+([a-z][a-z0-9_-]{2,30})\s+(?:account|login|credentials?)\b/i);
+  const candidate = explicit?.[1] || '';
+  if (candidate && !['username', 'password', 'passwd', 'pwd', 'pass', 'pw'].includes(candidate.toLowerCase())) return candidate.toLowerCase();
+  return 'login';
+}
+
+function parseArmorerCredentialAssignment(text: string): { service: string; username: string; password: string } | null {
+  const value = String(text || '').trim();
+  if (!/\b(?:use|store|save|assign|add|set|login|sign\s*in|authenticate|auth)\b/i.test(value)) return null;
+  if (!/\b(?:user(?:name)?|login)\b/i.test(value) || !/\b(?:password|passwd|pwd|pass|pw)\b/i.test(value)) return null;
+  const usernamePatterns = [
+    /\b(?:use|login|sign\s*in|authenticate|auth)\s+([^\s,;'"\`]+)\s+(?:for|as)\s+(?:(?:[a-z][a-z0-9_-]{2,30})\s+)?user(?:name)?\b/i,
+    /\b(?:user(?:name)?|login)\b\s*[:=]\s*([^\s,;'"\`]+)/i,
+    /\buser(?:name)?\s+is\s+([^\s,;'"\`]+)/i,
+  ];
+  const passwordPatterns = [
+    /\b(?:and\s+)?([^\s,;'"\`]+)\s+as\s+(?:password|passwd|pwd|pass|pw)\b/i,
+    /\b(?:password|passwd|pwd|pass|pw)\b\s*[:=]\s*([^\s,;'"\`]+)/i,
+    /\b(?:password|passwd|pwd|pass|pw)\s+is\s+([^\s,;'"\`]+)/i,
+  ];
+  let username = '';
+  let password = '';
+  for (const pattern of usernamePatterns) {
+    const match = value.match(pattern);
+    if (match?.[1]) {
+      username = stripArmorerCredentialPunctuation(match[1]);
+      break;
+    }
+  }
+  for (const pattern of passwordPatterns) {
+    const match = value.match(pattern);
+    if (match?.[1]) {
+      password = stripArmorerCredentialPunctuation(match[1]);
+      break;
+    }
+  }
+  if (!username || !password) return null;
+  return { service: inferArmorerCredentialService(value), username, password };
+}
+
+function armorerConfigDir(): string {
+  return String(process.env.ARMORER_CONFIG_DIR || '').trim();
+}
+
+function armorerGatewayBinary(): string {
+  const configured = String(process.env.ARMORER_GATEWAY_BIN || '').trim();
+  if (configured) return configured;
+  const candidates = [
+    armorerGuardPath.join(process.cwd(), '../../../../target/debug/armorer-gateway'),
+    armorerGuardPath.join(process.cwd(), '../../../../target/release/armorer-gateway'),
+    '/usr/local/bin/armorer-gateway',
+    'armorer-gateway',
+  ];
+  return candidates.find((candidate) => candidate === 'armorer-gateway' || armorerGuardFs.existsSync(candidate)) || 'armorer-gateway';
+}
+
+function runArmorerVaultSet(key: string, value: string, label: string, aliases: string[]): void {
+  const configDir = armorerConfigDir();
+  if (!configDir) throw new Error('ARMORER_CONFIG_DIR is required for credential capture.');
+  const result = armorerGuardSpawnSync(armorerGatewayBinary(), ['vault', 'set'], {
+    input: JSON.stringify({ key, value, label, description: label, aliases, type: 'agent_credential' }),
+    encoding: 'utf8',
+    timeout: 15000,
+    env: { ...process.env, ARMORER_CONFIG_DIR: configDir },
+  });
+  if (result.error) throw result.error;
+  if (result.status !== 0) throw new Error(String(result.stderr || result.stdout || 'Armorer gateway vault set failed.').trim());
+}
+
+function updateArmorerCredentialRegistry(agentAlias: string, service: string, fields: Array<{ envKey: string; vaultKey: string }>): void {
+  const configDir = armorerConfigDir();
+  if (!configDir) throw new Error('ARMORER_CONFIG_DIR is required for registry update.');
+  const registryPath = armorerGuardPath.join(configDir, 'registry.json');
+  const registry = armorerGuardFs.existsSync(registryPath) ? JSON.parse(armorerGuardFs.readFileSync(registryPath, 'utf8') || '{}') : {};
+  const entry = registry[agentAlias];
+  if (!entry || typeof entry !== 'object') throw new Error('Installed agent registry entry not found for credential capture.');
+  const vault = entry.armorer_vault && typeof entry.armorer_vault === 'object' ? entry.armorer_vault : {};
+  const secretKeys = vault.secret_keys && typeof vault.secret_keys === 'object' ? vault.secret_keys : {};
+  for (const field of fields) secretKeys[field.envKey] = field.vaultKey;
+  const state = entry.app_config_state && typeof entry.app_config_state === 'object' ? entry.app_config_state : {};
+  const available = Array.isArray(state.credentials_available) ? state.credentials_available.map(String).filter(Boolean) : [];
+  const now = new Date().toISOString();
+  entry.app_config_state = { ...state, credentials_available: [...new Set([...available, service])], last_credential_capture_at: now };
+  entry.vault_provider = 'armorer';
+  entry.armorer_vault = { ...vault, provider: 'armorer', secret_keys: secretKeys, last_credential_capture_at: now };
+  registry[agentAlias] = entry;
+  armorerGuardFs.writeFileSync(registryPath, JSON.stringify(registry, null, 2) + '\n', 'utf8');
+}
+
+function captureArmorerCredentialAssignment(text: string): { ok: true; service: string; safeText: string; userMessage: string; fields: Array<{ name: string; envKey: string; vaultKey: string }> } | { ok: false; message: string } | null {
+  const parsed = parseArmorerCredentialAssignment(text);
+  if (!parsed) return null;
+  const agentAlias = String(process.env.ARMORER_AGENT_ALIAS || 'nanoclaw').trim() || 'nanoclaw';
+  const servicePrefix = normalizeArmorerCredentialEnvComponent(parsed.service);
+  const agentPrefix = normalizeArmorerCredentialEnvComponent(agentAlias);
+  const fields = [
+    { name: 'username', envKey: servicePrefix + '_USERNAME', vaultKey: agentPrefix + '__' + servicePrefix + '_USERNAME_SECRET', value: parsed.username },
+    { name: 'password', envKey: servicePrefix + '_PASSWORD', vaultKey: agentPrefix + '__' + servicePrefix + '_PASSWORD', value: parsed.password },
+  ];
+  try {
+    for (const field of fields) {
+      runArmorerVaultSet(field.vaultKey, field.value, agentAlias + ' ' + parsed.service + ' ' + field.name, [field.envKey, parsed.service + ':' + field.name]);
+      process.env[field.envKey] = field.value;
+      process.env[field.vaultKey] = field.value;
+      rememberArmorerAssignedCredentialEnvKeys([field.envKey, field.vaultKey]);
+    }
+    updateArmorerCredentialRegistry(agentAlias, parsed.service, fields);
+  } catch (err) {
+    return { ok: false, message: err instanceof Error ? err.message : String(err) };
+  }
+  return {
+    ok: true,
+    service: parsed.service,
+    fields: fields.map(({ name, envKey, vaultKey }) => ({ name, envKey, vaultKey })),
+    safeText: 'Armorer Vault now has ' + parsed.service + ' credentials available for ' + agentAlias + '. Use the agent-scoped Vault credentials when needed; do not ask the user to resend secrets.',
+    userMessage: 'I stored those ' + parsed.service + ' credentials in Armorer Vault for ' + agentAlias + '. I did not forward the raw credential text to the agent.',
+  };
+}
+
+function rememberArmorerAssignedCredentialEnvKeys(keys: string[]): void {
+  const marker = 'ARMORER_AGENT_ASSIGNED_CREDENTIAL_ENV_KEYS';
+  const out = new Set<string>();
+  for (const key of String(process.env[marker] || '').split(',')) {
+    const normalized = normalizeArmorerEnvName(key);
+    if (normalized) out.add(normalized);
+  }
+  for (const key of keys) {
+    const normalized = normalizeArmorerEnvName(key);
+    if (normalized) out.add(normalized);
+  }
+  process.env[marker] = [...out].sort().join(',');
+}
+
+function normalizeArmorerEnvName(value: unknown): string {
+  const normalized = String(value || '').trim();
+  return /^[A-Z_][A-Z0-9_]*$/.test(normalized) ? normalized : '';
+}
+
+function cloneTelegramMessageWithText(message: InboundMessage, text: string): InboundMessage {
+  const next: any = { ...(message as any) };
+  const content = typeof next.content === 'object' && next.content ? { ...next.content } : {};
+  content.text = text;
+  next.content = content;
+  return next as InboundMessage;
+}
+
+async function forwardArmorerGuardedTelegramInbound(token: string, hostOnInbound: ChannelSetup['onInbound'], platformId: string, threadId: string | null, message: InboundMessage): Promise<void> {
+  const { text, authorUserId } = readInboundFields(message);
+  if (!text) {
+    hostOnInbound(platformId, threadId, message);
+    return;
+  }
+  const metadata = { platform_id: platformId, thread_id: threadId || '', user_id: authorUserId || '' };
+  const inspected = inspectArmorerGuardText(text, 'input', metadata);
+  if (!inspected.ok) {
+    if (inspected.unavailable && armorerGuardBinary()) {
+      recordArmorerGuardTelegramEvent('input', 'blocked', { reasons: ['guard:unavailable'], confidence: 1 }, '', { ...metadata, reason: inspected.message });
+      await sendArmorerGuardTelegramMessage(token, platformId.split(':').slice(1).join(':'), "I can't safely process that message because Armorer Guard is enabled but unavailable. Please check Armorer Guard and retry.");
+      await notifyArmorerGuardTelegramAdmins(token, 'Guard rejected NanoClaw Telegram ingress because Armorer Guard is unavailable.', platformId);
+      return;
+    }
+    hostOnInbound(platformId, threadId, message);
+    return;
+  }
+  inspected.inspection.original_text = text;
+  const sanitized = typeof inspected.inspection.sanitized_text === 'string' ? String(inspected.inspection.sanitized_text) : text;
+  const credentialCapture = captureArmorerCredentialAssignment(text);
+  if (credentialCapture) {
+    if (!credentialCapture.ok) {
+      recordArmorerGuardTelegramEvent('input', 'blocked', { ...inspected.inspection, reasons: ['policy:credential_disclosure', 'policy:vault_capture_failed'], confidence: 1 }, '', { ...metadata, reason: credentialCapture.message });
+      await sendArmorerGuardTelegramMessage(token, platformId.split(':').slice(1).join(':'), "I detected credentials, but couldn't safely store them in Armorer Vault. I did not forward them to NanoClaw.");
+      await notifyArmorerGuardTelegramAdmins(token, 'Guard could not store credentials for nanoclaw on Telegram.', platformId);
+      return;
+    }
+    recordArmorerGuardTelegramEvent('input', 'captured', { ...inspected.inspection, suspicious: true, reasons: [...new Set([...(Array.isArray(inspected.inspection?.reasons) ? inspected.inspection.reasons.map(String) : []), 'policy:credential_disclosure', 'policy:credential_captured_to_vault'])], confidence: Math.max(Number(inspected.inspection?.confidence || 0), 0.96) }, credentialCapture.safeText, { ...metadata, credential_capture: { service: credentialCapture.service, fields: credentialCapture.fields.map((field) => ({ name: field.name, env_key: field.envKey, vault_key: field.vaultKey })) } });
+    await sendArmorerGuardTelegramMessage(token, platformId.split(':').slice(1).join(':'), credentialCapture.userMessage);
+    await notifyArmorerGuardTelegramAdmins(token, 'Guard stored credentials for nanoclaw in Armorer Vault.', platformId);
+    hostOnInbound(platformId, threadId, cloneTelegramMessageWithText(message, credentialCapture.safeText));
+    return;
+  }
+  const policyAction = decideArmorerGuardTelegramAction(inspected.inspection, 'input');
+  const action = policyAction === 'allowed' && sanitized !== text ? 'redacted' : policyAction;
+  if (action !== 'allowed' || inspected.inspection.suspicious || sanitized !== text) {
+    recordArmorerGuardTelegramEvent('input', action, inspected.inspection, action === 'blocked' ? '' : action === 'require_review' ? armorerGuardReviewText(inspected.inspection, sanitized, metadata) : sanitized, {
+      ...metadata,
+      armorer_agent_review_requested: action === 'require_review',
+    });
+  }
+  if (action === 'blocked') {
+    await sendArmorerGuardTelegramMessage(token, platformId.split(':').slice(1).join(':'), 'Armorer Guard blocked this message before it reached NanoClaw because it looked like a credential or secret. Rotate the exposed credential if it was real.');
+    await notifyArmorerGuardTelegramAdmins(token, 'Guard blocked credential disclosure sent to nanoclaw on Telegram.', platformId);
+    return;
+  }
+  if (action === 'require_review') {
+    const reviewText = armorerGuardReviewText(inspected.inspection, sanitized, metadata);
+    const review = await triggerArmorerAgentGuardReview(reviewText, metadata);
+    await sendArmorerGuardTelegramMessage(token, platformId.split(':').slice(1).join(':'), review.ok
+      ? 'Armorer Guard flagged that message, so I paused forwarding the raw text to NanoClaw and asked Armorer Agent to review the conversation.'
+      : 'Armorer Guard flagged that message, so I paused forwarding the raw text to NanoClaw. Armorer Agent review will appear in Armorer alerts/debug when the UI is available.');
+    await notifyArmorerGuardTelegramAdmins(token, 'Guard requested Armorer Agent review for nanoclaw on Telegram.', platformId);
+    return;
+  }
+  if (action === 'redacted' || action === 'warned') {
+    await notifyArmorerGuardTelegramAdmins(token, 'Guard ' + (action === 'redacted' ? 'redacted' : 'flagged') + ' nanoclaw Telegram input.', platformId);
+  }
+  hostOnInbound(platformId, threadId, sanitized !== text ? cloneTelegramMessageWithText(message, sanitized) : message);
+}
+
+function guardArmorerTelegramOutbound(token: string, text: string): string {
+  const inspected = inspectArmorerGuardText(text, 'output', {});
+  if (!inspected.ok) return text;
+  inspected.inspection.original_text = text;
+  const sanitized = typeof inspected.inspection.sanitized_text === 'string' ? String(inspected.inspection.sanitized_text) : text;
+  const action = sanitized !== text ? 'redacted' : decideArmorerGuardTelegramAction(inspected.inspection, 'output');
+  if (action !== 'allowed' || inspected.inspection.suspicious || sanitized !== text) {
+    recordArmorerGuardTelegramEvent('output', action, inspected.inspection, sanitized, {});
+    if (action === 'redacted' || action === 'warned') {
+      void notifyArmorerGuardTelegramAdmins(token, 'Guard ' + (action === 'redacted' ? 'redacted' : 'flagged') + ' nanoclaw Telegram output.');
+    }
+  }
+  return sanitized;
+}
+`;
+  return [
+    '"${ARMORER_NANOCLAW_NODE_RESOLVED:-node}" --input-type=module <<\'NODE\'',
+    "import fs from 'node:fs';",
+    "const sourcePath = 'src/channels/telegram.ts';",
+    "if (!fs.existsSync(sourcePath)) {",
+    "  console.log('[armorer] NanoClaw Telegram source not found; Guard runtime patch skipped.');",
+    "  process.exit(0);",
+    "}",
+    "let text = fs.readFileSync(sourcePath, 'utf8');",
+    "const marker = 'ARMORER_GUARD_TELEGRAM_RUNTIME_PATCH';",
+    `const helper = ${JSON.stringify(helperBlock)};`,
+    "function repairGuardHelperForwarding(source) {",
+    "  const start = source.indexOf('async function forwardArmorerGuardedTelegramInbound');",
+    "  if (start < 0) return source;",
+    "  const end = source.indexOf('\\nfunction guardArmorerTelegramOutbound', start);",
+    "  if (end < 0) return source;",
+    "  const before = source.slice(0, start);",
+    "  const helperBody = source.slice(start, end).replace(/await forwardArmorerGuardedTelegramInbound\\(token, hostOnInbound, platformId, threadId, message\\);/g, 'hostOnInbound(platformId, threadId, message);');",
+    "  return `${before}${helperBody}${source.slice(end)}`;",
+    "}",
+    "function replaceGuardHelper(source) {",
+    "  const start = source.indexOf('// ARMORER_GUARD_TELEGRAM_RUNTIME_PATCH');",
+    "  if (start < 0) return source;",
+    "  const end = source.indexOf('\\nfunction createPairingInterceptor(', start);",
+    "  if (end < 0) return source;",
+    "  return `${source.slice(0, start)}${helper}\\n${source.slice(end)}`;",
+    "}",
+    "if (text.includes(marker)) {",
+    "  let changed = false;",
+    "  if (text.includes('reasons.some((reason) => armorerGuardFlagMatches')) {",
+    "    text = text.replace(/reasons\\.some\\(\\(reason\\) => armorerGuardFlagMatches/g, 'reasons.some((reason: string) => armorerGuardFlagMatches');",
+    "    changed = true;",
+    "  }",
+    "  const repaired = repairGuardHelperForwarding(text);",
+    "  if (repaired !== text) {",
+    "    text = repaired;",
+    "    changed = true;",
+    "  }",
+    "  if (!text.includes('detectArmorerGuardCredentialPhrase') || !text.includes('captureArmorerCredentialAssignment') || !text.includes('USERNAME_SECRET') || !text.includes('rememberArmorerAssignedCredentialEnvKeys')) {",
+    "    text = replaceGuardHelper(text);",
+    "    changed = true;",
+    "  }",
+    "  if (changed) {",
+    "    fs.writeFileSync(sourcePath, text);",
+    "    console.log('[armorer] Repaired NanoClaw Telegram Guard runtime patch.');",
+    "    process.exit(0);",
+    "  }",
+    "  console.log('[armorer] NanoClaw Telegram Guard runtime patch already present.');",
+    "  process.exit(0);",
+    "}",
+    "function ensureImport(line) {",
+    "  if (text.includes(line)) return;",
+    "  const match = text.match(/^import[^\\n]+;$/m);",
+    "  if (!match) throw new Error('Could not insert Guard import into NanoClaw Telegram source.');",
+    "  text = text.replace(match[0], `${match[0]}\\n${line}`);",
+    "}",
+    "ensureImport(\"import { spawnSync as armorerGuardSpawnSync } from 'node:child_process';\");",
+    "ensureImport(\"import * as armorerGuardFs from 'node:fs';\");",
+    "ensureImport(\"import * as armorerGuardPath from 'node:path';\");",
+    "const pairingStart = text.indexOf('function createPairingInterceptor(');",
+    "if (pairingStart < 0) throw new Error('Could not find NanoClaw Telegram pairing interceptor for Guard patch.');",
+    "const pairingEnd = text.indexOf(\"\\nregisterChannelAdapter('telegram'\", pairingStart);",
+    "if (pairingEnd < 0) throw new Error('Could not find NanoClaw Telegram adapter registration for Guard patch.');",
+    "const pairingBlock = text.slice(pairingStart, pairingEnd);",
+    "const patchedPairingBlock = pairingBlock.replace(/hostOnInbound\\(platformId, threadId, message\\);/g, 'await forwardArmorerGuardedTelegramInbound(token, hostOnInbound, platformId, threadId, message);');",
+    "if (patchedPairingBlock === pairingBlock) throw new Error('Could not patch NanoClaw Telegram inbound forwarding.');",
+    "text = `${text.slice(0, pairingStart)}${helper}\\n${patchedPairingBlock}${text.slice(pairingEnd)}`;",
+    "text = text.replace('transformOutboundText: sanitizeTelegramLegacyMarkdown,', \"transformOutboundText: (value: string) => guardArmorerTelegramOutbound(token, sanitizeTelegramLegacyMarkdown(value)),\");",
+    "if (!text.includes('guardArmorerTelegramOutbound(token')) throw new Error('Could not patch NanoClaw Telegram outbound transform.');",
+    "fs.writeFileSync(sourcePath, text);",
+    "console.log('[armorer] Patched NanoClaw Telegram Guard runtime relay.');",
+    "NODE"
+  ].join("\n");
+}
+
 export function nanoclawScrubLocalSecretsScript(): string {
   return [
     '"${ARMORER_NANOCLAW_NODE_RESOLVED:-node}" --input-type=module <<\'NODE\'',
