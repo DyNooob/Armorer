@@ -27,6 +27,28 @@ export interface TrackAgentRunAction {
   message?: string;
 }
 
+export interface AnswerAgentQuestionAction {
+  type: "answer_agent_question";
+  run_id: string;
+  question_id: string;
+  message?: string;
+  choices?: Array<string | { title: string; value?: string; description?: string }>;
+}
+
+export interface ApproveAgentActionAction {
+  type: "approve_agent_action";
+  run_id: string;
+  approval_id: string;
+  message?: string;
+  choices?: Array<string | { title: string; value?: string; description?: string }>;
+}
+
+export interface OpenAgentDebugAction {
+  type: "open_agent_debug";
+  run_id: string;
+  message?: string;
+}
+
 export interface SelectAction {
   type: "select";
   prompt?: string;
@@ -70,6 +92,9 @@ export interface InteractiveCommandAction {
 export type UiAction =
   | TrackJobAction
   | TrackAgentRunAction
+  | AnswerAgentQuestionAction
+  | ApproveAgentActionAction
+  | OpenAgentDebugAction
   | SelectAction
   | TextInputAction
   | ConfirmAction
@@ -96,12 +121,15 @@ export type JobStatus = "queued" | "running" | "completed" | "failed" | "cancell
 export type AgentRunStatus =
   | "queued"
   | "running"
+  | "waiting_permission"
   | "monitoring_job"
   | "repairing"
+  | "verifying"
   | "waiting_input"
   | "waiting_for_user"
   | "completed"
   | "failed"
+  | "needs_attention"
   | "cancelled"
   | string;
 
@@ -110,7 +138,9 @@ export const TERMINAL_AGENT_RUN_STATUSES: readonly AgentRunStatus[] = [
   "failed",
   "cancelled",
   "waiting_input",
-  "waiting_for_user"
+  "waiting_for_user",
+  "waiting_permission",
+  "needs_attention"
 ];
 
 export function isTerminalAgentRunStatus(status: unknown): boolean {
@@ -118,18 +148,61 @@ export function isTerminalAgentRunStatus(status: unknown): boolean {
 }
 
 export type AgentRunEventCategory =
+  | "activity"
   | "assistant_text"
   | "thinking"
+  | "tool"
   | "tool_start"
   | "tool_result"
+  | "tool_failed"
+  | "permission"
+  | "question"
+  | "job"
   | "job_linked"
   | "job_progress"
   | "diagnosis"
+  | "repair"
   | "repair_attempt"
   | "verification"
   | "status_change"
   | "final"
+  | "debug"
   | string;
+
+export type AgentIntentName =
+  | "chat"
+  | "status"
+  | "install"
+  | "setup"
+  | "run"
+  | "diagnose"
+  | "repair"
+  | "configure_channel"
+  | "verify"
+  | "implement"
+  | "unknown";
+
+export type AgentIntentMode = "quick" | "operator" | "diagnostic" | "deep" | "background-review";
+export type AgentIntentReasoningEffort = "low" | "medium" | "high";
+export type AgentExpectedDuration = "instant" | "short" | "long" | "waiting_user";
+
+export interface AgentIntent {
+  intent: AgentIntentName;
+  target?: JsonObject;
+  mode: AgentIntentMode;
+  reasoning_effort: AgentIntentReasoningEffort;
+  allowed_tool_profile: AgentIntentMode;
+  requires_user_input: boolean;
+  expected_duration: AgentExpectedDuration;
+  reason: string;
+}
+
+export interface AgentPolicyDecision {
+  action: "allow" | "ask" | "deny";
+  reason: string;
+  scope: string;
+  approval_id?: string;
+}
 
 export interface AgentRunRecord {
   run_id: string;

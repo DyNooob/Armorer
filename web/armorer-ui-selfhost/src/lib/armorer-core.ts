@@ -323,6 +323,18 @@ export async function steerAgentRunPayload(runId: string, body: Record<string, u
   });
 }
 
+export async function approveAgentRunPayload(runId: string, body: Record<string, unknown>) {
+  const { approveActiveArmorerRunAction } = await import("@armorer/agent-flue");
+  return approveActiveArmorerRunAction({
+    configDir: coreStorage().paths.configDir,
+    runId,
+    approvalId: String(body.approval_id || body.approvalId || "").trim(),
+    toolName: String(body.tool_name || body.toolName || "").trim(),
+    scope: String(body.scope || "once").trim(),
+    decision: String(body.decision || "approve").trim(),
+  });
+}
+
 export async function learningProposalsPayload(searchParams: URLSearchParams) {
   const { listLearningProposals } = await import("@armorer/agent-flue");
   const status = String(searchParams.get("status") || "pending").trim() as "pending" | "applied" | "dismissed" | "all";
@@ -1026,9 +1038,11 @@ export async function chatPayload(body: Record<string, unknown>) {
   const history = chatHistoryLines(body.history);
   const displayText = String(body.displayText || prompt).trim();
   const intentLines = installIntentLines(body.intent);
+  const actionResponse = recordValue(body.actionResponse);
   const effectivePrompt = [
     ...intentLines,
     history.length ? `Recent redacted Manager transcript:\n${history.join("\n")}` : "",
+    actionResponse ? `Structured UI action response:\n${JSON.stringify(actionResponse)}` : "",
     secret
       ? [
           `Sensitive input supplied for ${secret.label}.`,
@@ -1057,7 +1071,9 @@ export async function chatPayload(body: Record<string, unknown>) {
   });
   const sessionMetadata = JSON.parse(JSON.stringify({
     ...(recordValue(body.intent) || {}),
+    ...(actionResponse ? { action_response: actionResponse } : {}),
     surface,
+    display_text: displayText,
     recovery_run_id: recoveryRunId
   }));
   const startRun = () => harness.startRun({
@@ -1186,7 +1202,10 @@ export async function chatPayload(body: Record<string, unknown>) {
       { role: "user", text: redactLikelySecrets(displayText, secret?.value || "") },
       { role: "assistant", text: message },
     ],
-    metadata: JSON.parse(JSON.stringify(recordValue(body.intent) || {})),
+    metadata: JSON.parse(JSON.stringify({
+      ...(recordValue(body.intent) || {}),
+      ...(actionResponse ? { action_response: actionResponse } : {}),
+    })),
   });
   const recoveryEvents = armorerRecoveryEnabled()
     ? await recoveryEventsForRun(recoveryRunId, storage.paths.configDir).catch(() => [])

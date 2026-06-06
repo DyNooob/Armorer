@@ -69,10 +69,13 @@ type ChatMessage = {
 type UiAction = {
   type: string;
   run_id?: string;
+  approval_id?: string;
+  tool_name?: string;
+  scope?: string;
   message?: string;
   prompt?: string;
-  options?: Array<string | { title?: string; label?: string; value?: string; description?: string }>;
-  choices?: Array<string | { title?: string; label?: string; value?: string; description?: string }>;
+  options?: Array<string | { id?: string; title?: string; label?: string; value?: string; description?: string }>;
+  choices?: Array<string | { id?: string; title?: string; label?: string; value?: string; description?: string }>;
   sensitive?: boolean;
   title?: string;
   summary?: string;
@@ -87,6 +90,7 @@ type UiAction = {
 
 type UiActionChoice = {
   key: string;
+  id?: string;
   label: string;
   value: string;
   description?: string;
@@ -102,6 +106,7 @@ type ChatIntent = {
 type SendManagerPromptOptions = {
   displayText?: string;
   intent?: ChatIntent;
+  actionResponse?: Record<string, unknown>;
   sensitiveInput?: {
     label: string;
     value: string;
@@ -572,7 +577,7 @@ function normalizeActionType(action: UiAction | null): string {
 
 function isPendingUiAction(action: UiAction | null | undefined): action is UiAction {
   const type = normalizeActionType(action || null);
-  return ["text_input", "secret_input", "select", "choice", "confirm", "setup_review"].includes(type);
+  return ["text_input", "secret_input", "select", "choice", "confirm", "setup_review", "answer_agent_question", "approve_agent_action"].includes(type);
 }
 
 function actionMessage(action: UiAction | null): string {
@@ -601,13 +606,15 @@ function actionChoices(action: UiAction | null): UiActionChoice[] {
       ? entry.trim()
       : String(entry.value || entry.label || entry.title || "").trim();
     const description = typeof entry === "string" ? "" : String(entry.description || "").trim();
+    const id = typeof entry === "string" ? "" : String(entry.id || "").trim();
     if (!label || !value) return;
 
     const dedupeKey = `${label}\u0000${value}`;
     if (seen.has(dedupeKey)) return;
     seen.add(dedupeKey);
     choices.push({
-      key: choiceKey(label, value, index),
+      key: id || choiceKey(label, value, index),
+      ...(id ? { id } : {}),
       label,
       value,
       ...(description ? { description } : {}),
@@ -615,6 +622,31 @@ function actionChoices(action: UiAction | null): UiActionChoice[] {
   });
 
   return choices;
+}
+
+function uiActionFromPermissionEvent(event: AgentRunEventPayload): UiAction | null {
+  if (event.category !== "permission") return null;
+  const payload = event.payload || {};
+  const action = String(payload.action || "").trim();
+  if (action !== "ask") return null;
+  const runId = String(event.run_id || payload.run_id || "").trim();
+  const approvalId = String(payload.approval_id || "").trim();
+  const toolName = String(payload.tool_name || payload.toolName || "").trim();
+  const message = String(payload.reason || event.message || "Armorer needs approval before continuing.").trim();
+  if (!runId || (!approvalId && !toolName)) return null;
+  return {
+    type: "approve_agent_action",
+    run_id: runId,
+    approval_id: approvalId,
+    tool_name: toolName,
+    scope: String(payload.scope || "").trim(),
+    message,
+    choices: [
+      { title: "Approve once", value: "once", description: "Allow this action one time." },
+      { title: "Approve for run", value: "run", description: "Allow this same action during this run." },
+      { title: "Deny", value: "deny", description: "Do not run this action." },
+    ],
+  };
 }
 
 function redactedHistory(messages: ChatMessage[]) {
@@ -632,17 +664,32 @@ function agentRunProgressLine(event: AgentRunEventPayload): string {
   const message = String(event.message || "").trim();
   const payload = event.payload && typeof event.payload === "object" ? event.payload : {};
   const result = payload.result && typeof payload.result === "object" ? payload.result as Record<string, unknown> : {};
+  const toolJson = toolResultJson(result);
   const toolName = String(payload.toolName || payload.tool_name || "").trim();
-  const jobId = String(payload.job_id || result.job_id || "").trim();
-  const jobType = String(payload.job_type || result.job_type || result.type || "").trim();
-  const agent = String(payload.agent || result.agent || "").trim();
-  const status = String(payload.status || result.status || "").trim().toLowerCase();
-  const isError = Boolean(payload.isError || result.error || result.ok === false);
+  const jobId = String(payload.job_id || result.job_id || toolJson.job_id || "").trim();
+  const jobType = String(payload.job_type || result.job_type || result.type || toolJson.job_type || toolJson.type || "").trim();
+  const agent = String(payload.agent || result.agent || toolJson.agent || "").trim();
+  const status = String(payload.status || result.status || toolJson.status || "").trim().toLowerCase();
+  const isError = Boolean(payload.isError || result.error || result.ok === false || toolJson.ok === false || ["failed", "stale", "cancelled"].includes(status));
 
+  if (category === "activity") return message || "Armorer is working.";
+  if (category === "permission") {
+    const action = String(payload.action || result.action || "").trim();
+    if (action === "ask") return message || "Armorer needs approval before continuing.";
+    if (action === "deny") return message || "Armorer blocked an unsafe action.";
+    return "";
+  }
+  if (category === "question") return message || "Armorer needs input before continuing.";
+  if (category === "tool") return message || (toolName ? `${humanToolName(toolName)} finished.` : "Finished a tool step.");
+  if (category === "tool_failed") return message || (toolName ? `${humanToolName(toolName)} needs attention.` : "A tool step needs attention.");
+  if (category === "job") return message || "Job status changed.";
+  if (category === "repair") return message || "Trying the smallest safe repair.";
   if (category === "transport_error") return message || "Flue transport failed.";
-  if (category === "debug") return agentRunDebugLine(event);
+  if (category === "debug") return "";
   if (category === "tool_start") return toolStartLine(toolName);
   if (category === "tool_result") {
+    if (toolName === "armorer_job_wait" && ["failed", "stale", "cancelled"].includes(status)) return `Job needs attention: ${status}${jobId ? ` (${jobId})` : ""}.`;
+    if (toolName === "armorer_job_wait" && ["completed", "done"].includes(status)) return `Job completed${jobId ? `: ${jobId}` : ""}.`;
     if (toolName === "armorer_job_wait" && isError) return "Still checking job progress.";
     if (isError) return `${humanToolName(toolName)} needs attention.`;
     if (jobId) return `Started ${humanJobType(jobType)}${agent ? ` for ${agent}` : ""}; tracking job ${jobId}.`;
@@ -656,7 +703,7 @@ function agentRunProgressLine(event: AgentRunEventPayload): string {
     if (/\bfailed\b|\bstale\b|\bcancelled\b/i.test(readable)) return `Job needs attention: ${readable}.`;
     return `Still working: ${readable}.`;
   }
-  if (category === "repair_attempt") return message || "Trying a bounded repair.";
+  if (category === "repair_attempt") return message || "Trying the smallest safe repair.";
   if (category === "verification") return message || "Verifying the result.";
   if (category === "diagnosis") return firstSentence(message) || "Diagnosed the failure and chose the next repair step.";
   if (category === "status_change") {
@@ -664,17 +711,25 @@ function agentRunProgressLine(event: AgentRunEventPayload): string {
     if (/monitoring linked armorer jobs/i.test(message)) return "Watching the Armorer job until it finishes.";
     if (/starting flue session/i.test(message)) return "Starting the Armorer Agent run.";
     if (/repair attempt/i.test(message)) return message;
+    if (status === "waiting_permission") return message || "Armorer needs approval before continuing.";
+    if (status === "needs_attention") return message || "Armorer needs new evidence or user input before continuing.";
+    if (status === "verifying") return message || "Verifying the requested outcome.";
     return "";
   }
   return "";
 }
 
-function agentRunDebugLine(event: AgentRunEventPayload): string {
-  const payload = event.payload && typeof event.payload === "object" ? event.payload : {};
-  const stage = String(payload.stage || "").trim();
-  const message = String(event.message || "").trim();
-  if (!stage) return message ? `Debug: ${message}` : "Recorded debug details.";
-  return `Debug: ${stage.replace(/_/g, " ")}.`;
+function toolResultJson(result: Record<string, unknown>): Record<string, unknown> {
+  const content = Array.isArray(result.content) ? result.content : [];
+  const first = content.find((entry) => entry && typeof entry === "object" && typeof (entry as Record<string, unknown>).text === "string") as Record<string, unknown> | undefined;
+  const text = String(first?.text || "").trim();
+  if (!text || (!text.startsWith("{") && !text.startsWith("["))) return {};
+  try {
+    const parsed = JSON.parse(text);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {};
+  } catch {
+    return {};
+  }
 }
 
 function agentRunDiagnosticDetail(event: AgentRunEventPayload): string {
@@ -690,7 +745,7 @@ function agentRunThinkingLine(event: AgentRunEventPayload): string {
   const payload = event.payload && typeof event.payload === "object" ? event.payload : {};
   const type = String(payload.type || "").trim();
   if (type === "thinking_start") return "Analyzing the request and choosing the next step.";
-  if (type === "thinking_end") return "Finished that reasoning step.";
+  if (type === "thinking_end") return "";
   if (type === "thinking_delta") return "";
   return "Thinking through the next step.";
 }
@@ -832,6 +887,7 @@ export function AgentHome() {
   const selectedThread = selectedAgent ? agentThreads[selectedAgent.alias] : null;
   const isOpenClawSurface = selectedSurface === "openclaw" || selectedSurface.toLowerCase() === "agent:openclaw" || String(selectedAgent?.agent_id || "").toLowerCase() === "openclaw";
   const activeJobs = (jobsPayload?.jobs || []).filter((job) => ["queued", "running"].includes(String(job.status || "").toLowerCase()));
+  const attentionJobs = (jobsPayload?.jobs || []).filter((job) => ["failed", "stale", "cancelled", "needs_attention"].includes(String(job.status || "").toLowerCase()));
   const pendingAction = sessionId ? managerPendingActions[sessionId] || null : null;
   const actionLabel = normalizeActionType(pendingAction);
   const actionOptions = actionChoices(pendingAction);
@@ -1568,6 +1624,11 @@ export function AgentHome() {
       stop();
       setManagerSessionBusy(targetSessionId, false);
       setManagerSessionActiveRun(targetSessionId, null);
+      updateManagerSessionMessages(targetSessionId, (messages) => messages.map((message) => (
+        message.kind === "workstream" && !message.done
+          ? { ...message, done: true }
+          : message
+      )), { persist: false });
       void loadOperationalContext();
     };
     activeRunWatchers.current.set(id, stop);
@@ -1640,6 +1701,11 @@ export function AgentHome() {
         if (progress) appendProgress(progress, agentRunDiagnosticDetail(event));
         return;
       }
+      const permissionAction = uiActionFromPermissionEvent(event);
+      if (permissionAction) {
+        setManagerSessionAction(targetSessionId, permissionAction);
+        updateWorkstream("Waiting for approval.", true);
+      }
       if (category === "final") {
         const runtimeNotice = codexSessionRuntimeNotice(message);
         if (runtimeNotice) {
@@ -1648,7 +1714,8 @@ export function AgentHome() {
           window.setTimeout(finish, 0);
           return;
         }
-        updateWorkstream("Finished.", true);
+        const status = String(event.payload?.status || "").toLowerCase();
+        updateWorkstream(status === "waiting_permission" ? "Waiting for approval." : "Finished.", true);
         if (!assistantTextSoFar.trim() || message.length > assistantTextSoFar.trim().length) {
           assistantTextSoFar = message;
           updateAssistantStream(message);
@@ -1782,6 +1849,7 @@ export function AgentHome() {
           runId: recoveryRunId,
           history: redactedHistory(history),
           ...(options.intent ? { intent: options.intent } : {}),
+          ...(options.actionResponse ? { actionResponse: options.actionResponse } : {}),
           ...(options.sensitiveInput ? { sensitiveInput: options.sensitiveInput } : {}),
         }),
       }, { token, onTokenChange: setToken });
@@ -1897,6 +1965,89 @@ export function AgentHome() {
         return next;
       });
     }
+  };
+
+  const submitPendingActionChoice = async (action: UiAction, choice: UiActionChoice) => {
+    const target = sessionIdRef.current || sessionId;
+    if (!target) return;
+    const actionType = normalizeActionType(action);
+    const displayText = `${actionType === "approve_agent_action" ? "Permission" : "UI selection"}: ${choice.label}`;
+    setManagerSessionAction(target, null);
+    if (actionType === "approve_agent_action") {
+      const runId = String(action.run_id || managerActiveRunIds[target] || "").trim();
+      if (!runId) {
+        updateManagerSessionMessages(target, (messages) => [...messages, { role: "system", text: "Armorer could not find the run that requested approval." }], { persist: false });
+        return;
+      }
+      try {
+        const decision = choice.value === "deny" ? "deny" : "approve";
+        const res = await authorizedFetch(`/api/agent-runs/${encodeURIComponent(runId)}/approve`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            approval_id: action.approval_id || "",
+            tool_name: action.tool_name || "",
+            scope: choice.value === "run" ? "run" : "once",
+            decision,
+          }),
+        }, { token, onTokenChange: setToken });
+        const data = await safeJsonResponse<{ ok?: boolean; message?: string }>(res, "Approval request failed.");
+        if (!res.ok || data?.ok === false) throw new Error(data?.message || "Approval request failed.");
+        updateManagerSessionMessages(target, (messages) => [
+          ...messages,
+          { role: "user", text: displayText },
+          { role: "system", text: data?.message || "Permission response recorded." },
+        ], { persist: false, forceScroll: true });
+        if (decision === "approve") {
+          void sendManagerPrompt("Structured permission approval continuation.", {
+            displayText: "Continuing after permission approval.",
+            intent: { type: "ui_action_response" },
+            actionResponse: {
+              type: action.type,
+              decision,
+              run_id: runId,
+              approval_id: action.approval_id || "",
+              tool_name: action.tool_name || "",
+              scope: choice.value === "run" ? "run" : "once",
+              choice_id: choice.id || choice.key,
+              choice_value: choice.value,
+              choice_label: choice.label,
+            },
+            appendUserMessage: false,
+          });
+        }
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : "Approval request failed.";
+        updateManagerSessionMessages(target, (messages) => [...messages, { role: "system", text: detail }], { persist: false });
+      }
+      return;
+    }
+    void sendManagerPrompt("Structured UI action response.", {
+      displayText,
+      intent: { type: "ui_action_response" },
+      actionResponse: {
+        type: action.type,
+        choice_id: choice.id || choice.key,
+        choice_value: choice.value,
+        choice_label: choice.label,
+      },
+    });
+  };
+
+  const submitPendingConfirmation = (action: UiAction, accepted: boolean) => {
+    const target = sessionIdRef.current || sessionId;
+    if (!target) return;
+    setManagerSessionAction(target, null);
+    void sendManagerPrompt("Structured UI action response.", {
+      displayText: `UI confirmation: ${accepted ? "yes" : "no"}`,
+      intent: { type: "ui_action_response" },
+      actionResponse: {
+        type: action.type,
+        accepted,
+        choice_id: accepted ? actionChoices(action)[0]?.id || actionChoices(action)[0]?.key || "confirm" : actionChoices(action)[1]?.id || actionChoices(action)[1]?.key || "cancel",
+        choice_value: accepted ? "confirm" : "cancel",
+      },
+    });
   };
 
   useEffect(() => {
@@ -2223,7 +2374,7 @@ export function AgentHome() {
     { label: "Model", value: status?.llm?.provider || "unconfigured", ok: Boolean(status?.llm?.credential_present || vaultRuntime?.model?.ready) },
     { label: "Gateway", value: vaultRuntime?.gateway?.status || "unknown", ok: Boolean(vaultRuntime?.gateway?.ready) },
     { label: "Channel", value: status?.channels?.runtime?.live_adapters?.join(", ") || "none", ok: Boolean(status?.channels?.runtime?.started) },
-    { label: "Jobs", value: `${activeJobs.length} active`, ok: activeJobs.length === 0, warn: activeJobs.length > 0 },
+    { label: "Jobs", value: attentionJobs.length ? `${attentionJobs.length} attention` : `${activeJobs.length} active`, ok: activeJobs.length === 0 && attentionJobs.length === 0, warn: activeJobs.length > 0 || attentionJobs.length > 0 },
     { label: "Action", value: pendingAction ? "waiting" : "clear", ok: !pendingAction, warn: Boolean(pendingAction) },
   ];
 
@@ -2245,7 +2396,7 @@ export function AgentHome() {
               {runtimeNotice ? <RuntimeNoticeBanner notice={runtimeNotice} onClose={() => setRuntimeNotice(null)} /> : null}
               {showSetupBanner ? <SetupBanner /> : null}
               {managerMessages.map((message, index) => (
-                <MessageEvent key={`manager-${message.role}-${index}`} message={message} speaker={message.role === "user" ? "You" : message.role === "assistant" ? "Armorer" : "System"} />
+                <MessageEvent key={`manager-${message.role}-${index}`} message={message} speaker={message.role === "user" ? "You" : message.role === "assistant" ? "Armorer" : "System"} forceDoneWorkstream={!managerBusy} />
               ))}
             </>
           )}
@@ -2256,21 +2407,20 @@ export function AgentHome() {
               actionPrompt={actionPrompt}
               actionOptions={actionOptions}
               onSelect={(choice) => {
-                setManagerSessionAction(sessionIdRef.current || sessionId, null);
-                void sendManagerPrompt(`UI setup selection: ${choice.label}`, {
-                  displayText: `UI selection: ${choice.label}`,
-                });
+                void submitPendingActionChoice(pendingAction, choice);
               }}
               onConfirm={(accepted) => {
-                setManagerSessionAction(sessionIdRef.current || sessionId, null);
-                void sendManagerPrompt(`UI setup confirmation: ${accepted ? "yes" : "no"}`, {
-                  displayText: `UI confirmation: ${accepted ? "yes" : "no"}`,
-                });
+                submitPendingConfirmation(pendingAction, accepted);
               }}
               onSecretSubmit={(value) => {
                 setManagerSessionAction(sessionIdRef.current || sessionId, null);
                 void sendManagerPrompt(`Sensitive value provided for: ${actionPrompt}`, {
                   displayText: `${actionPrompt}\n[secret provided]`,
+                  intent: { type: "ui_action_response" },
+                  actionResponse: {
+                    type: pendingAction.type,
+                    sensitive_label: actionPrompt,
+                  },
                   sensitiveInput: { label: actionPrompt, value },
                 });
               }}
@@ -2481,6 +2631,7 @@ export function AgentHome() {
           vaultRuntime={vaultRuntime}
           jobsPayload={jobsPayload}
           activeJobs={activeJobs}
+          attentionJobs={attentionJobs}
           alertItems={alertItems}
           runtimeEvents={runtimeEvents}
           selectedSurface={selectedSurface}
@@ -3283,9 +3434,9 @@ function MarkdownMessage({ text, darkText = false }: { text: string; darkText?: 
   );
 }
 
-function MessageEvent({ message, speaker }: { message: ChatMessage; speaker: string }) {
+function MessageEvent({ message, speaker, forceDoneWorkstream = false }: { message: ChatMessage; speaker: string; forceDoneWorkstream?: boolean }) {
   if (message.kind === "recovery") return <RecoveryCapsule runId={message.recoveryRunId || ""} initialChain={message.recoveryChain} />;
-  if (message.kind === "workstream") return <WorkstreamDisclosure message={message} />;
+  if (message.kind === "workstream") return <WorkstreamDisclosure message={forceDoneWorkstream ? { ...message, done: true } : message} />;
   if (message.kind === "thinking") return <ThinkingDisclosure message={message} />;
   if (message.role === "system") return <SystemDisclosure message={message} />;
 
@@ -3324,6 +3475,7 @@ function WorkstreamDisclosure({ message }: { message: ChatMessage }) {
   const current = String(message.text || "Armorer is working.").trim();
   const details = String(message.details || current).trim();
   const done = Boolean(message.done);
+  const label = done ? (/\b(waiting|approval|input)\b/i.test(current) ? "Waiting" : "Done") : "Working";
 
   return (
     <div className="flex justify-start">
@@ -3338,7 +3490,7 @@ function WorkstreamDisclosure({ message }: { message: ChatMessage }) {
             {done ? <CheckCircle2 className="h-3.5 w-3.5" /> : <LoaderCircle className="h-3.5 w-3.5 animate-spin" />}
           </span>
           <span className="min-w-0 flex-1">
-            <span className="block text-xs font-semibold uppercase tracking-[0.18em] text-emerald-300/70">{done ? "Done" : "Working"}</span>
+            <span className="block text-xs font-semibold uppercase tracking-[0.18em] text-emerald-300/70">{label}</span>
             <span className="block truncate text-sm text-zinc-200">{current}</span>
           </span>
           <ChevronDown className={`h-4 w-4 shrink-0 text-zinc-500 transition ${open ? "rotate-180" : ""}`} />
@@ -3442,7 +3594,8 @@ function PendingActionPanel({
 }) {
   const [secretValue, setSecretValue] = useState("");
   const isSetupReview = actionLabel === "setup_review";
-  const isChoice = (actionLabel === "select" || actionLabel === "choice") && actionOptions.length > 0;
+  const isPermission = actionLabel === "approve_agent_action";
+  const isChoice = (actionLabel === "select" || actionLabel === "choice" || actionLabel === "answer_agent_question" || isPermission) && actionOptions.length > 0;
   const isSecret = actionLabel === "secret_input";
   const reviewItems: Array<{ label?: string; value?: string; status?: string }> = Array.isArray(action.items)
     ? action.items
@@ -3454,7 +3607,7 @@ function PendingActionPanel({
     <div className="rounded-3xl border border-emerald-500/25 bg-emerald-500/10 p-5">
       <div className="flex items-center gap-2 text-xs uppercase tracking-[0.22em] text-emerald-200">
         <PanelRight className="h-4 w-4" />
-        {isSetupReview ? "Setup review" : "Pending action"}
+        {isSetupReview ? "Setup review" : isPermission ? "Permission request" : "Pending action"}
       </div>
       <p className="mt-3 whitespace-pre-wrap text-sm leading-6 text-emerald-50">{actionPrompt}</p>
       {isSetupReview ? (
@@ -3705,6 +3858,7 @@ function ContextInspector({
   vaultRuntime,
   jobsPayload,
   activeJobs,
+  attentionJobs,
   alertItems,
   runtimeEvents,
   selectedSurface,
@@ -3736,6 +3890,7 @@ function ContextInspector({
   vaultRuntime: VaultRuntimePayload | null;
   jobsPayload: JobsPayload | null;
   activeJobs: JobPayload[];
+  attentionJobs: JobPayload[];
   alertItems: AlertItem[];
   runtimeEvents: RuntimeEventPayload[];
   selectedSurface: string;
@@ -3753,7 +3908,8 @@ function ContextInspector({
   onAskAboutAlert: (alert: AlertItem) => void;
   onAskAboutRuntimeEvent: (event: RuntimeEventPayload) => void;
 }) {
-  const quickJobs = activeJobs.length ? activeJobs.slice(0, 3) : (jobsPayload?.jobs || []).slice(0, 3);
+  const quickJobs = activeJobs.length ? activeJobs.slice(0, 3) : attentionJobs.length ? attentionJobs.slice(0, 3) : (jobsPayload?.jobs || []).slice(0, 3);
+  const jobsSummary = attentionJobs.length ? `${attentionJobs.length} attention` : `${activeJobs.length} active`;
 
   return (
     <>
@@ -3840,7 +3996,7 @@ function ContextInspector({
             <div className="grid gap-2">
               <button type="button" onClick={() => setMode("activity")} className="flex w-full min-w-0 items-center justify-between gap-3 rounded-2xl border border-zinc-800 bg-zinc-950/65 px-3 py-3 text-left transition hover:border-emerald-500/30 hover:bg-zinc-900">
                 <span className="min-w-0 text-sm font-medium text-zinc-200">Jobs</span>
-                <span className="shrink-0 text-sm text-zinc-400">{activeJobs.length} active</span>
+                <span className={`shrink-0 text-sm ${attentionJobs.length ? "text-amber-200" : "text-zinc-400"}`}>{jobsSummary}</span>
               </button>
               <button type="button" onClick={() => setMode("activity")} className="flex w-full min-w-0 items-center justify-between gap-3 rounded-2xl border border-zinc-800 bg-zinc-950/65 px-3 py-3 text-left transition hover:border-amber-500/35 hover:bg-zinc-900">
                 <span className="min-w-0 text-sm font-medium text-zinc-200">Alerts</span>

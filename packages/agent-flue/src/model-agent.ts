@@ -89,13 +89,16 @@ import type { AgentRunJobLink, CoreResponse, JobRecord, JsonObject, JsonValue } 
 
 import {
   activeArmorerRunStatus,
+  approveActiveArmorerRunAction,
   clearActiveArmorerRun,
+  consumeAgentRunApproval,
   interruptActiveArmorerRun,
   latestArmorerRunSteering,
   registerActiveArmorerRun,
   steerActiveArmorerRun
 } from "./active-runs.js";
-import { selectAgentMode, toolNamesForAgentMode, type AgentMode, type AgentModeName, type AgentThinkingLevel } from "./agent-mode.js";
+import { evaluateAgentPolicy, policyEventPayload } from "./agent-policy.js";
+import { routeAgentIntent, selectAgentMode, toolNamesForAgentMode, type AgentMode, type AgentModeName, type AgentThinkingLevel } from "./agent-mode.js";
 import type { FlueFallbackAgent, FlueHarnessTurn } from "./index.js";
 import {
   applyLearningProposal,
@@ -112,7 +115,9 @@ const execFileAsync = promisify(execFile);
 export {
   activeArmorerRunStatus,
   applyLearningProposal,
+  approveActiveArmorerRunAction,
   clearActiveArmorerRun,
+  consumeAgentRunApproval,
   createLearningProposal,
   dismissLearningProposal,
   interruptActiveArmorerRun,
@@ -125,6 +130,8 @@ export {
   toolNamesForAgentMode
 };
 export type { AgentMode, AgentModeName, AgentThinkingLevel, LearningProposal };
+export { evaluateAgentPolicy } from "./agent-policy.js";
+export { routeAgentIntent } from "./agent-mode.js";
 
 type ProviderConfig = {
   provider: string;
@@ -217,6 +224,7 @@ const FLUE_PROVIDER_MAP: Record<string, string> = {
 };
 
 const PROMPT_STALL_ERROR = "armorer_flue_prompt_stalled";
+const pausedAgentRunStatuses = new Set(["waiting_permission", "waiting_input", "waiting_for_user", "needs_attention"]);
 
 export function armorerFlueProviderFor(provider: string): string {
   const normalized = String(provider || "").trim().toLowerCase();
@@ -338,14 +346,16 @@ export function flueBuiltinToolNames(): string[] {
 }
 
 export function flueSandboxForAgentMode(mode: AgentMode): "empty" | "local" {
-  return mode.toolset === "research" || mode.toolset === "deep" ? "local" : "empty";
+  return mode.toolset === "diagnostic" || mode.toolset === "research" || mode.toolset === "deep" ? "local" : "empty";
 }
 
 export function flueBuiltinToolAllowedForAgentMode(mode: AgentMode, toolName: string): boolean {
   const normalized = String(toolName || "").trim();
   if (!(FLUE_BUILTIN_TOOL_NAMES as readonly string[]).includes(normalized)) return true;
-  if (normalized === "task") return mode.toolset === "research" || mode.toolset === "deep";
-  return flueSandboxForAgentMode(mode) === "local";
+  if (normalized === "task") return mode.toolset === "diagnostic" || mode.toolset === "research" || mode.toolset === "deep";
+  if (normalized === "read" || normalized === "grep") return mode.toolset === "diagnostic" || mode.toolset === "research" || mode.toolset === "deep";
+  if (normalized === "glob") return mode.toolset === "research" || mode.toolset === "deep";
+  return false;
 }
 
 export function linkedJobFromToolResult(value: unknown): { jobId: string; jobType: string; agent: string } | null {
@@ -373,13 +383,17 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
     const config = await this.providerConfig();
     const validation = this.validateProviderConfig(config);
     if (validation) return validation;
+    const routed = routeAgentIntent(String(turn.session.metadata?.display_text || turn.session.metadata?.displayText || turn.prompt), turn.session.metadata || {});
+    if (turn.session.source === "web" && Boolean(turn.session.metadata?.display_text || turn.session.metadata?.displayText) && routed.mode === "quick" && routed.expected_duration === "instant") {
+      return this.runPrompt(turn, { skipBackgroundReview: true });
+    }
 
     const run = createAgentRun({
       configDir: this.storage.paths.configDir,
       surface: turn.session.source === "web" ? String(turn.session.metadata?.surface || "manager") : turn.session.source,
       sessionId: turn.session.id,
       prompt: turn.prompt,
-      metadata: turn.session.metadata
+      metadata: { ...(turn.session.metadata || {}), intent: routed as unknown as JsonValue }
     });
 
     void this.runAutonomous(turn, run.run_id).catch((error) => {
@@ -403,11 +417,11 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
 
     return {
       status: "running",
-      message: "Armorer Agent is working. Live progress is available in the workstream.",
+      message: "Armorer Agent started. Follow the workstream for live progress.",
       ui_action: {
         type: "track_agent_run",
         run_id: run.run_id,
-        message: "Tracking autonomous Armorer Agent run."
+        message: "Live progress is available."
       },
       data: { run_id: run.run_id }
     };
@@ -419,6 +433,13 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
 
   private async runAutonomous(turn: FlueHarnessTurn, runId: string): Promise<void> {
     updateAgentRun({ configDir: this.storage.paths.configDir, runId, status: "running", message: "Starting Flue session." });
+    appendAgentRunEvent({
+      configDir: this.storage.paths.configDir,
+      runId,
+      category: "activity",
+      message: "Starting Armorer Agent.",
+      payload: {}
+    });
     const first = await this.runPrompt(turn, { runId });
     if (first.status === "model_unconfigured" || (first.status === "flue_error" && !(readAgentRun(runId, { configDir: this.storage.paths.configDir })?.jobs || []).length)) {
       updateAgentRun({
@@ -435,6 +456,27 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
 
     const monitored = await this.monitorLinkedJobs(turn, runId);
     if (monitored) return;
+
+    const current = readAgentRun(runId, { configDir: this.storage.paths.configDir });
+    if (current && pausedAgentRunStatuses.has(String(current.status || "").toLowerCase())) {
+      const finalPayload = recordLike(first.data);
+      updateAgentRun({
+        configDir: this.storage.paths.configDir,
+        runId,
+        status: current.status,
+        message: first.message,
+        finalMessage: first.message,
+        completed: true
+      });
+      appendAgentRunEvent({
+        configDir: this.storage.paths.configDir,
+        runId,
+        category: "final",
+        message: first.message,
+        payload: { ...finalPayload, status: current.status }
+      });
+      return;
+    }
 
     updateAgentRun({
       configDir: this.storage.paths.configDir,
@@ -855,12 +897,11 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
   private async monitorLinkedJobs(turn: FlueHarnessTurn, runId: string): Promise<boolean> {
     const pollMs = Math.max(500, this.options.supervisorPollMs ?? Number(process.env.ARMORER_AGENT_SUPERVISOR_POLL_MS || 1500));
     const stuckJobMs = Math.max(0, Number(process.env.ARMORER_AGENT_STUCK_JOB_SECONDS || 10 * 60) * 1000);
-    // Cap consecutive repair attempts per failed job to prevent infinite loops.
-    // When repairs are vacuous (no new job started), escalate to the user.
-    const maxRepairsPerJob = Math.max(1, Number(process.env.ARMORER_AGENT_MAX_REPAIRS_PER_JOB || 3));
+    const maxNoProgressRepairs = Math.max(1, Number(process.env.ARMORER_AGENT_MAX_NO_PROGRESS_REPAIRS || 2));
     const seen = new Map<string, string>();
     const lastChangedAt = new Map<string, number>();
     let consecutiveRepairsForSameJob = 0;
+    let consecutiveNoProgressRepairs = 0;
     let lastRepairedJobId = "";
 
     while (true) {
@@ -944,10 +985,9 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
           continue;
         }
 
-        // Escalate to the user when repairs have not converged.
-        if (consecutiveRepairsForSameJob > maxRepairsPerJob) {
-          const message = `Repair for job ${failedJobId} did not converge after ${maxRepairsPerJob} attempt(s). The agent needs user input to continue. Check armorer_app_runtime_log for the affected app and review the diagnosis above.`;
-          updateAgentRun({ configDir: this.storage.paths.configDir, runId, status: "needs_user", message, finalMessage: message, completed: true });
+        if (consecutiveNoProgressRepairs >= maxNoProgressRepairs) {
+          const message = `Repair for job ${failedJobId} is not making progress. The agent needs a specific user action or new evidence before retrying.`;
+          updateAgentRun({ configDir: this.storage.paths.configDir, runId, status: "needs_attention", message, finalMessage: message, completed: true });
           appendAgentRunEvent({ configDir: this.storage.paths.configDir, runId, category: "final", message, payload: job ? compactJobForTool(job) : { job_id: failedJobId } });
           return true;
         }
@@ -970,16 +1010,27 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
         const jobCountBefore = run?.jobs?.length ?? 0;
         const repair = await this.runPrompt(turn, {
           runId,
-          overridePrompt: repairPrompt(failedJobId, job ? compactJobForTool(job) : { job_id: failedJobId }, consecutiveRepairsForSameJob, maxRepairsPerJob)
+          overridePrompt: repairPrompt(failedJobId, job ? compactJobForTool(job) : { job_id: failedJobId }, consecutiveRepairsForSameJob)
         });
         appendAgentRunEvent({ configDir: this.storage.paths.configDir, runId, category: "diagnosis", message: repair.message, payload: repair.data || {} });
 
-        // If the repair was vacuous (no new job started), count it immediately
-        // toward the cap so we don't wait another full loop iteration.
         const runAfterRepair = readAgentRun(runId, { configDir: this.storage.paths.configDir });
         const jobCountAfter = runAfterRepair?.jobs?.length ?? 0;
         if (jobCountAfter <= jobCountBefore) {
-          consecutiveRepairsForSameJob = Math.max(consecutiveRepairsForSameJob, maxRepairsPerJob);
+          consecutiveNoProgressRepairs++;
+          appendAgentRunEvent({
+            configDir: this.storage.paths.configDir,
+            runId,
+            category: "repair",
+            message: `Repair attempt ${nextAttempt} did not start a new tracked job.`,
+            payload: {
+              failed_job_id: failedJobId,
+              no_progress_repairs: consecutiveNoProgressRepairs,
+              max_no_progress_repairs: maxNoProgressRepairs
+            }
+          });
+        } else {
+          consecutiveNoProgressRepairs = 0;
         }
 
         await sleep(pollMs);
@@ -987,6 +1038,14 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
       }
 
       if (!active) {
+        updateAgentRun({ configDir: this.storage.paths.configDir, runId, status: "verifying", message: "Verifying the requested outcome." });
+        appendAgentRunEvent({
+          configDir: this.storage.paths.configDir,
+          runId,
+          category: "verification",
+          message: "Verifying the requested outcome.",
+          payload: { linked_jobs: jobSnapshots.length }
+        });
         const verify = await this.runPrompt(turn, {
           runId,
           overridePrompt: [
@@ -1930,11 +1989,14 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
           draft: Type.Optional(Type.Any()),
           user_confirmed_review: Type.Optional(Type.Boolean())
         }),
-        execute: async (args) => this.toolResult(await this.setupWorkflow(
-          requiredArg(args, "agent"),
-          recordArg(args, "draft"),
-          booleanArg(args, "user_confirmed_review", false)
-        ), runId)
+        execute: async (args) => {
+          const result = await this.setupWorkflow(
+            requiredArg(args, "agent"),
+            recordArg(args, "draft"),
+            booleanArg(args, "user_confirmed_review", false)
+          );
+          return this.toolResult(withStableSetupChoiceIds(result), runId);
+        }
       },
       {
         name: "armorer_apply_openclaw_setup",
@@ -1969,14 +2031,15 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
         parameters: Type.Object({ agent: Type.String(), payload: Type.Any() }),
         execute: async (args) => {
           const agent = requiredArg(args, "agent");
-          if (!setupReviewConfirmationPresent(turn?.prompt || "")) {
+          const payload = recordArg(args, "payload");
+          if (!armorerSetupReviewConfirmed(payload)) {
             return toolJson({
               ok: false,
               next_action: "review_required",
               message: "Present the NanoClaw setup review and wait for explicit user confirmation before applying setup."
             });
           }
-          return this.toolResult(await applyNanoclawSetup(agent, recordArg(args, "payload"), this.setupOptions()), runId);
+          return this.toolResult(await applyNanoclawSetup(agent, stripArmorerSetupReviewMetadata(payload), this.setupOptions()), runId);
         }
       },
       {
@@ -1998,7 +2061,104 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
         }
       }
     ];
-    return tools.filter((tool) => allowed.has(tool.name));
+    return tools
+      .filter((tool) => allowed.has(tool.name))
+      .map((tool) => this.withPolicy(tool, mode, runId, turn));
+  }
+
+  private withPolicy(tool: ToolDef, mode: AgentMode, runId?: string, turn?: FlueHarnessTurn): ToolDef {
+    return {
+      ...tool,
+      execute: async (args: Record<string, unknown>) => {
+        const approved = consumeAgentRunApproval({ runId, toolName: tool.name })
+          || this.consumeStructuredApprovalForTool(tool.name, runId, turn);
+        const decision = approved
+          ? { action: "allow" as const, scope: "approved", reason: "User approved this action." }
+          : evaluateAgentPolicy({ toolName: tool.name, args: recordLike(args), mode, runId });
+        if (runId) {
+          appendAgentRunEvent({
+            configDir: this.storage.paths.configDir,
+            runId,
+            category: decision.action === "allow" && !approved ? "debug" : "permission",
+            message: `${decision.action}: ${tool.name}`,
+            payload: policyEventPayload(decision, { toolName: tool.name, args: recordLike(args), mode, runId })
+          });
+        }
+        if (decision.action === "deny") {
+          return toolJson({
+            ok: false,
+            status: "policy_denied",
+            message: decision.reason,
+            policy: decision
+          });
+        }
+        if (decision.action === "ask") {
+          if (runId) {
+            updateAgentRun({
+              configDir: this.storage.paths.configDir,
+              runId,
+              status: "waiting_permission",
+              message: decision.reason
+            });
+          }
+          return toolJson({
+            ok: false,
+            status: "permission_required",
+            message: decision.reason,
+            policy: decision,
+            ui_action: {
+              type: "approve_agent_action",
+              run_id: runId || "",
+              approval_id: decision.approval_id || "",
+              message: decision.reason,
+              choices: [
+                { title: "Approve once", value: "once", description: "Allow this one action." },
+                { title: "Approve for this run", value: "run", description: "Allow this same action for this run." },
+                { title: "Deny", value: "deny", description: "Do not run this action." }
+              ],
+              tool_name: tool.name,
+              scope: decision.scope
+            }
+          });
+        }
+        if (runId && shouldSnapshotBeforeTool(tool.name)) {
+          this.appendAgentRunSnapshot(runId, tool.name, recordLike(args));
+        }
+        return tool.execute(args);
+      }
+    };
+  }
+
+  private appendAgentRunSnapshot(runId: string, toolName: string, args: Record<string, unknown>): void {
+    const run = readAgentRun(runId, { configDir: this.storage.paths.configDir });
+    appendAgentRunEvent({
+      configDir: this.storage.paths.configDir,
+      runId,
+      category: "debug",
+      message: `Captured pre-action snapshot for ${toolName}.`,
+      payload: {
+        snapshot_type: "pre_action",
+        tool_name: toolName,
+        run_status: run?.status || "",
+        repair_attempts: run?.repair_attempts || 0,
+        linked_jobs: (run?.jobs || []).map((job) => ({
+          job_id: job.job_id,
+          job_type: job.job_type || "",
+          agent: job.agent || "",
+          status: job.status || ""
+        })),
+        input: compactForToolPrompt(args, { depth: 0, maxString: 500, maxArray: 8, maxKeys: 16 })
+      }
+    });
+  }
+
+  private consumeStructuredApprovalForTool(toolName: string, runId?: string, turn?: FlueHarnessTurn): boolean {
+    const response = recordLike(turn?.session.metadata?.action_response);
+    if (String(response.type || "") !== "approve_agent_action") return false;
+    if (String(response.decision || "approve").toLowerCase() === "deny") return false;
+    if (String(response.tool_name || response.toolName || "") !== toolName) return false;
+    const approvedRunId = String(response.run_id || response.runId || response.original_run_id || response.originalRunId || "").trim();
+    return consumeAgentRunApproval({ runId: approvedRunId || runId, toolName });
   }
 
   private async promptContext(turn: FlueHarnessTurn, mode: AgentMode, runId?: string): Promise<PromptContext> {
@@ -2455,7 +2615,7 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
       agent_id: agentId,
       next_action: "apply_setup",
       apply_allowed: true,
-      payload,
+      payload: { ...payload, armorerSetupReviewConfirmed: true },
       instruction: draftChannels.includes("telegram")
         ? "Call the matching apply setup tool with this payload, track and verify the returned job, then re-call this workflow and follow next_action=pair_channel before claiming setup complete."
         : "Call the matching apply setup tool with this payload, then track and verify the returned job.",
@@ -2626,6 +2786,12 @@ function armorerRoles(): Record<string, { name: string; description: string; ins
       instructions: "Gather evidence first, keep searches narrow, use todos for multi-step investigation, and synthesize the answer from concrete findings.",
       thinkingLevel: "medium"
     },
+    diagnoser: {
+      name: "diagnoser",
+      description: "Armorer failure diagnosis and bounded repair role.",
+      instructions: "Inspect structured Armorer state first, use read-only shell/log checks only when needed, identify the root cause, and start the smallest policy-safe repair or verification step.",
+      thinkingLevel: "medium"
+    },
     "deep-operator": {
       name: "deep-operator",
       description: "Deep agentic Armorer operator for complex multi-step tasks.",
@@ -2692,7 +2858,7 @@ function systemPrompt(mode: AgentMode, context: PromptContext): string {
     "For Vault connections such as Gmail and Notion, list readiness first, request explicit grants before use or injection, and never broaden scopes beyond what the user approved.",
     "When configuring installed agents, inject only connection grants explicitly approved for that agent; do not reuse all connected accounts automatically.",
     localToolsAvailable
-      ? "You also have Flue local sandbox tools for repository and host diagnostics: read, write, edit, bash, grep, glob, and task."
+      ? "You also have limited Flue local sandbox tools. Diagnostic turns may use read/grep and task only; mutating file tools, broad glob scans, and shell commands are blocked unless Armorer exposes a typed tool for the operation."
       : "This turn is running without host filesystem/shell sandbox access. Use Armorer structured tools for facts and operations.",
     localToolsAvailable
       ? "Use Flue task for bounded delegation when a complex request has independent research, diagnosis, log review, or test-planning subwork."
@@ -2701,13 +2867,13 @@ function systemPrompt(mode: AgentMode, context: PromptContext): string {
     "Use armorer_memory_search and armorer_skill_load when reusable context could improve the answer. Do not dump memory or skills into the response.",
     "Persistent learning is proposal-only. Only background-review mode may propose memory or skill updates, and proposals must wait for user approval.",
     localToolsAvailable
-      ? "Use shell/file tools when structured Armorer state is not enough: inspect installed agent directories, compose files, env templates, host-process logs, docker ps, docker compose ps, and docker logs. Do not replace lifecycle run/stop/setup tools with handwritten process launch scripts."
+      ? "Use typed Armorer tools first for logs, jobs, runtime, Docker/Colima, setup, and app state. Do not edit Armorer config, launch processes, delete files, or repair state through Flue built-ins; request or use a policy-gated Armorer tool instead."
       : "Do not ask for or attempt local grep/read/bash during operator turns; use the typed Armorer tools and job records.",
     localToolsAvailable
-      ? "When checking Docker/Colima from bash on macOS, export DOCKER_CONTEXT=\"\" and DOCKER_HOST=\"unix://$HOME/.colima/default/docker.sock\" before docker commands. Do not restart Colima unless docker still fails with that explicit socket."
+      ? "If you need host command evidence that Armorer tools do not expose, stop with a precise need for a policy-gated diagnostic command instead of using unwrapped bash."
       : "Use armorer_container_runtime_status for Docker/Colima readiness in this mode.",
     localToolsAvailable
-      ? "Keep local file searches narrow. Never run grep/glob over node_modules, .git, dist, build output, or the whole repository when an Armorer setup/status tool can answer the question."
+      ? "Keep local file reads narrow. Never scan node_modules, .git, dist, build output, home directories, or the whole repository when an Armorer setup/status/log tool can answer the question."
       : "Keep verification structured: status, jobs, setup summaries, Guard, Vault, container runtime, and app health tools.",
     "For debugging and post-mortems, gather evidence first, cite concrete files/commands/jobs/log lines, then apply the smallest repair and verify it.",
     "Do not run destructive shell commands or delete user data unless the user clearly requested that action.",
@@ -2777,30 +2943,30 @@ function shouldRunBackgroundReview(mode: AgentMode, turn: FlueHarnessTurn, optio
   return prompt.length > 180 || ["operator", "research", "deep"].includes(mode.mode);
 }
 
-function setupReviewConfirmationPresent(prompt: string): boolean {
-  const current = currentUserMessage(prompt).toLowerCase();
-  return /\bui (?:setup )?confirmation:\s*yes\b/.test(current)
-    || /^(yes|y|confirm|confirmed|apply|apply setup|looks good|go ahead|do it)\b/.test(current.trim())
-    || completeNanoclawSetupAuthorizationPresent(current);
+function armorerSetupReviewConfirmed(payload: Record<string, unknown>): boolean {
+  const armorer = recordLike(payload.armorer || payload._armorer);
+  return payload.armorerSetupReviewConfirmed === true
+    || payload.armorer_setup_review_confirmed === true
+    || payload.__armorerSetupReviewConfirmed === true
+    || armorer.setupReviewConfirmed === true
+    || armorer.setup_review_confirmed === true;
 }
 
-function currentUserMessage(prompt: string): string {
-  const marker = "Current user message:";
-  const index = prompt.lastIndexOf(marker);
-  return index >= 0 ? prompt.slice(index + marker.length).trim() : prompt.trim();
-}
-
-function completeNanoclawSetupAuthorizationPresent(prompt: string): boolean {
-  const text = prompt.toLowerCase();
-  if (!/\bnanoclaw\b/.test(text)) return false;
-  const hasProvider = /\b(provider|use)\s*[:=]?\s*(codex|claude)\b/.test(text) || /\b(codex|claude)\s*(?:auth|provider|model)\b/.test(text);
-  const hasModel = /\b(gpt-5(?:\.\d+)?(?:-mini)?|claude-[a-z0-9-]+)\b/.test(text);
-  const hasCredentialMode = /\b(reuse|existing|armorer codex auth|armorer vault|credential gateway|auth)\b/.test(text);
-  const hasChannels = /\b(no channels?|channels?\s*[:=]?\s*(none|telegram|slack|discord)|telegram|slack|discord)\b/.test(text);
-  const hasIdentity = /\b(display name|agent name|call me|cli\/user profile|identity|terminal agent)\b/.test(text);
-  const hasTimezone = /\b(timezone|utc|asia\/[a-z_]+|america\/[a-z_]+|europe\/[a-z_]+)\b/.test(text);
-  const hasAuthorization = /\b(apply setup|apply|proceed|go ahead|do it|end[- ]to[- ]end|from scratch|work until|healthy|verify)\b/.test(text);
-  return hasProvider && hasModel && hasCredentialMode && hasChannels && hasIdentity && hasTimezone && hasAuthorization;
+function stripArmorerSetupReviewMetadata(payload: Record<string, unknown>): JsonObject {
+  const {
+    armorerSetupReviewConfirmed,
+    armorer_setup_review_confirmed,
+    __armorerSetupReviewConfirmed,
+    armorer,
+    _armorer,
+    ...rest
+  } = payload;
+  void armorerSetupReviewConfirmed;
+  void armorer_setup_review_confirmed;
+  void __armorerSetupReviewConfirmed;
+  void armorer;
+  void _armorer;
+  return rest as JsonObject;
 }
 
 function isBlockedBuiltinError(message: string): boolean {
@@ -3273,6 +3439,47 @@ function transportErrorMessage(message: string): string {
   return `Flue transport failed: ${truncateString(message, 500)}`;
 }
 
+function shouldSnapshotBeforeTool(toolName: string): boolean {
+  return [
+    "armorer_apply_nanoclaw_setup",
+    "armorer_apply_openclaw_setup",
+    "armorer_self_repair",
+    "armorer_rebuild_native_deps",
+    "armorer_settings_update",
+    "armorer_channels_update",
+    "armorer_telegram_start_pairing",
+    "armorer_telegram_sync"
+  ].includes(toolName);
+}
+
+function withStableSetupChoiceIds(value: unknown): unknown {
+  const record = recordLike(value);
+  if (!record.choices || !Array.isArray(record.choices)) return value;
+  const prefix = stringValue(record.agent_id || record.agent || "agent");
+  const action = stringValue(record.next_action || "choice");
+  return {
+    ...record,
+    choices: record.choices.map((choice, index) => {
+      const row = recordLike(choice);
+      if (!Object.keys(row).length) return choice;
+      const rawValue = stringValue(row.value || row.title || row.label || index);
+      return {
+        id: stringValue(row.id) || stableChoiceId(prefix, action, rawValue, index),
+        ...row
+      };
+    })
+  };
+}
+
+function stableChoiceId(prefix: string, action: string, value: string, index: number): string {
+  const source = `${prefix}:${action}:${value}:${index}`;
+  let hash = 0;
+  for (let i = 0; i < source.length; i += 1) {
+    hash = ((hash << 5) - hash + source.charCodeAt(i)) | 0;
+  }
+  return `${prefix}_${action}_${Math.abs(hash).toString(36)}`.replaceAll("-", "_");
+}
+
 function isInvalidEncryptedContentError(message: string): boolean {
   return /invalid_encrypted_content|encrypted content could not be decrypted or parsed/i.test(message);
 }
@@ -3321,25 +3528,21 @@ function flueEventErrorMessage(record: Record<string, unknown>): string {
   return truncateString(stringValue(errorRecord.message || errorRecord.error || errorRecord.code), 500);
 }
 
-function repairPrompt(jobId: string, job: JsonObject, attemptNumber = 1, maxAttempts = 3): string {
-  const isLastChance = attemptNumber >= maxAttempts;
+function repairPrompt(jobId: string, job: JsonObject, attemptNumber = 1): string {
   return [
-    `Armorer job ${jobId} failed while handling the user's request. This is repair attempt ${attemptNumber} of ${maxAttempts}.`,
+    `Armorer job ${jobId} failed while handling the user's request. This is repair attempt ${attemptNumber}.`,
 
     // On every attempt: require reading the actual log before acting.
     "REQUIRED FIRST STEP: If this is a host-process app failure (NanoClaw or any future host-process app), call armorer_app_runtime_log for the affected alias immediately. The log contains the actual crash reason. Do not speculate without reading it.",
 
     "If the repair is safe and bounded, perform it and start the smallest retry/verification job.",
+    "Continue only when you produce new evidence, change state, or start a tracked repair/verification job.",
     "For host-process app failures (exits before CLI socket): read armorer_app_runtime_log first, then decide whether the root cause is a native module ABI mismatch, a missing config file, a credentials error, or something else. Only attempt a repair that directly addresses what the log shows.",
     "If the log contains 'bindings file', 'NODE_MODULE_VERSION', 'better-sqlite3', or 'native' module errors: call armorer_rebuild_native_deps for the affected alias as the ONLY repair action. Do NOT reinstall. If the rebuild succeeds, immediately call armorer_run_agent.",
     "For Docker/Colima failures, inspect docker info, docker context ls, Colima socket state before retrying.",
     "For stale socket or circuit-breaker crashes, only clean app-owned runtime files inside the app's install directory.",
     "Do not delete user data or credentials. Ask for user input if a credential or destructive action is required.",
-
-    // On the last chance: require escalation if no repair can be started.
-    isLastChance
-      ? "IMPORTANT: This is your last repair attempt. If you cannot start a new bounded repair job after reading the log, you MUST end this turn by posting a single specific user-actionable question (e.g. 'The log shows better-sqlite3 failed to load under Node X. Please install Node 22 with brew install node@22 and reply to retry.'). Do NOT restate the diagnosis without a concrete next step for the user."
-      : "If after reading the log you cannot start a safe bounded repair, post one specific user-actionable question and stop. Do not restate the previous diagnosis.",
+    "If after reading the log you cannot start a safe bounded repair or verification job, post one specific user-actionable question and stop. Do not restate the previous diagnosis without a concrete next step for the user.",
 
     `Failed job context:\n${JSON.stringify(job, null, 2)}`
   ].join("\n\n");
