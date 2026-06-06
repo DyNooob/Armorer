@@ -13,6 +13,8 @@ import {
 test("treats waiting_for_user agent runs as terminal for UI streams", () => {
   assert.equal(isTerminalAgentRunStatus("waiting_for_user"), true);
   assert.equal(isTerminalAgentRunStatus("waiting_input"), true);
+  assert.equal(isTerminalAgentRunStatus("waiting_permission"), true);
+  assert.equal(isTerminalAgentRunStatus("needs_attention"), true);
   assert.equal(isTerminalAgentRunStatus("running"), false);
 });
 

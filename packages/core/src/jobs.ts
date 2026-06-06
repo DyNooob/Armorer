@@ -86,12 +86,13 @@ export class ArmorerJobRunner {
         if (closed) return writeQueue;
         writeQueue = writeQueue.then(async () => {
           if (closed) return;
+          const summary = summarizeRunningOutput(options.type, message, recent, options.description);
           await this.storage.writeJob({
             job_id: jobId,
             type: options.type,
             status: "running",
             phase,
-            message: sanitizeTextForDisplay(message || options.description || "Running."),
+            message: sanitizeTextForDisplay(summary),
             command: sanitizeTextForDisplay(commandText),
             cwd: options.cwd,
             started_at: startedAt,
@@ -372,10 +373,31 @@ export async function runCommandJob(options: CommandJobOptions): Promise<Command
 
 function phaseForLine(line: string): string {
   const lowered = line.toLowerCase();
+  if (/telegram|pairing|bot/.test(lowered)) return "waiting_for_user";
   if (/build|install|clone/.test(lowered)) return "installing";
   if (/config|setup|saving/.test(lowered)) return "configuring";
   if (/success|complete|ready|health/.test(lowered)) return "verifying";
   return "running";
+}
+
+function summarizeRunningOutput(type: string, line: string, recent: string[], fallback?: string): string {
+  const loweredType = String(type || "").toLowerCase();
+  if (loweredType.includes("nanoclaw_telegram_pairing")) {
+    const joined = recent.join("\n");
+    const code = joined.match(/^CODE:\s*([0-9]{4})$/m)?.[1] || "";
+    if (/conflict: terminated by other getupdates request/i.test(joined)) {
+      return "Telegram bot token is already being polled by another running bot instance.";
+    }
+    if (/pairing code is still pending/i.test(joined)) {
+      return code ? `Waiting for Telegram pairing code ${code}.` : "Waiting for Telegram pairing code.";
+    }
+    if (code) return `Waiting for Telegram pairing code ${code}.`;
+    if (/telegram polling started|pairing adapter ready|bot_username/i.test(joined)) return "Starting Telegram pairing watcher.";
+  }
+
+  const trimmed = String(line || "").trim();
+  if (!trimmed || /^=+\s*end\s*=+$/i.test(trimmed)) return fallback || "Running.";
+  return trimmed || fallback || "Running.";
 }
 
 function setupSpanTypeForLine(line: string): string {

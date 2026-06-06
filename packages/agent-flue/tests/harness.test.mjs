@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { ArmorerConfigStore, ArmorerCoreStorage, createAgentRun, listAgentRunEvents, readAgentRun } from "@armorer/core";
+import { ArmorerConfigStore, ArmorerCoreStorage, createAgentRun, listAgentRunEvents, readAgentRun, updateAgentRun } from "@armorer/core";
 import {
   applyLearningProposal,
   armorerAgentToolNames,
@@ -15,6 +15,9 @@ import {
   createLearningProposal,
   createModelBackedArmorerAgent,
   createArmorerFlueHarness,
+  approveActiveArmorerRunAction,
+  consumeAgentRunApproval,
+  evaluateAgentPolicy,
   flueBuiltinToolAllowedForAgentMode,
   flueBuiltinToolNames,
   flueSandboxForAgentMode,
@@ -24,6 +27,7 @@ import {
   nanoclawTelegramPairingWaitMessage,
   nanoclawTelegramPairingWaitingForUser,
   resolveArmorerModelProviderConfig,
+  routeAgentIntent,
   selectAgentMode,
   toolNamesForAgentMode,
   unresolvedFailedLinkedJobId
@@ -458,12 +462,21 @@ test("resolves Manager chat MiniMax settings from Armorer config without OpenAI 
 });
 
 test("selects Hermes-like agent modes without answering deterministically", () => {
+  const greeting = selectAgentMode({ session: { id: "s1", source: "web", metadata: {} }, prompt: "hi" });
+  assert.equal(greeting.mode, "quick");
+  assert.equal(greeting.intent.intent, "chat");
+  assert.equal(greeting.intent.expected_duration, "instant");
+
   const quick = selectAgentMode({ session: { id: "s1", source: "web", metadata: {} }, prompt: "jobs list" });
   assert.equal(quick.mode, "quick");
   assert.equal(quick.thinkingLevel, "low");
 
   const operator = selectAgentMode({ session: { id: "s1", source: "web", metadata: {} }, prompt: "install nanoclaw" });
   assert.equal(operator.mode, "operator");
+
+  const diagnostic = selectAgentMode({ session: { id: "s1", source: "web", metadata: {} }, prompt: "check the telegram logs and diagnose why it failed" });
+  assert.equal(diagnostic.mode, "diagnostic");
+  assert.equal(diagnostic.intent.intent, "diagnose");
 
   const deep = selectAgentMode({ session: { id: "s1", source: "web", metadata: {} }, prompt: "please implement a full migration and test it end to end" });
   assert.equal(deep.mode, "deep");
@@ -487,6 +500,12 @@ test("narrows Armorer tools by Hermes-like mode", () => {
   assert.equal(operatorTools.has("armorer_vault_ensure"), true);
   assert.equal(operatorTools.has("armorer_vault_connection_grant"), true);
 
+  const diagnosticTools = toolNamesForAgentMode("diagnostic");
+  assert.equal(diagnosticTools.has("armorer_job_diagnose_context"), true);
+  assert.equal(diagnosticTools.has("armorer_app_runtime_log"), true);
+  assert.equal(diagnosticTools.has("armorer_self_repair"), true);
+  assert.equal(diagnosticTools.has("armorer_gmail_send"), false);
+
   const backgroundTools = toolNamesForAgentMode("background-review");
   assert.equal(backgroundTools.has("armorer_learning_propose_memory"), true);
   assert.equal(backgroundTools.has("armorer_install_agent"), false);
@@ -503,11 +522,101 @@ test("keeps operator turns out of the host filesystem sandbox", () => {
   assert.equal(flueSandboxForAgentMode(quick), "empty");
   assert.equal(flueBuiltinToolAllowedForAgentMode(quick, "task"), false);
 
+  const diagnostic = selectAgentMode({ session: { id: "s1", source: "web", metadata: {} }, prompt: "diagnose the failed run logs" });
+  assert.equal(flueSandboxForAgentMode(diagnostic), "local");
+  assert.equal(flueBuiltinToolAllowedForAgentMode(diagnostic, "grep"), true);
+  assert.equal(flueBuiltinToolAllowedForAgentMode(diagnostic, "bash"), false);
+  assert.equal(flueBuiltinToolAllowedForAgentMode(diagnostic, "edit"), false);
+  assert.equal(flueBuiltinToolAllowedForAgentMode(diagnostic, "glob"), false);
+  assert.equal(flueBuiltinToolAllowedForAgentMode(diagnostic, "task"), true);
+
   const deep = selectAgentMode({ session: { id: "s1", source: "web", metadata: {} }, prompt: "debug traces and inspect source files end to end" });
   assert.equal(deep.mode, "deep");
   assert.equal(flueSandboxForAgentMode(deep), "local");
   assert.equal(flueBuiltinToolAllowedForAgentMode(deep, "grep"), true);
+  assert.equal(flueBuiltinToolAllowedForAgentMode(deep, "bash"), false);
+  assert.equal(flueBuiltinToolAllowedForAgentMode(deep, "edit"), false);
+  assert.equal(flueBuiltinToolAllowedForAgentMode(deep, "glob"), true);
   assert.equal(flueBuiltinToolAllowedForAgentMode(deep, "task"), true);
+});
+
+test("routes structured intents without regex matching", () => {
+  const install = routeAgentIntent("install nanoclaw", {});
+  assert.equal(install.intent, "install");
+  assert.equal(install.mode, "operator");
+  assert.equal(install.target.agent, "nanoclaw");
+
+  const logs = routeAgentIntent("look at the telegram logs and diagnose failure", {});
+  assert.equal(logs.intent, "diagnose");
+  assert.equal(logs.mode, "diagnostic");
+  assert.equal(logs.target.channel, "telegram");
+});
+
+test("evaluates runtime policy decisions for risky tools", () => {
+  const operator = selectAgentMode({ session: { id: "s1", source: "web", metadata: {} }, prompt: "install nanoclaw" });
+  assert.equal(evaluateAgentPolicy({ toolName: "armorer_install_agent", args: { agent: "nanoclaw" }, mode: operator }).action, "allow");
+  assert.equal(evaluateAgentPolicy({ toolName: "armorer_uninstall_agent", args: { agent: "nanoclaw" }, mode: operator, runId: "run-1" }).action, "ask");
+  assert.equal(evaluateAgentPolicy({ toolName: "armorer_gmail_send", args: {}, mode: operator, runId: "run-1" }).action, "ask");
+
+  const quick = selectAgentMode({ session: { id: "s1", source: "web", metadata: {} }, prompt: "hi" });
+  assert.equal(evaluateAgentPolicy({ toolName: "bash", args: { command: "rm -rf /tmp/demo" }, mode: quick }).action, "deny");
+
+  const diagnostic = selectAgentMode({ session: { id: "s1", source: "web", metadata: {} }, prompt: "diagnose logs" });
+  assert.equal(evaluateAgentPolicy({ toolName: "bash", args: { command: "docker logs --tail 50 armorer" }, mode: diagnostic }).action, "allow");
+  assert.equal(evaluateAgentPolicy({ toolName: "bash", args: { command: "rm -rf ~/.armorer" }, mode: diagnostic, runId: "run-1" }).action, "ask");
+});
+
+test("policy-gated tools pause runs with structured permission events", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-flue-permission-pause-"));
+  try {
+    const storage = new ArmorerCoreStorage({ configDir: root });
+    const agent = createModelBackedArmorerAgent({ storage, provider: "not-a-real-provider", model: "not-a-real-model", apiKey: "test-key" });
+    const run = createAgentRun({ configDir: root, surface: "manager", sessionId: "s1", prompt: "uninstall nanoclaw" });
+    const turn = { session: { id: "s1", source: "web", metadata: { surface: "manager" } }, prompt: "uninstall nanoclaw" };
+    const mode = selectAgentMode(turn);
+    const tool = agent.tools(mode, run.run_id, turn).find((candidate) => candidate.name === "armorer_uninstall_agent");
+    assert.ok(tool);
+
+    const result = JSON.parse(await tool.execute({ agent: "nanoclaw", force: true }));
+    assert.equal(result.status, "permission_required");
+    assert.equal(result.ui_action.type, "approve_agent_action");
+    assert.equal(result.ui_action.run_id, run.run_id);
+    assert.equal(result.ui_action.tool_name, "armorer_uninstall_agent");
+
+    const paused = readAgentRun(run.run_id, { configDir: root });
+    assert.equal(paused.status, "waiting_permission");
+    assert.match(paused.message, /requires approval/i);
+    const events = listAgentRunEvents({ configDir: root, runId: run.run_id });
+    const permission = events.find((event) => event.category === "permission" && event.payload?.action === "ask");
+    assert.ok(permission);
+    assert.equal(permission.payload.tool_name, "armorer_uninstall_agent");
+    assert.equal(typeof permission.payload.approval_id, "string");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("records and consumes agent run approvals", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-flue-approval-"));
+  try {
+    const run = createAgentRun({ configDir: root, surface: "manager", sessionId: "s1", prompt: "diagnose and repair" });
+    updateAgentRun({ configDir: root, runId: run.run_id, status: "waiting_permission", message: "Approval needed." });
+    const approved = approveActiveArmorerRunAction({
+      configDir: root,
+      runId: run.run_id,
+      approvalId: "approval-1",
+      toolName: "bash",
+      scope: "once"
+    });
+    assert.equal(approved.ok, true);
+    assert.equal(readAgentRun(run.run_id, { configDir: root })?.status, "waiting_permission");
+    assert.equal(consumeAgentRunApproval({ runId: run.run_id, toolName: "bash" }), true);
+    assert.equal(consumeAgentRunApproval({ runId: run.run_id, toolName: "bash" }), false);
+    const events = listAgentRunEvents({ configDir: root, runId: run.run_id });
+    assert.ok(events.some((event) => event.category === "permission" && event.message.includes("approved")));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 test("extracts linked jobs from nested setup tool results", () => {
