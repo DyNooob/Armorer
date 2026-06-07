@@ -49,6 +49,7 @@ import {
   grantArmorerVaultConnection,
   linkAgentRunJob,
   listArmorerAppSpecs,
+  listAgentRunEvents,
   listInstalledAgents,
   nanoclawSetupSummary,
   observabilitySummary,
@@ -346,14 +347,14 @@ export function flueBuiltinToolNames(): string[] {
 }
 
 export function flueSandboxForAgentMode(mode: AgentMode): "empty" | "local" {
-  return mode.toolset === "diagnostic" || mode.toolset === "research" || mode.toolset === "deep" ? "local" : "empty";
+  return mode.toolset === "operator" || mode.toolset === "diagnostic" || mode.toolset === "research" || mode.toolset === "deep" ? "local" : "empty";
 }
 
 export function flueBuiltinToolAllowedForAgentMode(mode: AgentMode, toolName: string): boolean {
   const normalized = String(toolName || "").trim();
   if (!(FLUE_BUILTIN_TOOL_NAMES as readonly string[]).includes(normalized)) return true;
   if (normalized === "task") return mode.toolset === "diagnostic" || mode.toolset === "research" || mode.toolset === "deep";
-  if (normalized === "read" || normalized === "grep") return mode.toolset === "diagnostic" || mode.toolset === "research" || mode.toolset === "deep";
+  if (normalized === "read" || normalized === "grep" || normalized === "bash") return mode.toolset === "operator" || mode.toolset === "diagnostic" || mode.toolset === "research" || mode.toolset === "deep";
   if (normalized === "glob") return mode.toolset === "research" || mode.toolset === "deep";
   return false;
 }
@@ -897,7 +898,7 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
   private async monitorLinkedJobs(turn: FlueHarnessTurn, runId: string): Promise<boolean> {
     const pollMs = Math.max(500, this.options.supervisorPollMs ?? Number(process.env.ARMORER_AGENT_SUPERVISOR_POLL_MS || 1500));
     const stuckJobMs = Math.max(0, Number(process.env.ARMORER_AGENT_STUCK_JOB_SECONDS || 10 * 60) * 1000);
-    const maxNoProgressRepairs = Math.max(1, Number(process.env.ARMORER_AGENT_MAX_NO_PROGRESS_REPAIRS || 2));
+    const maxNoProgressRepairs = Math.max(3, Number(process.env.ARMORER_AGENT_MAX_NO_PROGRESS_REPAIRS || 6));
     const seen = new Map<string, string>();
     const lastChangedAt = new Map<string, number>();
     let consecutiveRepairsForSameJob = 0;
@@ -986,7 +987,7 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
         }
 
         if (consecutiveNoProgressRepairs >= maxNoProgressRepairs) {
-          const message = `Repair for job ${failedJobId} is not making progress. The agent needs a specific user action or new evidence before retrying.`;
+          const message = `Repair for job ${failedJobId} stopped because repeated attempts produced no new evidence or state change. The agent needs a specific user action or new evidence before retrying.`;
           updateAgentRun({ configDir: this.storage.paths.configDir, runId, status: "needs_attention", message, finalMessage: message, completed: true });
           appendAgentRunEvent({ configDir: this.storage.paths.configDir, runId, category: "final", message, payload: job ? compactJobForTool(job) : { job_id: failedJobId } });
           return true;
@@ -1008,6 +1009,9 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
         });
 
         const jobCountBefore = run?.jobs?.length ?? 0;
+        const eventsBefore = listAgentRunEvents({ configDir: this.storage.paths.configDir, runId, limit: 500 });
+        const lastEventIdBefore = eventsBefore[eventsBefore.length - 1]?.id || 0;
+        const failedJobKeyBefore = job ? jobProgressKey(job) : "";
         const repair = await this.runPrompt(turn, {
           runId,
           overridePrompt: repairPrompt(failedJobId, job ? compactJobForTool(job) : { job_id: failedJobId }, consecutiveRepairsForSameJob)
@@ -1016,21 +1020,33 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
 
         const runAfterRepair = readAgentRun(runId, { configDir: this.storage.paths.configDir });
         const jobCountAfter = runAfterRepair?.jobs?.length ?? 0;
-        if (jobCountAfter <= jobCountBefore) {
+        const repairedJobAfter = await this.storage.readJob(failedJobId);
+        const progress = repairProgressEvidence(this.storage.paths.configDir, runId, lastEventIdBefore, jobCountAfter > jobCountBefore, failedJobKeyBefore, repairedJobAfter ? jobProgressKey(repairedJobAfter) : "");
+        if (!progress.madeProgress) {
           consecutiveNoProgressRepairs++;
           appendAgentRunEvent({
             configDir: this.storage.paths.configDir,
             runId,
             category: "repair",
-            message: `Repair attempt ${nextAttempt} did not start a new tracked job.`,
+            message: `Repair attempt ${nextAttempt} did not produce new repair evidence or a tracked state change.`,
             payload: {
               failed_job_id: failedJobId,
               no_progress_repairs: consecutiveNoProgressRepairs,
-              max_no_progress_repairs: maxNoProgressRepairs
+              evidence: progress
             }
           });
         } else {
           consecutiveNoProgressRepairs = 0;
+          appendAgentRunEvent({
+            configDir: this.storage.paths.configDir,
+            runId,
+            category: "repair_evidence",
+            message: progress.reason,
+            payload: {
+              failed_job_id: failedJobId,
+              evidence: progress
+            }
+          });
         }
 
         await sleep(pollMs);
@@ -2825,6 +2841,7 @@ function systemPrompt(mode: AgentMode, context: PromptContext): string {
     "Prefer Armorer lifecycle/tools for install, run, stop, uninstall, status, setup, jobs, Guard, Vault, container runtime, and channel operations.",
     "Treat app install/setup as full Armorer control-plane bootstrap when the user asks for a complete or working install: Guard enabled as an MCP proxy, Armorer Vault initialized and healthy, container runtime ready when the app needs containers, app setup applied, runtime started, and health verified.",
     "For starting or restarting an installed app, use armorer_run_agent first so Armorer injects the correct runtime environment. Only use bash to start an app if the lifecycle tool is unavailable or has already failed with evidence you can repair.",
+    "When a structured Armorer tool fails and exposes the needed evidence but no repair tool exists, use policy-gated terminal commands in the relevant Armorer/app-owned directory to perform the smallest repair, then verify through Armorer tools.",
     "For complete NanoClaw setup, inspect armorer_guard_status, armorer_vault_runtime, armorer_container_runtime_status, and armorer_agent_setup_summary; call armorer_guard_ensure and armorer_vault_ensure when those layers are not ready.",
     "NanoClaw credentials must go through Armorer Vault. Do not configure OneCLI, do not pass onecliUrl, and do not use OneCLI as a credential gateway for Armorer-managed NanoClaw setup.",
     "NanoClaw itself runs as an Armorer-managed host process, but its agents depend on containerization. Before claiming NanoClaw is ready, ensure the setup job has built or verified the provider/container pieces, then verify the daemon/socket/runtime status.",
@@ -2859,7 +2876,7 @@ function systemPrompt(mode: AgentMode, context: PromptContext): string {
     "For Vault connections such as Gmail and Notion, list readiness first, request explicit grants before use or injection, and never broaden scopes beyond what the user approved.",
     "When configuring installed agents, inject only connection grants explicitly approved for that agent; do not reuse all connected accounts automatically.",
     localToolsAvailable
-      ? "You also have limited Flue local sandbox tools. Diagnostic turns may use read/grep and task only; mutating file tools, broad glob scans, and shell commands are blocked unless Armorer exposes a typed tool for the operation."
+      ? "You also have policy-gated Flue local sandbox tools. Use read/grep/bash narrowly for diagnostics and app-local repairs when Armorer structured tools do not expose the needed evidence or action."
       : "This turn is running without host filesystem/shell sandbox access. Use Armorer structured tools for facts and operations.",
     localToolsAvailable
       ? "Use Flue task for bounded delegation when a complex request has independent research, diagnosis, log review, or test-planning subwork."
@@ -2868,10 +2885,10 @@ function systemPrompt(mode: AgentMode, context: PromptContext): string {
     "Use armorer_memory_search and armorer_skill_load when reusable context could improve the answer. Do not dump memory or skills into the response.",
     "Persistent learning is proposal-only. Only background-review mode may propose memory or skill updates, and proposals must wait for user approval.",
     localToolsAvailable
-      ? "Use typed Armorer tools first for logs, jobs, runtime, Docker/Colima, setup, and app state. Do not edit Armorer config, launch processes, delete files, or repair state through Flue built-ins; request or use a policy-gated Armorer tool instead."
+      ? "Use typed Armorer tools first for logs, jobs, runtime, Docker/Colima, setup, and app state. If those tools are insufficient, run a focused terminal command under the app install path, Armorer config dir, or repository path; keep raw output concise and sanitized."
       : "Do not ask for or attempt local grep/read/bash during operator turns; use the typed Armorer tools and job records.",
     localToolsAvailable
-      ? "If you need host command evidence that Armorer tools do not expose, stop with a precise need for a policy-gated diagnostic command instead of using unwrapped bash."
+      ? "Allowed terminal repairs include app-local pnpm/node/tsx scripts, git status/log/show, tail/sed/cat/find/rg, docker ps/logs/info/context, app-local marker/migration commands, and narrowly scoped cleanup of app-owned runtime socket/circuit-breaker files."
       : "Use armorer_container_runtime_status for Docker/Colima readiness in this mode.",
     localToolsAvailable
       ? "Keep local file reads narrow. Never scan node_modules, .git, dist, build output, home directories, or the whole repository when an Armorer setup/status/log tool can answer the question."
@@ -3487,9 +3504,12 @@ function isInvalidEncryptedContentError(message: string): boolean {
 
 function flueEventCategory(record: Record<string, unknown>): string {
   const type = stringValue(record.type);
+  const toolName = stringValue(record.toolName);
   if (isFlueDiagnosticError(record)) return "transport_error";
   if (type === "text_delta") return "assistant_text";
   if (type === "thinking_start" || type === "thinking_delta" || type === "thinking_end") return "thinking";
+  if (toolName === "bash" && type === "tool_start") return "terminal_command";
+  if (toolName === "bash" && type === "tool_call") return "terminal_result";
   if (type === "tool_start") return "tool_start";
   if (type === "tool_call") return "tool_result";
   if (type === "task_start") return "tool_start";
@@ -3500,10 +3520,13 @@ function flueEventCategory(record: Record<string, unknown>): string {
 
 function flueEventMessage(record: Record<string, unknown>): string {
   const type = stringValue(record.type);
+  const toolName = stringValue(record.toolName);
   if (type === "text_delta") return stringValue(record.text);
   if (type === "thinking_delta") return "";
   if (type === "thinking_start") return "Thinking started.";
   if (type === "thinking_end") return "Thinking finished.";
+  if (toolName === "bash" && type === "tool_start") return "Running terminal command.";
+  if (toolName === "bash" && type === "tool_call") return record.isError ? "Terminal command needs attention." : "Terminal command finished.";
   if (type === "tool_start") return `Starting tool ${stringValue(record.toolName)}.`;
   if (type === "tool_call") return `${stringValue(record.toolName)} ${record.isError ? "failed" : "finished"}.`;
   if (type === "task_start") return `Starting task ${stringValue(record.taskId)}.`;
@@ -3540,6 +3563,7 @@ function repairPrompt(jobId: string, job: JsonObject, attemptNumber = 1): string
     "Continue only when you produce new evidence, change state, or start a tracked repair/verification job.",
     "For host-process app failures (exits before CLI socket): read armorer_app_runtime_log first, then decide whether the root cause is a native module ABI mismatch, a missing config file, a credentials error, or something else. Only attempt a repair that directly addresses what the log shows.",
     "If the log contains 'bindings file', 'NODE_MODULE_VERSION', 'better-sqlite3', or 'native' module errors: call armorer_rebuild_native_deps for the affected alias as the ONLY repair action. Do NOT reinstall. If the rebuild succeeds, immediately call armorer_run_agent.",
+    "If the NanoClaw log says the update did not go through the supported path, recorded version is none/missing, or upgrade-state is stale: verify setup already completed, then use a policy-gated terminal command in the NanoClaw install directory to run `pnpm exec tsx scripts/upgrade-state.ts set`, call armorer_run_agent, and verify the CLI socket/setup summary.",
     "For Docker/Colima failures, inspect docker info, docker context ls, Colima socket state before retrying.",
     "For stale socket or circuit-breaker crashes, only clean app-owned runtime files inside the app's install directory.",
     "Do not delete user data or credentials. Ask for user input if a credential or destructive action is required.",
@@ -3558,6 +3582,41 @@ function jobProgressKey(job: JobRecord): string {
     job.returncode ?? "",
     recent
   ].join(":");
+}
+
+function repairProgressEvidence(
+  configDir: string,
+  runId: string,
+  afterEventId: number,
+  startedNewJob: boolean,
+  failedJobKeyBefore: string,
+  failedJobKeyAfter: string
+): { madeProgress: boolean; reason: string; new_event_categories: string[]; started_new_job: boolean; failed_job_changed: boolean } {
+  const events = listAgentRunEvents({ configDir, runId, after: afterEventId, limit: 500 });
+  const categories = Array.from(new Set(events.map((event) => String(event.category || "")).filter(Boolean)));
+  const evidenceCategories = new Set([
+    "terminal_command",
+    "terminal_result",
+    "repair_evidence",
+    "diagnosis",
+    "repair",
+    "verification",
+    "tool_result",
+    "job_progress",
+    "job_linked"
+  ]);
+  const sawEvidence = categories.some((category) => evidenceCategories.has(category));
+  const failedJobChanged = Boolean(failedJobKeyAfter && failedJobKeyAfter !== failedJobKeyBefore);
+  if (startedNewJob) {
+    return { madeProgress: true, reason: "Repair started a new tracked Armorer job.", new_event_categories: categories, started_new_job: true, failed_job_changed: failedJobChanged };
+  }
+  if (failedJobChanged) {
+    return { madeProgress: true, reason: "Repair changed the failed job evidence.", new_event_categories: categories, started_new_job: false, failed_job_changed: true };
+  }
+  if (sawEvidence) {
+    return { madeProgress: true, reason: "Repair produced new diagnostic or terminal evidence.", new_event_categories: categories, started_new_job: false, failed_job_changed: false };
+  }
+  return { madeProgress: false, reason: "No new tracked job, terminal command, diagnosis, verification, or job-state change was observed.", new_event_categories: categories, started_new_job: false, failed_job_changed: false };
 }
 
 function setupStringArray(value: unknown): string[] {

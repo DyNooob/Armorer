@@ -17,6 +17,8 @@ import { armorerGuardRuntimeEnv, armorerGuardStatus, defaultArmorerGuardSettings
 import { runCommandJob } from "./jobs.js";
 import { managedChannelGuardState } from "./managed-channel-guard.js";
 import {
+  inspectNanoclawInstallState,
+  nanoclawCliSocketReady,
   nanoclawManagedRuntimeScript,
   nanoclawMaterializeLocalSecretsScript,
   nanoclawNormalizeRuntimePermissionsScript,
@@ -24,7 +26,8 @@ import {
   nanoclawScrubLocalSecretsScript,
   nanoclawShortSocketPatchAndBuildScript,
   nanoclawSocketEnv,
-  nanoclawTelegramGuardRuntimePatchScript
+  nanoclawTelegramGuardRuntimePatchScript,
+  nanoclawUpgradeStateStampAndVerifyScript
 } from "./nanoclaw-runtime.js";
 import { compatibleManagedNodeEnv } from "./node-runtime.js";
 import { ensureObservabilityGatewayRuntime, observabilityEnvForAgent } from "./observability.js";
@@ -464,12 +467,31 @@ export async function nanoclawSetupSummary(agent: string, options: SetupOptions 
   }));
   const guardRequiresAttention = enabledChannels.includes("telegram") && Boolean(guardChannelIngress.enabled) && guardChannelIngress.status === "unavailable";
   const databaseSummary = nanoclawDatabaseSummary(resolved.installDir, env.NANOCLAW_DISPLAY_NAME || "");
+  const installState = inspectNanoclawInstallState(resolved.installDir);
+  const socketReady = await nanoclawCliSocketReady(agent).catch(() => false);
+  const processState = socketReady ? "running" : installState.runtime_log_cause ? "stopped" : "unknown";
+  const upgradeStateRequired = existsSync(join(resolved.installDir, "scripts", "upgrade-state.ts"));
+  const upgradeRequiresAttention = Boolean(upgradeStateRequired && env.NANOCLAW_DISPLAY_NAME && installState.upgrade_state !== "current");
   const baseRequiresSetup = !managedProvider || !env.NANOCLAW_DISPLAY_NAME || (providerRoute ? !Boolean(secretKeys[providerRoute.key] || reusableProviderKey) : false);
   return {
     ok: true,
     agent,
     install_path: resolved.installDir,
-    runtime: { state: "unknown", summary: "Runtime status is managed by Armorer jobs." },
+    runtime: {
+      state: processState,
+      summary: socketReady
+        ? "NanoClaw CLI socket is reachable."
+        : installState.runtime_log_cause
+          ? `NanoClaw runtime is not ready: ${installState.runtime_log_cause}`
+          : "Runtime status is managed by Armorer jobs.",
+      process_state: processState,
+      socket_ready: socketReady,
+      runtime_log_cause: installState.runtime_log_cause,
+      nanoclaw_version: installState.nanoclaw_version,
+      nanoclaw_commit: installState.nanoclaw_commit,
+      upgrade_state: installState.upgrade_state,
+      upgrade_state_version: installState.upgrade_state_version
+    },
     docker: { available: false, running: false, message: "Docker status is not required for this TypeScript setup read." },
     database: databaseSummary.database,
     groups: databaseSummary.groups,
@@ -486,6 +508,12 @@ export async function nanoclawSetupSummary(agent: string, options: SetupOptions 
       credential_gateway: credentialGateway,
       vault_provider: "armorer",
       provider_secret_keys: Object.keys(secretKeys),
+      nanoclaw_version: installState.nanoclaw_version,
+      nanoclaw_commit: installState.nanoclaw_commit,
+      upgrade_state: installState.upgrade_state,
+      upgrade_state_version: installState.upgrade_state_version,
+      upgrade_state_required: upgradeStateRequired,
+      runtime_log_cause: installState.runtime_log_cause,
       credential_reuse: {
         mode: "automatic",
         provider_key: reusableProviderKey || "",
@@ -537,7 +565,14 @@ export async function nanoclawSetupSummary(agent: string, options: SetupOptions 
       )
     },
     setup: {
-      requires_setup: baseRequiresSetup || pairingPending || guardRequiresAttention,
+      requires_setup: baseRequiresSetup || pairingPending || guardRequiresAttention || upgradeRequiresAttention,
+      process_state: processState,
+      socket_ready: socketReady,
+      runtime_log_cause: installState.runtime_log_cause,
+      nanoclaw_version: installState.nanoclaw_version,
+      nanoclaw_commit: installState.nanoclaw_commit,
+      upgrade_state: installState.upgrade_state,
+      upgrade_requires_attention: upgradeRequiresAttention,
       guard_channel_ingress: guardChannelIngress.status,
       guard_requires_attention: guardRequiresAttention,
       cli_agent_ready: Boolean(env.NANOCLAW_DISPLAY_NAME),
@@ -710,7 +745,16 @@ export async function applyNanoclawSetup(agent: string, payload: JsonRecord, opt
     connectionGrantIds: currentConnectionGrantIds
   });
   const currentState = recordValue(entry.app_config_state) || {};
-  if (!requestedConnectionGrants && !explicitSecrets && currentState.nanoclaw_setup_signature === completedSignature && currentState.nanoclaw_setup_status === "completed") {
+  const currentInstallState = inspectNanoclawInstallState(resolved.installDir);
+  const currentUpgradeStateRequired = existsSync(join(resolved.installDir, "scripts", "upgrade-state.ts"));
+  const currentUpgradeStateReady = !currentUpgradeStateRequired || currentInstallState.upgrade_state === "current";
+  if (
+    currentUpgradeStateReady &&
+    !requestedConnectionGrants &&
+    !explicitSecrets &&
+    currentState.nanoclaw_setup_signature === completedSignature &&
+    currentState.nanoclaw_setup_status === "completed"
+  ) {
     const completedJob = await completedNanoclawSetupJob(storage, resolved.installDir, String(currentState.nanoclaw_setup_job_id || ""));
     if (completedJob) {
       return nanoclawSetupJobReuseResponse(agent, completedJob, "NanoClaw is already configured with this setup. Armorer reused the last successful verification job instead of running setup again.", true);
@@ -774,6 +818,7 @@ export async function applyNanoclawSetup(agent: string, payload: JsonRecord, opt
       nanoclawSyncProviderScript(provider, model, envWrites.NANOCLAW_AGENT_NAME),
       nanoclawShortSocketPatchAndBuildScript(),
       nanoclawNormalizeRuntimePermissionsScript(),
+      nanoclawUpgradeStateStampAndVerifyScript(),
       nanoclawManagedRuntimeScript({
         alias: agent,
         hostStateDir,
@@ -1124,6 +1169,7 @@ async function runNanoclawTelegramAdapterRepairJob(
   const script = [
     ...nanoclawTelegramRuntimeBootstrapScript(),
     nanoclawFlushTelegramBacklogScript(),
+    nanoclawUpgradeStateStampAndVerifyScript(),
     nanoclawManagedRuntimeScript({
       alias: agent,
       hostStateDir,
@@ -1198,6 +1244,7 @@ async function runNanoclawTelegramPairingJob(
   const pidPath = join(resolved.installDir, ".armorer-run.pid");
   const script = [
     ...nanoclawTelegramRuntimeBootstrapScript(),
+    nanoclawUpgradeStateStampAndVerifyScript(),
     nanoclawManagedRuntimeScript({
       alias: agent,
       hostStateDir,
@@ -2380,10 +2427,12 @@ function nanoclawProviderAddonScript(provider: string): string {
     "    text = text.replace(marker, `${helper}\\n\\n${marker}`);",
     "  }",
     "  const needle = \"  // OneCLI gateway — injects HTTPS_PROXY + certs so container API calls\";",
+    "  const argsNeedle = \"  const args: string[] = ['run', '--rm', '--name', containerName, '--label', CONTAINER_INSTALL_LABEL];\";",
     "  const injection = \"  // Armorer-managed credentials assigned to this installed agent.\\n  for (const [key, value] of Object.entries(armorerAssignedCredentialEnv())) {\\n    args.push('-e', `${key}=${value}`);\\n  }\\n\\n\";",
     "  if (!text.includes('Armorer-managed credentials assigned to this installed agent.')) {",
-    "    if (!text.includes(needle)) throw new Error(`Could not find credential passthrough insertion point in ${path}`);",
-    "    text = text.replace(needle, `${injection}${needle}`);",
+    "    if (text.includes(needle)) text = text.replace(needle, `${injection}${needle}`);",
+    "    else if (text.includes(argsNeedle)) text = text.replace(argsNeedle, `${argsNeedle}\\n${injection}`);",
+    "    else throw new Error(`Could not find credential passthrough insertion point in ${path}`);",
     "  }",
     "  fs.writeFileSync(path, text);",
     "}",

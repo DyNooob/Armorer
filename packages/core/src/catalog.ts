@@ -5,7 +5,7 @@ import YAML from "yaml";
 
 import type { JsonObject } from "@armorer/shared";
 
-import { nanoclawPinnedPnpmInstallCommand } from "./nanoclaw-runtime.js";
+import { nanoclawCheckoutRefScript, nanoclawPinnedPnpmInstallCommand } from "./nanoclaw-runtime.js";
 
 export interface PlaybookCommand {
   label?: string;
@@ -58,6 +58,11 @@ const NANOCLAW_APP_SKILL: ArmorerPlaybook = {
   setup: {
     env_copies: [],
     commands: [
+      {
+        label: "Checkout tested NanoClaw ref",
+        command: nanoclawCheckoutRefScript(),
+        cwd: "."
+      },
       {
         label: "Install pinned pnpm",
         command: nanoclawPinnedPnpmInstallCommand(),

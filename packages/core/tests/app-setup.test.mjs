@@ -81,6 +81,8 @@ test("NanoClaw setup stores provider credentials in Armorer Vault", async () => 
     assert.match(setupJob.command, /\$_armorer_node.*require.*better-sqlite3/);
     assert.match(setupJob.command, /ARMORER_WORKER_WRITABLE_MOUNTS_PATCH/);
     assert.match(setupJob.command, /Normalized NanoClaw runtime permissions/);
+    assert.match(setupJob.command, /scripts\/upgrade-state\.ts set/);
+    assert.match(setupJob.command, /Verified NanoClaw upgrade-state marker/);
     assert.match(setupJob.command, /\.armorer-run\.pid/);
     assert.match(setupJob.command, /host_processes\/nanoclaw\.json/);
     assert.match(setupJob.command, /NanoClaw setup verification complete; daemon is running/);
@@ -99,6 +101,45 @@ test("NanoClaw setup stores provider credentials in Armorer Vault", async () => 
     assert.doesNotMatch(vaultFile, /sk-ant-test/);
   } finally {
     await sleep(100);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("NanoClaw setup summary reports upgrade-state marker readiness", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-nanoclaw-upgrade-state-summary-"));
+  try {
+    const configDir = join(root, "config");
+    const installDir = join(root, "nanoclaw");
+    await mkdir(join(installDir, "scripts"), { recursive: true });
+    await mkdir(join(installDir, "data"), { recursive: true });
+    await writeFile(join(installDir, "package.json"), JSON.stringify({ version: "2.1.0" }));
+    await writeFile(join(installDir, "scripts", "upgrade-state.ts"), "console.log('set');\n");
+    await writeFile(join(installDir, ".env"), "NANOCLAW_DISPLAY_NAME=Operator\nNANOCLAW_PROVIDER=codex\nNANOCLAW_MODEL=gpt-5.5\n");
+    await mkdir(configDir, { recursive: true });
+    await writeFile(
+      join(configDir, "registry.json"),
+      JSON.stringify({
+        nanoclaw: {
+          name: "nanoclaw",
+          install_path: installDir,
+          agent_id: "nanoclaw",
+          install_type: "host-process",
+          app_config_state: { nanoclaw_setup_status: "completed" }
+        }
+      })
+    );
+
+    const storage = new ArmorerCoreStorage({ configDir });
+    const missing = await nanoclawSetupSummary("nanoclaw", { configDir, storage });
+    assert.equal(missing.setup.upgrade_state, "missing");
+    assert.equal(missing.setup.upgrade_requires_attention, true);
+    assert.equal(missing.setup.requires_setup, true);
+
+    await writeFile(join(installDir, "data", "upgrade-state.json"), JSON.stringify({ version: "2.1.0" }));
+    const current = await nanoclawSetupSummary("nanoclaw", { configDir, storage });
+    assert.equal(current.setup.upgrade_state, "current");
+    assert.equal(current.setup.upgrade_requires_attention, false);
+  } finally {
     await rm(root, { recursive: true, force: true });
   }
 });

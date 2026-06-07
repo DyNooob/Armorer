@@ -511,12 +511,14 @@ test("narrows Armorer tools by Hermes-like mode", () => {
   assert.equal(backgroundTools.has("armorer_install_agent"), false);
 });
 
-test("keeps operator turns out of the host filesystem sandbox", () => {
+test("allows policy-gated terminal inspection for operator and diagnostic turns", () => {
   const operator = selectAgentMode({ session: { id: "s1", source: "web", metadata: {} }, prompt: "install nanoclaw" });
   assert.equal(operator.mode, "operator");
-  assert.equal(flueSandboxForAgentMode(operator), "empty");
-  assert.equal(flueBuiltinToolAllowedForAgentMode(operator, "grep"), false);
-  assert.equal(flueBuiltinToolAllowedForAgentMode(operator, "read"), false);
+  assert.equal(flueSandboxForAgentMode(operator), "local");
+  assert.equal(flueBuiltinToolAllowedForAgentMode(operator, "grep"), true);
+  assert.equal(flueBuiltinToolAllowedForAgentMode(operator, "read"), true);
+  assert.equal(flueBuiltinToolAllowedForAgentMode(operator, "bash"), true);
+  assert.equal(flueBuiltinToolAllowedForAgentMode(operator, "edit"), false);
 
   const quick = selectAgentMode({ session: { id: "s1", source: "web", metadata: {} }, prompt: "jobs list" });
   assert.equal(flueSandboxForAgentMode(quick), "empty");
@@ -525,7 +527,7 @@ test("keeps operator turns out of the host filesystem sandbox", () => {
   const diagnostic = selectAgentMode({ session: { id: "s1", source: "web", metadata: {} }, prompt: "diagnose the failed run logs" });
   assert.equal(flueSandboxForAgentMode(diagnostic), "local");
   assert.equal(flueBuiltinToolAllowedForAgentMode(diagnostic, "grep"), true);
-  assert.equal(flueBuiltinToolAllowedForAgentMode(diagnostic, "bash"), false);
+  assert.equal(flueBuiltinToolAllowedForAgentMode(diagnostic, "bash"), true);
   assert.equal(flueBuiltinToolAllowedForAgentMode(diagnostic, "edit"), false);
   assert.equal(flueBuiltinToolAllowedForAgentMode(diagnostic, "glob"), false);
   assert.equal(flueBuiltinToolAllowedForAgentMode(diagnostic, "task"), true);
@@ -534,7 +536,7 @@ test("keeps operator turns out of the host filesystem sandbox", () => {
   assert.equal(deep.mode, "deep");
   assert.equal(flueSandboxForAgentMode(deep), "local");
   assert.equal(flueBuiltinToolAllowedForAgentMode(deep, "grep"), true);
-  assert.equal(flueBuiltinToolAllowedForAgentMode(deep, "bash"), false);
+  assert.equal(flueBuiltinToolAllowedForAgentMode(deep, "bash"), true);
   assert.equal(flueBuiltinToolAllowedForAgentMode(deep, "edit"), false);
   assert.equal(flueBuiltinToolAllowedForAgentMode(deep, "glob"), true);
   assert.equal(flueBuiltinToolAllowedForAgentMode(deep, "task"), true);
@@ -563,7 +565,9 @@ test("evaluates runtime policy decisions for risky tools", () => {
 
   const diagnostic = selectAgentMode({ session: { id: "s1", source: "web", metadata: {} }, prompt: "diagnose logs" });
   assert.equal(evaluateAgentPolicy({ toolName: "bash", args: { command: "docker logs --tail 50 armorer" }, mode: diagnostic }).action, "allow");
-  assert.equal(evaluateAgentPolicy({ toolName: "bash", args: { command: "rm -rf ~/.armorer" }, mode: diagnostic, runId: "run-1" }).action, "ask");
+  assert.equal(evaluateAgentPolicy({ toolName: "bash", args: { command: "cd /app/installed/nanoclaw && pnpm exec tsx scripts/upgrade-state.ts set" }, mode: diagnostic }).action, "allow");
+  assert.equal(evaluateAgentPolicy({ toolName: "bash", args: { command: "rm -rf ~/.armorer" }, mode: diagnostic, runId: "run-1" }).action, "deny");
+  assert.equal(evaluateAgentPolicy({ toolName: "bash", args: { command: "cat ~/.codex/auth.json" }, mode: diagnostic, runId: "run-1" }).action, "deny");
 });
 
 test("policy-gated tools pause runs with structured permission events", async () => {

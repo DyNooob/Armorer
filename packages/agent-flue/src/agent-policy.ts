@@ -101,22 +101,24 @@ export function policyEventPayload(decision: AgentPolicyDecision, input: AgentPo
 }
 
 function evaluateLocalToolPolicy(input: AgentPolicyInput, scope: AgentPolicyScope): AgentPolicyDecision {
-  if (input.mode.toolset !== "diagnostic" && input.mode.toolset !== "research" && input.mode.toolset !== "deep") {
+  if (input.mode.toolset !== "operator" && input.mode.toolset !== "diagnostic" && input.mode.toolset !== "research" && input.mode.toolset !== "deep") {
     return deny(scope, "Local shell and file tools are not available in this agent mode.");
   }
   if (input.toolName === "bash") {
     const command = String(input.args.command || input.args.cmd || "").trim();
     if (!command) return ask(scope, input, "Shell command requires approval because it is empty or unclear.");
-    if (safeReadOnlyShellCommand(command)) return allow(scope, "Read-only shell command is allowed in diagnostic/deep mode.");
-    return ask(scope, input, "Mutating or broad shell command requires approval.");
+    const dangerous = dangerousShellCommandReason(command);
+    if (dangerous) return deny(scope, dangerous);
+    if (safeFullAutoShellCommand(command)) return allow(scope, "Full Auto shell policy allows this focused diagnostic or app-local repair command.");
+    return ask(scope, input, "Shell command is outside the Full Auto repair profile and needs explicit approval.");
   }
   if (input.toolName === "write" || input.toolName === "edit") {
     return ask(scope, input, "File edits require approval through the policy service.");
   }
-  return allow(scope, "Read-only local inspection is allowed in diagnostic/deep mode.");
+  return allow(scope, "Read-only local inspection is allowed in operator/diagnostic/deep mode.");
 }
 
-function safeReadOnlyShellCommand(command: string): boolean {
+function safeFullAutoShellCommand(command: string): boolean {
   const trimmed = command.trim();
   const prefixes = [
     "pwd",
@@ -128,14 +130,51 @@ function safeReadOnlyShellCommand(command: string): boolean {
     "docker logs --tail",
     "docker info",
     "docker context ls",
+    "docker version",
     "git status",
     "git log",
+    "git show",
+    "git rev-parse",
     "cat ",
     "sed -n",
     "tail ",
-    "head "
+    "head ",
+    "node ",
+    "pnpm ",
+    "npx tsx ",
+    "tsx "
   ];
-  return prefixes.some((prefix) => trimmed === prefix.trim() || trimmed.startsWith(prefix));
+  if (prefixes.some((prefix) => trimmed === prefix.trim() || trimmed.startsWith(prefix))) return true;
+  if (/^(?:cd\s+("[^"]+"|'[^']+'|\S+)\s*&&\s*)?(?:pnpm|node|tsx|npx tsx)\b/.test(trimmed)) return true;
+  if (/^(?:cd\s+("[^"]+"|'[^']+'|\S+)\s*&&\s*)?pnpm\s+exec\s+tsx\s+scripts\/upgrade-state\.ts\s+set\b/.test(trimmed)) return true;
+  if (/^(?:cd\s+("[^"]+"|'[^']+'|\S+)\s*&&\s*)?rm\s+-f\s+(?:data\/(?:circuit-breaker\.json|cli\.sock|ncl\.sock)|"[^"]*armorer-nanoclaw[^"]*"|'[^']*armorer-nanoclaw[^']*'|\S*armorer-nanoclaw\S*)[\s\S]*$/.test(trimmed)) {
+    return !trimmed.includes("..");
+  }
+  return false;
+}
+
+function dangerousShellCommandReason(command: string): string {
+  const normalized = command.replace(/\s+/g, " ").trim();
+  const lowered = normalized.toLowerCase();
+  if (/\bsudo\b|\bsu\s+-|\bchmod\s+-r\b|\bchown\s+-r\b/.test(lowered)) {
+    return "Privileged or broad ownership/permission mutation is denied by Armorer Agent policy.";
+  }
+  if (/\brm\s+-[^\n;&|]*r[^\n;&|]*f?[^\n;&|]*(?:\s|^)(?:\/|~(?:\/|\b)|\$HOME|\.\.|\*|"\*"|'\*')/.test(normalized) || /\brm\s+-rf\s+\S*(?:home|users|var|etc|usr|opt)\b/i.test(normalized)) {
+    return "Broad recursive deletion is denied by Armorer Agent policy.";
+  }
+  if (/\b(cat|sed|tail|head|less|more|jq)\b[\s\S]*(?:\.ssh|\.gnupg|auth\.json|armorer-vault\.json|armorer-vault\.key|vault\.json|\.env\b|id_rsa|id_ed25519)/i.test(normalized)) {
+    return "Printing credential or secret files is denied by Armorer Agent policy.";
+  }
+  if (/\b(?:curl|wget)\b[\s\S]*\|\s*(?:sh|bash|zsh)\b/i.test(normalized)) {
+    return "Downloading and executing remote shell scripts is denied during autonomous repair.";
+  }
+  if (/\b(?:curl|wget)\b[\s\S]*(?:-x\s*(?:post|put|patch|delete)|--request\s+(?:post|put|patch|delete)|--data|--form)\b/i.test(lowered)) {
+    return "Unapproved external network send is denied by Armorer Agent policy.";
+  }
+  if (/\b(?:ssh|scp|rsync)\b/.test(lowered)) {
+    return "Unapproved remote shell or file transfer is denied by Armorer Agent policy.";
+  }
+  return "";
 }
 
 function allow(scope: string, reason: string): AgentPolicyDecision {

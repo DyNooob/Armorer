@@ -18,7 +18,8 @@ import {
   nanoclawShortSocketPatchAndBuildScript,
   nanoclawShortSocketPatchScript,
   nanoclawSocketEnv,
-  nanoclawTelegramGuardRuntimePatchScript
+  nanoclawTelegramGuardRuntimePatchScript,
+  nanoclawUpgradeStateStampAndVerifyScript
 } from "./nanoclaw-runtime.js";
 import { compatibleManagedNodeEnv, compatibleManagedNodePreflightScript } from "./node-runtime.js";
 import { emitObservabilityEvent, ensureObservabilityGatewayRuntime, observabilityEnvForAgent } from "./observability.js";
@@ -275,6 +276,7 @@ async function startHostProcessRunJob(app: AppRegistryEntry, options: LifecycleJ
         nanoclawTelegramGuardRuntimePatchScript(),
         nanoclawRunsCompiledDist ? nanoclawShortSocketPatchAndBuildScript() : nanoclawShortSocketPatchScript(),
         nanoclawNormalizeRuntimePermissionsScript(),
+        nanoclawUpgradeStateStampAndVerifyScript(),
         runtimeEnv.TELEGRAM_BOT_TOKEN ? "nanoclaw_scrub_local_secrets(){\n" + nanoclawScrubLocalSecretsScript() + "\n}\ntrap nanoclaw_scrub_local_secrets EXIT" : "",
         runtimeEnv.TELEGRAM_BOT_TOKEN ? nanoclawMaterializeLocalSecretsScript() : "",
         nanoclawManagedRuntimeScript({

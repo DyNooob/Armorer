@@ -681,6 +681,9 @@ function agentRunProgressLine(event: AgentRunEventPayload): string {
   }
   if (category === "question") return message || "Armorer needs input before continuing.";
   if (category === "tool") return message || (toolName ? `${humanToolName(toolName)} finished.` : "Finished a tool step.");
+  if (category === "terminal_command") return message || "Running terminal command.";
+  if (category === "terminal_result") return message || (isError ? "Terminal command needs attention." : "Terminal command finished.");
+  if (category === "repair_evidence") return message || "Found new repair evidence.";
   if (category === "tool_failed") return message || (toolName ? `${humanToolName(toolName)} needs attention.` : "A tool step needs attention.");
   if (category === "job") return message || "Job status changed.";
   if (category === "repair") return message || "Trying the smallest safe repair.";

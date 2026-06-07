@@ -1,5 +1,10 @@
+import { execFileSync } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
+import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+
+export const NANOCLAW_DEFAULT_REF = "9edb33dd3a19b59fc033e2487245f81db73a4895";
 
 function safeAlias(value: string): string {
   return String(value || "nanoclaw").replace(/[^a-zA-Z0-9_.-]+/g, "-");
@@ -35,6 +40,93 @@ export function nanoclawPinnedPnpmInstallCommand(): string {
     "_armorer_pnpm_current=\"$(pnpm --version 2>/dev/null || true)\"",
     "if [ \"$_armorer_pnpm_current\" != \"$_armorer_pnpm_version\" ]; then npm install --global --force \"pnpm@$_armorer_pnpm_version\"; fi",
     "pnpm --version | grep -Fx \"$_armorer_pnpm_version\""
+  ].join("\n");
+}
+
+export function nanoclawCheckoutRefScript(): string {
+  return [
+    `_armorer_nanoclaw_ref="\${ARMORER_NANOCLAW_REF:-${NANOCLAW_DEFAULT_REF}}"`,
+    "if [ -n \"$_armorer_nanoclaw_ref\" ] && [ \"$_armorer_nanoclaw_ref\" != \"live\" ] && [ \"$_armorer_nanoclaw_ref\" != \"HEAD\" ]; then",
+    "  git fetch --depth 1 origin \"$_armorer_nanoclaw_ref\"",
+    "  git checkout --detach FETCH_HEAD",
+    "  printf '%s\\n' \"[armorer] Checked out NanoClaw ref $_armorer_nanoclaw_ref.\"",
+    "else",
+    "  printf '%s\\n' '[armorer] Using live NanoClaw upstream checkout.'",
+    "fi"
+  ].join("\n");
+}
+
+export interface NanoclawInstallState {
+  nanoclaw_version: string;
+  nanoclaw_commit: string;
+  upgrade_state: "current" | "missing" | "stale" | "unknown";
+  upgrade_state_version: string;
+  runtime_log_cause: string;
+}
+
+export function inspectNanoclawInstallState(installDir: string): NanoclawInstallState {
+  const version = readPackageVersion(installDir);
+  const marker = readUpgradeStateVersion(installDir);
+  return {
+    nanoclaw_version: version,
+    nanoclaw_commit: readGitCommit(installDir),
+    upgrade_state: upgradeStateStatus(version, marker),
+    upgrade_state_version: marker,
+    runtime_log_cause: summarizeNanoclawRuntimeLog(join(installDir, ".armorer-run.log"))
+  };
+}
+
+export async function nanoclawCliSocketReady(alias: string, timeoutMs = 500): Promise<boolean> {
+  const socketPath = nanoclawSocketEnv(alias).NANOCLAW_CLI_SOCKET_PATH;
+  if (!socketPath || !existsSync(socketPath)) return false;
+  return new Promise((resolve) => {
+    const socket = connect(socketPath);
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolve(ok);
+    };
+    socket.setTimeout(Math.max(100, timeoutMs));
+    socket.on("connect", () => finish(true));
+    socket.on("error", () => finish(false));
+    socket.on("timeout", () => finish(false));
+  });
+}
+
+export function nanoclawUpgradeStateStampAndVerifyScript(): string {
+  return [
+    '_armorer_nanoclaw_node="${ARMORER_NANOCLAW_NODE_RESOLVED:-node}"',
+    "\"$_armorer_nanoclaw_node\" --input-type=module <<'NODE'",
+    "import fs from 'node:fs';",
+    "if (!fs.existsSync('scripts/upgrade-state.ts')) {",
+    "  console.log('[armorer] NanoClaw upgrade-state script is not present; marker stamp is not required for this version.');",
+    "  process.exit(0);",
+    "}",
+    "NODE",
+    "if [ -f scripts/upgrade-state.ts ]; then",
+    "  printf '%s\\n' '[armorer] Stamping NanoClaw supported upgrade/setup marker.'",
+    "  pnpm exec tsx scripts/upgrade-state.ts set",
+    "fi",
+    "\"$_armorer_nanoclaw_node\" --input-type=module <<'NODE'",
+    "import fs from 'node:fs';",
+    "if (!fs.existsSync('scripts/upgrade-state.ts')) process.exit(0);",
+    "const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));",
+    "const expected = String(pkg.version || '').trim();",
+    "if (!expected) throw new Error('NanoClaw package.json does not expose a version for upgrade-state verification.');",
+    "if (!fs.existsSync('data/upgrade-state.json')) throw new Error('NanoClaw upgrade-state marker is missing after stamping.');",
+    "const marker = JSON.parse(fs.readFileSync('data/upgrade-state.json', 'utf8'));",
+    "const values = [];",
+    "function collect(value) {",
+    "  if (typeof value === 'string') values.push(value);",
+    "  else if (Array.isArray(value)) value.forEach(collect);",
+    "  else if (value && typeof value === 'object') Object.values(value).forEach(collect);",
+    "}",
+    "collect(marker);",
+    "if (!values.includes(expected)) throw new Error(`NanoClaw upgrade-state marker is stale; expected ${expected}, saw ${values.join(', ') || 'none'}.`);",
+    "console.log(`[armorer] Verified NanoClaw upgrade-state marker for ${expected}.`);",
+    "NODE"
   ].join("\n");
 }
 
@@ -1016,4 +1108,74 @@ export function nanoclawScrubLocalSecretsScript(): string {
 
 function sh(value: string): string {
   return `'${String(value).replace(/'/g, `'\\''`)}'`;
+}
+
+function readPackageVersion(installDir: string): string {
+  try {
+    const pkg = JSON.parse(readFileSync(join(installDir, "package.json"), "utf8"));
+    return String(pkg.version || "").trim();
+  } catch {
+    return "";
+  }
+}
+
+function readGitCommit(installDir: string): string {
+  try {
+    return execFileSync("git", ["-C", installDir, "rev-parse", "HEAD"], { encoding: "utf8", timeout: 5000 }).trim();
+  } catch {
+    return "";
+  }
+}
+
+function readUpgradeStateVersion(installDir: string): string {
+  const markerPath = join(installDir, "data", "upgrade-state.json");
+  if (!existsSync(markerPath)) return "";
+  try {
+    const parsed = JSON.parse(readFileSync(markerPath, "utf8"));
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const record = parsed as Record<string, unknown>;
+      for (const key of ["version", "code_version", "codeVersion", "package_version", "packageVersion", "recorded_version", "recordedVersion"]) {
+        const value = record[key];
+        if (typeof value === "string" && value.trim()) return value.trim();
+      }
+    }
+    const values: string[] = [];
+    const collect = (value: unknown): void => {
+      if (typeof value === "string") values.push(value);
+      else if (Array.isArray(value)) value.forEach(collect);
+      else if (value && typeof value === "object") Object.values(value as Record<string, unknown>).forEach(collect);
+    };
+    collect(parsed);
+    return values[0] || "";
+  } catch {
+    return "";
+  }
+}
+
+function upgradeStateStatus(version: string, marker: string): NanoclawInstallState["upgrade_state"] {
+  if (!version) return "unknown";
+  if (!marker) return "missing";
+  return marker === version ? "current" : "stale";
+}
+
+function summarizeNanoclawRuntimeLog(path: string): string {
+  if (!existsSync(path)) return "";
+  try {
+    const lines = readFileSync(path, "utf8").split(/\r?\n/).slice(-120);
+    const patterns = [
+      /update did not go through the supported path/i,
+      /recorded version:.*(?:none|undefined|null)/i,
+      /upgrade-state/i,
+      /daemon did not open CLI socket/i,
+      /bindings file/i,
+      /NODE_MODULE_VERSION/i,
+      /better-sqlite3/i,
+      /permission denied/i,
+      /docker/i
+    ];
+    const hit = lines.find((line) => patterns.some((pattern) => pattern.test(line)));
+    return hit ? hit.trim().slice(0, 500) : "";
+  } catch {
+    return "";
+  }
 }
