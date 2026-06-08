@@ -53,7 +53,7 @@ RUN corepack enable && pnpm install --frozen-lockfile && pnpm build && pnpm --fi
 RUN npm install -g "@openai/codex@${CODEX_CLI_VERSION}" && codex --version
 RUN npm install -g "agent-browser@${AGENT_BROWSER_VERSION}" && \
     if [ "$(dpkg --print-architecture)" != "arm64" ]; then agent-browser install --with-deps; fi && \
-    agent-browser doctor --offline --json && \
+    agent-browser doctor --offline --quick --json && \
     agent-browser --version
 
 ENV NODE_ENV=production
