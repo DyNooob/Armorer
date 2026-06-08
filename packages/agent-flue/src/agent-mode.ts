@@ -62,6 +62,7 @@ export function toolNamesForAgentMode(mode: AgentModeName): Set<string> {
     "armorer_agent_setup_summary",
     "armorer_agent_setup_workflow",
     "armorer_app_runtime_log",
+    "armorer_agent_browser_status",
     "armorer_memory_search",
     "armorer_skill_load"
   ];
@@ -97,6 +98,8 @@ export function toolNamesForAgentMode(mode: AgentModeName): Set<string> {
     "armorer_apply_nanoclaw_setup",
     "armorer_nanoclaw_provider_addon",
     "armorer_nanoclaw_telegram_pair",
+    "armorer_agent_browser_run",
+    "armorer_agent_browser_auth_sync",
     "armorer_rebuild_native_deps"
   ];
   const connectedApps = [

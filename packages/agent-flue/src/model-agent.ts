@@ -12,6 +12,7 @@ import {
   appendAgentRunEvent,
   applyNanoclawSetup,
   applyOpenclawSetup,
+  agentBrowserStatus,
   armorerGuardStatus,
   armorerVaultConnectionsSummary,
   armorerChannelRuntimeStatus,
@@ -70,12 +71,14 @@ import {
   codexAuthStatus,
   readAgentRun,
   readCodexAccessToken,
+  runAgentBrowserCommand,
   startChannelPairingForOwner,
   startLifecycleJob,
   testArmorerVaultConnection,
   syncChannelsForOwner,
   syncTelegramSetup,
   syncTelegramShortcuts,
+  syncAgentBrowserAuthProfile,
   unpairChannelForOwner,
   updateChannelsForOwner,
   updateArmorerVaultModelCredential,
@@ -330,7 +333,10 @@ const TOOL_NAMES = [
   "armorer_openclaw_provider_auth_action",
   "armorer_apply_nanoclaw_setup",
   "armorer_nanoclaw_provider_addon",
-  "armorer_nanoclaw_telegram_pair"
+  "armorer_nanoclaw_telegram_pair",
+  "armorer_agent_browser_status",
+  "armorer_agent_browser_run",
+  "armorer_agent_browser_auth_sync"
 ] as const;
 
 export function armorerAgentToolNames(): string[] {
@@ -1992,6 +1998,99 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
         }
       },
       {
+        name: "armorer_agent_browser_status",
+        description: "Read Vercel agent-browser runtime availability, version, doctor status, and Armorer session/home configuration.",
+        parameters: Type.Object({}),
+        execute: async () => toolJson(await agentBrowserStatus({ configDir: this.storage.paths.configDir }))
+      },
+      {
+        name: "armorer_agent_browser_run",
+        description: "Run a policy-wrapped Vercel agent-browser command with Armorer-safe env. First load the canonical guide with args ['skills','get','core']; use batch --json when possible. Submit/post/send-like actions require allow_submit=true and user approval.",
+        parameters: Type.Object({
+          owner_alias: Type.Optional(Type.String({ description: "Installed agent alias or 'armorer'. Defaults to armorer." })),
+          args: Type.Array(Type.String({ description: "Arguments after the agent-browser binary, e.g. ['open','https://example.com']." })),
+          timeout_ms: Type.Optional(Type.Number()),
+          allow_submit: Type.Optional(Type.Boolean())
+        }),
+        execute: async (args) => {
+          const ownerAlias = stringArg(args, "owner_alias") || "armorer";
+          const commandArgs = Array.isArray(args.args) ? args.args.map(String) : [];
+          if (runId) {
+            appendAgentRunEvent({
+              configDir: this.storage.paths.configDir,
+              runId,
+              category: "browser_activity",
+              message: `Running agent-browser ${commandArgs.slice(0, 3).join(" ")}`.trim(),
+              payload: { owner_alias: ownerAlias, args: sanitizeJsonForDisplay(commandArgs) as JsonValue }
+            });
+          }
+          const result = await runAgentBrowserCommand({
+            configDir: this.storage.paths.configDir,
+            ownerAlias,
+            runId,
+            args: commandArgs,
+            timeoutMs: optionalNumber(args, "timeout_ms") || undefined,
+            allowSubmit: booleanArg(args, "allow_submit", false)
+          });
+          if (runId) {
+            appendAgentRunEvent({
+              configDir: this.storage.paths.configDir,
+              runId,
+              category: Boolean(result.ok) ? "browser_result" : "tool_failed",
+              message: Boolean(result.ok) ? "agent-browser command completed." : String(result.message || "agent-browser command failed."),
+              payload: result as JsonValue
+            });
+          }
+          return toolJson(result);
+        }
+      },
+      {
+        name: "armorer_agent_browser_auth_sync",
+        description: "Sync an installed agent's assigned Armorer Vault credentials into a redacted agent-browser auth profile. The model never receives raw credentials.",
+        parameters: Type.Object({
+          agent: Type.String(),
+          service: Type.String({ description: "Credential service name, e.g. reddit." }),
+          login_url: Type.Optional(Type.String()),
+          username_selector: Type.Optional(Type.String()),
+          password_selector: Type.Optional(Type.String()),
+          submit_selector: Type.Optional(Type.String()),
+          timeout_ms: Type.Optional(Type.Number())
+        }),
+        execute: async (args) => {
+          const agent = requiredArg(args, "agent");
+          const service = requiredArg(args, "service");
+          if (runId) {
+            appendAgentRunEvent({
+              configDir: this.storage.paths.configDir,
+              runId,
+              category: "browser_activity",
+              message: `Syncing ${service} auth profile for ${agent}.`,
+              payload: { agent, service, secrets_exposed: false }
+            });
+          }
+          const result = await syncAgentBrowserAuthProfile({
+            configDir: this.storage.paths.configDir,
+            agentAlias: agent,
+            service,
+            loginUrl: stringArg(args, "login_url") || undefined,
+            usernameSelector: stringArg(args, "username_selector") || undefined,
+            passwordSelector: stringArg(args, "password_selector") || undefined,
+            submitSelector: stringArg(args, "submit_selector") || undefined,
+            timeoutMs: optionalNumber(args, "timeout_ms") || undefined
+          });
+          if (runId) {
+            appendAgentRunEvent({
+              configDir: this.storage.paths.configDir,
+              runId,
+              category: Boolean(result.ok) ? "browser_verification" : "tool_failed",
+              message: Boolean(result.ok) ? `Synced ${service} browser auth for ${agent}.` : String(result.message || "Browser auth sync failed."),
+              payload: result as JsonValue
+            });
+          }
+          return toolJson(result);
+        }
+      },
+      {
         name: "armorer_agent_setup_summary",
         description: "Read setup requirements, available options, defaults, channel choices, credential readiness, and current runtime readiness for an installed OpenClaw or NanoClaw agent. Use these structured facts to decide the next setup question yourself.",
         parameters: Type.Object({ agent: Type.String() }),
@@ -2315,6 +2414,7 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
     const defaultModels = recordLike(options.provider_default_models);
     const providers = setupStringArray(options.providers).length ? setupStringArray(options.providers) : ["claude", "codex"];
     const draftChannels = setupStringArray(draft.enabledChannels || draft.enabled_channels);
+    const draftSkills = setupStringArray(draft.enabledSkills || draft.enabled_skills);
     const provider = String(draft.provider || "").trim().toLowerCase();
     const model = String(draft.model || "").trim();
     const displayName = String(draft.displayName || draft.display_name || "").trim();
@@ -2328,18 +2428,21 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
     const credentialReuse = recordLike(environment.credential_reuse);
     const channelOptions = Array.isArray(channels.options) ? channels.options.map((entry) => recordLike(entry)) : [];
     const existingChannels = setupStringArray(channels.enabled || setup.enabled_channels || summary.channels_enabled);
+    const existingSkills = setupStringArray(setup.enabled_skills || defaults.enabled_skills || summary.skills_enabled);
     const pairingRequired = setup.pairing_required === true;
     const pendingPairingChannels = setupStringArray(setup.pending_pairing_channels);
     const setupBaseReady = Boolean(setup.cli_agent_ready)
       && !stringValue(setup.unsupported_provider)
       && Boolean(modelConfig.provider_credential_present);
     const requestedComplete = Boolean(provider && model && displayName && timezone && (Object.hasOwn(draft, "enabledChannels") || Object.hasOwn(draft, "enabled_channels")));
+    const skillsWereProvided = Object.hasOwn(draft, "enabledSkills") || Object.hasOwn(draft, "enabled_skills");
     const existingMatchesRequest = requestedComplete
       && provider === existingProvider
       && model === existingModel
       && displayName === (stringValue(recordLike(summary.database).cli_display_name) || stringValue(defaults.display_name) || displayName)
       && timezone === (stringValue(environment.timezone) || stringValue(defaults.timezone) || timezone)
-      && sameStringSet(draftChannels, existingChannels);
+      && sameStringSet(draftChannels, existingChannels)
+      && (!skillsWereProvided || sameStringSet(draftSkills, existingSkills));
 
     if (existingComplete && !pairingRequired && !reconfigure && existingMatchesRequest) {
       return {
@@ -2349,7 +2452,7 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
         next_action: "setup_complete",
         apply_allowed: false,
         setup_complete: true,
-        selected: { provider, model, display_name: displayName, enabled_channels: draftChannels, timezone },
+        selected: { provider, model, display_name: displayName, enabled_channels: draftChannels, enabled_skills: draftSkills, timezone },
         detected: existingSetupForWorkflow(summary),
         instruction: "Setup already matches the requested values. Verify runtime and health instead of applying setup again.",
         summary
@@ -2605,6 +2708,7 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
       model,
       credentialGateway: "armorer_vault",
       enabledChannels: draftChannels,
+      enabledSkills: draftSkills,
       timezone,
       ...(draft.telegramBotToken || draft.telegram_bot_token ? { telegramBotToken: stringValue(draft.telegramBotToken || draft.telegram_bot_token) } : {})
     };
@@ -2619,7 +2723,7 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
         review: payload,
         choices: [
           { title: "Apply setup", value: "confirm", description: "Save this setup, run verification, then continue." },
-          { title: "Change something", value: "edit", description: "Adjust provider, model, credential, channels, identity, or timezone." }
+          { title: "Change something", value: "edit", description: "Adjust provider, model, credential, channels, skills, identity, or timezone." }
         ],
         summary
       };
@@ -2861,6 +2965,11 @@ function systemPrompt(mode: AgentMode, context: PromptContext): string {
     "When the selected NanoClaw provider is Codex and Armorer Manager already has openai-codex auth, ask whether to reuse Armorer Codex auth; do not ask for a Codex API key.",
     "For NanoClaw install/setup, prefer the setup workflow for interactive installs, but do not force a pending-action interview when the user has already supplied provider, model, credential reuse, channel choice, identity, timezone, and authorization to apply.",
     "When Telegram is selected for NanoClaw, collect or reuse a Telegram bot token before review/apply, then after setup verification re-call the setup workflow and guide the user through next_action='pair_channel'.",
+    "When the user asks to enable a skill such as agent-browser, use the exact key from setup summary options.skills and pass it as enabledSkills. Do not invent browser-specific tools or treat a skill as an implicit permission grant.",
+    "When agent-browser is enabled and available, use armorer_agent_browser_status, armorer_agent_browser_run, and armorer_agent_browser_auth_sync. First load the canonical Vercel guide with agent-browser skills get core through the wrapper. Do not invent commands; do not claim browser work unless a browser tool returned fresh evidence.",
+    "For assigned web credentials such as Reddit, use armorer_agent_browser_auth_sync so Armorer Vault supplies the credential without exposing raw secrets. The model should only see readiness/profile metadata.",
+    "If a direct web path such as Reddit returns a network-policy 403, classify it as direct_network_blocked and switch to agent-browser. If CAPTCHA, 2FA, or account challenge blocks progress, stop with the precise browser evidence.",
+    "Browser actions that submit, post, comment, send, purchase, or mutate external account state require explicit user approval before the final browser command.",
     "Channel tools (armorer_channels_update, armorer_telegram_*) require an explicit owner. Pass {type:'installed_agent', alias:'<agent>'} whenever the user's most recent intent was about a managed app; pass {type:'armorer', alias:'armorer'} only when configuring Armorer's own channels. If unsure, ask one clarifying question; do not guess.",
     "When armorer_agent_setup_workflow returns next_action='pair_channel', show the user pairing.code and waiting_message, then wait. After the user confirms they sent the code, call armorer_telegram_sync with the same owner and re-call armorer_agent_setup_workflow.",
     "Never claim setup is complete while summary.setup.pairing_required is true or while next_action is pair_channel.",
@@ -2868,7 +2977,7 @@ function systemPrompt(mode: AgentMode, context: PromptContext): string {
     "If the user asked for Telegram or another channel and the required channel credential is missing, do not silently remove that channel to make setup apply_allowed true. Stop and ask for the missing credential or pairing input.",
     "When setup input is needed, ask exactly one concrete question and wait for the user answer.",
     "For agent setup, use armorer_agent_setup_summary, armorer_agent_setup_workflow, and the matching apply setup tool as the source of truth. Do not invent setup fields outside those tools.",
-    "Interview in the order returned by armorer_agent_setup_workflow: provider, exact model id, credential reuse or replacement, channels, channel credentials such as Telegram bot token, identity, timezone, review, apply, pairing.",
+    "Interview in the order returned by armorer_agent_setup_workflow: provider, exact model id, credential reuse or replacement, channels, optional skills when explicitly requested, channel credentials such as Telegram bot token, identity, timezone, review, apply, pairing.",
     "Before applying setup or starting the agent, present the workflow review and ask for confirmation for open-ended setup. For explicit end-to-end instructions with complete values, the user's instruction is the confirmation; apply, verify, run, and repair as needed.",
     "Example: user says 'install nanoclaw'. Start install if missing, wait for the install job, call setup summary, call setup workflow, then ask 'Which model provider should NanoClaw use?' with choices. Do not jump to Claude credentials or apply Codex defaults.",
     "Example: user confirms the setup review. Call armorer_agent_setup_workflow again with the gathered draft and user_confirmed_review=true; only then call armorer_apply_nanoclaw_setup with the returned payload.",

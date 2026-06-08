@@ -1,6 +1,6 @@
 import { execFile, execFileSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 
 import {
@@ -63,7 +63,7 @@ export async function loadRegistry(configDir?: string): Promise<AppRegistryFile>
 export async function listInstalledAgents(configDir?: string): Promise<InstalledAgentSummary[]> {
   const registry = await loadRegistry(configDir);
   const apps = Object.values(registry);
-  const statusMap = await collectAgentStatuses(apps);
+  const statusMap = await collectAgentStatuses(apps, configDir);
   return apps.map((app) => ({
     alias: app.name,
     agent_id: app.agent_id || app.name,
@@ -83,7 +83,7 @@ export async function getInstalledAgentDetails(alias: string, configDir?: string
   const registry = await loadRegistry(configDir);
   const app = registry[alias];
   if (!app) return null;
-  const statusMap = await collectAgentStatuses([app]);
+  const statusMap = await collectAgentStatuses([app], configDir);
   return {
     alias: app.name,
     agent_id: app.agent_id || app.name,
@@ -104,13 +104,13 @@ export async function getInstalledAgentDetails(alias: string, configDir?: string
   };
 }
 
-export async function collectAgentStatuses(apps: AppRegistryEntry[]): Promise<Record<string, AgentStatus>> {
+export async function collectAgentStatuses(apps: AppRegistryEntry[], configDir?: string): Promise<Record<string, AgentStatus>> {
   const containerStatuses = await dockerContainerStatuses();
   const out: Record<string, AgentStatus> = {};
   for (const app of apps) {
     const installType = String(app.install_type || "").toLowerCase();
     if (installType === "host-process") {
-      out[app.name] = await hostProcessStatus(app);
+      out[app.name] = await hostProcessStatus(app, configDir);
       continue;
     }
     const statuses = Object.entries(containerStatuses)
@@ -122,7 +122,7 @@ export async function collectAgentStatuses(apps: AppRegistryEntry[]): Promise<Re
   return out;
 }
 
-async function hostProcessStatus(app: AppRegistryEntry): Promise<AgentStatus> {
+async function hostProcessStatus(app: AppRegistryEntry, configDir?: string): Promise<AgentStatus> {
   const installPath = app.install_path || "";
   if (!installPath || !existsSync(installPath)) {
     return { ...notRunningStatus(), summary: "Not running (install path missing)" };
@@ -130,7 +130,7 @@ async function hostProcessStatus(app: AppRegistryEntry): Promise<AgentStatus> {
   const candidates = [
     join(installPath, ".armorer-run.pid"),
     join(installPath, ".armorer", "run.pid"),
-    join(resolveArmorerConfigDir(), "host_processes", `${app.name}.json`)
+    join(resolveArmorerConfigDir(configDir), "host_processes", `${app.name}.json`)
   ];
   for (const path of candidates) {
     if (!existsSync(path)) continue;
@@ -160,6 +160,25 @@ async function readHostProcessStatus(path: string, app: AppRegistryEntry): Promi
     if (!isPidAlive(pid)) return { ...notRunningStatus(), summary: "Stopped (stale PID)", process_state: processState };
     if (String(app.agent_id || app.name || "").toLowerCase() === "nanoclaw") {
       const installState = inspectNanoclawInstallState(app.install_path || "");
+      const ownership = pidCwdOwnership(pid, app.install_path || "");
+      if (ownership === "mismatch") {
+        return {
+          ...notRunningStatus(),
+          summary: installState.runtime_log_cause
+            ? `Stopped (stale PID ownership: ${installState.runtime_log_cause})`
+            : "Stopped (stale PID ownership)",
+          health: "unhealthy",
+          pid,
+          log_path: parsed.log_path ? sanitizeTextForDisplay(String(parsed.log_path)) : undefined,
+          started_at: typeof parsed.started_at === "number" ? parsed.started_at : undefined,
+          process_state: processState,
+          socket_ready: false,
+          runtime_log_cause: sanitizeTextForDisplay(installState.runtime_log_cause),
+          nanoclaw_version: installState.nanoclaw_version,
+          nanoclaw_commit: installState.nanoclaw_commit,
+          upgrade_state: installState.upgrade_state
+        };
+      }
       const socketReady = await nanoclawCliSocketReady(app.name).catch(() => false);
       if (!socketReady) {
         return {
@@ -243,6 +262,47 @@ function pidProcessState(pid: number): string {
     return "running";
   } catch {
     return isPidAlive(pid) ? "unknown" : "missing";
+  }
+}
+
+function pidCwdOwnership(pid: number, installPath: string): "match" | "mismatch" | "unknown" {
+  if (!Number.isInteger(pid) || pid <= 0 || !installPath) return "unknown";
+  const expected = canonicalPath(installPath);
+  const actual = pidCurrentWorkingDirectory(pid);
+  if (!actual) return "unknown";
+  return canonicalPath(actual) === expected ? "match" : "mismatch";
+}
+
+function pidCurrentWorkingDirectory(pid: number): string {
+  if (!Number.isInteger(pid) || pid <= 0) return "";
+  if (pid === process.pid) return process.cwd();
+  const procCwd = `/proc/${pid}/cwd`;
+  if (existsSync(procCwd)) {
+    try {
+      return realpathSync(procCwd);
+    } catch {
+      return "";
+    }
+  }
+  try {
+    const stdout = execFileSync("lsof", ["-a", "-p", String(pid), "-d", "cwd", "-Fn"], {
+      encoding: "utf8",
+      timeout: 3000,
+      maxBuffer: 64 * 1024,
+      stdio: ["ignore", "pipe", "ignore"]
+    });
+    const line = String(stdout || "").split(/\r?\n/).find((entry) => entry.startsWith("n"));
+    return line ? line.slice(1) : "";
+  } catch {
+    return "";
+  }
+}
+
+function canonicalPath(value: string): string {
+  try {
+    return realpathSync(value);
+  } catch {
+    return resolve(value);
   }
 }
 

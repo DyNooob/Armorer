@@ -4,6 +4,7 @@ import { dirname, join, resolve } from "node:path";
 
 import type { AppRegistryEntry, JsonObject } from "@armorer/shared";
 
+import { agentBrowserEnvForAgentEntry } from "./agent-browser.js";
 import { resolveArmorerAppSpec, resolveInstallRoot, type ArmorerPlaybook, type PlaybookCommand } from "./catalog.js";
 import { armorerConnectionRuntimeEnvForAgent } from "./connections.js";
 import { codexHostAuthEnv } from "./codex-auth.js";
@@ -380,6 +381,7 @@ async function runtimeEnvForApp(app: AppRegistryEntry, storage?: ArmorerCoreStor
   env.PNPM_CONFIG_CONFIRM_MODULES_PURGE = "false";
   Object.assign(env, codexHostAuthEnv());
   Object.assign(env, compatibleManagedNodeEnv(dockerEnv.PATH || process.env.PATH || ""));
+  Object.assign(env, agentBrowserEnvForAgentEntry(app, { configDir }));
   Object.assign(env, await assignedCredentialRuntimeEnvForAgentEntry(app, { configDir }));
   return env;
 }

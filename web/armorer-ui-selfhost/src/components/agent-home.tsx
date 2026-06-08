@@ -1775,10 +1775,8 @@ export function AgentHome() {
       const status = String(payload?.run?.status || "").toLowerCase();
       const isLive = Boolean(runId && payload?.active?.active && !payload?.run?.completed_at && !isTerminalAgentRunStatus(status));
       if (!isLive) {
-        if (managerActiveRunIds[target] && (!runId || managerActiveRunIds[target] === runId)) {
-          setManagerSessionBusy(target, false);
-          setManagerSessionActiveRun(target, null);
-        }
+        setManagerSessionBusy(target, false);
+        if (!runId || managerActiveRunIds[target] === runId) setManagerSessionActiveRun(target, null);
         return;
       }
       if (activeRunWatchers.current.has(runId)) return;
@@ -2447,6 +2445,7 @@ export function AgentHome() {
           queuedCount={managerQueuedPromptCount}
           onStop={() => void interruptManagerRun(sessionIdRef.current || sessionId, managerActiveRunId)}
           onSteerNow={() => void steerManagerRun(sessionIdRef.current || sessionId, managerActiveRunId, managerPrompt, { appendUserMessage: true })}
+          queueWhileBusy
           disabled={!managerPrompt.trim()}
           placeholder={actionLabel === "text_input" ? "Type the value Armorer requested..." : "Ask Armorer to inspect, configure, repair, or coordinate..."}
           submitLabel={actionLabel === "text_input" ? "Submit" : "Send"}
@@ -3728,6 +3727,7 @@ function Composer({
   queuedCount = 0,
   onStop,
   onSteerNow,
+  queueWhileBusy = false,
   disabled,
   placeholder,
   submitLabel,
@@ -3745,6 +3745,7 @@ function Composer({
   queuedCount?: number;
   onStop?: () => void;
   onSteerNow?: () => void;
+  queueWhileBusy?: boolean;
   disabled: boolean;
   placeholder: string;
   submitLabel: string;
@@ -3756,11 +3757,13 @@ function Composer({
   const activeRun = Boolean(activeRunId);
   const steerDisabled = !activeRun || !value.trim() || Boolean(busyKind);
   const stopDisabled = !activeRun || Boolean(busyKind);
-  const sendDisabled = disabled || (!activeRun && busy);
+  const sendDisabled = disabled || (!activeRun && busy && !queueWhileBusy);
   const hint = activeRun
     ? queuedCount
       ? `Enter queues next. ${queuedCount} already queued.`
       : "Enter queues. Steer sends now."
+    : busy && queueWhileBusy
+      ? "Enter queues next while Armorer finishes."
     : "Enter sends. Shift+Enter adds a new line.";
   return (
     <div className={`border-t border-zinc-800/70 bg-zinc-950/92 px-3 ${compact ? "py-2 sm:px-6" : "py-2 sm:px-6 sm:py-3"}`}>
@@ -3833,8 +3836,8 @@ function Composer({
                     disabled={sendDisabled}
                     className="inline-flex h-9 items-center gap-2 rounded-full bg-emerald-500 px-3.5 text-sm font-semibold text-zinc-950 hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50"
                   >
-                    {busy ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
-                    {busy ? "Working" : submitLabel}
+                    {busy && !queueWhileBusy ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
+                    {busy && queueWhileBusy ? "Queue" : busy ? "Working" : submitLabel}
                   </button>
                 )}
               </div>

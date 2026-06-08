@@ -17,6 +17,7 @@ import {
   createDebugBundle,
   installNanoclawProviderAddon,
   nanoclawSetupSummary,
+  openclawSetupSummary,
   readRegistry,
   startNanoclawTelegramPairing,
   startLifecycleJob,
@@ -376,6 +377,7 @@ test("NanoClaw setup skips a completed same-config setup without explicit new se
       timezone: "UTC",
       webhookPort,
       enabledChannels: [],
+      enabledSkills: [],
       secretKeys: [],
       connectionGrantIds: []
     });
@@ -588,7 +590,40 @@ test("NanoClaw Codex add-on patches buildMounts across upstream layout shifts", 
     assert.match(patched, /return mounts\.map\(\(mount\) => \(\{ \.\.\.mount, hostPath: canonicalHostMountPath\(mount\.hostPath\) \}\)\);/);
     const shiftedDockerfile = await readFile(join(shiftedLayoutDir, "container", "Dockerfile"), "utf8");
     assert.match(shiftedDockerfile, /ARG CODEX_VERSION=0\.124\.0/);
+    assert.match(shiftedDockerfile, /ARG AGENT_BROWSER_VERSION=0\.27\.1/);
     assert.match(shiftedDockerfile, /@openai\/codex@\$\{CODEX_VERSION\}/);
+    assert.match(shiftedDockerfile, /agent-browser@\$\{AGENT_BROWSER_VERSION\}/);
+    assert.match(shiftedDockerfile, /apt-get install -y --no-install-recommends chromium/);
+    assert.match(shiftedDockerfile, /ENV AGENT_BROWSER_EXECUTABLE_PATH=\/usr\/bin\/chromium/);
+    assert.match(shiftedDockerfile, /AGENT_BROWSER_EXECUTABLE_PATH=\/usr\/bin\/chromium agent-browser doctor --offline --quick --json/);
+    assert.doesNotMatch(shiftedDockerfile, /agent-browser install --with-deps/);
+    const shiftedDockerfileBeforeSecondRun = shiftedDockerfile;
+    await runNodePatchScript(shiftedLayoutDir, patchScript);
+    assert.equal(await readFile(join(shiftedLayoutDir, "container", "Dockerfile"), "utf8"), shiftedDockerfileBeforeSecondRun);
+
+    const legacyBrowserDir = join(root, "legacy-browser-layout");
+    await writeNanoclawProviderAddonFixture(legacyBrowserDir, shiftedBuildMountsLayout());
+    await writeFile(
+      join(legacyBrowserDir, "container", "Dockerfile"),
+      [
+        "ARG BUN_VERSION=1.3.0",
+        "ARG AGENT_BROWSER_VERSION=0.27.1",
+        "ENV PATH=\"/root/.bun/bin:${PATH}\"",
+        "RUN --mount=type=cache,target=/root/.cache/pnpm pnpm install -g \"agent-browser@latest\"",
+        "RUN --mount=type=cache,target=/root/.cache/pnpm pnpm install -g \"agent-browser@${AGENT_BROWSER_VERSION}\" && agent-browser install --with-deps",
+        "RUN echo ready",
+        ""
+      ].join("\n")
+    );
+    await runNodePatchScript(legacyBrowserDir, patchScript);
+    const legacyDockerfile = await readFile(join(legacyBrowserDir, "container", "Dockerfile"), "utf8");
+    assert.match(legacyDockerfile, /ARG AGENT_BROWSER_VERSION=0\.27\.1/);
+    assert.match(legacyDockerfile, /agent-browser@\$\{AGENT_BROWSER_VERSION\}/);
+    assert.match(legacyDockerfile, /apt-get install -y --no-install-recommends chromium/);
+    assert.match(legacyDockerfile, /ENV AGENT_BROWSER_EXECUTABLE_PATH=\/usr\/bin\/chromium/);
+    assert.match(legacyDockerfile, /agent-browser doctor --offline --quick --json/);
+    assert.doesNotMatch(legacyDockerfile, /agent-browser@latest/);
+    assert.doesNotMatch(legacyDockerfile, /agent-browser install --with-deps/);
   } finally {
     await sleep(100);
     await rm(root, { recursive: true, force: true });
@@ -1741,6 +1776,70 @@ test("OpenClaw supports Minimax while NanoClaw hides unsupported Minimax setup",
     assert.match(nanoclaw.message, /not available in Armorer-managed setup/);
   } finally {
     await sleep(100);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("setup summaries expose bundled skills and setup persists selected skill keys", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-setup-skills-"));
+  try {
+    const configDir = join(root, "config");
+    const openclawDir = join(root, "openclaw");
+    const nanoclawDir = join(root, "nanoclaw");
+    await mkdir(configDir, { recursive: true });
+    await mkdir(openclawDir, { recursive: true });
+    await mkdir(nanoclawDir, { recursive: true });
+    await writeFile(
+      join(configDir, "registry.json"),
+      JSON.stringify({
+        openclaw: {
+          name: "openclaw",
+          install_path: openclawDir,
+          agent_id: "openclaw",
+          install_type: "docker-compose",
+          app_config_state: {}
+        },
+        nanoclaw: {
+          name: "nanoclaw",
+          install_path: nanoclawDir,
+          agent_id: "nanoclaw",
+          install_type: "host-process",
+          app_config_state: {}
+        }
+      })
+    );
+
+    const storage = new ArmorerCoreStorage({ configDir });
+    const openclawSummary = await openclawSetupSummary("openclaw", { configDir, storage });
+    const nanoclawSummary = await nanoclawSetupSummary("nanoclaw", { configDir, storage });
+    const openclawBrowserSkill = openclawSummary.context.options.skills.find((skill) => skill.key === "agent-browser" && skill.source === "bundled");
+    const nanoclawBrowserSkill = nanoclawSummary.options.skills.find((skill) => skill.key === "agent-browser" && skill.source === "bundled");
+    assert.ok(openclawBrowserSkill);
+    assert.ok(nanoclawBrowserSkill);
+    assert.equal(openclawBrowserSkill.runtime, "agent-browser");
+    assert.equal(nanoclawBrowserSkill.requires_binary, "agent-browser");
+    assert.equal(nanoclawSummary.agent_browser.enabled, false);
+
+    const applied = await applyOpenclawSetup(
+      "openclaw",
+      {
+        provider: "openai-codex",
+        model: "gpt-5.5",
+        telegramEnabled: false,
+        enabledSkills: ["agent-browser"]
+      },
+      { configDir, storage, waitForCompletion: true }
+    );
+    assert.equal(applied.ok, true);
+
+    const registry = await readRegistry(configDir);
+    assert.deepEqual(registry.openclaw.skills_enabled, ["agent-browser"]);
+    assert.deepEqual(registry.openclaw.injected_skills, ["agent-browser"]);
+    assert.deepEqual(registry.openclaw.app_config_state.enabled_skills, ["agent-browser"]);
+    const updatedSummary = await openclawSetupSummary("openclaw", { configDir, storage });
+    assert.equal(updatedSummary.agent_browser.enabled, true);
+    assert.match(updatedSummary.agent_browser.session_name, /openclaw/);
+  } finally {
     await rm(root, { recursive: true, force: true });
   }
 });

@@ -103,6 +103,9 @@ test("exposes Armorer Ops tools for lifecycle, setup, vault, channels, and telem
   ]) {
     assert.equal(tools.includes(name), true, `${name} should be exposed`);
   }
+  assert.equal(tools.includes("armorer_agent_browser_status"), true);
+  assert.equal(tools.includes("armorer_agent_browser_run"), true);
+  assert.equal(tools.includes("armorer_agent_browser_auth_sync"), true);
 });
 
 test("owner-aware channel tools require owner and NanoClaw pairing alias still works", async () => {
@@ -186,6 +189,7 @@ test("NanoClaw setup workflow gates completion on Telegram pairing", async () =>
       model: "gpt-5.5",
       credentialMode: "reuse",
       enabledChannels: ["telegram"],
+      enabledSkills: ["agent-browser"],
       telegramBotToken: "123456:nanoclawWorkflowTelegramABCDE",
       displayName: "Operator",
       timezone: "UTC"
@@ -194,6 +198,7 @@ test("NanoClaw setup workflow gates completion on Telegram pairing", async () =>
     const apply = await agent.setupWorkflow("nanoclaw", draft, true);
     assert.equal(apply.next_action, "apply_setup");
     assert.equal(apply.apply_allowed, true);
+    assert.deepEqual(apply.payload.enabledSkills, ["agent-browser"]);
 
     const store = new ArmorerConfigStore({ configDir: root, secretBackend: "local" });
     await store.saveToVault("NANOCLAW__TELEGRAM_BOT_TOKEN", draft.telegramBotToken, {
@@ -210,7 +215,8 @@ test("NanoClaw setup workflow gates completion on Telegram pairing", async () =>
           agent_id: "nanoclaw",
           install_type: "host-process",
           channels_enabled: ["telegram"],
-          app_config_state: { enabled_channels: ["telegram"] },
+          skills_enabled: ["agent-browser"],
+          app_config_state: { enabled_channels: ["telegram"], enabled_skills: ["agent-browser"] },
           vault_provider: "armorer",
           armorer_vault: {
             secret_keys: { TELEGRAM_BOT_TOKEN: "NANOCLAW__TELEGRAM_BOT_TOKEN" }
@@ -559,6 +565,10 @@ test("evaluates runtime policy decisions for risky tools", () => {
   assert.equal(evaluateAgentPolicy({ toolName: "armorer_install_agent", args: { agent: "nanoclaw" }, mode: operator }).action, "allow");
   assert.equal(evaluateAgentPolicy({ toolName: "armorer_uninstall_agent", args: { agent: "nanoclaw" }, mode: operator, runId: "run-1" }).action, "ask");
   assert.equal(evaluateAgentPolicy({ toolName: "armorer_gmail_send", args: {}, mode: operator, runId: "run-1" }).action, "ask");
+  assert.equal(evaluateAgentPolicy({ toolName: "armorer_agent_browser_status", args: {}, mode: operator }).action, "allow");
+  assert.equal(evaluateAgentPolicy({ toolName: "armorer_agent_browser_auth_sync", args: { agent: "nanoclaw", service: "reddit" }, mode: operator }).action, "allow");
+  assert.equal(evaluateAgentPolicy({ toolName: "armorer_agent_browser_run", args: { args: ["open", "https://reddit.com"] }, mode: operator }).action, "allow");
+  assert.equal(evaluateAgentPolicy({ toolName: "armorer_agent_browser_run", args: { args: ["click", "button[type=submit]"] }, mode: operator, runId: "run-1" }).action, "ask");
 
   const quick = selectAgentMode({ session: { id: "s1", source: "web", metadata: {} }, prompt: "hi" });
   assert.equal(evaluateAgentPolicy({ toolName: "bash", args: { command: "rm -rf /tmp/demo" }, mode: quick }).action, "deny");

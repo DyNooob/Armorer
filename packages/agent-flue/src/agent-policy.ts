@@ -10,6 +10,7 @@ export type AgentPolicyScope =
   | "shell"
   | "file"
   | "connected_app"
+  | "browser"
   | "debug"
   | "read"
   | "unknown";
@@ -32,6 +33,10 @@ export function evaluateAgentPolicy(input: AgentPolicyInput): AgentPolicyDecisio
 
   if (scope === "shell" || scope === "file") {
     return evaluateLocalToolPolicy(input, scope);
+  }
+
+  if (scope === "browser") {
+    return evaluateBrowserPolicy(input);
   }
 
   if (toolName === "armorer_uninstall_agent") {
@@ -83,9 +88,30 @@ export function scopeForTool(toolName: string): AgentPolicyScope {
   if (toolName.includes("_vault_") || toolName.includes("_secret") || toolName.includes("_credential")) return "secret";
   if (toolName.includes("_telegram_") || toolName.includes("_channels_") || toolName.includes("_channel_")) return "channel";
   if (toolName.includes("_gmail_") || toolName.includes("_notion_") || toolName.includes("_drive_") || toolName.includes("_sheets_") || toolName.includes("_calendar_")) return "connected_app";
+  if (toolName.includes("_agent_browser_")) return "browser";
   if (toolName.includes("_status") || toolName.includes("_summary") || toolName.includes("_list") || toolName.includes("_get") || toolName.includes("_read") || toolName.includes("_search") || toolName.includes("_runtime_log") || toolName.includes("_diagnose_context")) return "read";
   if (toolName.includes("_diagnose") || toolName.includes("_observability") || toolName.includes("_runtime_events")) return "debug";
   return "unknown";
+}
+
+function evaluateBrowserPolicy(input: AgentPolicyInput): AgentPolicyDecision {
+  if (input.toolName === "armorer_agent_browser_status") {
+    return allow("browser", "Browser runtime status is read-only.");
+  }
+  if (input.toolName === "armorer_agent_browser_auth_sync") {
+    return allow("browser", "Credential sync is allowed only through Armorer Vault and redacted browser auth profiles.");
+  }
+  const args = Array.isArray(input.args.args)
+    ? input.args.args.map((item) => String(item || "").trim()).filter(Boolean)
+    : [];
+  const command = args.join(" ");
+  if (/\b(?:submit|post|comment|send|publish|tweet|dm|delete|purchase|checkout|pay)\b/i.test(command)) {
+    return ask("browser", input, "This browser command appears to submit, post, message, purchase, or mutate external state and requires approval.");
+  }
+  if (/\b(?:auth\s+delete|state\s+clear\s+--all|cookies\s+clear)\b/i.test(command)) {
+    return deny("browser", "Clearing browser auth/state is denied by Armorer Agent policy.");
+  }
+  return allow("browser", "Browser navigation, inspection, and form interaction are allowed for enabled agent-browser sessions.");
 }
 
 export function policyEventPayload(decision: AgentPolicyDecision, input: AgentPolicyInput): JsonObject {

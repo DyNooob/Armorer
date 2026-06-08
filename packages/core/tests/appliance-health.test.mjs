@@ -21,6 +21,8 @@ function healthyExec(overrides = {}) {
     if (overrides[key]) return overrides[key]();
     if (file === "armorer-guard") return { stdout: "armorer-guard 0.2.4\n", stderr: "" };
     if (file === "docker") return { stdout: "engine-id|29.2.1|/var/lib/docker\n", stderr: "" };
+    if (file === "agent-browser" && args.join(" ") === "--version") return { stdout: "agent-browser 0.27.1\n", stderr: "" };
+    if (file === "agent-browser" && args.join(" ") === "doctor --offline --quick --json") return { stdout: "{\"ok\":true}\n", stderr: "" };
     throw new Error(`unexpected command: ${key}`);
   };
 }
@@ -45,7 +47,29 @@ test("appliance health passes boot-critical checks and preserves warnings", asyn
     assert.equal(payload.checks.gateway.ok, true);
     assert.equal(payload.checks.guard.ok, true);
     assert.equal(payload.checks.docker.ok, true);
+    assert.equal(payload.checks.agent_browser.ok, true);
     assert.ok(payload.warnings.some((warning) => warning.check === "observability_gateway"));
+  } finally {
+    await rm(configDir, { recursive: true, force: true });
+  }
+});
+
+test("appliance health reports agent-browser failure", async () => {
+  const configDir = await mkdtemp(join(tmpdir(), "armorer-health-browser-"));
+  try {
+    const payload = await applianceHealthPayload({
+      configDir,
+      execFile: healthyExec({
+        "agent-browser --version": () => {
+          throw new Error("agent-browser missing");
+        }
+      }),
+      gatewayHealth: healthyGateway,
+      observabilityStatus: healthyObservability
+    });
+    assert.equal(payload.ok, false);
+    assert.equal(payload.checks.agent_browser.ok, false);
+    assert.match(payload.checks.agent_browser.message, /agent-browser missing/);
   } finally {
     await rm(configDir, { recursive: true, force: true });
   }

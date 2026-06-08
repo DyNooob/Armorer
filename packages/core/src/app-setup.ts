@@ -9,6 +9,7 @@ import { dirname, join, resolve } from "node:path";
 import type { AppRegistryEntry, JobRecord, JsonObject } from "@armorer/shared";
 import Database from "better-sqlite3";
 
+import { agentBrowserEnv, agentBrowserEnvForAgentEntry, agentBrowserReadinessForAgent, ensureAgentBrowserPolicy } from "./agent-browser.js";
 import { grantArmorerVaultConnection } from "./connections.js";
 import { ArmorerConfigStore, findTelegramTokenOwnerConflict } from "./config.js";
 import { codexAuthUsable, codexHostAuthEnv } from "./codex-auth.js";
@@ -32,6 +33,7 @@ import {
 import { compatibleManagedNodeEnv } from "./node-runtime.js";
 import { ensureObservabilityGatewayRuntime, observabilityEnvForAgent } from "./observability.js";
 import { readRegistry, writeRegistry } from "./registry.js";
+import { listArmorerSkillCatalog } from "./skills.js";
 import { ArmorerCoreStorage } from "./storage.js";
 
 type JsonRecord = Record<string, unknown>;
@@ -160,6 +162,8 @@ export async function openclawSetupSummary(agent: string, options: SetupOptions 
   const model = String(state.default_model || state.model || appEnv.ARMORER_MODEL || OPENCLAW_DEFAULT_MODELS[provider] || "").trim();
   const enabledChannels = stringArray(state.enabled_channels, appEnv.TELEGRAM_BOT_TOKEN ? ["telegram"] : []);
   const enabledSkills = stringArray(state.enabled_skills, []);
+  const skillCatalog = listArmorerSkillCatalog({ configDir: options.configDir });
+  const agentBrowser = await agentBrowserReadinessForAgent(entry, options);
   const providerKey = OPENCLAW_PROVIDER_KEYS[provider] || "";
   const providerCredentialPresent = provider === "openai-codex"
     ? codexAuthUsable()
@@ -192,6 +196,7 @@ export async function openclawSetupSummary(agent: string, options: SetupOptions 
     ok: true,
     agent,
     setup,
+    agent_browser: agentBrowser,
     context: {
       current_config: {
         primary_provider: provider,
@@ -226,7 +231,8 @@ export async function openclawSetupSummary(agent: string, options: SetupOptions 
         },
         provider_default_models: OPENCLAW_DEFAULT_MODELS,
         provider_models: OPENCLAW_PROVIDER_MODELS,
-        skills: [],
+        skills: skillCatalog,
+        agent_browser: agentBrowser,
         skill_runtime: {
           execution_mode: "host",
           os_family: process.platform,
@@ -256,11 +262,15 @@ export async function applyOpenclawSetup(agent: string, payload: JsonRecord, opt
   const model = String(payload.model || OPENCLAW_DEFAULT_MODELS[provider] || "").trim();
   const telegramEnabled = Boolean(payload.telegramEnabled ?? true);
   const enabledChannels = telegramEnabled ? ["telegram"] : [];
-  const enabledSkills = stringArray(payload.enabledSkills, []);
+  const currentState = recordValue(entry.app_config_state) || {};
+  const skillsProvided = Object.hasOwn(payload, "enabledSkills") || Object.hasOwn(payload, "enabled_skills");
+  const enabledSkills = skillsProvided
+    ? stringArray(payload.enabledSkills ?? payload.enabled_skills, [])
+    : stringArray(currentState.enabled_skills, entry.skills_enabled || []);
   const currentVault = recordValue(entry.armorer_vault) || {};
   const connectionGrantIds = await applyConnectionGrantsForAgent(agent, payload, options, stringArray(currentVault.connection_grants));
   const nextState = {
-    ...(recordValue(entry.app_config_state) || {}),
+    ...currentState,
     access_mode: String(payload.accessMode || "local"),
     remote_host: String(payload.remoteHost || ""),
     primary_provider: provider,
@@ -271,6 +281,8 @@ export async function applyOpenclawSetup(agent: string, payload: JsonRecord, opt
   };
   await updateRegistryEntry(agent, {
     ...entry,
+    skills_enabled: enabledSkills,
+    injected_skills: enabledSkills,
     app_config_state: nextState,
     vault_provider: "armorer",
     armorer_vault: {
@@ -294,6 +306,10 @@ export async function applyOpenclawSetup(agent: string, payload: JsonRecord, opt
       source: "openclaw"
     })
   };
+  if (enabledSkills.includes("agent-browser")) {
+    Object.assign(envWrites, agentBrowserEnv({ configDir: options.configDir, ownerAlias: agent }));
+    await ensureAgentBrowserPolicy(options.configDir, envWrites);
+  }
   Object.assign(envWrites, await armorerGuardRuntimeEnv(options.configDir).catch(() => ({})));
   await ensureObservabilityGatewayRuntime({ configDir: options.configDir }).catch(() => undefined);
   const providerKey = OPENCLAW_PROVIDER_KEYS[provider] || "";
@@ -446,6 +462,9 @@ export async function nanoclawSetupSummary(agent: string, options: SetupOptions 
   const stateEnabledChannels = Array.isArray(state.enabled_channels) ? stringArray(state.enabled_channels, []) : null;
   const topLevelEnabledChannels = entry.channels_enabled?.length ? stringArray(entry.channels_enabled, []) : null;
   const enabledChannels = stateEnabledChannels ?? topLevelEnabledChannels ?? configuredChannels;
+  const enabledSkills = stringArray(state.enabled_skills, entry.skills_enabled || []);
+  const skillCatalog = listArmorerSkillCatalog({ configDir: options.configDir });
+  const agentBrowser = await agentBrowserReadinessForAgent(entry, options);
   const runtimePairingReady: Record<string, boolean> = {
     telegram: Boolean(telegramPairing.paired && !telegramAuthorization.needs_repair && !telegramDiagnostics.telegram_polling_conflict)
   };
@@ -492,6 +511,7 @@ export async function nanoclawSetupSummary(agent: string, options: SetupOptions 
       upgrade_state: installState.upgrade_state,
       upgrade_state_version: installState.upgrade_state_version
     },
+    agent_browser: agentBrowser,
     docker: { available: false, running: false, message: "Docker status is not required for this TypeScript setup read." },
     database: databaseSummary.database,
     groups: databaseSummary.groups,
@@ -550,6 +570,8 @@ export async function nanoclawSetupSummary(agent: string, options: SetupOptions 
       installed_providers: nanoclawManagedProviderList(),
       provider_default_models: pickNanoclawManagedProviders(NANOCLAW_DEFAULT_MODELS),
       provider_models: pickNanoclawManagedProviders(NANOCLAW_PROVIDER_MODELS),
+      skills: skillCatalog,
+      agent_browser: agentBrowser,
       provider_addons: [],
       provider_secret_routes: Object.fromEntries(
         Object.entries(NANOCLAW_PROVIDER_SECRET_ROUTES).filter(([key]) => NANOCLAW_ARMORER_MANAGED_PROVIDERS.has(key)).map(([key, route]) => [
@@ -579,6 +601,8 @@ export async function nanoclawSetupSummary(agent: string, options: SetupOptions 
       unsupported_provider: managedProvider ? "" : provider,
       pairing_required: pairingPending,
       pending_pairing_channels: pendingPairingChannels,
+      enabled_skills: enabledSkills,
+      agent_browser: agentBrowser,
       container_ready: false,
       container_images: [],
       service_managed_by_armorer: true,
@@ -591,6 +615,7 @@ export async function nanoclawSetupSummary(agent: string, options: SetupOptions 
       model: managedProvider ? model || NANOCLAW_DEFAULT_MODELS[provider] || "gpt-5.5" : NANOCLAW_DEFAULT_MODELS.codex,
       credential_gateway: credentialGateway,
       enabled_channels: enabledChannels,
+      enabled_skills: enabledSkills,
       timezone: env.TZ || process.env.TZ || "UTC",
       build_container: true,
       init_cli_agent: !env.NANOCLAW_DISPLAY_NAME,
@@ -687,6 +712,15 @@ export async function applyNanoclawSetup(agent: string, payload: JsonRecord, opt
     discordPublicKey: "DISCORD_PUBLIC_KEY"
   };
   const enabledChannels = stringArray(payload.enabledChannels, []);
+  const currentState = recordValue(entry.app_config_state) || {};
+  const skillsProvided = Object.hasOwn(payload, "enabledSkills") || Object.hasOwn(payload, "enabled_skills");
+  const enabledSkills = skillsProvided
+    ? stringArray(payload.enabledSkills ?? payload.enabled_skills, [])
+    : stringArray(currentState.enabled_skills, entry.skills_enabled || []);
+  if (enabledSkills.includes("agent-browser")) {
+    Object.assign(envWrites, agentBrowserEnv({ configDir: resolvedConfigDir, ownerAlias: agent }));
+    await ensureAgentBrowserPolicy(resolvedConfigDir, envWrites);
+  }
   const channelEnvKeysForEnabled = new Set<string>();
   if (enabledChannels.includes("telegram")) channelEnvKeysForEnabled.add("TELEGRAM_BOT_TOKEN");
   if (enabledChannels.includes("slack")) {
@@ -735,6 +769,7 @@ export async function applyNanoclawSetup(agent: string, payload: JsonRecord, opt
     timezone: envWrites.TZ,
     webhookPort: envWrites.WEBHOOK_PORT,
     enabledChannels: [...enabledChannels].sort(),
+    enabledSkills: [...enabledSkills].sort(),
     secretKeys: Object.keys(nextSecretKeys).sort()
   };
   const requestedConnectionGrants = nanoclawSetupConnectionGrantsRequested(payload);
@@ -744,7 +779,6 @@ export async function applyNanoclawSetup(agent: string, payload: JsonRecord, opt
     ...setupSignatureBase,
     connectionGrantIds: currentConnectionGrantIds
   });
-  const currentState = recordValue(entry.app_config_state) || {};
   const currentInstallState = inspectNanoclawInstallState(resolved.installDir);
   const currentUpgradeStateRequired = existsSync(join(resolved.installDir, "scripts", "upgrade-state.ts"));
   const currentUpgradeStateReady = !currentUpgradeStateRequired || currentInstallState.upgrade_state === "current";
@@ -780,12 +814,15 @@ export async function applyNanoclawSetup(agent: string, payload: JsonRecord, opt
     name: String(entry.name || agent),
     install_path: resolved.installDir,
     channels_enabled: enabledChannels,
+    skills_enabled: enabledSkills,
+    injected_skills: enabledSkills,
     app_config_state: {
       ...(recordValue(entry.app_config_state) || {}),
       primary_provider: provider,
       default_model: model,
       credential_gateway: credentialGateway,
       enabled_channels: enabledChannels,
+      enabled_skills: enabledSkills,
       nanoclaw_setup_signature: setupSignature,
       nanoclaw_setup_status: "running"
     },
@@ -2045,6 +2082,7 @@ async function nanoclawRuntimeEnvForEntry(entry: AppRegistryEntry, storage?: Arm
   Object.assign(env, nanoclawSocketEnv(String(entry.name || "nanoclaw")));
   Object.assign(env, nanoclawProcessEnv());
   Object.assign(env, await armorerGuardRuntimeEnv(resolvedConfigDir).catch(() => ({})));
+  Object.assign(env, agentBrowserEnvForAgentEntry(entry, { configDir: resolvedConfigDir }));
   const secretKeys = recordValue(recordValue(entry.armorer_vault)?.secret_keys) || {};
   const store = new ArmorerConfigStore({ configDir: resolvedConfigDir });
   const telegramIdentity = await armorerTelegramIdentity(store).catch(() => null);
@@ -2255,6 +2293,46 @@ function nanoclawProviderAddonScript(provider: string): string {
     "    insertAt = text.length;",
     "  }",
     "  fs.writeFileSync(path, `${text.slice(0, insertAt)}\\n${insert}\\n${text.slice(insertAt)}`);",
+    "}",
+    "function ensureAgentBrowserDockerRuntime(path) {",
+    "  let text = fs.readFileSync(path, 'utf8');",
+    "  const marker = '# ARMORER_AGENT_BROWSER_RUNTIME_PATCH';",
+    "  text = text",
+    "    .replace(/agent-browser@latest/g, 'agent-browser@${AGENT_BROWSER_VERSION}')",
+    "    .replace(/\\n?RUN --mount=type=cache,target=\\/root\\/\\.cache\\/pnpm[^\\n]*pnpm install -g \"agent-browser@(?:latest|\\$\\{AGENT_BROWSER_VERSION\\})\"[^\\n]*(?:\\n)?/g, '\\n')",
+    "    .replace(/\\n?RUN[^\\n]*pnpm install -g \"agent-browser@(?:latest|\\$\\{AGENT_BROWSER_VERSION\\})\"[^\\n]*(?:\\n)?/g, '\\n')",
+    "    .replace(/\\n?RUN[^\\n]*agent-browser install --with-deps[^\\n]*(?:\\n)?/g, '\\n');",
+    "  if (text.includes(marker)) {",
+    "    fs.writeFileSync(path, text);",
+    "    return;",
+    "  }",
+    "  const block = `",
+    "${marker}",
+    "ENV AGENT_BROWSER_EXECUTABLE_PATH=/usr/bin/chromium",
+    "RUN set -eux; \\\\",
+    "    apt-get update; \\\\",
+    "    apt-get install -y --no-install-recommends chromium; \\\\",
+    "    rm -rf /var/lib/apt/lists/*; \\\\",
+    "    pnpm install -g \"agent-browser@\\${AGENT_BROWSER_VERSION}\"; \\\\",
+    "    AGENT_BROWSER_EXECUTABLE_PATH=/usr/bin/chromium agent-browser doctor --offline --quick --json",
+    "`.trim();",
+    "  const codexMarker = '@openai/codex@${CODEX_VERSION}';",
+    "  const fallbackMarker = 'ENV PATH=\"/root/.bun/bin:${PATH}\"';",
+    "  const codexIndex = text.indexOf(codexMarker);",
+    "  const fallbackIndex = text.indexOf(fallbackMarker);",
+    "  const firstRun = text.search(/^RUN\\s+/m);",
+    "  let insertAt = text.length;",
+    "  if (codexIndex >= 0) {",
+    "    const lineEnd = text.indexOf('\\n', codexIndex);",
+    "    insertAt = lineEnd < 0 ? text.length : lineEnd + 1;",
+    "  } else if (fallbackIndex >= 0) {",
+    "    const lineEnd = text.indexOf('\\n', fallbackIndex);",
+    "    insertAt = lineEnd < 0 ? text.length : lineEnd + 1;",
+    "  } else if (firstRun >= 0) {",
+    "    const lineEnd = text.indexOf('\\n', firstRun);",
+    "    insertAt = lineEnd < 0 ? text.length : lineEnd + 1;",
+    "  }",
+    "  fs.writeFileSync(path, `${text.slice(0, insertAt)}${insertAt > 0 && !text.slice(0, insertAt).endsWith('\\n') ? '\\n' : ''}${block}\\n${text.slice(insertAt)}`);",
     "}",
     "function ensureVendoredBunDockerfilePatch() {",
     "  const path = 'container/Dockerfile';",
@@ -2631,7 +2709,9 @@ function nanoclawProviderAddonScript(provider: string): string {
     "ensureLine('src/providers/index.ts', \"import './codex.js';\");",
     "ensureLine('container/agent-runner/src/providers/index.ts', \"import './codex.js';\");",
     "ensureDockerArg('container/Dockerfile', 'CODEX_VERSION', '0.124.0');",
+    "ensureDockerArg('container/Dockerfile', 'AGENT_BROWSER_VERSION', '0.27.1');",
     "ensureDockerCliInstall('container/Dockerfile', 'pnpm install -g \"@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}\"', 'RUN --mount=type=cache,target=/root/.cache/pnpm pnpm install -g \"@openai/codex@${CODEX_VERSION}\"');",
+    "ensureAgentBrowserDockerRuntime('container/Dockerfile');",
     "ensureVendoredBunDockerfilePatch();",
     "ensureCodexHomeAuthPatch();",
     "ensureOneCliCertRelocationPatch();",

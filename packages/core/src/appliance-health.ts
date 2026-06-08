@@ -4,6 +4,7 @@ import { access, mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
 
+import { agentBrowserStatus } from "./agent-browser.js";
 import { armorerGatewayHealth } from "./config.js";
 import { observabilityGatewayStatus } from "./observability.js";
 import { sanitizeTextForDisplay } from "./redaction.js";
@@ -44,7 +45,8 @@ export async function applianceHealthPayload(options: ApplianceHealthOptions = {
     config: await checkConfigDir(configDir),
     gateway: await checkGateway(configDir, gatewayHealth),
     guard: await checkGuard(execFile, env),
-    docker: await checkDocker(execFile, env)
+    docker: await checkDocker(execFile, env),
+    agent_browser: await checkAgentBrowser(configDir, execFile, env)
   };
   const warnings = await warningChecks(configDir, env, observabilityStatus);
   const ok = Object.values(checks).every((check) => check.ok);
@@ -60,6 +62,19 @@ export async function applianceHealthPayload(options: ApplianceHealthOptions = {
     },
     checks,
     warnings
+  };
+}
+
+async function checkAgentBrowser(configDir: string, execFile: ExecFileLike, env: NodeJS.ProcessEnv): Promise<HealthCheck> {
+  const status = await agentBrowserStatus({ configDir, execFile, env });
+  const ok = Boolean(status.available && status.doctor_ok);
+  return {
+    ok,
+    status: ok ? "healthy" : String(status.available ? "degraded" : "missing"),
+    message: ok
+      ? "agent-browser responds and doctor check passed."
+      : String(status.message || "agent-browser is not ready."),
+    detail: String(status.version || status.expected_version || "")
   };
 }
 
