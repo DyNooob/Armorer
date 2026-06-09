@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -167,7 +167,9 @@ test("owner-aware channel tools require owner and NanoClaw pairing alias still w
 
 test("NanoClaw setup workflow gates completion on Telegram pairing", async () => {
   const root = await mkdtemp(join(tmpdir(), "armorer-flue-nanoclaw-pairing-workflow-"));
+  const originalPath = process.env.PATH;
   try {
+    await installFakeAgentBrowser(root);
     const installDir = join(root, "nanoclaw");
     const dataDir = join(installDir, "data");
     await mkdir(dataDir, { recursive: true });
@@ -271,9 +273,33 @@ test("NanoClaw setup workflow gates completion on Telegram pairing", async () =>
     assert.equal(complete.next_action, "setup_complete");
     assert.equal(complete.setup_complete, true);
   } finally {
+    process.env.PATH = originalPath;
     await rm(root, { recursive: true, force: true });
   }
 });
+
+async function installFakeAgentBrowser(root) {
+  const binDir = join(root, "bin");
+  await mkdir(binDir, { recursive: true });
+  const browserBin = join(binDir, "agent-browser");
+  await writeFile(
+    browserBin,
+    `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args.includes('--version')) {
+  console.log('agent-browser 0.27.1');
+  process.exit(0);
+}
+if (args[0] === 'doctor') {
+  console.log(JSON.stringify({ ok: true, browser_ready: true }));
+  process.exit(0);
+}
+console.log(JSON.stringify({ ok: true }));
+`
+  );
+  await chmod(browserBin, 0o755);
+  process.env.PATH = `${binDir}:${process.env.PATH || ""}`;
+}
 
 test("NanoClaw setup workflow preserves MiniMax credentials for apply while redacting review", async () => {
   const root = await mkdtemp(join(tmpdir(), "armorer-flue-nanoclaw-minimax-workflow-"));
