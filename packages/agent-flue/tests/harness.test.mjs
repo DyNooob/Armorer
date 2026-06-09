@@ -304,16 +304,14 @@ test("NanoClaw setup workflow preserves MiniMax credentials for apply while reda
       timezone: "America/New_York"
     };
 
-    const review = await agent.setupWorkflow("nanoclaw", draft, false);
-    assert.equal(review.next_action, "review");
-    assert.equal(review.review.providerCredential, "provided");
-    assert.equal(review.review.minimaxApiKey, undefined);
-    assert.equal(review.review.providerApiKey, undefined);
-    assert.doesNotMatch(JSON.stringify(review), /mm-workflow-secret/);
-
-    const apply = await agent.setupWorkflow("nanoclaw", draft, true);
+    const apply = await agent.setupWorkflow("nanoclaw", draft, false);
     assert.equal(apply.next_action, "apply_setup");
     assert.equal(apply.apply_allowed, true);
+    assert.equal(apply.auto_apply, true);
+    assert.equal(apply.review.providerCredential, "provided");
+    assert.equal(apply.review.minimaxApiKey, undefined);
+    assert.equal(apply.review.providerApiKey, undefined);
+    assert.doesNotMatch(JSON.stringify(apply.review), /mm-workflow-secret/);
     assert.equal(apply.payload.provider, "minimax");
     assert.equal(apply.payload.model, "MiniMax-M3");
     assert.equal(apply.payload.credentialGateway, "armorer_vault");
@@ -354,7 +352,7 @@ test("NanoClaw apply setup accepts workflow-confirmed review payloads", async ()
   }
 });
 
-test("NanoClaw apply setup does not bypass workflow confirmation from raw wording", async () => {
+test("NanoClaw apply setup no longer requires a chat review confirmation", async () => {
   const root = await mkdtemp(join(tmpdir(), "armorer-flue-nanoclaw-natural-confirm-"));
   try {
     const storage = new ArmorerCoreStorage({ configDir: root });
@@ -377,8 +375,8 @@ test("NanoClaw apply setup does not bypass workflow confirmation from raw wordin
       }
     }));
 
+    assert.notEqual(result.next_action, "review_required");
     assert.equal(result.ok, false);
-    assert.equal(result.next_action, "review_required");
   } finally {
     await rm(root, { recursive: true, force: true });
   }

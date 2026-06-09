@@ -11,6 +11,7 @@ import {
 } from "@armorer/shared";
 
 import { sanitizeJsonForDisplay, sanitizeTextForDisplay } from "./redaction.js";
+import { agentBrowserReadinessForAgent } from "./agent-browser.js";
 import { inspectNanoclawInstallState, nanoclawCliSocketReady } from "./nanoclaw-runtime.js";
 import { resolveArmorerConfigDir } from "./storage.js";
 
@@ -27,9 +28,13 @@ export interface AgentStatus {
   process_state?: string;
   socket_ready?: boolean;
   runtime_log_cause?: string;
+  telegram_runtime_error?: string;
   nanoclaw_version?: string;
   nanoclaw_commit?: string;
   upgrade_state?: string;
+  readiness?: string;
+  channel_health?: JsonObject;
+  skill_health?: JsonObject;
 }
 
 export interface InstalledAgentSummary {
@@ -134,13 +139,13 @@ async function hostProcessStatus(app: AppRegistryEntry, configDir?: string): Pro
   ];
   for (const path of candidates) {
     if (!existsSync(path)) continue;
-    const status = await readHostProcessStatus(path, app);
+    const status = await readHostProcessStatus(path, app, configDir);
     if (status) return status;
   }
   return notRunningStatus();
 }
 
-async function readHostProcessStatus(path: string, app: AppRegistryEntry): Promise<AgentStatus | null> {
+async function readHostProcessStatus(path: string, app: AppRegistryEntry, configDir?: string): Promise<AgentStatus | null> {
   try {
     const raw = readFileSync(path, "utf8").trim();
     const parsed = raw.startsWith("{") ? JSON.parse(raw) : { pid: Number(raw) };
@@ -174,9 +179,11 @@ async function readHostProcessStatus(path: string, app: AppRegistryEntry): Promi
           process_state: processState,
           socket_ready: false,
           runtime_log_cause: sanitizeTextForDisplay(installState.runtime_log_cause),
+          telegram_runtime_error: sanitizeTextForDisplay(installState.telegram_runtime_error),
           nanoclaw_version: installState.nanoclaw_version,
           nanoclaw_commit: installState.nanoclaw_commit,
-          upgrade_state: installState.upgrade_state
+          upgrade_state: installState.upgrade_state,
+          readiness: "stopped"
         };
       }
       const socketReady = await nanoclawCliSocketReady(app.name).catch(() => false);
@@ -193,9 +200,63 @@ async function readHostProcessStatus(path: string, app: AppRegistryEntry): Promi
           process_state: processState,
           socket_ready: false,
           runtime_log_cause: sanitizeTextForDisplay(installState.runtime_log_cause),
+          telegram_runtime_error: sanitizeTextForDisplay(installState.telegram_runtime_error),
           nanoclaw_version: installState.nanoclaw_version,
           nanoclaw_commit: installState.nanoclaw_commit,
-          upgrade_state: installState.upgrade_state
+          upgrade_state: installState.upgrade_state,
+          readiness: "stopped"
+        };
+      }
+      const appState = recordValue(app.app_config_state) || {};
+      const enabledChannels = stringArray(appState.enabled_channels ?? app.channels_enabled);
+      const enabledSkills = stringArray(appState.enabled_skills ?? app.skills_enabled);
+      const telegramRuntimeError = sanitizeTextForDisplay(installState.telegram_runtime_error);
+      const channelHealth: JsonObject = {};
+      const skillHealth: JsonObject = {};
+      if (enabledChannels.includes("telegram")) {
+        channelHealth.telegram = {
+          adapter_ready: !Boolean(telegramRuntimeError),
+          runtime_error: telegramRuntimeError
+        };
+      }
+      if (enabledSkills.includes("agent-browser")) {
+        const readiness = await agentBrowserReadinessForAgent(app, { configDir }).catch((error) => ({
+          enabled: true,
+          available: false,
+          doctor_ok: false,
+          message: error instanceof Error ? error.message : String(error)
+        }));
+        skillHealth["agent-browser"] = sanitizeJsonForDisplay(readiness) as JsonObject;
+      }
+      const unhealthySkills = Object.entries(skillHealth)
+        .filter(([, value]) => {
+          const row = recordValue(value);
+          return row && (row.available === false || row.doctor_ok === false);
+        })
+        .map(([key]) => key);
+      const needsAttention = Boolean(telegramRuntimeError) || unhealthySkills.length > 0;
+      if (needsAttention) {
+        const reasons = [
+          telegramRuntimeError ? `Telegram adapter failed: ${telegramRuntimeError}` : "",
+          unhealthySkills.length ? `Requested skill unavailable: ${unhealthySkills.join(", ")}` : ""
+        ].filter(Boolean);
+        return {
+          state: "running",
+          summary: `Core running, but requested channel/skill needs attention. ${reasons.join(" ")}`,
+          health: "needs_attention",
+          pid,
+          log_path: parsed.log_path ? sanitizeTextForDisplay(String(parsed.log_path)) : undefined,
+          started_at: typeof parsed.started_at === "number" ? parsed.started_at : undefined,
+          process_state: processState,
+          socket_ready: true,
+          runtime_log_cause: sanitizeTextForDisplay(installState.runtime_log_cause),
+          telegram_runtime_error: telegramRuntimeError,
+          nanoclaw_version: installState.nanoclaw_version,
+          nanoclaw_commit: installState.nanoclaw_commit,
+          upgrade_state: installState.upgrade_state,
+          readiness: "needs_attention",
+          channel_health: channelHealth,
+          skill_health: skillHealth
         };
       }
       return {
@@ -208,9 +269,13 @@ async function readHostProcessStatus(path: string, app: AppRegistryEntry): Promi
         process_state: processState,
         socket_ready: true,
         runtime_log_cause: sanitizeTextForDisplay(installState.runtime_log_cause),
+        telegram_runtime_error: telegramRuntimeError,
         nanoclaw_version: installState.nanoclaw_version,
         nanoclaw_commit: installState.nanoclaw_commit,
-        upgrade_state: installState.upgrade_state
+        upgrade_state: installState.upgrade_state,
+        readiness: "ready",
+        channel_health: channelHealth,
+        skill_health: skillHealth
       };
     }
     return {
@@ -235,6 +300,25 @@ function isPidAlive(pid: number): boolean {
   } catch {
     return false;
   }
+}
+
+function recordValue(value: unknown): JsonObject | null {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as JsonObject : null;
+}
+
+function stringArray(value: unknown): string[] {
+  if (Array.isArray(value)) return [...new Set(value.flatMap((entry) => stringArray(entry)).filter(Boolean))];
+  if (value && typeof value === "object") {
+    const record = value as JsonObject;
+    const nested = record.items ?? record.values ?? record.selected ?? record.choices;
+    if (nested !== undefined) return stringArray(nested);
+    const scalar = record.value ?? record.item ?? record.key ?? record.id ?? record.choice_value;
+    if (scalar !== undefined) return stringArray(scalar);
+    return [];
+  }
+  const text = String(value ?? "").trim();
+  if (!text || text.toLowerCase() === "none") return [];
+  return [...new Set(text.split(",").map((entry) => entry.trim()).filter(Boolean).filter((entry) => entry.toLowerCase() !== "none"))];
 }
 
 function pidProcessState(pid: number): string {

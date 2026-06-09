@@ -43,6 +43,16 @@ interface SetupOptions {
   storage?: ArmorerCoreStorage;
   waitForCompletion?: boolean;
   waitForPairingCodeMs?: number;
+  telegramTokenValidator?: (token: string) => Promise<TelegramTokenValidation>;
+}
+
+interface TelegramTokenValidation {
+  ok: boolean;
+  bot_valid: boolean;
+  username?: string;
+  message?: string;
+  status?: string;
+  sanitized_error?: string;
 }
 
 type NanoclawTelegramAuthorization = { needs_repair: boolean; reason: string };
@@ -54,6 +64,9 @@ interface NanoclawTelegramDiagnostics {
   diagnostics: string[];
   can_retry: boolean;
   telegram_polling_conflict: boolean;
+  runtime_error?: string;
+  bot_valid?: boolean;
+  polling_ready?: boolean;
 }
 
 function setupConfigOptions(options: SetupOptions): SetupOptions {
@@ -458,7 +471,9 @@ export async function nanoclawSetupSummary(agent: string, options: SetupOptions 
   const telegramAuthorization = telegramPairing.paired
     ? await nanoclawTelegramAuthorizationStatus(resolved.installDir)
     : { needs_repair: false, reason: "not_paired" };
+  const installState = inspectNanoclawInstallState(resolved.installDir);
   const telegramDiagnostics = await nanoclawTelegramPairingDiagnostics(resolved.installDir, null, telegramAuthorization, telegramPairing);
+  const telegramRuntimeError = String(installState.telegram_runtime_error || "");
   const configuredChannels = [telegramConfigured ? "telegram" : "", slackConfigured ? "slack" : "", discordConfigured ? "discord" : ""].filter(Boolean);
   const stateEnabledChannels = Array.isArray(state.enabled_channels) ? stringArray(state.enabled_channels, []) : null;
   const topLevelEnabledChannels = entry.channels_enabled?.length ? stringArray(entry.channels_enabled, []) : null;
@@ -487,13 +502,14 @@ export async function nanoclawSetupSummary(agent: string, options: SetupOptions 
   }));
   const guardRequiresAttention = enabledChannels.includes("telegram") && Boolean(guardChannelIngress.enabled) && guardChannelIngress.status === "unavailable";
   const databaseSummary = nanoclawDatabaseSummary(resolved.installDir, env.NANOCLAW_DISPLAY_NAME || "");
-  const installState = inspectNanoclawInstallState(resolved.installDir);
   const socketReady = await nanoclawCliSocketReady(agent).catch(() => false);
   const processState = socketReady ? "running" : installState.runtime_log_cause ? "stopped" : "unknown";
   const upgradeStateRequired = existsSync(join(resolved.installDir, "scripts", "upgrade-state.ts"));
   const upgradeRequiresAttention = Boolean(upgradeStateRequired && env.NANOCLAW_DISPLAY_NAME && installState.upgrade_state !== "current");
   const setupJobStatus = String(state.nanoclaw_setup_status || "").trim().toLowerCase();
   const setupJobRequiresAttention = ["failed", "running"].includes(setupJobStatus);
+  const agentBrowserRequiresAttention = enabledSkills.includes("agent-browser") && (!Boolean(agentBrowser.available) || !Boolean(agentBrowser.doctor_ok));
+  const telegramRequiresAttention = enabledChannels.includes("telegram") && Boolean(telegramConfigured) && Boolean(telegramRuntimeError);
   const baseRequiresSetup = !managedProvider || !env.NANOCLAW_DISPLAY_NAME || (providerRoute ? !Boolean(secretKeys[providerRoute.key] || reusableProviderKey) : false);
   return {
     ok: true,
@@ -509,6 +525,7 @@ export async function nanoclawSetupSummary(agent: string, options: SetupOptions 
       process_state: processState,
       socket_ready: socketReady,
       runtime_log_cause: installState.runtime_log_cause,
+      telegram_runtime_error: telegramRuntimeError,
       nanoclaw_version: installState.nanoclaw_version,
       nanoclaw_commit: installState.nanoclaw_commit,
       upgrade_state: installState.upgrade_state,
@@ -537,6 +554,7 @@ export async function nanoclawSetupSummary(agent: string, options: SetupOptions 
       upgrade_state_version: installState.upgrade_state_version,
       upgrade_state_required: upgradeStateRequired,
       runtime_log_cause: installState.runtime_log_cause,
+      telegram_runtime_error: telegramRuntimeError,
       credential_reuse: {
         mode: "automatic",
         provider_key: reusableProviderKey || "",
@@ -560,6 +578,9 @@ export async function nanoclawSetupSummary(agent: string, options: SetupOptions 
           setup_mode: "guided",
           pairing_state: telegramDiagnostics.pairing_state,
           adapter_ready: telegramDiagnostics.adapter_ready,
+          bot_valid: telegramDiagnostics.bot_valid ?? !Boolean(telegramRuntimeError),
+          polling_ready: telegramDiagnostics.polling_ready ?? Boolean(telegramDiagnostics.adapter_ready && !telegramDiagnostics.telegram_polling_conflict),
+          runtime_error: telegramRuntimeError,
           authorization_ready: telegramDiagnostics.authorization_ready,
           diagnostics: telegramDiagnostics.diagnostics,
           can_retry: telegramDiagnostics.can_retry
@@ -590,16 +611,19 @@ export async function nanoclawSetupSummary(agent: string, options: SetupOptions 
       )
     },
     setup: {
-      requires_setup: baseRequiresSetup || pairingPending || guardRequiresAttention || upgradeRequiresAttention || setupJobRequiresAttention,
+      requires_setup: baseRequiresSetup || pairingPending || guardRequiresAttention || upgradeRequiresAttention || setupJobRequiresAttention || agentBrowserRequiresAttention || telegramRequiresAttention,
       process_state: processState,
       socket_ready: socketReady,
       runtime_log_cause: installState.runtime_log_cause,
+      telegram_runtime_error: telegramRuntimeError,
       nanoclaw_version: installState.nanoclaw_version,
       nanoclaw_commit: installState.nanoclaw_commit,
       upgrade_state: installState.upgrade_state,
       upgrade_requires_attention: upgradeRequiresAttention,
       setup_job_status: setupJobStatus,
       setup_job_requires_attention: setupJobRequiresAttention,
+      telegram_requires_attention: telegramRequiresAttention,
+      agent_browser_requires_attention: agentBrowserRequiresAttention,
       guard_channel_ingress: guardChannelIngress.status,
       guard_requires_attention: guardRequiresAttention,
       cli_agent_ready: Boolean(env.NANOCLAW_DISPLAY_NAME),
@@ -766,6 +790,29 @@ export async function applyNanoclawSetup(agent: string, payload: JsonRecord, opt
     const token = await store.getKey(nextSecretKeys.TELEGRAM_BOT_TOKEN);
     const conflict = await findTelegramTokenOwnerConflict(token, { owner_type: "installed_agent", owner_alias: agent }, setupConfigOptions(options));
     if (conflict) return conflict;
+  }
+  if (enabledChannels.includes("telegram")) {
+    const telegramVaultKey = nextSecretKeys.TELEGRAM_BOT_TOKEN;
+    if (!telegramVaultKey) {
+      return {
+        ok: false,
+        status: "telegram_token_missing",
+        channel: "telegram",
+        message: "Telegram is enabled, but NanoClaw does not have a Telegram bot token in Armorer Vault yet."
+      };
+    }
+    const token = await store.getKey(telegramVaultKey);
+    const validation = await validateTelegramBotToken(token, options);
+    if (!validation.ok) {
+      return {
+        ok: false,
+        status: validation.status || "telegram_token_invalid",
+        channel: "telegram",
+        bot_valid: false,
+        message: validation.message || "Telegram bot token is invalid or revoked.",
+        sanitized_error: validation.sanitized_error || ""
+      };
+    }
   }
   const setupSignatureBase = {
     agent,
@@ -1659,12 +1706,73 @@ function recordValue(value: unknown): JsonRecord | null {
 }
 
 function stringArray(value: unknown, fallback: string[] = []): string[] {
-  const raw = Array.isArray(value) ? value : fallback;
-  return [...new Set(raw.map((item) => String(item || "").trim()).filter(Boolean))];
+  if (Array.isArray(value)) return [...new Set(value.flatMap((item) => stringArray(item, [])).filter(Boolean))];
+  if (value && typeof value === "object") {
+    const record = value as JsonRecord;
+    const nested = record.items ?? record.values ?? record.selected ?? record.choices;
+    if (nested !== undefined) return stringArray(nested, fallback);
+    const scalar = record.value ?? record.item ?? record.key ?? record.id ?? record.choice_value;
+    if (scalar !== undefined) return stringArray(scalar, fallback);
+    return [...new Set(fallback.map((item) => String(item || "").trim()).filter(Boolean))];
+  }
+  const text = String(value ?? "").trim();
+  if (!text) return [...new Set(fallback.map((item) => String(item || "").trim()).filter(Boolean))];
+  if (text.toLowerCase() === "none") return [];
+  return [...new Set(text.split(",").map((item) => item.trim()).filter(Boolean).filter((item) => item.toLowerCase() !== "none"))];
 }
 
 function stringValue(value: unknown): string {
   return typeof value === "string" || typeof value === "number" || typeof value === "boolean" ? String(value).trim() : "";
+}
+
+async function validateTelegramBotToken(token: string, options: SetupOptions): Promise<TelegramTokenValidation> {
+  const trimmed = String(token || "").trim();
+  if (!trimmed) {
+    return { ok: false, bot_valid: false, status: "telegram_token_missing", message: "Telegram is enabled, but NanoClaw does not have a Telegram bot token in Armorer Vault yet." };
+  }
+  if (!/^\d{6,}:[A-Za-z0-9_-]{20,}$/.test(trimmed)) {
+    return { ok: false, bot_valid: false, status: "telegram_token_invalid", message: "Telegram bot token is invalid or revoked.", sanitized_error: "Token format is not a BotFather token." };
+  }
+  const validator = options.telegramTokenValidator || validateTelegramBotTokenWithGetMe;
+  return validator(trimmed);
+}
+
+async function validateTelegramBotTokenWithGetMe(token: string): Promise<TelegramTokenValidation> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8000);
+  try {
+    const response = await fetch(`https://api.telegram.org/bot${token}/getMe`, {
+      method: "GET",
+      signal: controller.signal
+    });
+    const json = await response.json().catch(() => ({})) as JsonRecord;
+    const result = recordValue(json.result) || {};
+    if (response.ok && json.ok === true && result.id) {
+      return {
+        ok: true,
+        bot_valid: true,
+        status: "telegram_token_valid",
+        username: String(result.username || "")
+      };
+    }
+    return {
+      ok: false,
+      bot_valid: false,
+      status: "telegram_token_invalid",
+      message: "Telegram bot token is invalid or revoked.",
+      sanitized_error: String(json.description || response.statusText || `Telegram getMe returned HTTP ${response.status}`).replace(token, "[redacted]")
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      bot_valid: false,
+      status: "telegram_token_validation_unavailable",
+      message: "Armorer could not validate the Telegram bot token right now. Check network access to Telegram, then retry.",
+      sanitized_error: error instanceof Error ? error.message.replace(token, "[redacted]") : String(error).replace(token, "[redacted]")
+    };
+  } finally {
+    clearTimeout(timeout);
+  }
 }
 
 function sleep(ms: number): Promise<void> {
@@ -1677,6 +1785,9 @@ function normalizeNanoclawSetupPayload(payload: JsonRecord): JsonRecord {
     agent_name: "agentName",
     credential_gateway: "credentialGateway",
     enabled_channels: "enabledChannels",
+    channels: "enabledChannels",
+    enabled_skills: "enabledSkills",
+    skills: "enabledSkills",
     provider_secrets: "providerSecrets",
     connection_grants: "connectionGrants",
     build_container: "buildContainer",
@@ -2801,8 +2912,55 @@ function nanoclawProviderAddonScript(provider: string): string {
     nanoclawTelegramGuardRuntimePatchScript(),
     nanoclawShortSocketPatchAndBuildScript(),
     "pnpm run build",
+    nanoclawDockerfileFrontendPreflightScript(),
     "pnpm exec tsx setup/index.ts --step container",
     "printf '%s\\n' '[armorer] NanoClaw Codex provider add-on installed.'"
+  ].join("\n");
+}
+
+function nanoclawDockerfileFrontendPreflightScript(): string {
+  return [
+    "node --input-type=module <<'NODE'",
+    "import { spawn } from 'node:child_process';",
+    "import fs from 'node:fs';",
+    "const dockerfile = 'container/Dockerfile';",
+    "const frontend = 'docker/dockerfile:1.7';",
+    "if (!fs.existsSync(dockerfile) || !fs.readFileSync(dockerfile, 'utf8').includes(frontend)) {",
+    "  process.exit(0);",
+    "}",
+    "console.log(`[armorer] Checking Dockerfile frontend ${frontend}.`);",
+    "const child = spawn('docker', ['pull', frontend], { stdio: ['ignore', 'pipe', 'pipe'], env: process.env });",
+    "let output = '';",
+    "for (const stream of [child.stdout, child.stderr]) {",
+    "  stream.on('data', (chunk) => {",
+    "    output += chunk.toString();",
+    "    if (output.length > 8000) output = output.slice(-8000);",
+    "  });",
+    "}",
+    "const finish = (code) => {",
+    "  if (output.trim()) console.error(output.trim().split(/\\r?\\n/).slice(-20).join('\\n'));",
+    "  process.exit(code);",
+    "};",
+    "const timer = setTimeout(() => {",
+    "  child.kill('SIGTERM');",
+    "  console.error(`[armorer] Docker could not resolve Dockerfile frontend ${frontend} within 45s. Check Docker registry access, then retry.`);",
+    "  finish(124);",
+    "}, 45000);",
+    "child.on('exit', (code, signal) => {",
+    "  clearTimeout(timer);",
+    "  if (code === 0) {",
+    "    console.log(`[armorer] Dockerfile frontend ${frontend} is cached.`);",
+    "    process.exit(0);",
+    "  }",
+    "  console.error(`[armorer] Docker could not pull Dockerfile frontend ${frontend} (exit ${code ?? signal}). Check Docker registry access, then retry.`);",
+    "  finish(code || 1);",
+    "});",
+    "child.on('error', (err) => {",
+    "  clearTimeout(timer);",
+    "  console.error(`[armorer] Could not run docker pull for Dockerfile frontend ${frontend}: ${err.message}`);",
+    "  finish(1);",
+    "});",
+    "NODE"
   ].join("\n");
 }
 
@@ -2866,6 +3024,7 @@ function nanoclawEnsureContainerScript(): string {
     "printf '%s\\n' '[armorer] Building/verifying NanoClaw agent container...'",
     nanoclawDockerShellExports(),
     nanoclawPinnedPnpmInstallCommand(),
+    nanoclawDockerfileFrontendPreflightScript(),
     "pnpm exec tsx setup/index.ts --step container"
   ].join("\n");
 }

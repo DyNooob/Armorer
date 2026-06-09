@@ -62,6 +62,7 @@ export interface NanoclawInstallState {
   upgrade_state: "current" | "missing" | "stale" | "unknown";
   upgrade_state_version: string;
   runtime_log_cause: string;
+  telegram_runtime_error: string;
 }
 
 export function inspectNanoclawInstallState(installDir: string): NanoclawInstallState {
@@ -72,7 +73,8 @@ export function inspectNanoclawInstallState(installDir: string): NanoclawInstall
     nanoclaw_commit: readGitCommit(installDir),
     upgrade_state: upgradeStateStatus(version, marker),
     upgrade_state_version: marker,
-    runtime_log_cause: summarizeNanoclawRuntimeLog(join(installDir, ".armorer-run.log"))
+    runtime_log_cause: summarizeNanoclawRuntimeLog(join(installDir, ".armorer-run.log")),
+    telegram_runtime_error: summarizeNanoclawTelegramRuntimeLog(join(installDir, ".armorer-run.log"))
   };
 }
 
@@ -396,6 +398,11 @@ export function nanoclawShortSocketPatchScript(): string {
     "function patchManagedProviderGatewaySkip(filePath) {",
     "  if (!fs.existsSync(filePath)) return;",
     "  let text = fs.readFileSync(filePath, 'utf8');",
+    "  const hasOneCliGatewaySurface = text.includes('onecli.applyContainerConfig') || text.includes('OneCLI gateway') || text.includes('Skipping OneCLI gateway');",
+    "  if (!hasOneCliGatewaySurface) {",
+    "    fs.writeFileSync(filePath, text);",
+    "    return;",
+    "  }",
     "  if (!text.includes('ARMORER_CODEX_ONECLI_GATEWAY_SKIP_PATCH')) {",
     "    const helper = String.raw`",
     "// ARMORER_CODEX_ONECLI_GATEWAY_SKIP_PATCH",
@@ -474,7 +481,11 @@ export function nanoclawShortSocketPatchAndBuildScript(): string {
     "  if (hasDist) patchedCompiled = patchCompiled(target) || patchedCompiled;",
     "  if (hasSource && !hasDist) needsBuild = true;",
     "  if (wasStale) needsBuild = true;",
-    "  if (hasDist && !fs.readFileSync(target.dist, 'utf8').includes(target.token)) needsBuild = true;",
+    "  if (hasDist) {",
+    "    const text = fs.readFileSync(target.dist, 'utf8');",
+    "    const optionalMissing = target.token === 'ARMORER_CODEX_ONECLI_GATEWAY_SKIP_PATCH' && !/(onecli\\.applyContainerConfig|OneCLI gateway|Skipping OneCLI gateway)/.test(text);",
+    "    if (!text.includes(target.token) && !optionalMissing) needsBuild = true;",
+    "  }",
     "}",
     "if (!sawSocketFile) console.error('[armorer] NanoClaw socket files not found; skipping short socket patch build verification.');",
     "console.log(needsBuild ? 'build' : patchedCompiled ? 'restart' : 'ok');",
@@ -505,6 +516,8 @@ export function nanoclawShortSocketPatchAndBuildScript(): string {
     "  if (!hasDist) continue;",
     "  sawCompiledSocket = true;",
     "  const text = fs.readFileSync(check.dist, 'utf8');",
+    "  const optionalMissing = check.token === 'ARMORER_CODEX_ONECLI_GATEWAY_SKIP_PATCH' && !/(onecli\\.applyContainerConfig|OneCLI gateway|Skipping OneCLI gateway)/.test(text);",
+    "  if (optionalMissing) continue;",
     "  if (!text.includes(check.token)) throw new Error(`NanoClaw compiled socket file ${check.dist} is not patched with ${check.token}.`);",
     "}",
     "if (sawSocketSource && !sawCompiledSocket) throw new Error('NanoClaw compiled socket files are missing after short socket patch build.');",
@@ -1193,8 +1206,31 @@ function summarizeNanoclawRuntimeLog(path: string): string {
       /bindings file/i,
       /NODE_MODULE_VERSION/i,
       /better-sqlite3/i,
+      /Failed to start channel adapter.*telegram/i,
+      /getMe not found in telegram/i,
+      /deleteWebhook not found in telegram/i,
+      /Telegram bot token/i,
       /permission denied/i,
       /docker/i
+    ];
+    const hit = lines.find((line) => patterns.some((pattern) => pattern.test(line)));
+    return hit ? hit.trim().slice(0, 500) : "";
+  } catch {
+    return "";
+  }
+}
+
+function summarizeNanoclawTelegramRuntimeLog(path: string): string {
+  if (!existsSync(path)) return "";
+  try {
+    const lines = readFileSync(path, "utf8").split(/\r?\n/).slice(-200);
+    const patterns = [
+      /Failed to start channel adapter.*telegram/i,
+      /getMe not found in telegram/i,
+      /deleteWebhook not found in telegram/i,
+      /Telegram bot token.*(?:invalid|revoked|unauthorized)/i,
+      /Telegram.*(?:Unauthorized|401|Forbidden|403|Not Found|404)/i,
+      /Conflict:\s*terminated by other getUpdates request/i
     ];
     const hit = lines.find((line) => patterns.some((pattern) => pattern.test(line)));
     return hit ? hit.trim().slice(0, 500) : "";

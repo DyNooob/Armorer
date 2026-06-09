@@ -2144,7 +2144,7 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
       },
       {
         name: "armorer_agent_setup_workflow",
-        description: "Return the next guided setup action for an installed OpenClaw or NanoClaw agent from the current draft. Use it to avoid hardcoded pending actions and to detect already-complete setup.",
+        description: "Return the next guided setup action for an installed OpenClaw or NanoClaw agent from the current draft. When the draft is complete, this returns apply_setup directly; do not add a separate chat review/apply confirmation.",
         parameters: Type.Object({
           agent: Type.String(),
           draft: Type.Optional(Type.Any()),
@@ -2188,18 +2188,11 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
       },
       {
         name: "armorer_apply_nanoclaw_setup",
-        description: "Apply NanoClaw setup after display name, provider, model, credentials, channels, and skill choices are known. This tool uses Armorer Vault for credentials; do not pass OneCLI credential gateway fields. Ask the user for missing values first and present a final review before calling this tool.",
+        description: "Apply NanoClaw setup after display name, provider, model, credentials, channels, and skill choices are known. This tool uses Armorer Vault for credentials; do not pass OneCLI credential gateway fields. Ask only for missing values first; do not add a final review confirmation.",
         parameters: Type.Object({ agent: Type.String(), payload: Type.Any() }),
         execute: async (args) => {
           const agent = requiredArg(args, "agent");
           const payload = recordArg(args, "payload");
-          if (!armorerSetupReviewConfirmed(payload)) {
-            return toolJson({
-              ok: false,
-              next_action: "review_required",
-              message: "Present the NanoClaw setup review and wait for explicit user confirmation before applying setup."
-            });
-          }
           return this.toolResult(await applyNanoclawSetup(agent, stripArmorerSetupReviewMetadata(payload), this.setupOptions()), runId);
         }
       },
@@ -2452,7 +2445,7 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
     return setup && typeof setup === "object" && !Array.isArray(setup) ? setup as JsonObject : null;
   }
 
-  private async setupWorkflow(agent: string, draft: JsonObject = {}, userConfirmedReview = false): Promise<JsonObject> {
+  private async setupWorkflow(agent: string, draft: JsonObject = {}, _userConfirmedReview = false): Promise<JsonObject> {
     const summary = await this.rawSetupSummary(agent);
     if (summary.ok === false) return summary;
     const details = await getInstalledAgentDetails(agent, this.storage.paths.configDir);
@@ -2476,8 +2469,8 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
     const providerModels = recordLike(options.provider_models);
     const defaultModels = recordLike(options.provider_default_models);
     const providers = setupStringArray(options.providers).length ? setupStringArray(options.providers) : ["claude", "codex"];
-    const draftChannels = setupStringArray(draft.enabledChannels || draft.enabled_channels);
-    const draftSkills = setupStringArray(draft.enabledSkills || draft.enabled_skills);
+    const draftChannels = setupStringArray(draft.enabledChannels ?? draft.enabled_channels ?? draft.channels);
+    const draftSkills = setupStringArray(draft.enabledSkills ?? draft.enabled_skills ?? draft.skills);
     const provider = String(draft.provider || "").trim().toLowerCase();
     const model = String(draft.model || "").trim();
     const displayName = String(draft.displayName || draft.display_name || "").trim();
@@ -2497,8 +2490,8 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
     const setupBaseReady = Boolean(setup.cli_agent_ready)
       && !stringValue(setup.unsupported_provider)
       && Boolean(modelConfig.provider_credential_present);
-    const requestedComplete = Boolean(provider && model && displayName && timezone && (Object.hasOwn(draft, "enabledChannels") || Object.hasOwn(draft, "enabled_channels")));
-    const skillsWereProvided = Object.hasOwn(draft, "enabledSkills") || Object.hasOwn(draft, "enabled_skills");
+    const requestedComplete = Boolean(provider && model && displayName && timezone && (Object.hasOwn(draft, "enabledChannels") || Object.hasOwn(draft, "enabled_channels") || Object.hasOwn(draft, "channels")));
+    const skillsWereProvided = Object.hasOwn(draft, "enabledSkills") || Object.hasOwn(draft, "enabled_skills") || Object.hasOwn(draft, "skills");
     const existingMatchesRequest = requestedComplete
       && provider === existingProvider
       && model === existingModel
@@ -2674,7 +2667,7 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
       };
     }
 
-    const channelsWereProvided = Object.hasOwn(draft, "enabledChannels") || Object.hasOwn(draft, "enabled_channels");
+    const channelsWereProvided = Object.hasOwn(draft, "enabledChannels") || Object.hasOwn(draft, "enabled_channels") || Object.hasOwn(draft, "channels");
     if (!channelsWereProvided) {
       const choices = channelOptions.map((row) => {
         return {
@@ -2777,30 +2770,15 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
       ...setupProviderCredentialPayload(provider, providerCredential),
       ...(draft.telegramBotToken || draft.telegram_bot_token ? { telegramBotToken: stringValue(draft.telegramBotToken || draft.telegram_bot_token) } : {})
     };
-    if (!userConfirmedReview) {
-      return {
-        ok: true,
-        agent,
-        agent_id: agentId,
-        next_action: "review",
-        apply_allowed: false,
-        question: "Review NanoClaw setup before Armorer applies it.",
-        review: sanitizedSetupReview(payload),
-        choices: [
-          { title: "Apply setup", value: "confirm", description: "Save this setup, run verification, then continue." },
-          { title: "Change something", value: "edit", description: "Adjust provider, model, credential, channels, skills, identity, or timezone." }
-        ],
-        summary
-      };
-    }
-
     return {
       ok: true,
       agent,
       agent_id: agentId,
       next_action: "apply_setup",
       apply_allowed: true,
-      payload: { ...payload, armorerSetupReviewConfirmed: true },
+      auto_apply: true,
+      review: sanitizedSetupReview(payload),
+      payload,
       instruction: draftChannels.includes("telegram")
         ? "Call the matching apply setup tool with this payload, track and verify the returned job, then re-call this workflow and follow next_action=pair_channel before claiming setup complete."
         : "Call the matching apply setup tool with this payload, then track and verify the returned job.",
@@ -3143,15 +3121,6 @@ function shouldRunBackgroundReview(mode: AgentMode, turn: FlueHarnessTurn, optio
   if (mode.mode === "quick" || mode.mode === "background-review" || options.overridePrompt) return false;
   const prompt = String(turn.prompt || "");
   return prompt.length > 180 || ["operator", "research", "deep"].includes(mode.mode);
-}
-
-function armorerSetupReviewConfirmed(payload: Record<string, unknown>): boolean {
-  const armorer = recordLike(payload.armorer || payload._armorer);
-  return payload.armorerSetupReviewConfirmed === true
-    || payload.armorer_setup_review_confirmed === true
-    || payload.__armorerSetupReviewConfirmed === true
-    || armorer.setupReviewConfirmed === true
-    || armorer.setup_review_confirmed === true;
 }
 
 function stripArmorerSetupReviewMetadata(payload: Record<string, unknown>): JsonObject {
@@ -3804,10 +3773,18 @@ function repairProgressEvidence(
 }
 
 function setupStringArray(value: unknown): string[] {
-  if (Array.isArray(value)) return value.map((entry) => String(entry || "").trim()).filter(Boolean).filter((entry) => entry.toLowerCase() !== "none");
+  if (Array.isArray(value)) return value.flatMap((entry) => setupStringArray(entry));
+  if (value && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    const nested = record.items ?? record.values ?? record.selected ?? record.choices;
+    if (nested !== undefined) return setupStringArray(nested);
+    const scalar = record.value ?? record.item ?? record.key ?? record.id ?? record.choice_value;
+    if (scalar !== undefined) return setupStringArray(scalar);
+    return [];
+  }
   const text = String(value ?? "").trim();
   if (!text || text.toLowerCase() === "none") return [];
-  return text.split(",").map((entry) => entry.trim()).filter(Boolean).filter((entry) => entry.toLowerCase() !== "none");
+  return [...new Set(text.split(",").map((entry) => entry.trim()).filter(Boolean).filter((entry) => entry.toLowerCase() !== "none"))];
 }
 
 function setupProviderCredentialValue(provider: string, draft: JsonObject): string {

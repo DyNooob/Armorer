@@ -57,7 +57,7 @@ export function evaluateAgentPolicy(input: AgentPolicyInput): AgentPolicyDecisio
   }
 
   if (scope === "setup") {
-    return allow(scope, "Setup tools include their own structured confirmation gates.");
+    return allow(scope, "Operator setup is allowed after required fields are present; approvals are reserved for real trust boundaries.");
   }
 
   if (scope === "secret") {

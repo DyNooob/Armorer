@@ -77,6 +77,9 @@ test("NanoClaw setup stores provider credentials in Armorer Vault", async () => 
     assert.match(setupJob.command, /Building\/verifying NanoClaw agent container/);
     assert.match(setupJob.command, /Starting Colima for NanoClaw container setup/);
     assert.match(setupJob.command, /Using Colima Docker socket for NanoClaw/);
+    assert.match(setupJob.command, /Checking Dockerfile frontend \$\{frontend\}/);
+    assert.match(setupJob.command, /spawn\('docker', \['pull', frontend\]/);
+    assert.match(setupJob.command, /Docker could not resolve Dockerfile frontend \$\{frontend\} within 45s/);
     assert.match(setupJob.command, /pnpm exec tsx setup\/index\.ts --step container/);
     assert.doesNotMatch(setupJob.command, /setup\/index\.ts --step onecli/);
     assert.doesNotMatch(setupJob.command, /ONECLI_URL/);
@@ -104,6 +107,122 @@ test("NanoClaw setup stores provider credentials in Armorer Vault", async () => 
     assert.equal(registry.nanoclaw.armorer_vault.secret_keys.ANTHROPIC_API_KEY, "NANOCLAW__ANTHROPIC_API_KEY");
     const vaultFile = await readFile(join(configDir, "armorer-vault.json"), "utf8");
     assert.doesNotMatch(vaultFile, /sk-ant-test/);
+  } finally {
+    await sleep(100);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("NanoClaw setup normalizes structured channel and skill choices for aliases", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-nanoclaw-structured-choices-"));
+  try {
+    const configDir = join(root, "config");
+    const installDir = join(root, "armorer-reddit");
+    await mkdir(configDir, { recursive: true });
+    await mkdir(installDir, { recursive: true });
+    await writeFile(
+      join(configDir, "registry.json"),
+      JSON.stringify({
+        "armorer-reddit": {
+          name: "armorer-reddit",
+          install_path: installDir,
+          agent_id: "nanoclaw",
+          install_type: "host-process",
+          app_config_state: {}
+        }
+      })
+    );
+
+    const storage = new ArmorerCoreStorage({ configDir });
+    const applied = await applyNanoclawSetup(
+      "armorer-reddit",
+      {
+        displayName: "Cristian",
+        agentName: "Terminal Agent",
+        provider: "minimax",
+        model: "MiniMax-M3",
+        minimaxApiKey: "mm-structured-secret",
+        channels: { item: "telegram" },
+        skills: { item: "agent-browser" },
+        telegramBotToken: "123456:abcdefghijklmnopqrstuvwxyzABCDEFGHI",
+        timezone: "America/New_York"
+      },
+      {
+        configDir,
+        storage,
+        waitForCompletion: true,
+        telegramTokenValidator: async () => ({ ok: true, bot_valid: true, status: "telegram_token_valid", username: "armorer_reddit_bot" })
+      }
+    );
+
+    assert.equal(applied.ok, true);
+    assert.deepEqual(applied.pending_pairing_channels, ["telegram"]);
+    assert.equal(applied.armorer_vault.secret_keys.MINIMAX_API_KEY, "ARMORER_REDDIT__MINIMAX_API_KEY");
+    assert.equal(applied.armorer_vault.secret_keys.TELEGRAM_BOT_TOKEN, "ARMORER_REDDIT__TELEGRAM_BOT_TOKEN");
+
+    const registry = await readRegistry(configDir);
+    assert.deepEqual(registry["armorer-reddit"].channels_enabled, ["telegram"]);
+    assert.deepEqual(registry["armorer-reddit"].skills_enabled, ["agent-browser"]);
+    assert.deepEqual(registry["armorer-reddit"].app_config_state.enabled_channels, ["telegram"]);
+    assert.deepEqual(registry["armorer-reddit"].app_config_state.enabled_skills, ["agent-browser"]);
+  } finally {
+    await sleep(100);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("NanoClaw setup rejects invalid Telegram bot token before creating setup job", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-nanoclaw-invalid-telegram-"));
+  try {
+    const configDir = join(root, "config");
+    const installDir = join(root, "nanoclaw");
+    await mkdir(configDir, { recursive: true });
+    await mkdir(installDir, { recursive: true });
+    await writeFile(
+      join(configDir, "registry.json"),
+      JSON.stringify({
+        nanoclaw: {
+          name: "nanoclaw",
+          install_path: installDir,
+          agent_id: "nanoclaw",
+          install_type: "host-process",
+          app_config_state: {}
+        }
+      })
+    );
+
+    const storage = new ArmorerCoreStorage({ configDir });
+    const applied = await applyNanoclawSetup(
+      "nanoclaw",
+      {
+        displayName: "Operator",
+        agentName: "Terminal Agent",
+        provider: "codex",
+        model: "gpt-5.5",
+        enabledChannels: ["telegram"],
+        telegramBotToken: "123456:abcdefghijklmnopqrstuvwxyzABCDEFGHI",
+        timezone: "UTC"
+      },
+      {
+        configDir,
+        storage,
+        waitForCompletion: true,
+        telegramTokenValidator: async () => ({
+          ok: false,
+          bot_valid: false,
+          status: "telegram_token_invalid",
+          message: "Telegram bot token is invalid or revoked.",
+          sanitized_error: "Telegram getMe returned 404."
+        })
+      }
+    );
+
+    assert.equal(applied.ok, false);
+    assert.equal(applied.status, "telegram_token_invalid");
+    assert.equal(applied.channel, "telegram");
+    assert.equal(applied.bot_valid, false);
+    assert.match(applied.message, /invalid or revoked/i);
+    assert.equal((await storage.listJobs()).length, 0);
   } finally {
     await sleep(100);
     await rm(root, { recursive: true, force: true });
@@ -370,6 +489,9 @@ test("NanoClaw setup exposes MiniMax through Claude SDK compatibility", async ()
     assert.match(setupJob.command, /registerProvider\('minimax'/);
     assert.match(setupJob.command, /return \['codex', 'claude', 'minimax', 'opencode'\]\.includes\(provider\);/);
     assert.match(setupJob.command, /Skipping OneCLI gateway for Armorer-managed provider/);
+    assert.match(setupJob.command, /Checking Dockerfile frontend \$\{frontend\}/);
+    assert.match(setupJob.command, /spawn\('docker', \['pull', frontend\]/);
+    assert.match(setupJob.command, /Docker could not resolve Dockerfile frontend \$\{frontend\} within 45s/);
     const env = await readFile(join(installDir, ".env"), "utf8");
     assert.match(env, /NANOCLAW_PROVIDER=minimax/);
     assert.match(env, /NANOCLAW_MODEL=MiniMax-M2\.7/);
@@ -585,6 +707,11 @@ test("NanoClaw Codex add-on patches OneCLI cert mounts and provider errors befor
     assert.ok(command.indexOf("ensureProviderErrorVisibilityPatch();") < command.indexOf("pnpm run build"));
     assert.ok(command.indexOf("NANOCLAW_CLI_SOCKET_PATH") < command.indexOf("pnpm run build"));
     assert.ok(command.indexOf("ensureVendoredBunDockerfilePatch();") < command.indexOf("pnpm run build"));
+    assert.match(command, /Checking Dockerfile frontend \$\{frontend\}/);
+    assert.match(command, /spawn\('docker', \['pull', frontend\]/);
+    assert.match(command, /Docker could not resolve Dockerfile frontend \$\{frontend\} within 45s/);
+    assert.ok(command.indexOf("Dockerfile frontend") > command.indexOf("pnpm run build"));
+    assert.ok(command.indexOf("Dockerfile frontend") < command.indexOf("pnpm exec tsx setup/index.ts --step container"));
   } finally {
     await sleep(100);
     await rm(root, { recursive: true, force: true });
@@ -1589,7 +1716,12 @@ test("NanoClaw setup automatically reuses compatible Armorer Vault credentials",
         model: "claude-sonnet-4-6",
         enabledChannels: ["telegram"]
       },
-      { configDir, storage, waitForCompletion: true }
+      {
+        configDir,
+        storage,
+        waitForCompletion: true,
+        telegramTokenValidator: async () => ({ ok: true, bot_valid: true, status: "telegram_token_valid", username: "nanoclaw_reuse_bot" })
+      }
     );
 
     assert.equal(applied.ok, true);
@@ -1647,8 +1779,10 @@ test("NanoClaw setup does not reuse Armorer's Telegram bot token", async () => {
       { configDir, storage, waitForCompletion: true }
     );
 
-    assert.equal(applied.ok, true);
-    assert.equal(applied.armorer_vault.secret_keys.TELEGRAM_BOT_TOKEN, undefined);
+    assert.equal(applied.ok, false);
+    assert.equal(applied.status, "telegram_token_missing");
+    assert.equal(applied.channel, "telegram");
+    assert.match(applied.message, /does not have a Telegram bot token/i);
   } finally {
     await sleep(100);
     await rm(root, { recursive: true, force: true });
@@ -1695,7 +1829,12 @@ test("NanoClaw aliases can own distinct Telegram bot tokens", async () => {
         enabledChannels: ["telegram"],
         telegramBotToken: "111111:telegramTokenForNanoOneABCDE"
       },
-      { configDir, storage, waitForCompletion: true }
+      {
+        configDir,
+        storage,
+        waitForCompletion: true,
+        telegramTokenValidator: async () => ({ ok: true, bot_valid: true, status: "telegram_token_valid", username: "nanoclaw_one_bot" })
+      }
     );
     const second = await applyNanoclawSetup(
       "nano-two",
@@ -1707,7 +1846,12 @@ test("NanoClaw aliases can own distinct Telegram bot tokens", async () => {
         enabledChannels: ["telegram"],
         telegramBotToken: "222222:telegramTokenForNanoTwoABCDE"
       },
-      { configDir, storage, waitForCompletion: true }
+      {
+        configDir,
+        storage,
+        waitForCompletion: true,
+        telegramTokenValidator: async () => ({ ok: true, bot_valid: true, status: "telegram_token_valid", username: "nanoclaw_two_bot" })
+      }
     );
 
     assert.equal(first.ok, true);
