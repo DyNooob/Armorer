@@ -1099,7 +1099,10 @@ test("NanoClaw Telegram pairing restarts watcher for an existing pending code", 
           app_config_state: { enabled_channels: ["telegram"] },
           vault_provider: "armorer",
           armorer_vault: {
-            secret_keys: { TELEGRAM_BOT_TOKEN: "NANOCLAW__TELEGRAM_BOT_TOKEN" }
+            secret_keys: {
+              OPENAI_API_KEY: "NANOCLAW__OPENAI_API_KEY",
+              TELEGRAM_BOT_TOKEN: "NANOCLAW__TELEGRAM_BOT_TOKEN"
+            }
           }
         }
       })
@@ -2242,6 +2245,10 @@ test("NanoClaw setup completes after consumed and authorized Telegram pairing", 
     );
     const storage = new ArmorerCoreStorage({ configDir });
     const store = new ArmorerConfigStore({ configDir, secretBackend: "local" });
+    await store.saveToVault("NANOCLAW__OPENAI_API_KEY", "sk-test-codex-provider", {
+      description: "NanoClaw Codex provider credential",
+      aliases: ["OPENAI_API_KEY"]
+    });
     await store.saveToVault("NANOCLAW__TELEGRAM_BOT_TOKEN", "123456:telegramSetupPairedTokenABCDE", {
       description: "NanoClaw Telegram token",
       aliases: ["TELEGRAM_BOT_TOKEN"]
