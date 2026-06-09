@@ -59,10 +59,9 @@ export async function captureManagedCredentialAssignment(
       description: `${agentAlias} ${parsed.service} ${field.name}`,
       aliases: [field.env_key, `${parsed.service}:${field.name}`]
     });
+    delete process.env[vaultKey];
+    delete process.env[field.env_key];
     nextSecretKeys[field.env_key] = vaultKey;
-    process.env[vaultKey] = field.value;
-    process.env[field.env_key] = field.value;
-    rememberAssignedCredentialEnvKeys([field.env_key, vaultKey]);
     captured.push({ name: field.name, env_key: field.env_key, vault_key: vaultKey });
   }
   registry[agentAlias] = mergeCredentialCaptureEntry(entry, parsed.service, nextSecretKeys);
@@ -80,29 +79,57 @@ export async function captureManagedCredentialAssignment(
 
 export async function assignedCredentialRuntimeEnvForAgentEntry(
   entry: AppRegistryEntry,
-  options: ArmorerConfigStoreOptions = {}
+  _options: ArmorerConfigStoreOptions = {}
 ): Promise<Record<string, string>> {
-  const store = new ArmorerConfigStore(options);
   const secretKeys = recordValue(recordValue(entry.armorer_vault)?.secret_keys) || {};
   const env: Record<string, string> = {};
-  const assignedKeys: string[] = [];
-  for (const [envKeyValue, vaultKeyValue] of Object.entries(secretKeys)) {
-    const envKey = normalizeEnvName(envKeyValue);
-    const vaultKey = normalizeEnvName(vaultKeyValue);
-    if (!envKey || !vaultKey) continue;
-    const value = await store.getKey(vaultKey);
-    if (!value) continue;
-    env[envKey] = value;
-    env[vaultKey] = value;
-    assignedKeys.push(envKey, vaultKey);
+  const metadataKeys: string[] = [];
+  const services = assignedCredentialServicesForAgentEntry(entry);
+  for (const service of services) {
+    const prefix = normalizeEnvComponent(service);
+    const hasUsername = Boolean(secretKeys[`${prefix}_USERNAME`] || secretKeys[`${prefix}_USERNAME_SECRET`]);
+    const hasPassword = Boolean(secretKeys[`${prefix}_PASSWORD`]);
+    if (!hasUsername && !hasPassword) continue;
+    const profile = service.toLowerCase();
+    const availableKey = `${prefix}_CREDENTIAL_AVAILABLE`;
+    const profileKey = `${prefix}_AGENT_BROWSER_AUTH_PROFILE`;
+    env[availableKey] = hasUsername && hasPassword ? "true" : "partial";
+    env[profileKey] = profile;
+    metadataKeys.push(availableKey, profileKey);
   }
-  if (assignedKeys.length) {
+  if (services.length) env.ARMORER_AGENT_ASSIGNED_CREDENTIAL_SERVICES = services.join(",");
+  if (metadataKeys.length) {
     env[ARMORER_AGENT_ASSIGNED_CREDENTIAL_ENV_KEYS] = mergeAssignedCredentialEnvKeyList(
-      process.env[ARMORER_AGENT_ASSIGNED_CREDENTIAL_ENV_KEYS] || "",
-      assignedKeys
+      "",
+      metadataKeys
     );
   }
   return env;
+}
+
+export function assignedCredentialEnvKeySetForAgentEntry(entry: AppRegistryEntry): Set<string> {
+  const secretKeys = recordValue(recordValue(entry.armorer_vault)?.secret_keys) || {};
+  const assigned = new Set<string>();
+  for (const service of assignedCredentialServicesForAgentEntry(entry)) {
+    const prefix = normalizeEnvComponent(service);
+    const hasAssignedPair = Boolean(secretKeys[`${prefix}_USERNAME`] || secretKeys[`${prefix}_USERNAME_SECRET`])
+      && Boolean(secretKeys[`${prefix}_PASSWORD`]);
+    if (!hasAssignedPair) continue;
+    for (const key of Object.keys(secretKeys)) {
+      if (key === `${prefix}_USERNAME` || key === `${prefix}_USERNAME_SECRET` || key === `${prefix}_PASSWORD`) {
+        assigned.add(key);
+      }
+    }
+  }
+  return assigned;
+}
+
+export function assignedCredentialServicesForAgentEntry(entry: AppRegistryEntry): string[] {
+  const state = recordValue(entry.app_config_state) || {};
+  const services = Array.isArray(state.credentials_available)
+    ? state.credentials_available.map((item) => String(item || "").trim().toLowerCase()).filter(Boolean)
+    : [];
+  return [...new Set(services)].sort();
 }
 
 export function rememberAssignedCredentialEnvKeys(keys: string[]): void {

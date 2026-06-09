@@ -846,7 +846,7 @@ async function consumeTelegramMessages(
       }
     });
     if (outputGuard.notificationText) await sendTelegramGuardNotification(token, configDir, outputGuard.notificationText, String(chat.id));
-    await sendTelegramMessage(token, chat.id, outputGuard.text || reply);
+    await sendTelegramMessage(token, chat.id, outputGuard.action === "blocked" ? (outputGuard.replyText || "Armorer Guard blocked the agent response before it was sent.") : (outputGuard.text || reply));
     handled.push({ channel: "telegram", chat_id: String(chat.id), user_id: userId });
   }
   return { handled, inspected, maxUpdateId };

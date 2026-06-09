@@ -8,7 +8,8 @@ import { agentBrowserEnvForAgentEntry } from "./agent-browser.js";
 import { resolveArmorerAppSpec, resolveInstallRoot, type ArmorerPlaybook, type PlaybookCommand } from "./catalog.js";
 import { armorerConnectionRuntimeEnvForAgent } from "./connections.js";
 import { codexHostAuthEnv } from "./codex-auth.js";
-import { assignedCredentialRuntimeEnvForAgentEntry } from "./credential-broker.js";
+import { ArmorerConfigStore } from "./config.js";
+import { assignedCredentialEnvKeySetForAgentEntry, assignedCredentialRuntimeEnvForAgentEntry } from "./credential-broker.js";
 import { armorerGuardRuntimeEnv, armorerGuardStatus, defaultArmorerGuardSettings, loadArmorerGuardSettings } from "./guard.js";
 import { ArmorerJobRunner, type CommandJobResult, type JobObservabilityParent } from "./jobs.js";
 import {
@@ -382,6 +383,14 @@ async function runtimeEnvForApp(app: AppRegistryEntry, storage?: ArmorerCoreStor
   Object.assign(env, codexHostAuthEnv());
   Object.assign(env, compatibleManagedNodeEnv(dockerEnv.PATH || process.env.PATH || ""));
   Object.assign(env, agentBrowserEnvForAgentEntry(app, { configDir }));
+  const assignedCredentialEnvKeys = assignedCredentialEnvKeySetForAgentEntry(app);
+  const secretKeys = recordValue(recordValue(app.armorer_vault)?.secret_keys) || {};
+  const store = new ArmorerConfigStore({ configDir });
+  for (const [envKey, vaultKey] of Object.entries(secretKeys)) {
+    if (assignedCredentialEnvKeys.has(String(envKey))) continue;
+    const value = await store.getKey(String(vaultKey || ""));
+    if (value) env[String(envKey)] = value;
+  }
   Object.assign(env, await assignedCredentialRuntimeEnvForAgentEntry(app, { configDir }));
   return env;
 }

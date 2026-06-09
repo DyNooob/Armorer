@@ -39,6 +39,9 @@ export interface ApproveAgentActionAction {
   type: "approve_agent_action";
   run_id: string;
   approval_id: string;
+  approval_binding?: string;
+  tool_name?: string;
+  scope?: string;
   message?: string;
   choices?: Array<string | { title: string; value?: string; description?: string }>;
 }
@@ -47,6 +50,20 @@ export interface OpenAgentDebugAction {
   type: "open_agent_debug";
   run_id: string;
   message?: string;
+}
+
+export interface ConfirmVaultSecretWriteAction {
+  type: "confirm_vault_secret_write";
+  target_type: "manager_model" | "installed_agent" | "custom" | string;
+  pending_secret_id?: string;
+  agent_alias?: string;
+  provider?: string;
+  model?: string;
+  env_key?: string;
+  custom_key?: string;
+  service?: string;
+  message?: string;
+  choices?: Array<string | { title: string; value?: string; description?: string }>;
 }
 
 export interface SelectAction {
@@ -95,6 +112,7 @@ export type UiAction =
   | AnswerAgentQuestionAction
   | ApproveAgentActionAction
   | OpenAgentDebugAction
+  | ConfirmVaultSecretWriteAction
   | SelectAction
   | TextInputAction
   | ConfirmAction
@@ -208,6 +226,8 @@ export interface AgentPolicyDecision {
   reason: string;
   scope: string;
   approval_id?: string;
+  approval_binding?: string;
+  risk_class?: string;
 }
 
 export interface AgentRunRecord {

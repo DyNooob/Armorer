@@ -33,15 +33,26 @@ test("agent-browser status reports version and doctor readiness", async () => {
   }
 });
 
-test("agent-browser wrapper denies submit-like commands until approval path is used", async () => {
+test("agent-browser wrapper allows browser interaction but denies destructive state commands", async () => {
   const configDir = await mkdtemp(join(tmpdir(), "armorer-agent-browser-deny-"));
   try {
+    const click = await runAgentBrowserCommand({
+      configDir,
+      ownerAlias: "nanoclaw",
+      args: ["click", ".primary"],
+      execFile: async (_file, args) => {
+        assert.equal(args.join(" "), "click .primary");
+        return { stdout: "clicked\n", stderr: "" };
+      }
+    });
+    assert.equal(click.ok, true);
+
     const denied = await runAgentBrowserCommand({
       configDir,
       ownerAlias: "nanoclaw",
-      args: ["click", "button[type=submit]"],
+      args: ["state", "clear", "--all"],
       execFile: async () => {
-        throw new Error("should not execute");
+        throw new Error("should not execute destructive command");
       }
     });
     assert.equal(denied.ok, false);

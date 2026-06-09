@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { delimiter, dirname, relative, resolve as resolvePath } from "node:path";
 import { promisify } from "node:util";
 
-import { configureProvider } from "@flue/sdk/app";
+import { configureProvider, registerProvider } from "@flue/sdk/app";
 import type { CallHandle } from "@flue/sdk";
 import { Type, type FlueEvent, type PromptResponse, type SessionStore, type ToolDef } from "@flue/sdk/client";
 import { createFlueContext, resolveModel } from "@flue/sdk/internal";
@@ -86,7 +86,8 @@ import {
   updateAgentRunJobLink,
   upsertArmorerVaultCustomSecret,
   updateSettings,
-  verifyLlmConnection
+  verifyLlmConnection,
+  writeArmorerVaultSecret
 } from "@armorer/core";
 import type { JobObservabilityParent } from "@armorer/core";
 import type { AgentRunJobLink, CoreResponse, JobRecord, JsonObject, JsonValue } from "@armorer/shared";
@@ -208,7 +209,7 @@ const DEFAULT_MODELS: Record<string, string> = {
   xai: "grok-4",
   mistral: "mistral-large-latest",
   cerebras: "llama3.1-8b",
-  minimax: "MiniMax-M2.7",
+  minimax: "MiniMax-M3",
   xiaomi: "mimo-v2-flash"
 };
 
@@ -219,6 +220,7 @@ const OPENAI_COMPATIBLE_BASE_URLS: Record<string, string> = {
   xai: "https://api.x.ai/v1",
   mistral: "https://api.mistral.ai/v1",
   cerebras: "https://api.cerebras.ai/v1",
+  minimax: "https://api.minimax.io/anthropic",
   xiaomi: "https://api.mini-max.chat/v1"
 };
 
@@ -284,6 +286,7 @@ const TOOL_NAMES = [
   "armorer_vault_summary",
   "armorer_vault_runtime",
   "armorer_vault_ensure",
+  "armorer_vault_write_secret",
   "armorer_vault_save_model_credential",
   "armorer_vault_delete_model_credential",
   "armorer_vault_upsert_custom_secret",
@@ -1560,6 +1563,49 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
         }
       },
       {
+        name: "armorer_vault_write_secret",
+        description: "Write a secret to a typed Armorer Vault target without exposing the value. Use installed_agent for NanoClaw/OpenClaw scoped credentials such as MINIMAX_API_KEY; use manager_model for Armorer Manager model credentials; use custom for named custom secrets. Ask/confirm the exact target before saving chat-pasted credentials.",
+        parameters: Type.Object({
+          target_type: Type.String({ description: "manager_model, installed_agent, or custom." }),
+          value: Type.String({ description: "The secret value. Never repeat it in a user-facing message." }),
+          provider: Type.Optional(Type.String()),
+          model: Type.Optional(Type.String()),
+          agent_alias: Type.Optional(Type.String()),
+          env_key: Type.Optional(Type.String()),
+          service: Type.Optional(Type.String()),
+          key: Type.Optional(Type.String()),
+          custom_key: Type.Optional(Type.String()),
+          name: Type.Optional(Type.String()),
+          description: Type.Optional(Type.String()),
+          aliases: Type.Optional(Type.Array(Type.String()))
+        }),
+        execute: async (args) => {
+          if (runId) {
+            appendAgentRunEvent({
+              configDir: this.storage.paths.configDir,
+              runId,
+              category: "activity",
+              message: "Saving scoped Vault credential.",
+              payload: sanitizeJsonForDisplay({
+                ...recordLike(args),
+                value: "[REDACTED_SECRET_VALUE]"
+              }) as JsonValue
+            });
+          }
+          const result = await writeArmorerVaultSecret(args, this.configOptions());
+          if (runId) {
+            appendAgentRunEvent({
+              configDir: this.storage.paths.configDir,
+              runId,
+              category: result.ok === false ? "tool_failed" : "verification",
+              message: result.ok === false ? String(result.message || "Vault credential save failed.") : "Credential ready.",
+              payload: sanitizeJsonForDisplay(result as unknown as JsonValue) as JsonValue
+            });
+          }
+          return toolJson(result);
+        }
+      },
+      {
         name: "armorer_vault_save_model_credential",
         description: "Save or update the selected Armorer Manager model provider/model and credential in Armorer Vault.",
         parameters: Type.Object({
@@ -2185,18 +2231,34 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
     return {
       ...tool,
       execute: async (args: Record<string, unknown>) => {
-        const approved = consumeAgentRunApproval({ runId, toolName: tool.name })
-          || this.consumeStructuredApprovalForTool(tool.name, runId, turn);
+        const policyInput = { toolName: tool.name, args: recordLike(args), mode, runId };
+        const policyDecision = evaluateAgentPolicy(policyInput);
+        const approved = policyDecision.action === "ask" && (
+          consumeAgentRunApproval({
+            runId,
+            toolName: tool.name,
+            approvalId: policyDecision.approval_id,
+            approvalBinding: policyDecision.approval_binding
+          })
+          || this.consumeStructuredApprovalForTool(tool.name, runId, turn, policyDecision.approval_id, policyDecision.approval_binding)
+        );
         const decision = approved
-          ? { action: "allow" as const, scope: "approved", reason: "User approved this action." }
-          : evaluateAgentPolicy({ toolName: tool.name, args: recordLike(args), mode, runId });
+          ? {
+              action: "allow" as const,
+              scope: "approved",
+              reason: "User approved this exact action.",
+              approval_id: policyDecision.approval_id,
+              approval_binding: policyDecision.approval_binding,
+              risk_class: policyDecision.risk_class
+            }
+          : policyDecision;
         if (runId) {
           appendAgentRunEvent({
             configDir: this.storage.paths.configDir,
             runId,
             category: decision.action === "allow" && !approved ? "debug" : "permission",
             message: `${decision.action}: ${tool.name}`,
-            payload: policyEventPayload(decision, { toolName: tool.name, args: recordLike(args), mode, runId })
+            payload: policyEventPayload(decision, policyInput)
           });
         }
         if (decision.action === "deny") {
@@ -2225,6 +2287,7 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
               type: "approve_agent_action",
               run_id: runId || "",
               approval_id: decision.approval_id || "",
+              approval_binding: decision.approval_binding || "",
               message: decision.reason,
               choices: [
                 { title: "Approve once", value: "once", description: "Allow this one action." },
@@ -2267,13 +2330,13 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
     });
   }
 
-  private consumeStructuredApprovalForTool(toolName: string, runId?: string, turn?: FlueHarnessTurn): boolean {
+  private consumeStructuredApprovalForTool(toolName: string, runId?: string, turn?: FlueHarnessTurn, approvalId?: string, approvalBinding?: string): boolean {
     const response = recordLike(turn?.session.metadata?.action_response);
     if (String(response.type || "") !== "approve_agent_action") return false;
     if (String(response.decision || "approve").toLowerCase() === "deny") return false;
     if (String(response.tool_name || response.toolName || "") !== toolName) return false;
     const approvedRunId = String(response.run_id || response.runId || response.original_run_id || response.originalRunId || "").trim();
-    return consumeAgentRunApproval({ runId: approvedRunId || runId, toolName });
+    return consumeAgentRunApproval({ runId: approvedRunId || runId, toolName, approvalId, approvalBinding });
   }
 
   private async promptContext(turn: FlueHarnessTurn, mode: AgentMode, runId?: string): Promise<PromptContext> {
@@ -2579,7 +2642,8 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
     const selectedCredentialPresent = provider === "codex"
       ? armorerCodexReady || (provider === existingProvider && Boolean(modelConfig.provider_credential_present))
       : provider === existingProvider && Boolean(modelConfig.provider_credential_present);
-    const credentialProvided = Boolean(draft.apiKey || draft.api_key || draft.credentialSupplied || draft.credential_supplied || draft.providerCredentialSupplied);
+    const providerCredential = setupProviderCredentialValue(provider, draft);
+    const credentialProvided = Boolean(providerCredential || draft.credentialSupplied || draft.credential_supplied || draft.providerCredentialSupplied);
     if (!credentialMode && !credentialProvided) {
       const choices = provider === "codex" && armorerCodexReady
         ? [
@@ -2710,6 +2774,7 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
       enabledChannels: draftChannels,
       enabledSkills: draftSkills,
       timezone,
+      ...setupProviderCredentialPayload(provider, providerCredential),
       ...(draft.telegramBotToken || draft.telegram_bot_token ? { telegramBotToken: stringValue(draft.telegramBotToken || draft.telegram_bot_token) } : {})
     };
     if (!userConfirmedReview) {
@@ -2720,7 +2785,7 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
         next_action: "review",
         apply_allowed: false,
         question: "Review NanoClaw setup before Armorer applies it.",
-        review: payload,
+        review: sanitizedSetupReview(payload),
         choices: [
           { title: "Apply setup", value: "confirm", description: "Save this setup, run verification, then continue." },
           { title: "Change something", value: "edit", description: "Adjust provider, model, credential, channels, skills, identity, or timezone." }
@@ -2777,6 +2842,15 @@ export class ModelBackedArmorerAgent implements FlueFallbackAgent {
   }
 
   private configureFlueProvider(config: ProviderConfig): void {
+    if (config.provider === "minimax") {
+      registerProvider(config.flueProvider, {
+        api: "anthropic-messages",
+        apiKey: config.apiKey || undefined,
+        baseUrl: config.baseUrl || "https://api.minimax.io/anthropic",
+        provider: config.flueProvider
+      });
+      return;
+    }
     configureProvider(config.flueProvider, {
       apiKey: config.apiKey || undefined,
       baseUrl: config.baseUrl || undefined
@@ -2948,6 +3022,7 @@ function systemPrompt(mode: AgentMode, context: PromptContext): string {
     "When a structured Armorer tool fails and exposes the needed evidence but no repair tool exists, use policy-gated terminal commands in the relevant Armorer/app-owned directory to perform the smallest repair, then verify through Armorer tools.",
     "For complete NanoClaw setup, inspect armorer_guard_status, armorer_vault_runtime, armorer_container_runtime_status, and armorer_agent_setup_summary; call armorer_guard_ensure and armorer_vault_ensure when those layers are not ready.",
     "NanoClaw credentials must go through Armorer Vault. Do not configure OneCLI, do not pass onecliUrl, and do not use OneCLI as a credential gateway for Armorer-managed NanoClaw setup.",
+    "When a user supplies a NanoClaw provider credential, preserve it in the setup workflow/apply payload so armorer_apply_nanoclaw_setup can save it to the installed-agent Vault scope; for non-setup credential saves, use armorer_vault_write_secret with target_type='installed_agent'. Do not use armorer_nanoclaw_provider_addon or armorer_openclaw_save_secret as NanoClaw credential persistence paths.",
     "NanoClaw itself runs as an Armorer-managed host process, but its agents depend on containerization. Before claiming NanoClaw is ready, ensure the setup job has built or verified the provider/container pieces, then verify the daemon/socket/runtime status.",
     "For Codex-backed NanoClaw setup, armorer_apply_nanoclaw_setup is the normal path: it saves setup, builds/verifies the Codex provider/container pieces, creates the CLI agent, starts the daemon, and opens a tracked setup job. Do not treat a standalone provider add-on job as completed setup.",
     "If Docker or another required host dependency is missing, explain the blocker and the exact smallest user action needed; continue automatically after the user fixes it.",
@@ -3733,6 +3808,74 @@ function setupStringArray(value: unknown): string[] {
   const text = String(value ?? "").trim();
   if (!text || text.toLowerCase() === "none") return [];
   return text.split(",").map((entry) => entry.trim()).filter(Boolean).filter((entry) => entry.toLowerCase() !== "none");
+}
+
+function setupProviderCredentialValue(provider: string, draft: JsonObject): string {
+  const providerKeyCandidates: Record<string, string[]> = {
+    claude: ["anthropicApiKey", "anthropic_api_key"],
+    opencode: ["openrouterApiKey", "openrouter_api_key"],
+    minimax: ["minimaxApiKey", "minimax_api_key"]
+  };
+  const keys = [
+    ...(providerKeyCandidates[provider] || []),
+    "providerApiKey",
+    "provider_api_key",
+    "apiKey",
+    "api_key",
+    "credentialValue",
+    "credential_value"
+  ];
+  for (const key of keys) {
+    const value = stringValue(draft[key]);
+    if (value) return value;
+  }
+  return "";
+}
+
+function setupProviderCredentialPayload(provider: string, credential: string): JsonObject {
+  const value = String(credential || "").trim();
+  if (!value) return {};
+  const payload: JsonObject = { providerApiKey: value };
+  if (provider === "claude") payload.anthropicApiKey = value;
+  if (provider === "opencode") payload.openrouterApiKey = value;
+  if (provider === "minimax") payload.minimaxApiKey = value;
+  return payload;
+}
+
+function sanitizedSetupReview(payload: JsonObject): JsonObject {
+  const out: JsonObject = { ...payload };
+  const providerSecretPresent = [
+    "providerApiKey",
+    "provider_api_key",
+    "apiKey",
+    "api_key",
+    "anthropicApiKey",
+    "anthropic_api_key",
+    "openrouterApiKey",
+    "openrouter_api_key",
+    "minimaxApiKey",
+    "minimax_api_key"
+  ].some((key) => stringValue(payload[key]));
+  const telegramSecretPresent = Boolean(stringValue(payload.telegramBotToken || payload.telegram_bot_token));
+  for (const key of [
+    "providerApiKey",
+    "provider_api_key",
+    "apiKey",
+    "api_key",
+    "anthropicApiKey",
+    "anthropic_api_key",
+    "openrouterApiKey",
+    "openrouter_api_key",
+    "minimaxApiKey",
+    "minimax_api_key",
+    "telegramBotToken",
+    "telegram_bot_token"
+  ]) {
+    delete out[key];
+  }
+  if (providerSecretPresent) out.providerCredential = "provided";
+  if (telegramSecretPresent) out.telegramBotToken = "provided";
+  return out;
 }
 
 function sameStringSet(left: string[], right: string[]): boolean {

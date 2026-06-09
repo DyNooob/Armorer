@@ -123,7 +123,11 @@ test("managed channel Guard forwards only sanitized ingress when not blocked", a
 
 test("managed channel Guard captures explicit shorthand username and pw assignment into agent Vault", async () => {
   const configDir = await mkdtemp(join(tmpdir(), "armorer-channel-guard-pw-"));
+  const previousRedditPassword = process.env.REDDIT_PASSWORD;
+  const previousScopedRedditPassword = process.env.NANOCLAW__REDDIT_PASSWORD;
   try {
+    delete process.env.REDDIT_PASSWORD;
+    delete process.env.NANOCLAW__REDDIT_PASSWORD;
     const installDir = join(configDir, "nanoclaw");
     await mkdir(installDir, { recursive: true });
     await writeFile(
@@ -167,14 +171,19 @@ test("managed channel Guard captures explicit shorthand username and pw assignme
     assert.equal(registry.nanoclaw.armorer_vault.secret_keys.REDDIT_USERNAME, "NANOCLAW__REDDIT_USERNAME_SECRET");
     assert.equal(registry.nanoclaw.armorer_vault.secret_keys.REDDIT_PASSWORD, "NANOCLAW__REDDIT_PASSWORD");
     const runtimeEnv = await assignedCredentialRuntimeEnvForAgentEntry(registry.nanoclaw, { configDir });
-    assert.equal(runtimeEnv.REDDIT_USERNAME, "Conscious_Chapter_93");
-    assert.equal(runtimeEnv.REDDIT_PASSWORD, "pybhyf-borkyh-bigpE0");
-    assert.equal(runtimeEnv.NANOCLAW__REDDIT_USERNAME_SECRET, "Conscious_Chapter_93");
-    assert.equal(runtimeEnv.NANOCLAW__REDDIT_PASSWORD, "pybhyf-borkyh-bigpE0");
+    assert.equal(runtimeEnv.REDDIT_USERNAME, undefined);
+    assert.equal(runtimeEnv.REDDIT_PASSWORD, undefined);
+    assert.equal(runtimeEnv.NANOCLAW__REDDIT_USERNAME_SECRET, undefined);
+    assert.equal(runtimeEnv.NANOCLAW__REDDIT_PASSWORD, undefined);
+    assert.equal(runtimeEnv.ARMORER_AGENT_ASSIGNED_CREDENTIAL_SERVICES, "reddit");
+    assert.equal(runtimeEnv.REDDIT_CREDENTIAL_AVAILABLE, "true");
+    assert.equal(runtimeEnv.REDDIT_AGENT_BROWSER_AUTH_PROFILE, "reddit");
     assert.equal(
       runtimeEnv[ARMORER_AGENT_ASSIGNED_CREDENTIAL_ENV_KEYS],
-      "NANOCLAW__REDDIT_PASSWORD,NANOCLAW__REDDIT_USERNAME_SECRET,REDDIT_PASSWORD,REDDIT_USERNAME"
+      "REDDIT_AGENT_BROWSER_AUTH_PROFILE,REDDIT_CREDENTIAL_AVAILABLE"
     );
+    assert.equal(process.env.REDDIT_PASSWORD, undefined);
+    assert.equal(process.env.NANOCLAW__REDDIT_PASSWORD, undefined);
     const vaultSummary = await armorerVaultSummary({ configDir });
     const credentials = vaultSummary.installed_agent_credentials.credentials;
     assert.equal(vaultSummary.installed_agent_credentials.configured_count, 2);
@@ -199,6 +208,10 @@ test("managed channel Guard captures explicit shorthand username and pw assignme
     assert.equal(events[0].action, "captured");
     assert.equal(JSON.stringify(events).includes("pybhyf-borkyh-bigpE0"), false);
   } finally {
+    if (previousRedditPassword === undefined) delete process.env.REDDIT_PASSWORD;
+    else process.env.REDDIT_PASSWORD = previousRedditPassword;
+    if (previousScopedRedditPassword === undefined) delete process.env.NANOCLAW__REDDIT_PASSWORD;
+    else process.env.NANOCLAW__REDDIT_PASSWORD = previousScopedRedditPassword;
     await rm(configDir, { recursive: true, force: true });
   }
 });
@@ -280,6 +293,39 @@ test("managed channel Guard rejects strict ingress when enabled but unavailable"
     });
     assert.equal(result.action, "blocked");
     assert.match(result.replyText, /Guard is enabled but unavailable/);
+  } finally {
+    if (previousPath === undefined) delete process.env.PATH;
+    else process.env.PATH = previousPath;
+    if (previousBin === undefined) delete process.env.ARMORER_GUARD_BIN;
+    else process.env.ARMORER_GUARD_BIN = previousBin;
+    await rm(configDir, { recursive: true, force: true });
+  }
+});
+
+test("managed channel Guard rejects egress when enabled but unavailable", async () => {
+  const configDir = await mkdtemp(join(tmpdir(), "armorer-channel-guard-unavailable-output-"));
+  const previousPath = process.env.PATH;
+  const previousBin = process.env.ARMORER_GUARD_BIN;
+  try {
+    process.env.PATH = "";
+    process.env.ARMORER_GUARD_BIN = join(configDir, "missing-guard");
+    await writeFile(join(configDir, "guard_settings.json"), JSON.stringify({ guard_enabled: true, binary_path: join(configDir, "missing-guard") }));
+    const result = await inspectManagedChannelMessage({
+      configDir,
+      source: "telegram",
+      app: "nanoclaw",
+      agentAlias: "nanoclaw",
+      channel: "telegram",
+      direction: "output",
+      text: "reply sk-test-secretvalue"
+    });
+    assert.equal(result.action, "blocked");
+    assert.equal(result.text, "");
+    assert.match(result.replyText, /can't safely send/);
+    const events = await listArmorerGuardEvents({ configDir, limit: 10 });
+    assert.equal(events[0].direction, "output");
+    assert.equal(events[0].action, "blocked");
+    assert.equal(JSON.stringify(events).includes("sk-test-secretvalue"), false);
   } finally {
     if (previousPath === undefined) delete process.env.PATH;
     else process.env.PATH = previousPath;

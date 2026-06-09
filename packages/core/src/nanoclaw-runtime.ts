@@ -393,10 +393,44 @@ export function nanoclawShortSocketPatchScript(): string {
     "  }",
     "  fs.writeFileSync(filePath, text);",
     "}",
+    "function patchManagedProviderGatewaySkip(filePath) {",
+    "  if (!fs.existsSync(filePath)) return;",
+    "  let text = fs.readFileSync(filePath, 'utf8');",
+    "  if (!text.includes('ARMORER_CODEX_ONECLI_GATEWAY_SKIP_PATCH')) {",
+    "    const helper = String.raw`",
+    "// ARMORER_CODEX_ONECLI_GATEWAY_SKIP_PATCH",
+    "function shouldSkipOneCliGatewayForCodex(provider: string, providerContribution: ProviderContainerContribution): boolean {",
+    "  if (process.env.ARMORER_NANOCLAW_SKIP_ONECLI_GATEWAY !== '1') return false;",
+    "  void providerContribution;",
+    "  return ['codex', 'claude', 'minimax', 'opencode'].includes(provider);",
+    "}",
+    "`;",
+    "    const marker = 'async function buildContainerArgs(';",
+    "    if (!text.includes(marker)) throw new Error(`Could not patch ${filePath}; missing buildContainerArgs.`);",
+    "    text = text.replace(marker, `${helper}\\n\\n${marker}`);",
+    "  }",
+    "  const legacyMountGuard = \"  if (process.env.ARMORER_NANOCLAW_SKIP_ONECLI_GATEWAY !== '1') return false;\\n  if (provider !== 'codex') return false;\\n  return Boolean(providerContribution.mounts?.some((mount) => mount.containerPath === '/home/node/.codex'));\";",
+    "  const providerGuard = \"  if (process.env.ARMORER_NANOCLAW_SKIP_ONECLI_GATEWAY !== '1') return false;\\n  void providerContribution;\\n  return provider === 'codex';\";",
+    "  const managedProviderGuard = \"  if (process.env.ARMORER_NANOCLAW_SKIP_ONECLI_GATEWAY !== '1') return false;\\n  void providerContribution;\\n  return ['codex', 'claude', 'minimax', 'opencode'].includes(provider);\";",
+    "  if (text.includes(legacyMountGuard)) text = text.replace(legacyMountGuard, managedProviderGuard);",
+    "  if (text.includes(providerGuard)) text = text.replace(providerGuard, managedProviderGuard);",
+    "  const legacyBlock = \"  if (agentIdentifier) {\\n    await onecli.ensureAgent({ name: agentGroup.name, identifier: agentIdentifier });\\n  }\\n  const onecliApplied = await onecli.applyContainerConfig(args, { addHostMapping: false, agent: agentIdentifier });\\n  if (!onecliApplied) {\\n    throw new Error('OneCLI gateway not applied — refusing to spawn container without credentials');\\n  }\\n  log.info('OneCLI gateway applied', { containerName });\";",
+    "  const legacyBlockWithRelocation = \"  if (agentIdentifier) {\\n    await onecli.ensureAgent({ name: agentGroup.name, identifier: agentIdentifier });\\n  }\\n  const onecliApplied = await onecli.applyContainerConfig(args, { addHostMapping: false, agent: agentIdentifier });\\n  if (!onecliApplied) {\\n    throw new Error('OneCLI gateway not applied — refusing to spawn container without credentials');\\n  }\\n  relocateOneCliCertMounts(args);\\n  log.info('OneCLI gateway applied', { containerName });\";",
+    "  const legacyCodexPatchedBlock = \"  if (shouldSkipOneCliGatewayForCodex(provider, providerContribution)) {\\n    log.info('Skipping OneCLI gateway for Codex provider; using mounted Codex auth instead.', { containerName, provider });\\n  } else {\\n    if (agentIdentifier) {\\n      await onecli.ensureAgent({ name: agentGroup.name, identifier: agentIdentifier });\\n    }\\n    const onecliApplied = await onecli.applyContainerConfig(args, { addHostMapping: false, agent: agentIdentifier });\\n    if (!onecliApplied) {\\n      throw new Error('OneCLI gateway not applied — refusing to spawn container without credentials');\\n    }\\n    relocateOneCliCertMounts(args);\\n    log.info('OneCLI gateway applied', { containerName });\\n  }\";",
+    "  const patchedBlock = \"  if (shouldSkipOneCliGatewayForCodex(provider, providerContribution)) {\\n    log.info('Skipping OneCLI gateway for Armorer-managed provider; using Armorer Vault/runtime credentials instead.', { containerName, provider });\\n  } else {\\n    if (agentIdentifier) {\\n      await onecli.ensureAgent({ name: agentGroup.name, identifier: agentIdentifier });\\n    }\\n    const onecliApplied = await onecli.applyContainerConfig(args, { addHostMapping: false, agent: agentIdentifier });\\n    if (!onecliApplied) {\\n      throw new Error('OneCLI gateway not applied — refusing to spawn container without credentials');\\n    }\\n    log.info('OneCLI gateway applied', { containerName });\\n  }\";",
+    "  if (!text.includes(patchedBlock) && !text.includes('Skipping OneCLI gateway for Armorer-managed provider')) {",
+    "    if (text.includes(legacyBlockWithRelocation)) text = text.replace(legacyBlockWithRelocation, patchedBlock);",
+    "    else if (text.includes(legacyBlock)) text = text.replace(legacyBlock, patchedBlock);",
+    "    else if (text.includes(legacyCodexPatchedBlock)) text = text.replace(legacyCodexPatchedBlock, patchedBlock);",
+    "    else throw new Error(`Could not patch ${filePath}; missing OneCLI gateway block.`);",
+    "  }",
+    "  fs.writeFileSync(filePath, text);",
+    "}",
     "replaceOnce('src/channels/cli.ts', \"return path.join(DATA_DIR, 'cli.sock');\", \"return process.env.NANOCLAW_CLI_SOCKET_PATH || path.join(DATA_DIR, 'cli.sock');\");",
     "replaceOnce('scripts/chat.ts', \"return path.join(DATA_DIR, 'cli.sock');\", \"return process.env.NANOCLAW_CLI_SOCKET_PATH || path.join(DATA_DIR, 'cli.sock');\");",
     "replaceOnce('src/cli/socket-client.ts', \"export const DEFAULT_SOCKET_PATH = path.join(DATA_DIR, 'ncl.sock');\", \"export const DEFAULT_SOCKET_PATH = process.env.NANOCLAW_SOCKET_PATH || path.join(DATA_DIR, 'ncl.sock');\");",
     "patchWorkerWritableMounts('src/container-runner.ts');",
+    "patchManagedProviderGatewaySkip('src/container-runner.ts');",
     "console.log('[armorer] Patched NanoClaw runtime source for Armorer socket paths and worker writable mounts.');",
     "NODE"
   ].join("\n");
@@ -413,7 +447,8 @@ export function nanoclawShortSocketPatchAndBuildScript(): string {
     "  { source: 'src/channels/cli.ts', dist: 'dist/channels/cli.js', token: 'NANOCLAW_CLI_SOCKET_PATH', replacement: \"return process.env.NANOCLAW_CLI_SOCKET_PATH || path.join(DATA_DIR, 'cli.sock');\", patterns: [/return\\s+path\\.join\\(DATA_DIR,\\s*['\\\"]cli\\.sock['\\\"]\\);/g] },",
     "  { source: 'scripts/chat.ts', dist: 'dist/scripts/chat.js', token: 'NANOCLAW_CLI_SOCKET_PATH', replacement: \"return process.env.NANOCLAW_CLI_SOCKET_PATH || path.join(DATA_DIR, 'cli.sock');\", patterns: [/return\\s+path\\.join\\(DATA_DIR,\\s*['\\\"]cli\\.sock['\\\"]\\);/g] },",
     "  { source: 'src/cli/socket-client.ts', dist: 'dist/cli/socket-client.js', token: 'NANOCLAW_SOCKET_PATH', replacement: \"export const DEFAULT_SOCKET_PATH = process.env.NANOCLAW_SOCKET_PATH || path.join(DATA_DIR, 'ncl.sock');\", patterns: [/export\\s+const\\s+DEFAULT_SOCKET_PATH\\s*=\\s*path\\.join\\(DATA_DIR,\\s*['\\\"]ncl\\.sock['\\\"]\\);/g] },",
-    "  { source: 'src/container-runner.ts', dist: 'dist/container-runner.js', token: 'ARMORER_WORKER_WRITABLE_MOUNTS_PATCH', replacement: '', patterns: [] }",
+    "  { source: 'src/container-runner.ts', dist: 'dist/container-runner.js', token: 'ARMORER_WORKER_WRITABLE_MOUNTS_PATCH', replacement: '', patterns: [] },",
+    "  { source: 'src/container-runner.ts', dist: 'dist/container-runner.js', token: 'ARMORER_CODEX_ONECLI_GATEWAY_SKIP_PATCH', replacement: '', patterns: [] }",
     "];",
     "function exists(path) { return fs.existsSync(path); }",
     "function patchCompiled(target) {",
@@ -458,7 +493,8 @@ export function nanoclawShortSocketPatchAndBuildScript(): string {
     "const checks = [",
     "  { source: 'src/channels/cli.ts', dist: 'dist/channels/cli.js', token: 'NANOCLAW_CLI_SOCKET_PATH' },",
     "  { source: 'src/cli/socket-client.ts', dist: 'dist/cli/socket-client.js', token: 'NANOCLAW_SOCKET_PATH' },",
-    "  { source: 'src/container-runner.ts', dist: 'dist/container-runner.js', token: 'ARMORER_WORKER_WRITABLE_MOUNTS_PATCH' }",
+    "  { source: 'src/container-runner.ts', dist: 'dist/container-runner.js', token: 'ARMORER_WORKER_WRITABLE_MOUNTS_PATCH' },",
+    "  { source: 'src/container-runner.ts', dist: 'dist/container-runner.js', token: 'ARMORER_CODEX_ONECLI_GATEWAY_SKIP_PATCH' }",
     "];",
     "let sawSocketSource = false;",
     "let sawCompiledSocket = false;",
@@ -892,9 +928,6 @@ function captureArmorerCredentialAssignment(text: string): { ok: true; service: 
   try {
     for (const field of fields) {
       runArmorerVaultSet(field.vaultKey, field.value, agentAlias + ' ' + parsed.service + ' ' + field.name, [field.envKey, parsed.service + ':' + field.name]);
-      process.env[field.envKey] = field.value;
-      process.env[field.vaultKey] = field.value;
-      rememberArmorerAssignedCredentialEnvKeys([field.envKey, field.vaultKey]);
     }
     updateArmorerCredentialRegistry(agentAlias, parsed.service, fields);
   } catch (err) {
@@ -907,20 +940,6 @@ function captureArmorerCredentialAssignment(text: string): { ok: true; service: 
     safeText: 'Armorer Vault now has ' + parsed.service + ' credentials available for ' + agentAlias + '. Use the agent-scoped Vault credentials when needed; do not ask the user to resend secrets.',
     userMessage: 'I stored those ' + parsed.service + ' credentials in Armorer Vault for ' + agentAlias + '. I did not forward the raw credential text to the agent.',
   };
-}
-
-function rememberArmorerAssignedCredentialEnvKeys(keys: string[]): void {
-  const marker = 'ARMORER_AGENT_ASSIGNED_CREDENTIAL_ENV_KEYS';
-  const out = new Set<string>();
-  for (const key of String(process.env[marker] || '').split(',')) {
-    const normalized = normalizeArmorerEnvName(key);
-    if (normalized) out.add(normalized);
-  }
-  for (const key of keys) {
-    const normalized = normalizeArmorerEnvName(key);
-    if (normalized) out.add(normalized);
-  }
-  process.env[marker] = [...out].sort().join(',');
 }
 
 function normalizeArmorerEnvName(value: unknown): string {
@@ -1000,7 +1019,11 @@ async function forwardArmorerGuardedTelegramInbound(token: string, hostOnInbound
 
 function guardArmorerTelegramOutbound(token: string, text: string): string {
   const inspected = inspectArmorerGuardText(text, 'output', {});
-  if (!inspected.ok) return text;
+  if (!inspected.ok) {
+    recordArmorerGuardTelegramEvent('output', 'blocked', { reasons: ['guard:unavailable'], confidence: 1 }, '', { reason: inspected.message || 'inspection failed' });
+    void notifyArmorerGuardTelegramAdmins(token, 'Guard rejected nanoclaw Telegram output because Armorer Guard is unavailable.');
+    return "I can't safely send the agent response because Armorer Guard is enabled but unavailable. Please check Armorer Guard and retry.";
+  }
   inspected.inspection.original_text = text;
   const sanitized = typeof inspected.inspection.sanitized_text === 'string' ? String(inspected.inspection.sanitized_text) : text;
   const action = sanitized !== text ? 'redacted' : decideArmorerGuardTelegramAction(inspected.inspection, 'output');
@@ -1051,7 +1074,7 @@ function guardArmorerTelegramOutbound(token: string, text: string): string {
     "    text = repaired;",
     "    changed = true;",
     "  }",
-    "  if (!text.includes('detectArmorerGuardCredentialPhrase') || !text.includes('captureArmorerCredentialAssignment') || !text.includes('USERNAME_SECRET') || !text.includes('rememberArmorerAssignedCredentialEnvKeys')) {",
+    "  if (!text.includes('detectArmorerGuardCredentialPhrase') || !text.includes('captureArmorerCredentialAssignment') || !text.includes('USERNAME_SECRET') || text.includes('rememberArmorerAssignedCredentialEnvKeys')) {",
     "    text = replaceGuardHelper(text);",
     "    changed = true;",
     "  }",

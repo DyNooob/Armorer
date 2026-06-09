@@ -21,7 +21,6 @@ const execFileAsync = promisify(execFileCallback) as ExecFileLike;
 const AGENT_BROWSER_VERSION = "0.27.1";
 const DEFAULT_MAX_OUTPUT = "50000";
 const DEFAULT_TIMEOUT_MS = 60_000;
-const DANGEROUS_COMMAND_TEXT = /\b(?:submit|post|comment|send|publish|tweet|dm|delete|purchase|checkout|pay)\b/i;
 
 export interface AgentBrowserRuntimeOptions extends ArmorerConfigStoreOptions {
   execFile?: ExecFileLike;
@@ -45,6 +44,13 @@ export interface AgentBrowserAuthSyncInput extends AgentBrowserRuntimeOptions {
   passwordSelector?: string;
   submitSelector?: string;
   timeoutMs?: number;
+}
+
+export interface AgentBrowserCommandRisk {
+  action: "allow" | "deny";
+  risk_class: "safe" | "sensitive-auto" | "denied";
+  reason: string;
+  command_family: string;
 }
 
 export async function agentBrowserStatus(options: AgentBrowserRuntimeOptions = {}): Promise<JsonObject> {
@@ -303,15 +309,63 @@ function normalizeAgentBrowserArgs(args: unknown[]): string[] {
 }
 
 function deniedAgentBrowserCommandReason(args: string[], allowSubmit: boolean): string {
-  const [command = "", subcommand = ""] = args;
-  const joined = args.join(" ");
-  if (command === "auth" && ["delete"].includes(subcommand)) return "Deleting agent-browser auth profiles requires explicit manual approval outside autonomous browsing.";
-  if (command === "state" && subcommand === "clear" && args.includes("--all")) return "Clearing all agent-browser state is denied by Armorer policy.";
-  if (command === "cookies" && subcommand === "clear") return "Clearing browser cookies is denied by Armorer policy unless a narrower repair path is added.";
-  if (!allowSubmit && DANGEROUS_COMMAND_TEXT.test(joined)) {
-    return "This browser command appears to submit, post, message, purchase, or mutate external state and requires approval.";
+  const risk = classifyAgentBrowserCommandRisk(args, { allowSubmit });
+  return risk.action === "deny" ? risk.reason : "";
+}
+
+export function classifyAgentBrowserCommandRisk(
+  args: unknown[],
+  _options: { allowSubmit?: boolean } = {}
+): AgentBrowserCommandRisk {
+  const normalized = normalizeAgentBrowserArgs(args);
+  const [command = "", subcommand = ""] = normalized;
+  const family = [command, subcommand].filter(Boolean).join(" ") || "agent-browser";
+  if (command === "auth" && ["delete", "clear", "remove"].includes(subcommand)) {
+    return {
+      action: "deny",
+      risk_class: "denied",
+      command_family: family,
+      reason: "Deleting agent-browser auth profiles is denied during autonomous browsing."
+    };
   }
-  return "";
+  if (command === "state" && subcommand === "clear" && normalized.includes("--all")) {
+    return {
+      action: "deny",
+      risk_class: "denied",
+      command_family: family,
+      reason: "Clearing all agent-browser state is denied by Armorer policy."
+    };
+  }
+  if (command === "cookies" && subcommand === "clear") {
+    return {
+      action: "deny",
+      risk_class: "denied",
+      command_family: family,
+      reason: "Clearing browser cookies is denied by Armorer policy unless a narrower repair path is added."
+    };
+  }
+  if (["eval", "upload", "download"].includes(command)) {
+    return {
+      action: "deny",
+      risk_class: "denied",
+      command_family: family,
+      reason: `agent-browser ${command} is denied by Armorer browser policy.`
+    };
+  }
+  if (["click", "fill", "type", "press", "select", "submit", "post", "comment", "send", "publish"].includes(command)) {
+    return {
+      action: "allow",
+      risk_class: "sensitive-auto",
+      command_family: family,
+      reason: "Browser interaction is allowed automatically; Vault credential borrowing is approved separately."
+    };
+  }
+  return {
+    action: "allow",
+    risk_class: "safe",
+    command_family: family,
+    reason: "Browser navigation and inspection are allowed automatically."
+  };
 }
 
 function redactAgentBrowserArgs(args: string[]): string[] {

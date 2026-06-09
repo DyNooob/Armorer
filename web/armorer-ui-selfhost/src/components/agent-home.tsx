@@ -70,8 +70,17 @@ type UiAction = {
   type: string;
   run_id?: string;
   approval_id?: string;
+  approval_binding?: string;
   tool_name?: string;
   scope?: string;
+  target_type?: string;
+  pending_secret_id?: string;
+  agent_alias?: string;
+  provider?: string;
+  model?: string;
+  env_key?: string;
+  custom_key?: string;
+  service?: string;
   message?: string;
   prompt?: string;
   options?: Array<string | { id?: string; title?: string; label?: string; value?: string; description?: string }>;
@@ -577,7 +586,7 @@ function normalizeActionType(action: UiAction | null): string {
 
 function isPendingUiAction(action: UiAction | null | undefined): action is UiAction {
   const type = normalizeActionType(action || null);
-  return ["text_input", "secret_input", "select", "choice", "confirm", "setup_review", "answer_agent_question", "approve_agent_action"].includes(type);
+  return ["text_input", "secret_input", "select", "choice", "confirm", "setup_review", "answer_agent_question", "approve_agent_action", "confirm_vault_secret_write"].includes(type);
 }
 
 function actionMessage(action: UiAction | null): string {
@@ -631,6 +640,7 @@ function uiActionFromPermissionEvent(event: AgentRunEventPayload): UiAction | nu
   if (action !== "ask") return null;
   const runId = String(event.run_id || payload.run_id || "").trim();
   const approvalId = String(payload.approval_id || "").trim();
+  const approvalBinding = String(payload.approval_binding || "").trim();
   const toolName = String(payload.tool_name || payload.toolName || "").trim();
   const message = String(payload.reason || event.message || "Armorer needs approval before continuing.").trim();
   if (!runId || (!approvalId && !toolName)) return null;
@@ -638,6 +648,7 @@ function uiActionFromPermissionEvent(event: AgentRunEventPayload): UiAction | nu
     type: "approve_agent_action",
     run_id: runId,
     approval_id: approvalId,
+    approval_binding: approvalBinding,
     tool_name: toolName,
     scope: String(payload.scope || "").trim(),
     message,
@@ -1987,6 +1998,7 @@ export function AgentHome() {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             approval_id: action.approval_id || "",
+            approval_binding: action.approval_binding || "",
             tool_name: action.tool_name || "",
             scope: choice.value === "run" ? "run" : "once",
             decision,
@@ -2008,6 +2020,7 @@ export function AgentHome() {
               decision,
               run_id: runId,
               approval_id: action.approval_id || "",
+              approval_binding: action.approval_binding || "",
               tool_name: action.tool_name || "",
               scope: choice.value === "run" ? "run" : "once",
               choice_id: choice.id || choice.key,
@@ -3597,7 +3610,8 @@ function PendingActionPanel({
   const [secretValue, setSecretValue] = useState("");
   const isSetupReview = actionLabel === "setup_review";
   const isPermission = actionLabel === "approve_agent_action";
-  const isChoice = (actionLabel === "select" || actionLabel === "choice" || actionLabel === "answer_agent_question" || isPermission) && actionOptions.length > 0;
+  const isVaultSecretWrite = actionLabel === "confirm_vault_secret_write";
+  const isChoice = (actionLabel === "select" || actionLabel === "choice" || actionLabel === "answer_agent_question" || isPermission || isVaultSecretWrite) && actionOptions.length > 0;
   const isSecret = actionLabel === "secret_input";
   const reviewItems: Array<{ label?: string; value?: string; status?: string }> = Array.isArray(action.items)
     ? action.items

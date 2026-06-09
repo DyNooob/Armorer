@@ -1,4 +1,5 @@
 import type { AgentPolicyDecision, JsonObject } from "@armorer/shared";
+import { classifyAgentBrowserCommandRisk } from "@armorer/core";
 
 import type { AgentMode } from "./agent-mode.js";
 
@@ -96,22 +97,23 @@ export function scopeForTool(toolName: string): AgentPolicyScope {
 
 function evaluateBrowserPolicy(input: AgentPolicyInput): AgentPolicyDecision {
   if (input.toolName === "armorer_agent_browser_status") {
-    return allow("browser", "Browser runtime status is read-only.");
+    return allow("browser", "Browser runtime status is read-only.", { riskClass: "safe" });
   }
   if (input.toolName === "armorer_agent_browser_auth_sync") {
-    return allow("browser", "Credential sync is allowed only through Armorer Vault and redacted browser auth profiles.");
+    return ask("browser", input, "Borrowing assigned Vault credentials for a browser auth profile requires approval.", {
+      binding: policyApprovalBinding(input, "vault-auth-sync"),
+      riskClass: "approval-required"
+    });
   }
   const args = Array.isArray(input.args.args)
     ? input.args.args.map((item) => String(item || "").trim()).filter(Boolean)
     : [];
-  const command = args.join(" ");
-  if (/\b(?:submit|post|comment|send|publish|tweet|dm|delete|purchase|checkout|pay)\b/i.test(command)) {
-    return ask("browser", input, "This browser command appears to submit, post, message, purchase, or mutate external state and requires approval.");
-  }
-  if (/\b(?:auth\s+delete|state\s+clear\s+--all|cookies\s+clear)\b/i.test(command)) {
-    return deny("browser", "Clearing browser auth/state is denied by Armorer Agent policy.");
-  }
-  return allow("browser", "Browser navigation, inspection, and form interaction are allowed for enabled agent-browser sessions.");
+  const risk = classifyAgentBrowserCommandRisk(args, { allowSubmit: Boolean(input.args.allow_submit || input.args.allowSubmit) });
+  if (risk.action === "deny") return deny("browser", risk.reason, { riskClass: risk.risk_class });
+  return allow("browser", risk.reason, {
+    binding: policyApprovalBinding(input, risk.command_family),
+    riskClass: risk.risk_class
+  });
 }
 
 export function policyEventPayload(decision: AgentPolicyDecision, input: AgentPolicyInput): JsonObject {
@@ -120,6 +122,8 @@ export function policyEventPayload(decision: AgentPolicyDecision, input: AgentPo
     reason: decision.reason,
     scope: decision.scope,
     approval_id: decision.approval_id || "",
+    approval_binding: decision.approval_binding || "",
+    risk_class: decision.risk_class || "",
     tool_name: input.toolName,
     mode: input.mode.mode,
     toolset: input.mode.toolset
@@ -135,8 +139,16 @@ function evaluateLocalToolPolicy(input: AgentPolicyInput, scope: AgentPolicyScop
     if (!command) return ask(scope, input, "Shell command requires approval because it is empty or unclear.");
     const dangerous = dangerousShellCommandReason(command);
     if (dangerous) return deny(scope, dangerous);
-    if (safeFullAutoShellCommand(command)) return allow(scope, "Full Auto shell policy allows this focused diagnostic or app-local repair command.");
-    return ask(scope, input, "Shell command is outside the Full Auto repair profile and needs explicit approval.");
+    if (safeFullAutoShellCommand(command)) {
+      return allow(scope, "Full Auto shell policy allows this focused diagnostic or app-local repair command.", {
+        binding: policyApprovalBinding(input, "safe-shell"),
+        riskClass: "safe"
+      });
+    }
+    return ask(scope, input, "Shell command is outside the Full Auto repair profile and needs explicit approval.", {
+      binding: policyApprovalBinding(input, "unknown-shell"),
+      riskClass: "approval-required"
+    });
   }
   if (input.toolName === "write" || input.toolName === "edit") {
     return ask(scope, input, "File edits require approval through the policy service.");
@@ -145,43 +157,32 @@ function evaluateLocalToolPolicy(input: AgentPolicyInput, scope: AgentPolicyScop
 }
 
 function safeFullAutoShellCommand(command: string): boolean {
-  const trimmed = command.trim();
-  const prefixes = [
-    "pwd",
-    "ls ",
-    "find ",
-    "rg ",
-    "grep ",
-    "docker ps",
-    "docker logs --tail",
-    "docker info",
-    "docker context ls",
-    "docker version",
-    "git status",
-    "git log",
-    "git show",
-    "git rev-parse",
-    "cat ",
-    "sed -n",
-    "tail ",
-    "head ",
-    "node ",
-    "pnpm ",
-    "npx tsx ",
-    "tsx "
-  ];
-  if (prefixes.some((prefix) => trimmed === prefix.trim() || trimmed.startsWith(prefix))) return true;
-  if (/^(?:cd\s+("[^"]+"|'[^']+'|\S+)\s*&&\s*)?(?:pnpm|node|tsx|npx tsx)\b/.test(trimmed)) return true;
-  if (/^(?:cd\s+("[^"]+"|'[^']+'|\S+)\s*&&\s*)?pnpm\s+exec\s+tsx\s+scripts\/upgrade-state\.ts\s+set\b/.test(trimmed)) return true;
-  if (/^(?:cd\s+("[^"]+"|'[^']+'|\S+)\s*&&\s*)?rm\s+-f\s+(?:data\/(?:circuit-breaker\.json|cli\.sock|ncl\.sock)|"[^"]*armorer-nanoclaw[^"]*"|'[^']*armorer-nanoclaw[^']*'|\S*armorer-nanoclaw\S*)[\s\S]*$/.test(trimmed)) {
-    return !trimmed.includes("..");
-  }
+  const parsed = parseScopedShellCommand(command);
+  if (!parsed) return false;
+  const { cwd, command: scoped } = parsed;
+  const words = splitShellWords(scoped);
+  if (!words.length) return false;
+  const [bin, ...args] = words;
+  if (["pwd"].includes(bin) && args.length === 0) return true;
+  if (bin === "docker") return safeDockerCommand(args);
+  if (bin === "git") return safeGitCommand(args);
+  if (["ls", "find", "rg", "grep", "cat", "sed", "tail", "head"].includes(bin)) return safeReadCommand(bin, args, cwd);
+  if (bin === "pnpm") return safePnpmRepairCommand(args, cwd);
+  if (bin === "rm") return safeArmorerCleanupCommand(args, cwd);
   return false;
 }
 
 function dangerousShellCommandReason(command: string): string {
   const normalized = command.replace(/\s+/g, " ").trim();
   const lowered = normalized.toLowerCase();
+  if (/^(?:env|printenv|set)(?:\s|$)|\/proc\/(?:self|\d+)\/environ/i.test(normalized)) {
+    return "Dumping process environments is denied because it may expose credentials.";
+  }
+  if (/\b(?:node|tsx|npx)\b[\s\S]*(?:\s-e\b|--eval|--input-type)|\bpnpm\s+(?:exec|dlx|run)\b/i.test(normalized)
+    && !/^(?:cd\s+("[^"]+"|'[^']+'|\S+)\s*&&\s*)?pnpm\s+exec\s+tsx\s+scripts\/upgrade-state\.ts\s+set\b/.test(normalized)
+    && !/^(?:cd\s+("[^"]+"|'[^']+'|\S+)\s*&&\s*)?pnpm\s+rebuild\s+better-sqlite3\b/.test(normalized)) {
+    return "Unknown interpreter or package-script execution requires approval and cannot run in Full Auto.";
+  }
   if (/\bsudo\b|\bsu\s+-|\bchmod\s+-r\b|\bchown\s+-r\b/.test(lowered)) {
     return "Privileged or broad ownership/permission mutation is denied by Armorer Agent policy.";
   }
@@ -203,19 +204,125 @@ function dangerousShellCommandReason(command: string): string {
   return "";
 }
 
-function allow(scope: string, reason: string): AgentPolicyDecision {
-  return { action: "allow", scope, reason };
+function parseScopedShellCommand(command: string): { cwd: string; command: string } | null {
+  const trimmed = command.trim();
+  if (/[;&|`]/.test(trimmed.replace(/^cd\s+("[^"]+"|'[^']+'|\S+)\s*&&\s*/, ""))) return null;
+  const cdMatch = trimmed.match(/^cd\s+("[^"]+"|'[^']+'|\S+)\s*&&\s*([\s\S]+)$/);
+  if (!cdMatch) return { cwd: "", command: trimmed };
+  const cwd = unquoteShellWord(cdMatch[1]);
+  if (!safeArmorerOwnedPath(cwd)) return null;
+  return { cwd, command: cdMatch[2].trim() };
 }
 
-function ask(scope: string, input: AgentPolicyInput, reason: string): AgentPolicyDecision {
+function splitShellWords(command: string): string[] {
+  const words: string[] = [];
+  const pattern = /"([^"\\]*(?:\\.[^"\\]*)*)"|'([^']*)'|(\S+)/g;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(command))) {
+    words.push(match[1] ?? match[2] ?? match[3] ?? "");
+  }
+  return words;
+}
+
+function unquoteShellWord(value: string): string {
+  return String(value || "").replace(/^["']|["']$/g, "");
+}
+
+function safeDockerCommand(args: string[]): boolean {
+  const joined = args.join(" ");
+  if (/^(?:ps|info|context ls|version)$/.test(joined)) return true;
+  if (args[0] === "logs" && args[1] === "--tail" && /^\d{1,4}$/.test(args[2] || "") && args[3] && /^[\w./:-]+$/.test(args[3])) return true;
+  return false;
+}
+
+function safeGitCommand(args: string[]): boolean {
+  const subcommand = args[0] || "";
+  if (!["status", "log", "show", "rev-parse"].includes(subcommand)) return false;
+  return args.every((arg) => !/[;&|`$<>]/.test(arg));
+}
+
+function safeReadCommand(bin: string, args: string[], cwd: string): boolean {
+  const joined = args.join(" ");
+  if (!args.length && ["ls", "find", "rg"].includes(bin)) return true;
+  if (bin === "sed" && args[0] !== "-n") return false;
+  if (/(?:\.ssh|\.gnupg|auth\.json|armorer-vault\.json|armorer-vault\.key|vault\.json|\.env\b|id_rsa|id_ed25519)/i.test(joined)) return false;
+  if (/[;&|`$<>]/.test(joined)) return false;
+  if (!cwd && args.some((arg) => arg.startsWith("/") && !safeArmorerOwnedPath(arg))) return false;
+  return true;
+}
+
+function safePnpmRepairCommand(args: string[], cwd: string): boolean {
+  if (!safeArmorerOwnedPath(cwd)) return false;
+  if (args.join(" ") === "exec tsx scripts/upgrade-state.ts set") return true;
+  if (args.join(" ") === "rebuild better-sqlite3") return true;
+  return false;
+}
+
+function safeArmorerCleanupCommand(args: string[], cwd: string): boolean {
+  if (args[0] !== "-f") return false;
+  if (!safeArmorerOwnedPath(cwd)) return false;
+  return args.slice(1).every((target) =>
+    !target.includes("..") &&
+    (/^data\/(?:circuit-breaker\.json|cli\.sock|ncl\.sock)$/.test(target) || /armorer-nanoclaw/.test(target))
+  );
+}
+
+function safeArmorerOwnedPath(path: string): boolean {
+  if (!path) return false;
+  return /(?:^|\/)(?:\.armorer|Armorer|installed|nanoclaw|openclaw)(?:\/|$)/i.test(path) || path.startsWith("/app/");
+}
+
+function allow(scope: string, reason: string, options: { binding?: string; riskClass?: string } = {}): AgentPolicyDecision {
+  return { action: "allow", scope, reason, approval_binding: options.binding, risk_class: options.riskClass };
+}
+
+function ask(scope: string, input: AgentPolicyInput, reason: string, options: { binding?: string; riskClass?: string } = {}): AgentPolicyDecision {
+  const binding = options.binding || policyApprovalBinding(input, scope);
   return {
     action: "ask",
     scope,
     reason,
-    approval_id: `${input.runId || "run"}:${input.toolName}:${Date.now().toString(36)}`
+    approval_id: `${input.runId || "run"}:${input.toolName}:${stableHash(binding)}`,
+    approval_binding: binding,
+    risk_class: options.riskClass
   };
 }
 
-function deny(scope: string, reason: string): AgentPolicyDecision {
-  return { action: "deny", scope, reason };
+function deny(scope: string, reason: string, options: { riskClass?: string } = {}): AgentPolicyDecision {
+  return { action: "deny", scope, reason, risk_class: options.riskClass || "denied" };
+}
+
+function policyApprovalBinding(input: AgentPolicyInput, risk: string): string {
+  const raw = stableJson({
+    tool: input.toolName,
+    risk,
+    target: risk === "lifecycle" ? lifecycleApprovalTarget(input.args) : undefined,
+    args: input.toolName === "armorer_agent_browser_run"
+      ? { args: Array.isArray(input.args.args) ? input.args.args.map(String) : [] }
+      : risk === "lifecycle"
+        ? {}
+      : input.args
+  });
+  return `${risk}:${stableHash(raw)}`;
+}
+
+function lifecycleApprovalTarget(args: Record<string, unknown>): string {
+  const target = String(args.alias || args.agent || args.app || args.name || "").trim().toLowerCase();
+  return target || "unknown";
+}
+
+function stableJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
+  if (value && typeof value === "object") {
+    return `{${Object.entries(value as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b)).map(([key, item]) => `${JSON.stringify(key)}:${stableJson(item)}`).join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+
+function stableHash(value: string): string {
+  let hash = 5381;
+  for (let index = 0; index < value.length; index += 1) {
+    hash = ((hash << 5) + hash) ^ value.charCodeAt(index);
+  }
+  return (hash >>> 0).toString(36);
 }

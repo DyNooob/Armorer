@@ -78,6 +78,7 @@ export function toolNamesForAgentMode(mode: AgentModeName): Set<string> {
     "armorer_vault_ensure",
     "armorer_model_provider_models",
     "armorer_model_verify",
+    "armorer_vault_write_secret",
     "armorer_vault_save_model_credential",
     "armorer_vault_delete_model_credential",
     "armorer_vault_upsert_custom_secret",

@@ -20,6 +20,7 @@ interface ActiveRunEntry {
 interface RunApproval {
   approvalId: string;
   toolName: string;
+  approvalBinding: string;
   scope: "once" | "run";
   approvedAt: number;
 }
@@ -95,6 +96,7 @@ export function approveActiveArmorerRunAction(input: {
   configDir: string;
   runId: string;
   approvalId?: string;
+  approvalBinding?: string;
   toolName?: string;
   scope?: string;
   decision?: string;
@@ -122,19 +124,21 @@ export function approveActiveArmorerRunAction(input: {
   }
   if (!approvalId && !toolName) return { ok: false, message: "Missing approval id or tool name.", run_id: input.runId };
   const scope = String(input.scope || "once").trim().toLowerCase() === "run" ? "run" : "once";
+  const approvalBinding = String(input.approvalBinding || "").trim() || approvalId;
   const approvals = runApprovals.get(input.runId) || [];
-  approvals.push({ approvalId, toolName, scope, approvedAt: Date.now() });
+  approvals.push({ approvalId, toolName, approvalBinding, scope, approvedAt: Date.now() });
   runApprovals.set(input.runId, approvals.slice(-20));
   appendAgentRunEvent({
     configDir: input.configDir,
     runId: input.runId,
     category: "permission",
     message: scope === "run" ? "User approved this action for the run." : "User approved this action once.",
-    payload: { decision: "approve", approval_id: approvalId, tool_name: toolName, scope }
+    payload: { decision: "approve", approval_id: approvalId, approval_binding: approvalBinding, tool_name: toolName, scope }
   });
   const guidance = [
     "Policy approval received from the user.",
     approvalId ? `approval_id: ${approvalId}` : "",
+    approvalBinding ? `approval_binding: ${approvalBinding}` : "",
     toolName ? `tool_name: ${toolName}` : "",
     `scope: ${scope}`,
     "Retry the approved action if it is still needed, then verify the outcome before reporting success."
@@ -161,16 +165,18 @@ export function approveActiveArmorerRunAction(input: {
   };
 }
 
-export function consumeAgentRunApproval(input: { runId?: string; approvalId?: string; toolName?: string }): boolean {
+export function consumeAgentRunApproval(input: { runId?: string; approvalId?: string; approvalBinding?: string; toolName?: string }): boolean {
   const runId = String(input.runId || "").trim();
   if (!runId) return false;
   const approvals = runApprovals.get(runId) || [];
   if (!approvals.length) return false;
   const approvalId = String(input.approvalId || "").trim();
+  const approvalBinding = String(input.approvalBinding || "").trim();
   const toolName = String(input.toolName || "").trim();
   const index = approvals.findIndex((approval) => {
     if (approvalId && approval.approvalId === approvalId) return true;
-    return Boolean(toolName && approval.toolName === toolName);
+    if (approvalBinding && approval.approvalBinding === approvalBinding) return true;
+    return Boolean(toolName && approval.toolName === toolName && !approval.approvalId && !approval.approvalBinding);
   });
   if (index === -1) return false;
   const approval = approvals[index];

@@ -100,17 +100,8 @@ export async function inspectManagedChannelMessage(input: ManagedChannelGuardInp
   const original = String(input.text || "");
   if (!original || !state.enabled) return { action: "allowed", text: original, guard: state };
   if (!state.available) {
-    if (input.direction === "input" && state.block_remote_input) {
-      await recordUnavailableGuardEvent(input, configDir, state.reason);
-      return {
-        action: "blocked",
-        text: "",
-        replyText: "I can't safely process that message because Armorer Guard is enabled but unavailable. Please check Armorer Guard and retry.",
-        notificationText: `Guard rejected ${input.agentAlias} ${input.channel} ingress because Armorer Guard is unavailable.`,
-        guard: state
-      };
-    }
-    return { action: "allowed", text: original, guard: state };
+    await recordUnavailableGuardEvent(input, configDir, state.reason);
+    return unavailableGuardResult(input, state, "unavailable");
   }
 
   const settings = { ...defaultArmorerGuardSettings(), ...(await loadArmorerGuardSettings(configDir)) };
@@ -134,18 +125,8 @@ export async function inspectManagedChannelMessage(input: ManagedChannelGuardInp
       }
     });
   } catch (error) {
-    if (input.direction === "input" && state.block_remote_input) {
-      await recordUnavailableGuardEvent(input, configDir, error instanceof Error ? error.message : String(error));
-      return {
-        action: "blocked",
-        text: "",
-        replyText: "I can't safely process that message because Armorer Guard is enabled but unavailable. Please check Armorer Guard and retry.",
-        notificationText: `Guard rejected ${input.agentAlias} ${input.channel} ingress because Armorer Guard inspection failed.`,
-        guard: state
-      };
-    }
-    if (error instanceof ArmorerGuardUnavailable) return { action: "allowed", text: original, guard: state };
-    return { action: "allowed", text: original, guard: state };
+    await recordUnavailableGuardEvent(input, configDir, error instanceof Error ? error.message : String(error));
+    return unavailableGuardResult(input, state, error instanceof ArmorerGuardUnavailable ? "unavailable" : "inspection failed");
   }
   inspection = strengthenCredentialPhraseInspection(original, inspection);
   const credentialCapture = input.direction === "input"
@@ -237,6 +218,25 @@ export async function inspectManagedChannelMessage(input: ManagedChannelGuardInp
       ? `Guard ${finalAction === "redacted" ? "redacted" : "flagged"} ${input.agentAlias} ${input.channel} ${input.direction}.`
       : undefined,
     inspection,
+    guard: state
+  };
+}
+
+function unavailableGuardResult(
+  input: ManagedChannelGuardInput,
+  state: Awaited<ReturnType<typeof managedChannelGuardState>>,
+  reason: string
+): ManagedChannelGuardResult {
+  const inbound = input.direction === "input";
+  return {
+    action: "blocked",
+    text: "",
+    replyText: inbound
+      ? "I can't safely process that message because Armorer Guard is enabled but unavailable. Please check Armorer Guard and retry."
+      : "I can't safely send the agent response because Armorer Guard is enabled but unavailable. Please check Armorer Guard and retry.",
+    notificationText: inbound
+      ? `Guard rejected ${input.agentAlias} ${input.channel} ingress because Armorer Guard inspection was ${reason}.`
+      : `Guard rejected ${input.agentAlias} ${input.channel} egress because Armorer Guard inspection was ${reason}.`,
     guard: state
   };
 }

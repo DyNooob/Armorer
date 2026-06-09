@@ -27,7 +27,7 @@ import {
   upsertArmorerConnectionToken
 } from "./connections.js";
 import { resolveArmorerConfigDir, writeJsonAtomic } from "./storage.js";
-import { readRegistry } from "./registry.js";
+import { readRegistry, writeRegistry } from "./registry.js";
 import { ArmorerVaultStore, armorerGatewayBinaryPath, armorerVaultCustomSecretKey } from "./vault.js";
 
 type JsonRecord = Record<string, unknown>;
@@ -121,7 +121,7 @@ export const DEFAULT_MODELS: Record<string, string> = {
   xai: "grok-4",
   mistral: "mistral-large-latest",
   cerebras: "llama3.1-8b",
-  minimax: "MiniMax-M2.7",
+  minimax: "MiniMax-M3",
   xiaomi: "mimo-v2-flash"
 };
 
@@ -135,7 +135,7 @@ export const CURATED_MODELS: Record<string, string[]> = {
   xai: ["grok-4", "grok-3", "grok-3-fast", "grok-3-mini"],
   mistral: ["mistral-large-latest", "mistral-medium-latest", "codestral-latest", "ministral-8b-latest"],
   cerebras: ["llama3.1-8b"],
-  minimax: ["MiniMax-M2.7"],
+  minimax: ["MiniMax-M3", "MiniMax-M2.7"],
   xiaomi: ["mimo-v2-flash", "mimo-v2-pro", "mimo-v2-omni"]
 };
 
@@ -722,6 +722,128 @@ export async function deleteArmorerVaultModelCredential(provider: string, option
   return armorerVaultSummary(options);
 }
 
+export async function writeArmorerVaultSecret(payload: JsonRecord, options: VerifyLlmConnectionOptions = {}): Promise<JsonRecord> {
+  const targetType = String(payload.target_type || payload.targetType || "").trim().toLowerCase();
+  const value = String(payload.value || "").trim();
+  if (!targetType) return { ok: false, message: "Vault target_type is required." };
+  if (!value) return { ok: false, message: "Secret value is required." };
+
+  if (targetType === "manager_model") {
+    const result = await updateArmorerVaultModelCredential({
+      ...payload,
+      api_key: value,
+      value
+    }, options);
+    return {
+      ok: result.ok !== false,
+      target_type: "manager_model",
+      provider: canonicalProvider(payload.provider),
+      model: String(payload.model || "").trim(),
+      credential_present: result.ok !== false,
+      secrets_exposed: false,
+      summary: result
+    };
+  }
+
+  if (targetType === "custom") {
+    const result = await upsertArmorerVaultCustomSecret({
+      ...payload,
+      key: String(payload.custom_key || payload.customKey || payload.key || "").trim(),
+      value
+    }, options);
+    return {
+      ok: result.ok !== false,
+      target_type: "custom",
+      key: String(payload.custom_key || payload.customKey || payload.key || payload.name || "").trim(),
+      credential_present: result.ok !== false,
+      secrets_exposed: false,
+      summary: result
+    };
+  }
+
+  if (targetType !== "installed_agent") {
+    return { ok: false, message: `Unsupported Vault target_type '${targetType}'.` };
+  }
+
+  const agentAlias = String(payload.agent_alias || payload.agentAlias || payload.agent || "").trim();
+  const envKey = normalizeScopedVaultEnvKey(payload.env_key || payload.envKey || payload.key);
+  if (!agentAlias) return { ok: false, message: "agent_alias is required for installed_agent Vault writes." };
+  if (!envKey) return { ok: false, message: "env_key is required for installed_agent Vault writes." };
+
+  const store = new ArmorerConfigStore(options);
+  const registry = await readRegistry(store.configDir);
+  const entry = registry[agentAlias];
+  if (!entry) return { ok: false, message: `Installed agent '${agentAlias}' was not found.` };
+
+  const vaultKey = scopedVaultSecretKey(agentAlias, envKey);
+  const aliases = Array.from(new Set([
+    envKey,
+    ...splitList(payload.aliases),
+    String(payload.service || "").trim()
+  ].filter(Boolean)));
+  const service = String(payload.service || "").trim().toLowerCase() || inferInstalledAgentCredentialService(envKey);
+  await store.saveToVault(vaultKey, value, {
+    description: String(payload.description || `${agentAlias} ${envKey}`).trim(),
+    aliases
+  });
+
+  const currentVault = recordValue(entry.armorer_vault) || {};
+  const secretKeys = Object.fromEntries(
+    Object.entries(recordValue(currentVault.secret_keys) || {})
+      .map(([key, keyValue]) => [key, String(keyValue || "").trim()])
+      .filter(([, keyValue]) => keyValue)
+  );
+  secretKeys[envKey] = vaultKey;
+  const currentState = recordValue(entry.app_config_state) || {};
+  const credentialsAvailable = splitList(currentState.credentials_available);
+  if (service && service !== "unknown" && !credentialsAvailable.includes(service)) credentialsAvailable.push(service);
+  registry[agentAlias] = {
+    ...entry,
+    vault_provider: "armorer",
+    armorer_vault: {
+      ...currentVault,
+      provider: "armorer",
+      secret_keys: secretKeys,
+      last_secret_write_at: new Date().toISOString()
+    },
+    app_config_state: {
+      ...currentState,
+      credentials_available: credentialsAvailable,
+      last_credential_write_at: new Date().toISOString()
+    }
+  };
+  await writeRegistry(registry, store.configDir);
+  const summary = await armorerVaultSummary(options);
+  return {
+    ok: true,
+    target_type: "installed_agent",
+    agent_alias: agentAlias,
+    env_key: envKey,
+    vault_key: vaultKey,
+    service,
+    credential_present: true,
+    secrets_exposed: false,
+    installed_agent_credentials: recordValue(summary.installed_agent_credentials) || {}
+  };
+}
+
+function scopedVaultSecretKey(scope: unknown, key: unknown): string {
+  const normalizedScope = String(scope || "")
+    .toUpperCase()
+    .replace(/[^A-Z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+  const normalizedKey = normalizeScopedVaultEnvKey(key);
+  return `${normalizedScope || "APP"}__${normalizedKey || "SECRET"}`;
+}
+
+function normalizeScopedVaultEnvKey(value: unknown): string {
+  return String(value || "")
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9_]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+}
+
 async function ensureSetupObservabilityCollector(store: ArmorerConfigStore): Promise<JsonRecord> {
   const enabled = boolSetting(await store.getKey("ARMORER_OTEL_COLLECTOR_ENABLED"), true);
   if (!enabled) {
@@ -1256,7 +1378,7 @@ async function validateMinimaxProvider(input: { provider: string; model: string;
     method: "POST",
     headers: {
       "Content-Type": "application/json",
-      "Authorization": `Bearer ${input.apiKey}`,
+      "X-Api-Key": input.apiKey,
       "anthropic-version": "2023-06-01"
     },
     body: JSON.stringify({

@@ -92,6 +92,7 @@ test("exposes Armorer Ops tools for lifecycle, setup, vault, channels, and telem
     "armorer_guard_ensure",
     "armorer_vault_ensure",
     "armorer_container_runtime_status",
+    "armorer_vault_write_secret",
     "armorer_vault_save_model_credential",
     "armorer_vault_connections",
     "armorer_vault_connection_grant",
@@ -274,6 +275,55 @@ test("NanoClaw setup workflow gates completion on Telegram pairing", async () =>
   }
 });
 
+test("NanoClaw setup workflow preserves MiniMax credentials for apply while redacting review", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-flue-nanoclaw-minimax-workflow-"));
+  try {
+    const installDir = join(root, "nanoclaw");
+    await mkdir(installDir, { recursive: true });
+    await writeFile(
+      join(root, "registry.json"),
+      JSON.stringify({
+        nanoclaw: {
+          name: "nanoclaw",
+          install_path: installDir,
+          agent_id: "nanoclaw",
+          install_type: "host-process",
+          app_config_state: {}
+        }
+      })
+    );
+    const storage = new ArmorerCoreStorage({ configDir: root });
+    const agent = createModelBackedArmorerAgent({ storage, provider: "not-a-real-provider", model: "not-a-real-model", apiKey: "test-key" });
+    const draft = {
+      provider: "minimax",
+      model: "MiniMax-M3",
+      minimaxApiKey: "mm-workflow-secret",
+      enabledChannels: [],
+      enabledSkills: ["agent-browser"],
+      displayName: "Cristian",
+      timezone: "America/New_York"
+    };
+
+    const review = await agent.setupWorkflow("nanoclaw", draft, false);
+    assert.equal(review.next_action, "review");
+    assert.equal(review.review.providerCredential, "provided");
+    assert.equal(review.review.minimaxApiKey, undefined);
+    assert.equal(review.review.providerApiKey, undefined);
+    assert.doesNotMatch(JSON.stringify(review), /mm-workflow-secret/);
+
+    const apply = await agent.setupWorkflow("nanoclaw", draft, true);
+    assert.equal(apply.next_action, "apply_setup");
+    assert.equal(apply.apply_allowed, true);
+    assert.equal(apply.payload.provider, "minimax");
+    assert.equal(apply.payload.model, "MiniMax-M3");
+    assert.equal(apply.payload.credentialGateway, "armorer_vault");
+    assert.equal(apply.payload.providerApiKey, "mm-workflow-secret");
+    assert.equal(apply.payload.minimaxApiKey, "mm-workflow-secret");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("NanoClaw apply setup accepts workflow-confirmed review payloads", async () => {
   const root = await mkdtemp(join(tmpdir(), "armorer-flue-nanoclaw-confirmed-apply-"));
   try {
@@ -433,11 +483,11 @@ test("documents local Flue shell and filesystem tools for diagnostics", async ()
   assert.deepEqual(flueBuiltinToolNames(), ["read", "write", "edit", "bash", "grep", "glob", "task"]);
 });
 
-test("maps Armorer Gemini to Flue Google without overriding Minimax catalog URLs", async () => {
+test("maps Armorer Gemini to Flue Google and registers MiniMax with its compatible endpoint", async () => {
   assert.equal(armorerFlueProviderFor("gemini"), "google");
   assert.equal(armorerFlueProviderFor("google"), "google");
-  assert.equal(armorerDefaultBaseUrlFor("minimax"), "");
-  assert.notEqual(armorerDefaultBaseUrlFor("minimax"), "https://api.minimax.io/v1");
+  assert.equal(armorerFlueProviderFor("minimax"), "minimax");
+  assert.equal(armorerDefaultBaseUrlFor("minimax"), "https://api.minimax.io/anthropic");
 });
 
 test("uses custom base URLs only for OpenAI-compatible providers", async () => {
@@ -461,7 +511,7 @@ test("resolves Manager chat MiniMax settings from Armorer config without OpenAI 
     assert.equal(config.model, "MiniMax-M2.7");
     assert.equal(config.requiredKey, "MINIMAX_API_KEY");
     assert.equal(config.apiKeyPresent, true);
-    assert.equal(config.baseUrl, "");
+    assert.equal(config.baseUrl, "https://api.minimax.io/anthropic");
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -564,11 +614,17 @@ test("evaluates runtime policy decisions for risky tools", () => {
   const operator = selectAgentMode({ session: { id: "s1", source: "web", metadata: {} }, prompt: "install nanoclaw" });
   assert.equal(evaluateAgentPolicy({ toolName: "armorer_install_agent", args: { agent: "nanoclaw" }, mode: operator }).action, "allow");
   assert.equal(evaluateAgentPolicy({ toolName: "armorer_uninstall_agent", args: { agent: "nanoclaw" }, mode: operator, runId: "run-1" }).action, "ask");
+  const uninstallNanoclaw = evaluateAgentPolicy({ toolName: "armorer_uninstall_agent", args: { agent: "nanoclaw" }, mode: operator, runId: "run-1" });
+  const uninstallNanoclawForced = evaluateAgentPolicy({ toolName: "armorer_uninstall_agent", args: { alias: "nanoclaw", yes: true, force: true }, mode: operator, runId: "run-1" });
+  const uninstallOther = evaluateAgentPolicy({ toolName: "armorer_uninstall_agent", args: { agent: "other" }, mode: operator, runId: "run-1" });
+  assert.equal(uninstallNanoclaw.approval_binding, uninstallNanoclawForced.approval_binding);
+  assert.notEqual(uninstallNanoclaw.approval_binding, uninstallOther.approval_binding);
   assert.equal(evaluateAgentPolicy({ toolName: "armorer_gmail_send", args: {}, mode: operator, runId: "run-1" }).action, "ask");
   assert.equal(evaluateAgentPolicy({ toolName: "armorer_agent_browser_status", args: {}, mode: operator }).action, "allow");
-  assert.equal(evaluateAgentPolicy({ toolName: "armorer_agent_browser_auth_sync", args: { agent: "nanoclaw", service: "reddit" }, mode: operator }).action, "allow");
+  assert.equal(evaluateAgentPolicy({ toolName: "armorer_agent_browser_auth_sync", args: { agent: "nanoclaw", service: "reddit" }, mode: operator, runId: "run-1" }).action, "ask");
   assert.equal(evaluateAgentPolicy({ toolName: "armorer_agent_browser_run", args: { args: ["open", "https://reddit.com"] }, mode: operator }).action, "allow");
-  assert.equal(evaluateAgentPolicy({ toolName: "armorer_agent_browser_run", args: { args: ["click", "button[type=submit]"] }, mode: operator, runId: "run-1" }).action, "ask");
+  assert.equal(evaluateAgentPolicy({ toolName: "armorer_agent_browser_run", args: { args: ["click", ".primary"] }, mode: operator, runId: "run-1" }).action, "allow");
+  assert.equal(evaluateAgentPolicy({ toolName: "armorer_agent_browser_run", args: { args: ["state", "clear", "--all"] }, mode: operator, runId: "run-1" }).action, "deny");
 
   const quick = selectAgentMode({ session: { id: "s1", source: "web", metadata: {} }, prompt: "hi" });
   assert.equal(evaluateAgentPolicy({ toolName: "bash", args: { command: "rm -rf /tmp/demo" }, mode: quick }).action, "deny");
@@ -576,6 +632,10 @@ test("evaluates runtime policy decisions for risky tools", () => {
   const diagnostic = selectAgentMode({ session: { id: "s1", source: "web", metadata: {} }, prompt: "diagnose logs" });
   assert.equal(evaluateAgentPolicy({ toolName: "bash", args: { command: "docker logs --tail 50 armorer" }, mode: diagnostic }).action, "allow");
   assert.equal(evaluateAgentPolicy({ toolName: "bash", args: { command: "cd /app/installed/nanoclaw && pnpm exec tsx scripts/upgrade-state.ts set" }, mode: diagnostic }).action, "allow");
+  assert.equal(evaluateAgentPolicy({ toolName: "bash", args: { command: "node -e \"require('fs').readFileSync('/etc/passwd','utf8')\"" }, mode: diagnostic, runId: "run-1" }).action, "deny");
+  assert.equal(evaluateAgentPolicy({ toolName: "bash", args: { command: "cd /tmp && node -e \"console.log(process.env.HOME)\"" }, mode: diagnostic, runId: "run-1" }).action, "deny");
+  assert.equal(evaluateAgentPolicy({ toolName: "bash", args: { command: "pnpm exec sh -c \"echo hi\"" }, mode: diagnostic, runId: "run-1" }).action, "deny");
+  assert.equal(evaluateAgentPolicy({ toolName: "bash", args: { command: "printenv" }, mode: diagnostic, runId: "run-1" }).action, "deny");
   assert.equal(evaluateAgentPolicy({ toolName: "bash", args: { command: "rm -rf ~/.armorer" }, mode: diagnostic, runId: "run-1" }).action, "deny");
   assert.equal(evaluateAgentPolicy({ toolName: "bash", args: { command: "cat ~/.codex/auth.json" }, mode: diagnostic, runId: "run-1" }).action, "deny");
 });
@@ -624,10 +684,60 @@ test("records and consumes agent run approvals", async () => {
     });
     assert.equal(approved.ok, true);
     assert.equal(readAgentRun(run.run_id, { configDir: root })?.status, "waiting_permission");
-    assert.equal(consumeAgentRunApproval({ runId: run.run_id, toolName: "bash" }), true);
     assert.equal(consumeAgentRunApproval({ runId: run.run_id, toolName: "bash" }), false);
+    assert.equal(consumeAgentRunApproval({ runId: run.run_id, toolName: "bash", approvalId: "approval-1" }), true);
+    assert.equal(consumeAgentRunApproval({ runId: run.run_id, toolName: "bash", approvalId: "approval-1" }), false);
     const events = listAgentRunEvents({ configDir: root, runId: run.run_id });
     assert.ok(events.some((event) => event.category === "permission" && event.message.includes("approved")));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("run approvals survive policy rechecks by stable approval binding", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-flue-approval-binding-"));
+  try {
+    const run = createAgentRun({ configDir: root, surface: "manager", sessionId: "s1", prompt: "uninstall nanoclaw" });
+    updateAgentRun({ configDir: root, runId: run.run_id, status: "waiting_permission", message: "Approval needed." });
+    const approved = approveActiveArmorerRunAction({
+      configDir: root,
+      runId: run.run_id,
+      approvalId: `${run.run_id}:armorer_uninstall_agent:first`,
+      approvalBinding: "lifecycle:nanoclaw-uninstall",
+      toolName: "armorer_uninstall_agent",
+      scope: "run"
+    });
+    assert.equal(approved.ok, true);
+    assert.equal(
+      consumeAgentRunApproval({
+        runId: run.run_id,
+        approvalId: `${run.run_id}:armorer_uninstall_agent:second`,
+        approvalBinding: "lifecycle:nanoclaw-uninstall",
+        toolName: "armorer_uninstall_agent"
+      }),
+      true
+    );
+    assert.equal(
+      consumeAgentRunApproval({
+        runId: run.run_id,
+        approvalId: `${run.run_id}:armorer_uninstall_agent:third`,
+        approvalBinding: "lifecycle:nanoclaw-uninstall",
+        toolName: "armorer_uninstall_agent"
+      }),
+      true
+    );
+    assert.equal(
+      consumeAgentRunApproval({
+        runId: run.run_id,
+        approvalId: `${run.run_id}:armorer_uninstall_agent:third`,
+        approvalBinding: "lifecycle:other-action",
+        toolName: "armorer_uninstall_agent"
+      }),
+      false
+    );
+    const events = listAgentRunEvents({ configDir: root, runId: run.run_id });
+    const approvalEvent = events.find((event) => event.category === "permission" && event.payload?.decision === "approve");
+    assert.equal(approvalEvent?.payload?.approval_binding, "lifecycle:nanoclaw-uninstall");
   } finally {
     await rm(root, { recursive: true, force: true });
   }

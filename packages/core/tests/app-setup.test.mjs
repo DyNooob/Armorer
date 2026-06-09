@@ -74,6 +74,10 @@ test("NanoClaw setup stores provider credentials in Armorer Vault", async () => 
     const setupJob = await storage.readJob(applied.job_id);
     assert.ok(setupJob);
     assert.match(setupJob.command, /Using Armorer Vault for NanoClaw credentials/);
+    assert.match(setupJob.command, /Building\/verifying NanoClaw agent container/);
+    assert.match(setupJob.command, /Starting Colima for NanoClaw container setup/);
+    assert.match(setupJob.command, /Using Colima Docker socket for NanoClaw/);
+    assert.match(setupJob.command, /pnpm exec tsx setup\/index\.ts --step container/);
     assert.doesNotMatch(setupJob.command, /setup\/index\.ts --step onecli/);
     assert.doesNotMatch(setupJob.command, /ONECLI_URL/);
     assert.match(setupJob.command, /armorer_wait_nanoclaw_socket/);
@@ -100,6 +104,59 @@ test("NanoClaw setup stores provider credentials in Armorer Vault", async () => 
     assert.equal(registry.nanoclaw.armorer_vault.secret_keys.ANTHROPIC_API_KEY, "NANOCLAW__ANTHROPIC_API_KEY");
     const vaultFile = await readFile(join(configDir, "armorer-vault.json"), "utf8");
     assert.doesNotMatch(vaultFile, /sk-ant-test/);
+  } finally {
+    await sleep(100);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("NanoClaw setup summary requires attention after failed setup verification job", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-nanoclaw-failed-setup-summary-"));
+  try {
+    const configDir = join(root, "config");
+    const installDir = join(root, "nanoclaw");
+    await mkdir(configDir, { recursive: true });
+    await mkdir(installDir, { recursive: true });
+    await writeFile(join(installDir, ".env"), "NANOCLAW_DISPLAY_NAME=Operator\nNANOCLAW_PROVIDER=minimax\nNANOCLAW_MODEL=MiniMax-M3\n");
+    await writeFile(
+      join(configDir, "registry.json"),
+      JSON.stringify({
+        nanoclaw: {
+          name: "nanoclaw",
+          install_path: installDir,
+          agent_id: "nanoclaw",
+          install_type: "host-process",
+          app_config_state: {
+            primary_provider: "minimax",
+            default_model: "MiniMax-M3",
+            nanoclaw_setup_status: "failed",
+            nanoclaw_setup_job_id: "failed-nanoclaw-setup"
+          },
+          armorer_vault: {
+            provider: "armorer",
+            secret_keys: { MINIMAX_API_KEY: "NANOCLAW__MINIMAX_API_KEY" }
+          }
+        }
+      })
+    );
+
+    const storage = new ArmorerCoreStorage({ configDir });
+    await storage.writeJob({
+      job_id: "failed-nanoclaw-setup",
+      type: "nanoclaw_setup",
+      status: "failed",
+      phase: "failed",
+      message: "Job failed.",
+      cwd: installDir,
+      started_at: Date.now() / 1000,
+      recent_output: ["ERROR: runtime_not_available"],
+      returncode: 2
+    });
+
+    const summary = await nanoclawSetupSummary("nanoclaw", { configDir, storage });
+    assert.equal(summary.setup.requires_setup, true);
+    assert.equal(summary.setup.setup_job_status, "failed");
+    assert.equal(summary.setup.setup_job_requires_attention, true);
   } finally {
     await sleep(100);
     await rm(root, { recursive: true, force: true });
@@ -260,8 +317,8 @@ test("NanoClaw run injects Armorer Vault secrets without changing .env", async (
   }
 });
 
-test("NanoClaw setup rejects providers Armorer cannot make runnable", async () => {
-  const root = await mkdtemp(join(tmpdir(), "armorer-nanoclaw-reject-minimax-"));
+test("NanoClaw setup exposes MiniMax through Claude SDK compatibility", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-nanoclaw-minimax-"));
   try {
     const configDir = join(root, "config");
     const installDir = join(root, "nanoclaw");
@@ -282,10 +339,13 @@ test("NanoClaw setup rejects providers Armorer cannot make runnable", async () =
 
     const storage = new ArmorerCoreStorage({ configDir });
     const before = await nanoclawSetupSummary("nanoclaw", { configDir, storage });
-    assert.deepEqual(before.options.providers, ["codex", "claude"]);
+    assert.deepEqual(before.options.providers, ["codex", "claude", "minimax"]);
     assert.equal(before.defaults.provider, "codex");
     assert.equal(before.defaults.model, "gpt-5.5");
-    assert.equal(before.options.provider_models.minimax, undefined);
+    assert.deepEqual(before.options.provider_models.minimax, ["MiniMax-M3", "MiniMax-M2.7"]);
+    assert.equal(before.options.provider_default_models.minimax, "MiniMax-M3");
+    assert.equal(before.options.provider_secret_routes.minimax.key, "MINIMAX_API_KEY");
+    assert.equal(before.options.provider_secret_routes.minimax.headerName, "X-Api-Key");
 
     const applied = await applyNanoclawSetup(
       "nanoclaw",
@@ -296,11 +356,28 @@ test("NanoClaw setup rejects providers Armorer cannot make runnable", async () =
         model: "MiniMax-M2.7",
         providerApiKey: "sk-minimax-runtime"
       },
-      { configDir, storage, waitForCompletion: true }
+      { configDir, storage, waitForCompletion: false }
     );
-    assert.equal(applied.ok, false);
-    assert.match(applied.message, /not available in Armorer-managed setup/);
-    await assert.rejects(readFile(join(installDir, ".env"), "utf8"));
+    assert.equal(applied.ok, true);
+    assert.equal(applied.armorer_vault.secret_keys.MINIMAX_API_KEY, "NANOCLAW__MINIMAX_API_KEY");
+    const setupJob = await storage.readJob(applied.job_id);
+    assert.ok(setupJob);
+    assert.match(setupJob.command, /NanoClaw MiniMax provider wired through Claude SDK compatibility/);
+    assert.match(setupJob.command, /src\/providers\/minimax\.ts/);
+    assert.match(setupJob.command, /container\/agent-runner\/src\/providers\/minimax\.ts/);
+    assert.match(setupJob.command, /ANTHROPIC_BASE_URL: anthropicBaseUrl/);
+    assert.match(setupJob.command, /ANTHROPIC_API_KEY:\[REDACTED_SECRET_VALUE\]/);
+    assert.match(setupJob.command, /registerProvider\('minimax'/);
+    assert.match(setupJob.command, /return \['codex', 'claude', 'minimax', 'opencode'\]\.includes\(provider\);/);
+    assert.match(setupJob.command, /Skipping OneCLI gateway for Armorer-managed provider/);
+    const env = await readFile(join(installDir, ".env"), "utf8");
+    assert.match(env, /NANOCLAW_PROVIDER=minimax/);
+    assert.match(env, /NANOCLAW_MODEL=MiniMax-M2\.7/);
+    assert.match(env, /ANTHROPIC_BASE_URL=https:\/\/api\.minimax\.io\/anthropic/);
+    assert.match(env, /ARMORER_NANOCLAW_SKIP_ONECLI_GATEWAY=1/);
+    assert.doesNotMatch(env, /sk-minimax-runtime/);
+    const vaultFile = await readFile(join(configDir, "armorer-vault.json"), "utf8");
+    assert.doesNotMatch(vaultFile, /sk-minimax-runtime/);
   } finally {
     await sleep(100);
     await rm(root, { recursive: true, force: true });
@@ -372,7 +449,7 @@ test("NanoClaw setup skips a completed same-config setup without explicit new se
       agentName: "Terminal Agent",
       provider: "codex",
       model: "gpt-5.4-mini",
-      runtime_auth_mode: "codex-auth-mount-v1",
+      runtime_auth_mode: "armorer-vault-runtime-env-v1",
       credentialGateway: "armorer_vault",
       timezone: "UTC",
       webhookPort,
@@ -480,7 +557,7 @@ test("NanoClaw Codex add-on patches OneCLI cert mounts and provider errors befor
     assert.match(command, /ARMORER_CODEX_ONECLI_GATEWAY_SKIP_PATCH/);
     assert.match(command, /shouldSkipOneCliGatewayForCodex/);
     assert.match(command, /ARMORER_NANOCLAW_SKIP_ONECLI_GATEWAY/);
-    assert.match(command, /Skipping OneCLI gateway for Codex provider/);
+    assert.match(command, /Skipping OneCLI gateway for Armorer-managed provider/);
     assert.match(command, /ARMORER_DOCKER_MOUNT_REALPATH_PATCH/);
     assert.match(command, /canonicalHostMountPath/);
     assert.match(command, /ARMORER_WORKER_LOG_CAPTURE_PATCH/);
@@ -508,6 +585,62 @@ test("NanoClaw Codex add-on patches OneCLI cert mounts and provider errors befor
     assert.ok(command.indexOf("ensureProviderErrorVisibilityPatch();") < command.indexOf("pnpm run build"));
     assert.ok(command.indexOf("NANOCLAW_CLI_SOCKET_PATH") < command.indexOf("pnpm run build"));
     assert.ok(command.indexOf("ensureVendoredBunDockerfilePatch();") < command.indexOf("pnpm run build"));
+  } finally {
+    await sleep(100);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("NanoClaw MiniMax add-on creates Claude SDK compatibility providers idempotently", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-nanoclaw-minimax-addon-"));
+  try {
+    const configDir = join(root, "config");
+    const installDir = join(root, "nanoclaw");
+    await mkdir(configDir, { recursive: true });
+    await mkdir(join(installDir, "src", "providers"), { recursive: true });
+    await mkdir(join(installDir, "container", "agent-runner", "src", "providers"), { recursive: true });
+    await writeFile(join(installDir, "src", "providers", "index.ts"), "import './claude.js';\n");
+    await writeFile(join(installDir, "container", "agent-runner", "src", "providers", "index.ts"), "import './claude.js';\n");
+    await writeFile(
+      join(configDir, "registry.json"),
+      JSON.stringify({
+        nanoclaw: {
+          name: "nanoclaw",
+          install_path: installDir,
+          agent_id: "nanoclaw",
+          install_type: "host-process",
+          app_config_state: {}
+        }
+      })
+    );
+
+    const storage = new ArmorerCoreStorage({ configDir });
+    const started = await installNanoclawProviderAddon("nanoclaw", "minimax", { configDir, storage, waitForCompletion: true });
+    assert.equal(started.ok, true);
+    const job = await storage.readJob(started.job_id);
+    assert.equal(job.status, "completed");
+    assert.match(job.command, /NanoClaw MiniMax provider wired through Claude SDK compatibility/);
+
+    const hostProvider = await readFile(join(installDir, "src", "providers", "minimax.ts"), "utf8");
+    assert.match(hostProvider, /registerProviderContainerConfig\('minimax'/);
+    assert.match(hostProvider, /ANTHROPIC_BASE_URL: anthropicBaseUrl/);
+    assert.match(hostProvider, /ANTHROPIC_API_KEY: ctx\.hostEnv\.MINIMAX_API_KEY/);
+    assert.match(hostProvider, /https:\/\/api\.minimax\.io\/anthropic/);
+
+    const workerProvider = await readFile(join(installDir, "container", "agent-runner", "src", "providers", "minimax.ts"), "utf8");
+    assert.match(workerProvider, /new ClaudeProvider/);
+    assert.match(workerProvider, /registerProvider\('minimax'/);
+    assert.match(workerProvider, /ANTHROPIC_API_KEY: opts\.env\?\.ANTHROPIC_API_KEY/);
+
+    const hostIndex = await readFile(join(installDir, "src", "providers", "index.ts"), "utf8");
+    const workerIndex = await readFile(join(installDir, "container", "agent-runner", "src", "providers", "index.ts"), "utf8");
+    assert.equal((hostIndex.match(/import '\.\/minimax\.js';/g) || []).length, 1);
+    assert.equal((workerIndex.match(/import '\.\/minimax\.js';/g) || []).length, 1);
+
+    const second = await installNanoclawProviderAddon("nanoclaw", "minimax", { configDir, storage, waitForCompletion: true });
+    assert.equal(second.ok, true);
+    const hostIndexAfter = await readFile(join(installDir, "src", "providers", "index.ts"), "utf8");
+    assert.equal((hostIndexAfter.match(/import '\.\/minimax\.js';/g) || []).length, 1);
   } finally {
     await sleep(100);
     await rm(root, { recursive: true, force: true });
@@ -1717,7 +1850,7 @@ test("NanoClaw setup rejects Armorer's Telegram token when supplied explicitly",
   }
 });
 
-test("OpenClaw supports Minimax while NanoClaw hides unsupported Minimax setup", async () => {
+test("OpenClaw and NanoClaw both expose MiniMax M3 setup options", async () => {
   const root = await mkdtemp(join(tmpdir(), "armorer-minimax-setup-"));
   try {
     const configDir = join(root, "config");
@@ -1746,12 +1879,17 @@ test("OpenClaw supports Minimax while NanoClaw hides unsupported Minimax setup",
       })
     );
     const storage = new ArmorerCoreStorage({ configDir });
+    const beforeOpenClaw = await openclawSetupSummary("openclaw", { configDir, storage });
+    assert.equal(beforeOpenClaw.context.options.provider_default_models.minimax, "MiniMax-M3");
+    assert.deepEqual(beforeOpenClaw.context.options.provider_models.minimax, ["MiniMax-M3", "MiniMax-M2.7"]);
+
     const beforeNanoClaw = await nanoclawSetupSummary("nanoclaw", { configDir, storage });
-    assert.equal(beforeNanoClaw.options.providers.includes("minimax"), false);
-    assert.equal(beforeNanoClaw.options.installed_providers.includes("minimax"), false);
-    assert.equal(beforeNanoClaw.options.provider_models.minimax, undefined);
-    assert.equal(beforeNanoClaw.options.provider_default_models.minimax, undefined);
-    assert.equal(beforeNanoClaw.options.provider_secret_routes.minimax, undefined);
+    assert.equal(beforeNanoClaw.options.providers.includes("minimax"), true);
+    assert.equal(beforeNanoClaw.options.installed_providers.includes("minimax"), true);
+    assert.deepEqual(beforeNanoClaw.options.provider_models.minimax, ["MiniMax-M3", "MiniMax-M2.7"]);
+    assert.equal(beforeNanoClaw.options.provider_default_models.minimax, "MiniMax-M3");
+    assert.equal(beforeNanoClaw.options.provider_secret_routes.minimax.key, "MINIMAX_API_KEY");
+    assert.equal(beforeNanoClaw.options.provider_secret_routes.minimax.headerName, "X-Api-Key");
     assert.deepEqual(beforeNanoClaw.defaults.enabled_channels, []);
 
     const openclaw = await applyOpenclawSetup(
@@ -1761,19 +1899,6 @@ test("OpenClaw supports Minimax while NanoClaw hides unsupported Minimax setup",
     );
     assert.equal(openclaw.ok, true);
 
-    const nanoclaw = await applyNanoclawSetup(
-      "nanoclaw",
-      {
-        displayName: "Operator",
-        agentName: "Terminal Agent",
-        provider: "minimax",
-        model: "MiniMax-M2.7",
-        providerApiKey: "mm-nanoclaw"
-      },
-      { configDir, storage, waitForCompletion: true }
-    );
-    assert.equal(nanoclaw.ok, false);
-    assert.match(nanoclaw.message, /not available in Armorer-managed setup/);
   } finally {
     await sleep(100);
     await rm(root, { recursive: true, force: true });
