@@ -169,6 +169,7 @@ test("NanoClaw setup workflow gates completion on Telegram pairing", async () =>
   const root = await mkdtemp(join(tmpdir(), "armorer-flue-nanoclaw-pairing-workflow-"));
   const originalPath = process.env.PATH;
   try {
+    await installFakeGuard(root);
     await installFakeAgentBrowser(root);
     const installDir = join(root, "nanoclaw");
     const dataDir = join(installDir, "data");
@@ -270,13 +271,45 @@ test("NanoClaw setup workflow gates completion on Telegram pairing", async () =>
 
     await seedAuthorizedTelegramPairing(dataDir);
     const complete = await agent.setupWorkflow("nanoclaw", draft, true);
-    assert.equal(complete.next_action, "setup_complete");
+    assert.equal(complete.next_action, "setup_complete", JSON.stringify(complete.summary?.setup || {}, null, 2));
     assert.equal(complete.setup_complete, true);
   } finally {
     process.env.PATH = originalPath;
     await rm(root, { recursive: true, force: true });
   }
 });
+
+async function installFakeGuard(root) {
+  const binDir = join(root, "bin");
+  await mkdir(binDir, { recursive: true });
+  const guardBin = join(binDir, "armorer-guard");
+  await writeFile(
+    guardBin,
+    `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args.includes('--version')) {
+  console.log('armorer-guard 0.2.4');
+  process.exit(0);
+}
+process.stdin.resume();
+process.stdin.on('end', () => {
+  process.stdout.write(JSON.stringify({
+    suspicious: false,
+    sanitized_text: '',
+    reasons: [],
+    confidence: 0,
+    scan_id: 'test-clean'
+  }));
+});
+`
+  );
+  await chmod(guardBin, 0o755);
+  await writeFile(join(root, "guard_settings.json"), JSON.stringify({
+    guard_enabled: true,
+    binary_path: guardBin,
+    install_source: "test"
+  }));
+}
 
 async function installFakeAgentBrowser(root) {
   const binDir = join(root, "bin");
