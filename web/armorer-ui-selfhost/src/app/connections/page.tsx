@@ -32,6 +32,19 @@ type VaultPayload = {
     custom_secrets?: Array<{ key: string; label: string; description?: string; updated_at?: string }>;
     counts?: { secrets?: number; model_credentials?: number; custom_secrets?: number; connections?: number; connection_grants?: number };
   };
+  installed_agent_credentials?: {
+    count?: number;
+    configured_count?: number;
+    agents_with_credentials?: number;
+    note?: string;
+    agents?: Array<{
+      alias: string;
+      agent_id?: string;
+      name?: string;
+      credentials: Array<InstalledAgentCredential>;
+    }>;
+    credentials?: Array<InstalledAgentCredential & { agent_alias?: string; agent_id?: string }>;
+  };
   connections?: {
     catalog: Array<ConnectionProvider>;
     connections: Array<ConnectionAccount>;
@@ -75,6 +88,14 @@ type VaultPayload = {
     gateway?: { ready?: boolean; mode?: string; status?: string };
   };
   message?: string;
+};
+
+type InstalledAgentCredential = {
+  env_key: string;
+  vault_key: string;
+  configured: boolean;
+  service?: string;
+  description?: string;
 };
 
 type ConnectionGrant = {
@@ -164,7 +185,7 @@ const emptySave: SaveState = { loading: false, error: "", success: "" };
 const tabs: Array<{ id: "models" | "channels" | "secrets" | "connected" | "runtime"; label: string; icon: ComponentType<{ className?: string }> }> = [
   { id: "models", label: "Model Credentials", icon: KeyRound },
   { id: "channels", label: "Channels", icon: MessageCircle },
-  { id: "secrets", label: "Custom Secrets", icon: Lock },
+  { id: "secrets", label: "Secrets", icon: Lock },
   { id: "connected", label: "Connections", icon: Cable },
   { id: "runtime", label: "Runtime", icon: DatabaseZap },
 ];
@@ -958,8 +979,68 @@ export default function ConnectionsPage() {
 
         {activeTab === "secrets" ? (
           <section className={sectionClass()}>
-            <h2 className="text-lg font-semibold text-white">Custom Secrets</h2>
-            <p className="mt-1 text-sm text-zinc-400">Store reusable encrypted values for future Armorer workflows.</p>
+            <div className="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
+              <div>
+                <h2 className="text-lg font-semibold text-white">Secrets</h2>
+                <p className="mt-1 text-sm text-zinc-400">Review agent-scoped credentials and store reusable encrypted values for Armorer workflows.</p>
+              </div>
+              <div className="grid grid-cols-3 gap-2 sm:min-w-[360px]">
+                <Metric label="Total" value={payload?.vault?.counts?.secrets || 0} compact />
+                <Metric label="Agent scoped" value={payload?.installed_agent_credentials?.configured_count || 0} compact />
+                <Metric label="Custom" value={payload?.vault?.counts?.custom_secrets || 0} compact />
+              </div>
+            </div>
+
+            <div className="mt-5">
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-sm font-semibold uppercase tracking-[0.16em] text-zinc-500">Installed Agent Credentials</h3>
+                  <p className="mt-1 text-sm text-zinc-400">Credentials assigned to installed agents are shown here redacted and supplied only to that agent runtime.</p>
+                </div>
+                <StatusBadge ok={(payload?.installed_agent_credentials?.configured_count || 0) > 0} good="Configured" bad="None" />
+              </div>
+              <div className="mt-3 grid gap-3">
+                {(payload?.installed_agent_credentials?.agents || []).map((agent) => (
+                  <div key={agent.alias} className="rounded-lg border border-zinc-800 bg-zinc-900/35 p-4">
+                    <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
+                      <div>
+                        <div className="font-medium text-white">{agent.name || agent.alias}</div>
+                        <div className="mt-1 font-mono text-xs text-zinc-500">{agent.alias}</div>
+                      </div>
+                      <span className="inline-flex w-fit items-center gap-1 rounded-full border border-emerald-500/25 bg-emerald-500/10 px-2.5 py-1 text-xs text-emerald-100">
+                        <ShieldCheck className="h-3.5 w-3.5" />
+                        Agent scoped
+                      </span>
+                    </div>
+                    <div className="mt-4 grid gap-2 md:grid-cols-2">
+                      {agent.credentials.map((credential) => (
+                        <div key={`${agent.alias}:${credential.env_key}:${credential.vault_key}`} className="rounded-lg border border-zinc-800/80 bg-zinc-950/45 p-3">
+                          <div className="flex items-start justify-between gap-3">
+                            <div>
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="font-medium text-zinc-100">{credential.service || "credential"}</span>
+                                <span className="rounded-full border border-zinc-700 px-2 py-0.5 text-[11px] text-zinc-400">{credential.env_key}</span>
+                              </div>
+                              <div className="mt-2 break-all font-mono text-xs text-zinc-500">{credential.vault_key}</div>
+                            </div>
+                            <StatusBadge ok={credential.configured} good="Stored" bad="Missing" />
+                          </div>
+                          <div className="mt-3 font-mono text-xs text-zinc-600">value: [redacted]</div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+                {payload?.installed_agent_credentials?.agents?.length ? null : (
+                  <EmptyState icon={ShieldCheck} title="No installed agent credentials yet" body="When Guard captures an explicit credential assignment or setup saves an agent credential, it will appear here redacted." />
+                )}
+              </div>
+            </div>
+
+            <div className="mt-8 border-t border-zinc-800 pt-5">
+              <h3 className="text-sm font-semibold uppercase tracking-[0.16em] text-zinc-500">Custom Secrets</h3>
+              <p className="mt-1 text-sm text-zinc-400">Store reusable encrypted values that are not tied to one installed agent.</p>
+            </div>
             <form onSubmit={submitSecret} className="mt-5 grid gap-4 lg:grid-cols-[1fr_1.2fr_1fr_auto] lg:items-end">
               <Field label="Name">
                 <input className={inputClass()} value={secretForm.name} onChange={(event) => setSecretForm((current) => ({ ...current, name: event.target.value }))} placeholder="Linear token" />

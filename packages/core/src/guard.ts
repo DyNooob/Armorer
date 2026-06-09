@@ -261,9 +261,12 @@ export async function resolveArmorerGuard(options: ArmorerGuardEnsureOptions = {
 export async function armorerGuardRuntimeEnv(configDir?: string): Promise<Record<string, string>> {
   const status = await armorerGuardStatus({ configDir }).catch(() => null);
   if (!status?.available || !guardEnabled(await loadArmorerGuardSettings(configDir))) return {};
+  const resolvedConfigDir = resolveArmorerConfigDir(configDir);
   return {
     ARMORER_GUARD_BIN: status.binary_path,
-    ARMORER_GUARD_HOME: armorerGuardHome(configDir),
+    ARMORER_GUARD_HOME: armorerGuardHome(resolvedConfigDir),
+    ARMORER_CONFIG_DIR: resolvedConfigDir,
+    ARMORER_GUARD_EVENTS_PATH: guardEventsPath(resolvedConfigDir),
     NANOCLAW_ARMORER_GUARD_BIN: status.binary_path
   };
 }

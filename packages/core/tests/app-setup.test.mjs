@@ -17,6 +17,7 @@ import {
   createDebugBundle,
   installNanoclawProviderAddon,
   nanoclawSetupSummary,
+  openclawSetupSummary,
   readRegistry,
   startNanoclawTelegramPairing,
   startLifecycleJob,
@@ -73,6 +74,13 @@ test("NanoClaw setup stores provider credentials in Armorer Vault", async () => 
     const setupJob = await storage.readJob(applied.job_id);
     assert.ok(setupJob);
     assert.match(setupJob.command, /Using Armorer Vault for NanoClaw credentials/);
+    assert.match(setupJob.command, /Building\/verifying NanoClaw agent container/);
+    assert.match(setupJob.command, /Starting Colima for NanoClaw container setup/);
+    assert.match(setupJob.command, /Using Colima Docker socket for NanoClaw/);
+    assert.match(setupJob.command, /Checking Dockerfile frontend \$\{frontend\}/);
+    assert.match(setupJob.command, /spawn\('docker', \['pull', frontend\]/);
+    assert.match(setupJob.command, /Docker could not resolve Dockerfile frontend \$\{frontend\} within 45s/);
+    assert.match(setupJob.command, /pnpm exec tsx setup\/index\.ts --step container/);
     assert.doesNotMatch(setupJob.command, /setup\/index\.ts --step onecli/);
     assert.doesNotMatch(setupJob.command, /ONECLI_URL/);
     assert.match(setupJob.command, /armorer_wait_nanoclaw_socket/);
@@ -81,6 +89,8 @@ test("NanoClaw setup stores provider credentials in Armorer Vault", async () => 
     assert.match(setupJob.command, /\$_armorer_node.*require.*better-sqlite3/);
     assert.match(setupJob.command, /ARMORER_WORKER_WRITABLE_MOUNTS_PATCH/);
     assert.match(setupJob.command, /Normalized NanoClaw runtime permissions/);
+    assert.match(setupJob.command, /scripts\/upgrade-state\.ts set/);
+    assert.match(setupJob.command, /Verified NanoClaw upgrade-state marker/);
     assert.match(setupJob.command, /\.armorer-run\.pid/);
     assert.match(setupJob.command, /host_processes\/nanoclaw\.json/);
     assert.match(setupJob.command, /NanoClaw setup verification complete; daemon is running/);
@@ -99,6 +109,214 @@ test("NanoClaw setup stores provider credentials in Armorer Vault", async () => 
     assert.doesNotMatch(vaultFile, /sk-ant-test/);
   } finally {
     await cleanupTempRoot(root);
+  }
+});
+
+test("NanoClaw setup normalizes structured channel and skill choices for aliases", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-nanoclaw-structured-choices-"));
+  try {
+    const configDir = join(root, "config");
+    const installDir = join(root, "armorer-reddit");
+    await mkdir(configDir, { recursive: true });
+    await mkdir(installDir, { recursive: true });
+    await writeFile(
+      join(configDir, "registry.json"),
+      JSON.stringify({
+        "armorer-reddit": {
+          name: "armorer-reddit",
+          install_path: installDir,
+          agent_id: "nanoclaw",
+          install_type: "host-process",
+          app_config_state: {}
+        }
+      })
+    );
+
+    const storage = new ArmorerCoreStorage({ configDir });
+    const applied = await applyNanoclawSetup(
+      "armorer-reddit",
+      {
+        displayName: "Cristian",
+        agentName: "Terminal Agent",
+        provider: "minimax",
+        model: "MiniMax-M3",
+        minimaxApiKey: "mm-structured-secret",
+        channels: { item: "telegram" },
+        skills: { item: "agent-browser" },
+        telegramBotToken: "123456:abcdefghijklmnopqrstuvwxyzABCDEFGHI",
+        timezone: "America/New_York"
+      },
+      {
+        configDir,
+        storage,
+        waitForCompletion: true,
+        telegramTokenValidator: async () => ({ ok: true, bot_valid: true, status: "telegram_token_valid", username: "armorer_reddit_bot" })
+      }
+    );
+
+    assert.equal(applied.ok, true);
+    assert.deepEqual(applied.pending_pairing_channels, ["telegram"]);
+    assert.equal(applied.armorer_vault.secret_keys.MINIMAX_API_KEY, "ARMORER_REDDIT__MINIMAX_API_KEY");
+    assert.equal(applied.armorer_vault.secret_keys.TELEGRAM_BOT_TOKEN, "ARMORER_REDDIT__TELEGRAM_BOT_TOKEN");
+
+    const registry = await readRegistry(configDir);
+    assert.deepEqual(registry["armorer-reddit"].channels_enabled, ["telegram"]);
+    assert.deepEqual(registry["armorer-reddit"].skills_enabled, ["agent-browser"]);
+    assert.deepEqual(registry["armorer-reddit"].app_config_state.enabled_channels, ["telegram"]);
+    assert.deepEqual(registry["armorer-reddit"].app_config_state.enabled_skills, ["agent-browser"]);
+  } finally {
+    await sleep(100);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("NanoClaw setup rejects invalid Telegram bot token before creating setup job", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-nanoclaw-invalid-telegram-"));
+  try {
+    const configDir = join(root, "config");
+    const installDir = join(root, "nanoclaw");
+    await mkdir(configDir, { recursive: true });
+    await mkdir(installDir, { recursive: true });
+    await writeFile(
+      join(configDir, "registry.json"),
+      JSON.stringify({
+        nanoclaw: {
+          name: "nanoclaw",
+          install_path: installDir,
+          agent_id: "nanoclaw",
+          install_type: "host-process",
+          app_config_state: {}
+        }
+      })
+    );
+
+    const storage = new ArmorerCoreStorage({ configDir });
+    const applied = await applyNanoclawSetup(
+      "nanoclaw",
+      {
+        displayName: "Operator",
+        agentName: "Terminal Agent",
+        provider: "codex",
+        model: "gpt-5.5",
+        enabledChannels: ["telegram"],
+        telegramBotToken: "123456:abcdefghijklmnopqrstuvwxyzABCDEFGHI",
+        timezone: "UTC"
+      },
+      {
+        configDir,
+        storage,
+        waitForCompletion: true,
+        telegramTokenValidator: async () => ({
+          ok: false,
+          bot_valid: false,
+          status: "telegram_token_invalid",
+          message: "Telegram bot token is invalid or revoked.",
+          sanitized_error: "Telegram getMe returned 404."
+        })
+      }
+    );
+
+    assert.equal(applied.ok, false);
+    assert.equal(applied.status, "telegram_token_invalid");
+    assert.equal(applied.channel, "telegram");
+    assert.equal(applied.bot_valid, false);
+    assert.match(applied.message, /invalid or revoked/i);
+    assert.equal((await storage.listJobs()).length, 0);
+  } finally {
+    await sleep(100);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("NanoClaw setup summary requires attention after failed setup verification job", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-nanoclaw-failed-setup-summary-"));
+  try {
+    const configDir = join(root, "config");
+    const installDir = join(root, "nanoclaw");
+    await mkdir(configDir, { recursive: true });
+    await mkdir(installDir, { recursive: true });
+    await writeFile(join(installDir, ".env"), "NANOCLAW_DISPLAY_NAME=Operator\nNANOCLAW_PROVIDER=minimax\nNANOCLAW_MODEL=MiniMax-M3\n");
+    await writeFile(
+      join(configDir, "registry.json"),
+      JSON.stringify({
+        nanoclaw: {
+          name: "nanoclaw",
+          install_path: installDir,
+          agent_id: "nanoclaw",
+          install_type: "host-process",
+          app_config_state: {
+            primary_provider: "minimax",
+            default_model: "MiniMax-M3",
+            nanoclaw_setup_status: "failed",
+            nanoclaw_setup_job_id: "failed-nanoclaw-setup"
+          },
+          armorer_vault: {
+            provider: "armorer",
+            secret_keys: { MINIMAX_API_KEY: "NANOCLAW__MINIMAX_API_KEY" }
+          }
+        }
+      })
+    );
+
+    const storage = new ArmorerCoreStorage({ configDir });
+    await storage.writeJob({
+      job_id: "failed-nanoclaw-setup",
+      type: "nanoclaw_setup",
+      status: "failed",
+      phase: "failed",
+      message: "Job failed.",
+      cwd: installDir,
+      started_at: Date.now() / 1000,
+      recent_output: ["ERROR: runtime_not_available"],
+      returncode: 2
+    });
+
+    const summary = await nanoclawSetupSummary("nanoclaw", { configDir, storage });
+    assert.equal(summary.setup.requires_setup, true);
+    assert.equal(summary.setup.setup_job_status, "failed");
+    assert.equal(summary.setup.setup_job_requires_attention, true);
+  } finally {
+    await sleep(100);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("NanoClaw setup summary reports upgrade-state marker readiness", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-nanoclaw-upgrade-state-summary-"));
+  try {
+    const configDir = join(root, "config");
+    const installDir = join(root, "nanoclaw");
+    await mkdir(join(installDir, "scripts"), { recursive: true });
+    await mkdir(join(installDir, "data"), { recursive: true });
+    await writeFile(join(installDir, "package.json"), JSON.stringify({ version: "2.1.0" }));
+    await writeFile(join(installDir, "scripts", "upgrade-state.ts"), "console.log('set');\n");
+    await writeFile(join(installDir, ".env"), "NANOCLAW_DISPLAY_NAME=Operator\nNANOCLAW_PROVIDER=codex\nNANOCLAW_MODEL=gpt-5.5\n");
+    await mkdir(configDir, { recursive: true });
+    await writeFile(
+      join(configDir, "registry.json"),
+      JSON.stringify({
+        nanoclaw: {
+          name: "nanoclaw",
+          install_path: installDir,
+          agent_id: "nanoclaw",
+          install_type: "host-process",
+          app_config_state: { nanoclaw_setup_status: "completed" }
+        }
+      })
+    );
+
+    const storage = new ArmorerCoreStorage({ configDir });
+    const missing = await nanoclawSetupSummary("nanoclaw", { configDir, storage });
+    assert.equal(missing.setup.upgrade_state, "missing");
+    assert.equal(missing.setup.upgrade_requires_attention, true);
+    assert.equal(missing.setup.requires_setup, true);
+
+    await writeFile(join(installDir, "data", "upgrade-state.json"), JSON.stringify({ version: "2.1.0" }));
+    const current = await nanoclawSetupSummary("nanoclaw", { configDir, storage });
+    assert.equal(current.setup.upgrade_state, "current");
+    assert.equal(current.setup.upgrade_requires_attention, false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
   }
 });
 
@@ -217,8 +435,8 @@ test("NanoClaw run injects Armorer Vault secrets without changing .env", async (
   }
 });
 
-test("NanoClaw setup rejects providers Armorer cannot make runnable", async () => {
-  const root = await mkdtemp(join(tmpdir(), "armorer-nanoclaw-reject-minimax-"));
+test("NanoClaw setup exposes MiniMax through Claude SDK compatibility", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-nanoclaw-minimax-"));
   try {
     const configDir = join(root, "config");
     const installDir = join(root, "nanoclaw");
@@ -239,10 +457,13 @@ test("NanoClaw setup rejects providers Armorer cannot make runnable", async () =
 
     const storage = new ArmorerCoreStorage({ configDir });
     const before = await nanoclawSetupSummary("nanoclaw", { configDir, storage });
-    assert.deepEqual(before.options.providers, ["codex", "claude"]);
+    assert.deepEqual(before.options.providers, ["codex", "claude", "minimax"]);
     assert.equal(before.defaults.provider, "codex");
     assert.equal(before.defaults.model, "gpt-5.5");
-    assert.equal(before.options.provider_models.minimax, undefined);
+    assert.deepEqual(before.options.provider_models.minimax, ["MiniMax-M3", "MiniMax-M2.7"]);
+    assert.equal(before.options.provider_default_models.minimax, "MiniMax-M3");
+    assert.equal(before.options.provider_secret_routes.minimax.key, "MINIMAX_API_KEY");
+    assert.equal(before.options.provider_secret_routes.minimax.headerName, "X-Api-Key");
 
     const applied = await applyNanoclawSetup(
       "nanoclaw",
@@ -253,11 +474,31 @@ test("NanoClaw setup rejects providers Armorer cannot make runnable", async () =
         model: "MiniMax-M2.7",
         providerApiKey: "sk-minimax-runtime"
       },
-      { configDir, storage, waitForCompletion: true }
+      { configDir, storage, waitForCompletion: false }
     );
-    assert.equal(applied.ok, false);
-    assert.match(applied.message, /not available in Armorer-managed setup/);
-    await assert.rejects(readFile(join(installDir, ".env"), "utf8"));
+    assert.equal(applied.ok, true);
+    assert.equal(applied.armorer_vault.secret_keys.MINIMAX_API_KEY, "NANOCLAW__MINIMAX_API_KEY");
+    const setupJob = await storage.readJob(applied.job_id);
+    assert.ok(setupJob);
+    assert.match(setupJob.command, /NanoClaw MiniMax provider wired through Claude SDK compatibility/);
+    assert.match(setupJob.command, /src\/providers\/minimax\.ts/);
+    assert.match(setupJob.command, /container\/agent-runner\/src\/providers\/minimax\.ts/);
+    assert.match(setupJob.command, /ANTHROPIC_BASE_URL: anthropicBaseUrl/);
+    assert.match(setupJob.command, /ANTHROPIC_API_KEY:\[REDACTED_SECRET_VALUE\]/);
+    assert.match(setupJob.command, /registerProvider\('minimax'/);
+    assert.match(setupJob.command, /return \['codex', 'claude', 'minimax', 'opencode'\]\.includes\(provider\);/);
+    assert.match(setupJob.command, /Skipping OneCLI gateway for Armorer-managed provider/);
+    assert.match(setupJob.command, /Checking Dockerfile frontend \$\{frontend\}/);
+    assert.match(setupJob.command, /spawn\('docker', \['pull', frontend\]/);
+    assert.match(setupJob.command, /Docker could not resolve Dockerfile frontend \$\{frontend\} within 45s/);
+    const env = await readFile(join(installDir, ".env"), "utf8");
+    assert.match(env, /NANOCLAW_PROVIDER=minimax/);
+    assert.match(env, /NANOCLAW_MODEL=MiniMax-M2\.7/);
+    assert.match(env, /ANTHROPIC_BASE_URL=https:\/\/api\.minimax\.io\/anthropic/);
+    assert.match(env, /ARMORER_NANOCLAW_SKIP_ONECLI_GATEWAY=1/);
+    assert.doesNotMatch(env, /sk-minimax-runtime/);
+    const vaultFile = await readFile(join(configDir, "armorer-vault.json"), "utf8");
+    assert.doesNotMatch(vaultFile, /sk-minimax-runtime/);
   } finally {
     await sleep(100);
     await rm(root, { recursive: true, force: true });
@@ -329,11 +570,12 @@ test("NanoClaw setup skips a completed same-config setup without explicit new se
       agentName: "Terminal Agent",
       provider: "codex",
       model: "gpt-5.4-mini",
-      runtime_auth_mode: "codex-auth-mount-v1",
+      runtime_auth_mode: "armorer-vault-runtime-env-v1",
       credentialGateway: "armorer_vault",
       timezone: "UTC",
       webhookPort,
       enabledChannels: [],
+      enabledSkills: [],
       secretKeys: [],
       connectionGrantIds: []
     });
@@ -436,7 +678,7 @@ test("NanoClaw Codex add-on patches OneCLI cert mounts and provider errors befor
     assert.match(command, /ARMORER_CODEX_ONECLI_GATEWAY_SKIP_PATCH/);
     assert.match(command, /shouldSkipOneCliGatewayForCodex/);
     assert.match(command, /ARMORER_NANOCLAW_SKIP_ONECLI_GATEWAY/);
-    assert.match(command, /Skipping OneCLI gateway for Codex provider/);
+    assert.match(command, /Skipping OneCLI gateway for Armorer-managed provider/);
     assert.match(command, /ARMORER_DOCKER_MOUNT_REALPATH_PATCH/);
     assert.match(command, /canonicalHostMountPath/);
     assert.match(command, /ARMORER_WORKER_LOG_CAPTURE_PATCH/);
@@ -464,6 +706,67 @@ test("NanoClaw Codex add-on patches OneCLI cert mounts and provider errors befor
     assert.ok(command.indexOf("ensureProviderErrorVisibilityPatch();") < command.indexOf("pnpm run build"));
     assert.ok(command.indexOf("NANOCLAW_CLI_SOCKET_PATH") < command.indexOf("pnpm run build"));
     assert.ok(command.indexOf("ensureVendoredBunDockerfilePatch();") < command.indexOf("pnpm run build"));
+    assert.match(command, /Checking Dockerfile frontend \$\{frontend\}/);
+    assert.match(command, /spawn\('docker', \['pull', frontend\]/);
+    assert.match(command, /Docker could not resolve Dockerfile frontend \$\{frontend\} within 45s/);
+    assert.ok(command.indexOf("Dockerfile frontend") > command.indexOf("pnpm run build"));
+    assert.ok(command.indexOf("Dockerfile frontend") < command.indexOf("pnpm exec tsx setup/index.ts --step container"));
+  } finally {
+    await sleep(100);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("NanoClaw MiniMax add-on creates Claude SDK compatibility providers idempotently", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-nanoclaw-minimax-addon-"));
+  try {
+    const configDir = join(root, "config");
+    const installDir = join(root, "nanoclaw");
+    await mkdir(configDir, { recursive: true });
+    await mkdir(join(installDir, "src", "providers"), { recursive: true });
+    await mkdir(join(installDir, "container", "agent-runner", "src", "providers"), { recursive: true });
+    await writeFile(join(installDir, "src", "providers", "index.ts"), "import './claude.js';\n");
+    await writeFile(join(installDir, "container", "agent-runner", "src", "providers", "index.ts"), "import './claude.js';\n");
+    await writeFile(
+      join(configDir, "registry.json"),
+      JSON.stringify({
+        nanoclaw: {
+          name: "nanoclaw",
+          install_path: installDir,
+          agent_id: "nanoclaw",
+          install_type: "host-process",
+          app_config_state: {}
+        }
+      })
+    );
+
+    const storage = new ArmorerCoreStorage({ configDir });
+    const started = await installNanoclawProviderAddon("nanoclaw", "minimax", { configDir, storage, waitForCompletion: true });
+    assert.equal(started.ok, true);
+    const job = await storage.readJob(started.job_id);
+    assert.equal(job.status, "completed");
+    assert.match(job.command, /NanoClaw MiniMax provider wired through Claude SDK compatibility/);
+
+    const hostProvider = await readFile(join(installDir, "src", "providers", "minimax.ts"), "utf8");
+    assert.match(hostProvider, /registerProviderContainerConfig\('minimax'/);
+    assert.match(hostProvider, /ANTHROPIC_BASE_URL: anthropicBaseUrl/);
+    assert.match(hostProvider, /ANTHROPIC_API_KEY: ctx\.hostEnv\.MINIMAX_API_KEY/);
+    assert.match(hostProvider, /https:\/\/api\.minimax\.io\/anthropic/);
+
+    const workerProvider = await readFile(join(installDir, "container", "agent-runner", "src", "providers", "minimax.ts"), "utf8");
+    assert.match(workerProvider, /new ClaudeProvider/);
+    assert.match(workerProvider, /registerProvider\('minimax'/);
+    assert.match(workerProvider, /ANTHROPIC_API_KEY: opts\.env\?\.ANTHROPIC_API_KEY/);
+
+    const hostIndex = await readFile(join(installDir, "src", "providers", "index.ts"), "utf8");
+    const workerIndex = await readFile(join(installDir, "container", "agent-runner", "src", "providers", "index.ts"), "utf8");
+    assert.equal((hostIndex.match(/import '\.\/minimax\.js';/g) || []).length, 1);
+    assert.equal((workerIndex.match(/import '\.\/minimax\.js';/g) || []).length, 1);
+
+    const second = await installNanoclawProviderAddon("nanoclaw", "minimax", { configDir, storage, waitForCompletion: true });
+    assert.equal(second.ok, true);
+    const hostIndexAfter = await readFile(join(installDir, "src", "providers", "index.ts"), "utf8");
+    assert.equal((hostIndexAfter.match(/import '\.\/minimax\.js';/g) || []).length, 1);
   } finally {
     await sleep(100);
     await rm(root, { recursive: true, force: true });
@@ -546,7 +849,40 @@ test("NanoClaw Codex add-on patches buildMounts across upstream layout shifts", 
     assert.match(patched, /return mounts\.map\(\(mount\) => \(\{ \.\.\.mount, hostPath: canonicalHostMountPath\(mount\.hostPath\) \}\)\);/);
     const shiftedDockerfile = await readFile(join(shiftedLayoutDir, "container", "Dockerfile"), "utf8");
     assert.match(shiftedDockerfile, /ARG CODEX_VERSION=0\.124\.0/);
+    assert.match(shiftedDockerfile, /ARG AGENT_BROWSER_VERSION=0\.27\.1/);
     assert.match(shiftedDockerfile, /@openai\/codex@\$\{CODEX_VERSION\}/);
+    assert.match(shiftedDockerfile, /agent-browser@\$\{AGENT_BROWSER_VERSION\}/);
+    assert.match(shiftedDockerfile, /apt-get install -y --no-install-recommends chromium/);
+    assert.match(shiftedDockerfile, /ENV AGENT_BROWSER_EXECUTABLE_PATH=\/usr\/bin\/chromium/);
+    assert.match(shiftedDockerfile, /AGENT_BROWSER_EXECUTABLE_PATH=\/usr\/bin\/chromium agent-browser doctor --offline --quick --json/);
+    assert.doesNotMatch(shiftedDockerfile, /agent-browser install --with-deps/);
+    const shiftedDockerfileBeforeSecondRun = shiftedDockerfile;
+    await runNodePatchScript(shiftedLayoutDir, patchScript);
+    assert.equal(await readFile(join(shiftedLayoutDir, "container", "Dockerfile"), "utf8"), shiftedDockerfileBeforeSecondRun);
+
+    const legacyBrowserDir = join(root, "legacy-browser-layout");
+    await writeNanoclawProviderAddonFixture(legacyBrowserDir, shiftedBuildMountsLayout());
+    await writeFile(
+      join(legacyBrowserDir, "container", "Dockerfile"),
+      [
+        "ARG BUN_VERSION=1.3.0",
+        "ARG AGENT_BROWSER_VERSION=0.27.1",
+        "ENV PATH=\"/root/.bun/bin:${PATH}\"",
+        "RUN --mount=type=cache,target=/root/.cache/pnpm pnpm install -g \"agent-browser@latest\"",
+        "RUN --mount=type=cache,target=/root/.cache/pnpm pnpm install -g \"agent-browser@${AGENT_BROWSER_VERSION}\" && agent-browser install --with-deps",
+        "RUN echo ready",
+        ""
+      ].join("\n")
+    );
+    await runNodePatchScript(legacyBrowserDir, patchScript);
+    const legacyDockerfile = await readFile(join(legacyBrowserDir, "container", "Dockerfile"), "utf8");
+    assert.match(legacyDockerfile, /ARG AGENT_BROWSER_VERSION=0\.27\.1/);
+    assert.match(legacyDockerfile, /agent-browser@\$\{AGENT_BROWSER_VERSION\}/);
+    assert.match(legacyDockerfile, /apt-get install -y --no-install-recommends chromium/);
+    assert.match(legacyDockerfile, /ENV AGENT_BROWSER_EXECUTABLE_PATH=\/usr\/bin\/chromium/);
+    assert.match(legacyDockerfile, /agent-browser doctor --offline --quick --json/);
+    assert.doesNotMatch(legacyDockerfile, /agent-browser@latest/);
+    assert.doesNotMatch(legacyDockerfile, /agent-browser install --with-deps/);
   } finally {
     await sleep(100);
     await rm(root, { recursive: true, force: true });
@@ -1379,7 +1715,12 @@ test("NanoClaw setup automatically reuses compatible Armorer Vault credentials",
         model: "claude-sonnet-4-6",
         enabledChannels: ["telegram"]
       },
-      { configDir, storage, waitForCompletion: true }
+      {
+        configDir,
+        storage,
+        waitForCompletion: true,
+        telegramTokenValidator: async () => ({ ok: true, bot_valid: true, status: "telegram_token_valid", username: "nanoclaw_reuse_bot" })
+      }
     );
 
     assert.equal(applied.ok, true);
@@ -1437,8 +1778,10 @@ test("NanoClaw setup does not reuse Armorer's Telegram bot token", async () => {
       { configDir, storage, waitForCompletion: true }
     );
 
-    assert.equal(applied.ok, true);
-    assert.equal(applied.armorer_vault.secret_keys.TELEGRAM_BOT_TOKEN, undefined);
+    assert.equal(applied.ok, false);
+    assert.equal(applied.status, "telegram_token_missing");
+    assert.equal(applied.channel, "telegram");
+    assert.match(applied.message, /does not have a Telegram bot token/i);
   } finally {
     await sleep(100);
     await rm(root, { recursive: true, force: true });
@@ -1485,7 +1828,12 @@ test("NanoClaw aliases can own distinct Telegram bot tokens", async () => {
         enabledChannels: ["telegram"],
         telegramBotToken: "111111:telegramTokenForNanoOneABCDE"
       },
-      { configDir, storage, waitForCompletion: true }
+      {
+        configDir,
+        storage,
+        waitForCompletion: true,
+        telegramTokenValidator: async () => ({ ok: true, bot_valid: true, status: "telegram_token_valid", username: "nanoclaw_one_bot" })
+      }
     );
     const second = await applyNanoclawSetup(
       "nano-two",
@@ -1497,7 +1845,12 @@ test("NanoClaw aliases can own distinct Telegram bot tokens", async () => {
         enabledChannels: ["telegram"],
         telegramBotToken: "222222:telegramTokenForNanoTwoABCDE"
       },
-      { configDir, storage, waitForCompletion: true }
+      {
+        configDir,
+        storage,
+        waitForCompletion: true,
+        telegramTokenValidator: async () => ({ ok: true, bot_valid: true, status: "telegram_token_valid", username: "nanoclaw_two_bot" })
+      }
     );
 
     assert.equal(first.ok, true);
@@ -1640,7 +1993,7 @@ test("NanoClaw setup rejects Armorer's Telegram token when supplied explicitly",
   }
 });
 
-test("OpenClaw supports Minimax while NanoClaw hides unsupported Minimax setup", async () => {
+test("OpenClaw and NanoClaw both expose MiniMax M3 setup options", async () => {
   const root = await mkdtemp(join(tmpdir(), "armorer-minimax-setup-"));
   try {
     const configDir = join(root, "config");
@@ -1669,12 +2022,17 @@ test("OpenClaw supports Minimax while NanoClaw hides unsupported Minimax setup",
       })
     );
     const storage = new ArmorerCoreStorage({ configDir });
+    const beforeOpenClaw = await openclawSetupSummary("openclaw", { configDir, storage });
+    assert.equal(beforeOpenClaw.context.options.provider_default_models.minimax, "MiniMax-M3");
+    assert.deepEqual(beforeOpenClaw.context.options.provider_models.minimax, ["MiniMax-M3", "MiniMax-M2.7"]);
+
     const beforeNanoClaw = await nanoclawSetupSummary("nanoclaw", { configDir, storage });
-    assert.equal(beforeNanoClaw.options.providers.includes("minimax"), false);
-    assert.equal(beforeNanoClaw.options.installed_providers.includes("minimax"), false);
-    assert.equal(beforeNanoClaw.options.provider_models.minimax, undefined);
-    assert.equal(beforeNanoClaw.options.provider_default_models.minimax, undefined);
-    assert.equal(beforeNanoClaw.options.provider_secret_routes.minimax, undefined);
+    assert.equal(beforeNanoClaw.options.providers.includes("minimax"), true);
+    assert.equal(beforeNanoClaw.options.installed_providers.includes("minimax"), true);
+    assert.deepEqual(beforeNanoClaw.options.provider_models.minimax, ["MiniMax-M3", "MiniMax-M2.7"]);
+    assert.equal(beforeNanoClaw.options.provider_default_models.minimax, "MiniMax-M3");
+    assert.equal(beforeNanoClaw.options.provider_secret_routes.minimax.key, "MINIMAX_API_KEY");
+    assert.equal(beforeNanoClaw.options.provider_secret_routes.minimax.headerName, "X-Api-Key");
     assert.deepEqual(beforeNanoClaw.defaults.enabled_channels, []);
 
     const openclaw = await applyOpenclawSetup(
@@ -1684,21 +2042,72 @@ test("OpenClaw supports Minimax while NanoClaw hides unsupported Minimax setup",
     );
     assert.equal(openclaw.ok, true);
 
-    const nanoclaw = await applyNanoclawSetup(
-      "nanoclaw",
+  } finally {
+    await sleep(100);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("setup summaries expose bundled skills and setup persists selected skill keys", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-setup-skills-"));
+  try {
+    const configDir = join(root, "config");
+    const openclawDir = join(root, "openclaw");
+    const nanoclawDir = join(root, "nanoclaw");
+    await mkdir(configDir, { recursive: true });
+    await mkdir(openclawDir, { recursive: true });
+    await mkdir(nanoclawDir, { recursive: true });
+    await writeFile(
+      join(configDir, "registry.json"),
+      JSON.stringify({
+        openclaw: {
+          name: "openclaw",
+          install_path: openclawDir,
+          agent_id: "openclaw",
+          install_type: "docker-compose",
+          app_config_state: {}
+        },
+        nanoclaw: {
+          name: "nanoclaw",
+          install_path: nanoclawDir,
+          agent_id: "nanoclaw",
+          install_type: "host-process",
+          app_config_state: {}
+        }
+      })
+    );
+
+    const storage = new ArmorerCoreStorage({ configDir });
+    const openclawSummary = await openclawSetupSummary("openclaw", { configDir, storage });
+    const nanoclawSummary = await nanoclawSetupSummary("nanoclaw", { configDir, storage });
+    const openclawBrowserSkill = openclawSummary.context.options.skills.find((skill) => skill.key === "agent-browser" && skill.source === "bundled");
+    const nanoclawBrowserSkill = nanoclawSummary.options.skills.find((skill) => skill.key === "agent-browser" && skill.source === "bundled");
+    assert.ok(openclawBrowserSkill);
+    assert.ok(nanoclawBrowserSkill);
+    assert.equal(openclawBrowserSkill.runtime, "agent-browser");
+    assert.equal(nanoclawBrowserSkill.requires_binary, "agent-browser");
+    assert.equal(nanoclawSummary.agent_browser.enabled, false);
+
+    const applied = await applyOpenclawSetup(
+      "openclaw",
       {
-        displayName: "Operator",
-        agentName: "Terminal Agent",
-        provider: "minimax",
-        model: "MiniMax-M2.7",
-        providerApiKey: "mm-nanoclaw"
+        provider: "openai-codex",
+        model: "gpt-5.5",
+        telegramEnabled: false,
+        enabledSkills: ["agent-browser"]
       },
       { configDir, storage, waitForCompletion: true }
     );
-    assert.equal(nanoclaw.ok, false);
-    assert.match(nanoclaw.message, /not available in Armorer-managed setup/);
+    assert.equal(applied.ok, true);
+
+    const registry = await readRegistry(configDir);
+    assert.deepEqual(registry.openclaw.skills_enabled, ["agent-browser"]);
+    assert.deepEqual(registry.openclaw.injected_skills, ["agent-browser"]);
+    assert.deepEqual(registry.openclaw.app_config_state.enabled_skills, ["agent-browser"]);
+    const updatedSummary = await openclawSetupSummary("openclaw", { configDir, storage });
+    assert.equal(updatedSummary.agent_browser.enabled, true);
+    assert.match(updatedSummary.agent_browser.session_name, /openclaw/);
   } finally {
-    await sleep(100);
     await rm(root, { recursive: true, force: true });
   }
 });
@@ -2153,6 +2562,7 @@ async function writeNanoclawRepairFixture(installDir) {
   await symlink(dirname(nodeRequire.resolve("better-sqlite3/package.json")), join(installDir, "node_modules", "better-sqlite3"), "dir");
   await writeFile(join(installDir, "package.json"), JSON.stringify({ type: "module" }));
   await writeFile(join(installDir, "dist", "config.js"), "export const DATA_DIR = new URL('../data/', import.meta.url).pathname;\n");
+  await writeFile(join(installDir, "dist", "group-init.js"), "export function initGroupFilesystem() {}\n");
   await writeFile(
     join(installDir, "dist", "db", "connection.js"),
     [

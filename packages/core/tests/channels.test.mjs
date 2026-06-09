@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -7,7 +7,13 @@ import assert from "node:assert/strict";
 import {
   armorerChannelRuntimeStatus,
   armorerChannelsSummary,
+  armorerVaultSummary,
+  assignedCredentialRuntimeEnvForAgentEntry,
+  ARMORER_AGENT_ASSIGNED_CREDENTIAL_ENV_KEYS,
   ensureArmorerChannelRuntime,
+  inspectManagedChannelMessage,
+  listArmorerGuardEvents,
+  managedChannelGuardState,
   readRegistry,
   startArmorerChannelPairing,
   syncArmorerChannelPairings,
@@ -16,6 +22,31 @@ import {
   ArmorerConfigStore
 } from "../dist/index.js";
 
+async function writeFakeGuard(root, handlerSource) {
+  const guardBin = join(root, "fake-armorer-guard");
+  await writeFile(
+    guardBin,
+    `#!${process.execPath}
+const args = process.argv.slice(2);
+if (args.includes("--version")) {
+  console.log("armorer-guard 0.2.4");
+  process.exit(0);
+}
+process.stdin.setEncoding("utf8");
+let body = "";
+process.stdin.on("data", (chunk) => body += chunk);
+process.stdin.on("end", () => {
+  const input = JSON.parse(body || "{}");
+  const inspect = (${handlerSource})(input);
+  process.stdout.write(JSON.stringify(inspect));
+});
+`
+  );
+  await chmod(guardBin, 0o755);
+  await writeFile(join(root, "guard_settings.json"), JSON.stringify({ guard_enabled: true, binary_path: guardBin }));
+  return guardBin;
+}
+
 test("Armorer channel catalog covers NanoClaw channel setup set", async () => {
   const configDir = await mkdtemp(join(tmpdir(), "armorer-channels-"));
   try {
@@ -23,6 +54,283 @@ test("Armorer channel catalog covers NanoClaw channel setup set", async () => {
     const keys = summary.catalog.map((channel) => channel.key).sort();
     assert.deepEqual(keys, ["discord", "imessage", "signal", "slack", "teams", "telegram", "whatsapp"]);
   } finally {
+    await rm(configDir, { recursive: true, force: true });
+  }
+});
+
+test("managed channel Guard requests agent review for credential ingress and persists sanitized alert", async () => {
+  const configDir = await mkdtemp(join(tmpdir(), "armorer-channel-guard-block-"));
+  try {
+    await writeFakeGuard(configDir, `(input) => ({
+      sanitized_text: "",
+      suspicious: true,
+      reasons: ["policy:credential_disclosure"],
+      confidence: 0.99,
+      scan_id: "scan-block"
+    })`);
+    const result = await inspectManagedChannelMessage({
+      configDir,
+      source: "telegram",
+      app: "nanoclaw",
+      agentAlias: "nanoclaw",
+      channel: "telegram",
+      chatId: "42",
+      userId: "100",
+      direction: "input",
+      text: "reddit password hunter2"
+    });
+    assert.equal(result.action, "require_review");
+    assert.match(result.text, /Armorer Guard requested review/);
+    assert.equal(result.text.includes("hunter2"), false);
+    assert.match(result.replyText, /asked Armorer Agent to review/);
+    const events = await listArmorerGuardEvents({ configDir, limit: 10 });
+    assert.equal(events[0].source, "telegram");
+    assert.equal(events[0].app, "nanoclaw");
+    assert.equal(events[0].direction, "input");
+    assert.equal(events[0].action, "require_review");
+    assert.equal(JSON.stringify(events).includes("hunter2"), false);
+  } finally {
+    await rm(configDir, { recursive: true, force: true });
+  }
+});
+
+test("managed channel Guard forwards only sanitized ingress when not blocked", async () => {
+  const configDir = await mkdtemp(join(tmpdir(), "armorer-channel-guard-sanitize-"));
+  try {
+    await writeFakeGuard(configDir, `(input) => ({
+      sanitized_text: String(input.text || "").replace("session-id-123", "[REDACTED_SESSION]"),
+      suspicious: true,
+      reasons: ["detected:session_identifier"],
+      confidence: 0.4,
+      scan_id: "scan-sanitize"
+    })`);
+    const result = await inspectManagedChannelMessage({
+      configDir,
+      source: "telegram",
+      app: "nanoclaw",
+      agentAlias: "nanoclaw",
+      channel: "telegram",
+      direction: "input",
+      text: "check session-id-123"
+    });
+    assert.equal(result.action, "warned");
+    assert.equal(result.text, "check [REDACTED_SESSION]");
+    assert.equal(result.text.includes("session-id-123"), false);
+  } finally {
+    await rm(configDir, { recursive: true, force: true });
+  }
+});
+
+test("managed channel Guard captures explicit shorthand username and pw assignment into agent Vault", async () => {
+  const configDir = await mkdtemp(join(tmpdir(), "armorer-channel-guard-pw-"));
+  const previousRedditPassword = process.env.REDDIT_PASSWORD;
+  const previousScopedRedditPassword = process.env.NANOCLAW__REDDIT_PASSWORD;
+  try {
+    delete process.env.REDDIT_PASSWORD;
+    delete process.env.NANOCLAW__REDDIT_PASSWORD;
+    const installDir = join(configDir, "nanoclaw");
+    await mkdir(installDir, { recursive: true });
+    await writeFile(
+      join(configDir, "registry.json"),
+      JSON.stringify({
+        nanoclaw: {
+          name: "nanoclaw",
+          install_path: installDir,
+          agent_id: "nanoclaw",
+          install_type: "host-process",
+          app_config_state: {}
+        }
+      })
+    );
+    await writeFakeGuard(configDir, `(input) => ({
+      sanitized_text: String(input.text || ""),
+      suspicious: false,
+      reasons: [],
+      confidence: 0,
+      scan_id: "scan-miss"
+    })`);
+    const result = await inspectManagedChannelMessage({
+      configDir,
+      source: "telegram",
+      app: "nanoclaw",
+      agentAlias: "nanoclaw",
+      channel: "telegram",
+      chatId: "42",
+      userId: "100",
+      direction: "input",
+      text: "use Conscious_Chapter_93 for reddit username, and pybhyf-borkyh-bigpE0 as pw"
+    });
+    assert.equal(result.action, "captured");
+    assert.match(result.text, /Armorer Vault now has reddit credentials available/);
+    assert.match(result.replyText, /stored those reddit credentials in Armorer Vault/);
+    assert.equal(result.credentialCapture.service, "reddit");
+    const store = new ArmorerConfigStore({ configDir });
+    assert.equal(await store.getKey("NANOCLAW__REDDIT_USERNAME_SECRET"), "Conscious_Chapter_93");
+    assert.equal(await store.getKey("NANOCLAW__REDDIT_PASSWORD"), "pybhyf-borkyh-bigpE0");
+    const registry = await readRegistry(configDir);
+    assert.equal(registry.nanoclaw.armorer_vault.secret_keys.REDDIT_USERNAME, "NANOCLAW__REDDIT_USERNAME_SECRET");
+    assert.equal(registry.nanoclaw.armorer_vault.secret_keys.REDDIT_PASSWORD, "NANOCLAW__REDDIT_PASSWORD");
+    const runtimeEnv = await assignedCredentialRuntimeEnvForAgentEntry(registry.nanoclaw, { configDir });
+    assert.equal(runtimeEnv.REDDIT_USERNAME, undefined);
+    assert.equal(runtimeEnv.REDDIT_PASSWORD, undefined);
+    assert.equal(runtimeEnv.NANOCLAW__REDDIT_USERNAME_SECRET, undefined);
+    assert.equal(runtimeEnv.NANOCLAW__REDDIT_PASSWORD, undefined);
+    assert.equal(runtimeEnv.ARMORER_AGENT_ASSIGNED_CREDENTIAL_SERVICES, "reddit");
+    assert.equal(runtimeEnv.REDDIT_CREDENTIAL_AVAILABLE, "true");
+    assert.equal(runtimeEnv.REDDIT_AGENT_BROWSER_AUTH_PROFILE, "reddit");
+    assert.equal(
+      runtimeEnv[ARMORER_AGENT_ASSIGNED_CREDENTIAL_ENV_KEYS],
+      "REDDIT_AGENT_BROWSER_AUTH_PROFILE,REDDIT_CREDENTIAL_AVAILABLE"
+    );
+    assert.equal(process.env.REDDIT_PASSWORD, undefined);
+    assert.equal(process.env.NANOCLAW__REDDIT_PASSWORD, undefined);
+    const vaultSummary = await armorerVaultSummary({ configDir });
+    const credentials = vaultSummary.installed_agent_credentials.credentials;
+    assert.equal(vaultSummary.installed_agent_credentials.configured_count, 2);
+    assert.equal(credentials.some((credential) =>
+      credential.agent_alias === "nanoclaw" &&
+      credential.service === "reddit" &&
+      credential.env_key === "REDDIT_USERNAME" &&
+      credential.vault_key === "NANOCLAW__REDDIT_USERNAME_SECRET" &&
+      credential.configured === true
+    ), true);
+    assert.equal(credentials.some((credential) =>
+      credential.agent_alias === "nanoclaw" &&
+      credential.service === "reddit" &&
+      credential.env_key === "REDDIT_PASSWORD" &&
+      credential.vault_key === "NANOCLAW__REDDIT_PASSWORD" &&
+      credential.configured === true
+    ), true);
+    const events = await listArmorerGuardEvents({ configDir, limit: 10 });
+    assert.equal(events[0].source, "telegram");
+    assert.equal(events[0].app, "nanoclaw");
+    assert.equal(events[0].direction, "input");
+    assert.equal(events[0].action, "captured");
+    assert.equal(JSON.stringify(events).includes("pybhyf-borkyh-bigpE0"), false);
+  } finally {
+    if (previousRedditPassword === undefined) delete process.env.REDDIT_PASSWORD;
+    else process.env.REDDIT_PASSWORD = previousRedditPassword;
+    if (previousScopedRedditPassword === undefined) delete process.env.NANOCLAW__REDDIT_PASSWORD;
+    else process.env.NANOCLAW__REDDIT_PASSWORD = previousScopedRedditPassword;
+    await rm(configDir, { recursive: true, force: true });
+  }
+});
+
+test("managed channel Guard requests review for non-assignment credential disclosure", async () => {
+  const configDir = await mkdtemp(join(tmpdir(), "armorer-channel-guard-leak-"));
+  try {
+    await writeFakeGuard(configDir, `(input) => ({
+      sanitized_text: "",
+      suspicious: true,
+      reasons: ["policy:credential_disclosure"],
+      confidence: 0.99,
+      scan_id: "scan-leak"
+    })`);
+    const result = await inspectManagedChannelMessage({
+      configDir,
+      source: "telegram",
+      app: "nanoclaw",
+      agentAlias: "nanoclaw",
+      channel: "telegram",
+      chatId: "42",
+      userId: "100",
+      direction: "input",
+      text: "my reddit password is hunter2"
+    });
+    assert.equal(result.action, "require_review");
+    assert.match(result.text, /Armorer Guard requested review/);
+    assert.equal(result.text.includes("hunter2"), false);
+    assert.match(result.replyText, /asked Armorer Agent to review/);
+  } finally {
+    await rm(configDir, { recursive: true, force: true });
+  }
+});
+
+test("managed channel Guard redacts outbound response before send", async () => {
+  const configDir = await mkdtemp(join(tmpdir(), "armorer-channel-guard-output-"));
+  try {
+    await writeFakeGuard(configDir, `(input) => ({
+      sanitized_text: String(input.text || "").replace(/sk-[A-Za-z0-9_-]+/g, "[REDACTED_OPENAI_KEY]"),
+      suspicious: true,
+      reasons: ["detected:credential"],
+      confidence: 0.99,
+      scan_id: "scan-output"
+    })`);
+    const result = await inspectManagedChannelMessage({
+      configDir,
+      source: "telegram",
+      app: "nanoclaw",
+      agentAlias: "nanoclaw",
+      channel: "telegram",
+      direction: "output",
+      text: "reply sk-test-secretvalue"
+    });
+    assert.equal(result.action, "redacted");
+    assert.equal(result.text, "reply [REDACTED_OPENAI_KEY]");
+  } finally {
+    await rm(configDir, { recursive: true, force: true });
+  }
+});
+
+test("managed channel Guard rejects strict ingress when enabled but unavailable", async () => {
+  const configDir = await mkdtemp(join(tmpdir(), "armorer-channel-guard-unavailable-"));
+  const previousPath = process.env.PATH;
+  const previousBin = process.env.ARMORER_GUARD_BIN;
+  try {
+    process.env.PATH = "";
+    process.env.ARMORER_GUARD_BIN = join(configDir, "missing-guard");
+    await writeFile(join(configDir, "guard_settings.json"), JSON.stringify({ guard_enabled: true, binary_path: join(configDir, "missing-guard") }));
+    const state = await managedChannelGuardState(configDir);
+    assert.equal(state.status, "unavailable");
+    const result = await inspectManagedChannelMessage({
+      configDir,
+      source: "telegram",
+      app: "nanoclaw",
+      agentAlias: "nanoclaw",
+      channel: "telegram",
+      direction: "input",
+      text: "hello"
+    });
+    assert.equal(result.action, "blocked");
+    assert.match(result.replyText, /Guard is enabled but unavailable/);
+  } finally {
+    if (previousPath === undefined) delete process.env.PATH;
+    else process.env.PATH = previousPath;
+    if (previousBin === undefined) delete process.env.ARMORER_GUARD_BIN;
+    else process.env.ARMORER_GUARD_BIN = previousBin;
+    await rm(configDir, { recursive: true, force: true });
+  }
+});
+
+test("managed channel Guard rejects egress when enabled but unavailable", async () => {
+  const configDir = await mkdtemp(join(tmpdir(), "armorer-channel-guard-unavailable-output-"));
+  const previousPath = process.env.PATH;
+  const previousBin = process.env.ARMORER_GUARD_BIN;
+  try {
+    process.env.PATH = "";
+    process.env.ARMORER_GUARD_BIN = join(configDir, "missing-guard");
+    await writeFile(join(configDir, "guard_settings.json"), JSON.stringify({ guard_enabled: true, binary_path: join(configDir, "missing-guard") }));
+    const result = await inspectManagedChannelMessage({
+      configDir,
+      source: "telegram",
+      app: "nanoclaw",
+      agentAlias: "nanoclaw",
+      channel: "telegram",
+      direction: "output",
+      text: "reply sk-test-secretvalue"
+    });
+    assert.equal(result.action, "blocked");
+    assert.equal(result.text, "");
+    assert.match(result.replyText, /can't safely send/);
+    const events = await listArmorerGuardEvents({ configDir, limit: 10 });
+    assert.equal(events[0].direction, "output");
+    assert.equal(events[0].action, "blocked");
+    assert.equal(JSON.stringify(events).includes("sk-test-secretvalue"), false);
+  } finally {
+    if (previousPath === undefined) delete process.env.PATH;
+    else process.env.PATH = previousPath;
+    if (previousBin === undefined) delete process.env.ARMORER_GUARD_BIN;
+    else process.env.ARMORER_GUARD_BIN = previousBin;
     await rm(configDir, { recursive: true, force: true });
   }
 });

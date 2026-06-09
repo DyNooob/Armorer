@@ -7,19 +7,21 @@ RUN cargo build --release --package armorer-gateway
 RUN cargo install armorer-guard --locked --force --version 0.2.4 && \
     /usr/local/cargo/bin/armorer-guard --version
 
-FROM node:22-bookworm-slim
+FROM node:24-bookworm-slim
 
 WORKDIR /app
 
 ARG GIT_SHA=unknown
 ARG BUILD_TIME=unknown
 ARG CODEX_CLI_VERSION=0.133.0
+ARG AGENT_BROWSER_VERSION=0.27.1
 
 ENV PATH="/root/.local/bin:/root/bin:${PATH}"
+ENV AGENT_BROWSER_EXECUTABLE_PATH="/usr/bin/chromium"
 
 RUN set -eux; \
     apt-get update; \
-    apt-get install -y --no-install-recommends ca-certificates curl git g++ make python3 xz-utils; \
+    apt-get install -y --no-install-recommends ca-certificates chromium curl git g++ make python3 xz-utils; \
     apt-get clean; \
     rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*
 
@@ -49,6 +51,10 @@ COPY --from=rust-builder /usr/local/cargo/bin/armorer-guard /usr/local/bin/armor
 
 RUN corepack enable && pnpm install --frozen-lockfile && pnpm build && pnpm --filter armorer-ui-selfhost build
 RUN npm install -g "@openai/codex@${CODEX_CLI_VERSION}" && codex --version
+RUN npm install -g "agent-browser@${AGENT_BROWSER_VERSION}" && \
+    if [ "$(dpkg --print-architecture)" != "arm64" ]; then agent-browser install --with-deps; fi && \
+    agent-browser doctor --offline --quick --json && \
+    agent-browser --version
 
 ENV NODE_ENV=production
 ENV PORT=3000

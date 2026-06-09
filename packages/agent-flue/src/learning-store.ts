@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 
+import { listArmorerSkillCatalog } from "@armorer/core";
 import type { JsonObject } from "@armorer/shared";
 
 export type LearningProposalKind = "memory" | "skill";
@@ -44,18 +45,14 @@ export async function searchArmorerMemories(options: LearningStoreOptions, query
 }
 
 export async function loadArmorerSkills(options: LearningStoreOptions, query = "", limit = 4): Promise<JsonObject> {
-  const root = skillsDir(options.configDir);
-  const entries = await safeReaddir(root);
-  const skills = [];
-  for (const entry of entries) {
-    if (!safeSegment(entry)) continue;
-    const content = await readText(join(root, entry, "SKILL.md"));
-    if (!content.trim()) continue;
-    const haystack = `${entry}\n${content}`.toLowerCase();
-    if (query && !queryTerms(query).some((term) => haystack.includes(term))) continue;
-    skills.push({ name: entry, content: truncate(content, 5000) });
-    if (skills.length >= limit) break;
-  }
+  const skills = listArmorerSkillCatalog({ configDir: options.configDir, query, limit })
+    .map((skill) => ({
+      name: skill.key,
+      description: skill.description,
+      source: skill.source,
+      ready: skill.ready,
+      content: truncate(skill.content, 5000)
+    }));
   return { skills };
 }
 

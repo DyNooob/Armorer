@@ -17,6 +17,7 @@ import {
   applianceHealthPayload,
   applyNanoclawSetup,
   applyOpenclawSetup,
+  agentBrowserStatus,
   completeArmorerVaultConnectionOAuth,
   deleteArmorerVaultConnectionById,
   deleteArmorerVaultConnectionOAuthClient,
@@ -219,6 +220,43 @@ export async function readyzPayload() {
     message: "UI token bootstrap route is available in this process.",
     configured: Boolean(String(process.env.ARMORER_UI_API_TOKEN || process.env.ARMORER_UI_DEFAULT_TOKEN || "").trim())
   };
+  try {
+    const agentBrowser = await agentBrowserStatus({ configDir: storage.paths.configDir });
+    const agentBrowserReady = Boolean(agentBrowser.available && agentBrowser.doctor_ok);
+    checks.agent_browser = {
+      ok: true,
+      status: agentBrowserReady ? "ready" : agentBrowser.available ? "degraded" : "missing",
+      message: String(agentBrowserReady ? "agent-browser is available." : agentBrowser.message || "agent-browser is not ready."),
+      available: Boolean(agentBrowser.available),
+      version: String(agentBrowser.version || ""),
+      expected_version: String(agentBrowser.expected_version || ""),
+      doctor_ok: Boolean(agentBrowser.doctor_ok),
+      browser_ready: Boolean(agentBrowser.browser_ready)
+    };
+    if (!agentBrowserReady) {
+      warnings.push({
+        check: "agent_browser",
+        ok: false,
+        status: checks.agent_browser.status,
+        message: checks.agent_browser.message
+      });
+    }
+  } catch (error) {
+    checks.agent_browser = {
+      ok: true,
+      status: "error",
+      message: error instanceof Error ? error.message : String(error),
+      available: false,
+      doctor_ok: false,
+      browser_ready: false
+    };
+    warnings.push({
+      check: "agent_browser",
+      ok: false,
+      status: "error",
+      message: checks.agent_browser.message
+    });
+  }
   return {
     ok: Object.values(checks).every((check) => check.ok !== false),
     checks,
@@ -329,6 +367,7 @@ export async function approveAgentRunPayload(runId: string, body: Record<string,
     configDir: coreStorage().paths.configDir,
     runId,
     approvalId: String(body.approval_id || body.approvalId || "").trim(),
+    approvalBinding: String(body.approval_binding || body.approvalBinding || "").trim(),
     toolName: String(body.tool_name || body.toolName || "").trim(),
     scope: String(body.scope || "once").trim(),
     decision: String(body.decision || "approve").trim(),

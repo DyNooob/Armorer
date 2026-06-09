@@ -70,8 +70,17 @@ type UiAction = {
   type: string;
   run_id?: string;
   approval_id?: string;
+  approval_binding?: string;
   tool_name?: string;
   scope?: string;
+  target_type?: string;
+  pending_secret_id?: string;
+  agent_alias?: string;
+  provider?: string;
+  model?: string;
+  env_key?: string;
+  custom_key?: string;
+  service?: string;
   message?: string;
   prompt?: string;
   options?: Array<string | { id?: string; title?: string; label?: string; value?: string; description?: string }>;
@@ -577,7 +586,7 @@ function normalizeActionType(action: UiAction | null): string {
 
 function isPendingUiAction(action: UiAction | null | undefined): action is UiAction {
   const type = normalizeActionType(action || null);
-  return ["text_input", "secret_input", "select", "choice", "confirm", "setup_review", "answer_agent_question", "approve_agent_action"].includes(type);
+  return ["text_input", "secret_input", "select", "choice", "confirm", "setup_review", "answer_agent_question", "approve_agent_action", "confirm_vault_secret_write"].includes(type);
 }
 
 function actionMessage(action: UiAction | null): string {
@@ -631,6 +640,7 @@ function uiActionFromPermissionEvent(event: AgentRunEventPayload): UiAction | nu
   if (action !== "ask") return null;
   const runId = String(event.run_id || payload.run_id || "").trim();
   const approvalId = String(payload.approval_id || "").trim();
+  const approvalBinding = String(payload.approval_binding || "").trim();
   const toolName = String(payload.tool_name || payload.toolName || "").trim();
   const message = String(payload.reason || event.message || "Armorer needs approval before continuing.").trim();
   if (!runId || (!approvalId && !toolName)) return null;
@@ -638,6 +648,7 @@ function uiActionFromPermissionEvent(event: AgentRunEventPayload): UiAction | nu
     type: "approve_agent_action",
     run_id: runId,
     approval_id: approvalId,
+    approval_binding: approvalBinding,
     tool_name: toolName,
     scope: String(payload.scope || "").trim(),
     message,
@@ -681,6 +692,9 @@ function agentRunProgressLine(event: AgentRunEventPayload): string {
   }
   if (category === "question") return message || "Armorer needs input before continuing.";
   if (category === "tool") return message || (toolName ? `${humanToolName(toolName)} finished.` : "Finished a tool step.");
+  if (category === "terminal_command") return message || "Running terminal command.";
+  if (category === "terminal_result") return message || (isError ? "Terminal command needs attention." : "Terminal command finished.");
+  if (category === "repair_evidence") return message || "Found new repair evidence.";
   if (category === "tool_failed") return message || (toolName ? `${humanToolName(toolName)} needs attention.` : "A tool step needs attention.");
   if (category === "job") return message || "Job status changed.";
   if (category === "repair") return message || "Trying the smallest safe repair.";
@@ -1772,10 +1786,8 @@ export function AgentHome() {
       const status = String(payload?.run?.status || "").toLowerCase();
       const isLive = Boolean(runId && payload?.active?.active && !payload?.run?.completed_at && !isTerminalAgentRunStatus(status));
       if (!isLive) {
-        if (managerActiveRunIds[target] && (!runId || managerActiveRunIds[target] === runId)) {
-          setManagerSessionBusy(target, false);
-          setManagerSessionActiveRun(target, null);
-        }
+        setManagerSessionBusy(target, false);
+        if (!runId || managerActiveRunIds[target] === runId) setManagerSessionActiveRun(target, null);
         return;
       }
       if (activeRunWatchers.current.has(runId)) return;
@@ -1986,6 +1998,7 @@ export function AgentHome() {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             approval_id: action.approval_id || "",
+            approval_binding: action.approval_binding || "",
             tool_name: action.tool_name || "",
             scope: choice.value === "run" ? "run" : "once",
             decision,
@@ -2007,6 +2020,7 @@ export function AgentHome() {
               decision,
               run_id: runId,
               approval_id: action.approval_id || "",
+              approval_binding: action.approval_binding || "",
               tool_name: action.tool_name || "",
               scope: choice.value === "run" ? "run" : "once",
               choice_id: choice.id || choice.key,
@@ -2444,6 +2458,7 @@ export function AgentHome() {
           queuedCount={managerQueuedPromptCount}
           onStop={() => void interruptManagerRun(sessionIdRef.current || sessionId, managerActiveRunId)}
           onSteerNow={() => void steerManagerRun(sessionIdRef.current || sessionId, managerActiveRunId, managerPrompt, { appendUserMessage: true })}
+          queueWhileBusy
           disabled={!managerPrompt.trim()}
           placeholder={actionLabel === "text_input" ? "Type the value Armorer requested..." : "Ask Armorer to inspect, configure, repair, or coordinate..."}
           submitLabel={actionLabel === "text_input" ? "Submit" : "Send"}
@@ -3595,7 +3610,8 @@ function PendingActionPanel({
   const [secretValue, setSecretValue] = useState("");
   const isSetupReview = actionLabel === "setup_review";
   const isPermission = actionLabel === "approve_agent_action";
-  const isChoice = (actionLabel === "select" || actionLabel === "choice" || actionLabel === "answer_agent_question" || isPermission) && actionOptions.length > 0;
+  const isVaultSecretWrite = actionLabel === "confirm_vault_secret_write";
+  const isChoice = (actionLabel === "select" || actionLabel === "choice" || actionLabel === "answer_agent_question" || isPermission || isVaultSecretWrite) && actionOptions.length > 0;
   const isSecret = actionLabel === "secret_input";
   const reviewItems: Array<{ label?: string; value?: string; status?: string }> = Array.isArray(action.items)
     ? action.items
@@ -3725,6 +3741,7 @@ function Composer({
   queuedCount = 0,
   onStop,
   onSteerNow,
+  queueWhileBusy = false,
   disabled,
   placeholder,
   submitLabel,
@@ -3742,6 +3759,7 @@ function Composer({
   queuedCount?: number;
   onStop?: () => void;
   onSteerNow?: () => void;
+  queueWhileBusy?: boolean;
   disabled: boolean;
   placeholder: string;
   submitLabel: string;
@@ -3753,11 +3771,13 @@ function Composer({
   const activeRun = Boolean(activeRunId);
   const steerDisabled = !activeRun || !value.trim() || Boolean(busyKind);
   const stopDisabled = !activeRun || Boolean(busyKind);
-  const sendDisabled = disabled || (!activeRun && busy);
+  const sendDisabled = disabled || (!activeRun && busy && !queueWhileBusy);
   const hint = activeRun
     ? queuedCount
       ? `Enter queues next. ${queuedCount} already queued.`
       : "Enter queues. Steer sends now."
+    : busy && queueWhileBusy
+      ? "Enter queues next while Armorer finishes."
     : "Enter sends. Shift+Enter adds a new line.";
   return (
     <div className={`border-t border-zinc-800/70 bg-zinc-950/92 px-3 ${compact ? "py-2 sm:px-6" : "py-2 sm:px-6 sm:py-3"}`}>
@@ -3830,8 +3850,8 @@ function Composer({
                     disabled={sendDisabled}
                     className="inline-flex h-9 items-center gap-2 rounded-full bg-emerald-500 px-3.5 text-sm font-semibold text-zinc-950 hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50"
                   >
-                    {busy ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
-                    {busy ? "Working" : submitLabel}
+                    {busy && !queueWhileBusy ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
+                    {busy && queueWhileBusy ? "Queue" : busy ? "Working" : submitLabel}
                   </button>
                 )}
               </div>

@@ -7,7 +7,7 @@ import { promisify } from "node:util";
 import test from "node:test";
 
 import { ArmorerConfigStore, ArmorerCoreStorage, listInstalledAgents, readRegistry, resolveInstallRoot, startLifecycleJob } from "../dist/index.js";
-import { nanoclawPinnedPnpmInstallCommand, nanoclawShortSocketPatchAndBuildScript } from "../dist/nanoclaw-runtime.js";
+import { nanoclawCheckoutRefScript, nanoclawPinnedPnpmInstallCommand, nanoclawShortSocketPatchAndBuildScript } from "../dist/nanoclaw-runtime.js";
 
 const execFileAsync = promisify(execFile);
 process.env.ARMORER_OBSERVABILITY_AUTOSTART = "0";
@@ -193,6 +193,42 @@ test("creates NanoClaw short socket directories before background start", async 
   const stopCommand = JSON.stringify(stopJob.command);
   assert.match(stopCommand, /dist\\*\/index/);
   assert.equal(stopCommand.includes("/proc"), true);
+});
+
+test("NanoClaw status requires CLI socket readiness, not only a live PID", async () => {
+  const root = await mkdtemp(join(tmpdir(), "armorer-nanoclaw-status-socket-"));
+  try {
+    const configDir = join(root, "config");
+    const installDir = join(root, "nanoclaw");
+    await mkdir(configDir, { recursive: true });
+    await mkdir(installDir, { recursive: true });
+    await writeFile(join(installDir, "package.json"), JSON.stringify({ version: "2.1.0" }));
+    await writeFile(join(installDir, ".armorer-run.log"), "NanoClaw stopped: update did not go through the supported path\nrecorded version: none\n");
+    await writeFile(join(installDir, ".armorer-run.pid"), String(process.pid));
+    await writeFile(
+      join(configDir, "registry.json"),
+      JSON.stringify({
+        nanoclaw: {
+          name: "nanoclaw",
+          install_path: installDir,
+          agent_id: "nanoclaw",
+          install_type: "host-process"
+        }
+      })
+    );
+
+    const agents = await listInstalledAgents(configDir);
+    assert.equal(agents[0].status.state, "not_running");
+    assert.equal(agents[0].status.socket_ready, false);
+    assert.match(agents[0].status.runtime_log_cause, /supported path/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("NanoClaw install and run scripts include pinned checkout and upgrade marker verification", () => {
+  assert.match(nanoclawCheckoutRefScript(), /ARMORER_NANOCLAW_REF/);
+  assert.match(nanoclawCheckoutRefScript(), /git checkout --detach FETCH_HEAD/);
 });
 
 test("NanoClaw short socket helper rebuilds stale compiled socket files", async () => {

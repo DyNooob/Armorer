@@ -13,7 +13,8 @@ import {
   startArmorerVaultTelegramPairing,
   unpairArmorerVaultTelegram,
   updateArmorerVaultModelCredential,
-  upsertArmorerVaultCustomSecret
+  upsertArmorerVaultCustomSecret,
+  writeArmorerVaultSecret
 } from "../dist/index.js";
 
 test("Armorer Vault stores model credentials encrypted by default", async () => {
@@ -66,6 +67,57 @@ test("Armorer Vault supports custom secret CRUD with masked summaries", async ()
 
     const deleted = await deleteArmorerVaultCustomSecret("ARMORER_CUSTOM_LINEAR_TOKEN_SECRET", { configDir });
     assert.equal(deleted.vault.custom_secrets.length, 0);
+  } finally {
+    await rm(configDir, { recursive: true, force: true });
+  }
+});
+
+test("Armorer Vault writes installed-agent scoped secrets and updates registry metadata", async () => {
+  const configDir = await mkdtemp(join(tmpdir(), "armorer-vault-agent-scoped-"));
+  try {
+    await writeFile(
+      join(configDir, "registry.json"),
+      JSON.stringify({
+        nanoclaw: {
+          name: "nanoclaw",
+          install_path: join(configDir, "nanoclaw"),
+          agent_id: "nanoclaw",
+          install_type: "host-process",
+          app_config_state: {}
+        }
+      })
+    );
+
+    const result = await writeArmorerVaultSecret(
+      {
+        target_type: "installed_agent",
+        agent_alias: "nanoclaw",
+        env_key: "MINIMAX_API_KEY",
+        service: "minimax",
+        value: "mm-scoped-secret",
+        aliases: ["provider"]
+      },
+      { configDir }
+    );
+    assert.equal(result.ok, true);
+    assert.equal(result.target_type, "installed_agent");
+    assert.equal(result.agent_alias, "nanoclaw");
+    assert.equal(result.env_key, "MINIMAX_API_KEY");
+    assert.equal(result.vault_key, "NANOCLAW__MINIMAX_API_KEY");
+    assert.equal(result.secrets_exposed, false);
+
+    const registry = JSON.parse(await readFile(join(configDir, "registry.json"), "utf8"));
+    assert.equal(registry.nanoclaw.vault_provider, "armorer");
+    assert.equal(registry.nanoclaw.armorer_vault.secret_keys.MINIMAX_API_KEY, "NANOCLAW__MINIMAX_API_KEY");
+    assert.deepEqual(registry.nanoclaw.app_config_state.credentials_available, ["minimax"]);
+
+    const summary = await armorerVaultSummary({ configDir });
+    const credential = summary.installed_agent_credentials.credentials.find((entry) => entry.env_key === "MINIMAX_API_KEY");
+    assert.equal(credential.agent_alias, "nanoclaw");
+    assert.equal(credential.vault_key, "NANOCLAW__MINIMAX_API_KEY");
+    assert.equal(credential.configured, true);
+    const vaultFile = await readFile(join(configDir, "armorer-vault.json"), "utf8");
+    assert.doesNotMatch(vaultFile, /mm-scoped-secret/);
   } finally {
     await rm(configDir, { recursive: true, force: true });
   }

@@ -91,6 +91,8 @@ test("settings defaults to Codex as the first Armorer provider option", async ()
     assert.equal(summary.sections.llm.model_persisted, true);
     assert.equal(providerChoices[0], "openai-codex");
     assert.equal(summary.sections.llm.provider_default_models["openai-codex"], "gpt-5.5");
+    assert.equal(summary.sections.llm.provider_default_models.minimax, "MiniMax-M3");
+    assert.deepEqual(summary.sections.llm.provider_model_choices.minimax, ["MiniMax-M3", "MiniMax-M2.7"]);
     assert.match(env, /MODEL_PROVIDER=openai-codex/);
     assert.match(env, /Armorer_MODEL=gpt-5\.5/);
     assert.match(env, /ARMORER_MODEL=gpt-5\.5/);
@@ -333,7 +335,8 @@ test("Minimax validation uses the Anthropic-compatible endpoint", async () => {
   assert.equal(result.validated, true);
   assert.equal(calls.length, 1);
   assert.equal(calls[0].url, "https://api.minimax.io/anthropic/v1/messages");
-  assert.equal(calls[0].init.headers.Authorization, "Bearer sk-test-secret");
+  assert.equal(calls[0].init.headers["X-Api-Key"], "sk-test-secret");
+  assert.equal(calls[0].init.headers.Authorization, undefined);
 });
 
 test("invalid live validation does not overwrite the saved provider", async () => {

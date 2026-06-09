@@ -9,23 +9,31 @@ import { dirname, join, resolve } from "node:path";
 import type { AppRegistryEntry, JobRecord, JsonObject } from "@armorer/shared";
 import Database from "better-sqlite3";
 
+import { agentBrowserEnv, agentBrowserEnvForAgentEntry, agentBrowserReadinessForAgent, ensureAgentBrowserPolicy } from "./agent-browser.js";
 import { grantArmorerVaultConnection } from "./connections.js";
 import { ArmorerConfigStore, findTelegramTokenOwnerConflict } from "./config.js";
 import { codexAuthUsable, codexHostAuthEnv } from "./codex-auth.js";
+import { assignedCredentialEnvKeySetForAgentEntry, assignedCredentialRuntimeEnvForAgentEntry } from "./credential-broker.js";
 import { armorerGuardRuntimeEnv, armorerGuardStatus, defaultArmorerGuardSettings, loadArmorerGuardSettings } from "./guard.js";
 import { runCommandJob } from "./jobs.js";
+import { managedChannelGuardState } from "./managed-channel-guard.js";
 import {
+  inspectNanoclawInstallState,
+  nanoclawCliSocketReady,
   nanoclawManagedRuntimeScript,
   nanoclawMaterializeLocalSecretsScript,
   nanoclawNormalizeRuntimePermissionsScript,
   nanoclawPinnedPnpmInstallCommand,
   nanoclawScrubLocalSecretsScript,
   nanoclawShortSocketPatchAndBuildScript,
-  nanoclawSocketEnv
+  nanoclawSocketEnv,
+  nanoclawTelegramGuardRuntimePatchScript,
+  nanoclawUpgradeStateStampAndVerifyScript
 } from "./nanoclaw-runtime.js";
 import { compatibleManagedNodeEnv } from "./node-runtime.js";
 import { ensureObservabilityGatewayRuntime, observabilityEnvForAgent } from "./observability.js";
 import { readRegistry, writeRegistry } from "./registry.js";
+import { listArmorerSkillCatalog } from "./skills.js";
 import { ArmorerCoreStorage } from "./storage.js";
 
 type JsonRecord = Record<string, unknown>;
@@ -35,6 +43,16 @@ interface SetupOptions {
   storage?: ArmorerCoreStorage;
   waitForCompletion?: boolean;
   waitForPairingCodeMs?: number;
+  telegramTokenValidator?: (token: string) => Promise<TelegramTokenValidation>;
+}
+
+interface TelegramTokenValidation {
+  ok: boolean;
+  bot_valid: boolean;
+  username?: string;
+  message?: string;
+  status?: string;
+  sanitized_error?: string;
 }
 
 type NanoclawTelegramAuthorization = { needs_repair: boolean; reason: string };
@@ -46,6 +64,9 @@ interface NanoclawTelegramDiagnostics {
   diagnostics: string[];
   can_retry: boolean;
   telegram_polling_conflict: boolean;
+  runtime_error?: string;
+  bot_valid?: boolean;
+  polling_ready?: boolean;
 }
 
 function setupConfigOptions(options: SetupOptions): SetupOptions {
@@ -75,7 +96,7 @@ const OPENCLAW_PROVIDER_MODELS: Record<string, string[]> = {
   google: ["gemini-3.1-pro-preview", "gemini-2.5-pro", "gemini-2.5-flash"],
   openrouter: ["openai/gpt-5.5", "openai/gpt-5.4", "anthropic/claude-sonnet-4-6", "google/gemini-2.5-pro"],
   groq: ["llama-3.3-70b-versatile", "openai/gpt-oss-120b"],
-  minimax: ["MiniMax-M2.7"],
+  minimax: ["MiniMax-M3", "MiniMax-M2.7"],
   custom: []
 };
 
@@ -87,7 +108,7 @@ const OPENCLAW_DEFAULT_MODELS: Record<string, string> = {
   google: "gemini-2.5-flash",
   openrouter: "openai/gpt-5.5",
   groq: "llama-3.3-70b-versatile",
-  minimax: "MiniMax-M2.7",
+  minimax: "MiniMax-M3",
   custom: ""
 };
 
@@ -95,7 +116,7 @@ const NANOCLAW_PROVIDER_MODELS: Record<string, string[]> = {
   codex: ["gpt-5.5", "gpt-5.4", "gpt-5.4-mini", "gpt-5"],
   claude: ["claude-sonnet-4-5-20250514", "claude-sonnet-4-6", "claude-opus-4-6"],
   opencode: ["kimi-k2.5", "claude-sonnet-4-6"],
-  minimax: ["MiniMax-M2.7"],
+  minimax: ["MiniMax-M3", "MiniMax-M2.7"],
   ollama: ["llama3.1", "qwen2.5-coder:32b", "mistral"]
 };
 
@@ -103,13 +124,14 @@ const NANOCLAW_DEFAULT_MODELS: Record<string, string> = {
   codex: "gpt-5.5",
   claude: "claude-sonnet-4-5-20250514",
   opencode: "kimi-k2.5",
-  minimax: "MiniMax-M2.7",
+  minimax: "MiniMax-M3",
   ollama: "llama3.1"
 };
 
-const NANOCLAW_ARMORER_MANAGED_PROVIDERS = new Set(["codex", "claude"]);
+const NANOCLAW_ARMORER_MANAGED_PROVIDERS = new Set(["codex", "claude", "minimax"]);
 const NANOCLAW_CREDENTIAL_GATEWAY = "armorer_vault";
 const CHANNEL_REQUIRES_RUNTIME_PAIRING = new Set(["telegram"]);
+const NANOCLAW_MINIMAX_ANTHROPIC_BASE_URL = "https://api.minimax.io/anthropic";
 
 const NANOCLAW_PROVIDER_SECRET_ROUTES: Record<string, {
   key: string;
@@ -136,10 +158,10 @@ const NANOCLAW_PROVIDER_SECRET_ROUTES: Record<string, {
   minimax: {
     key: "MINIMAX_API_KEY",
     payloadKeys: ["minimaxApiKey", "providerApiKey"],
-    type: "generic",
+    type: "anthropic-compatible",
     hostPattern: "api.minimax.io",
-    headerName: "Authorization",
-    valueFormat: "Bearer {value}"
+    headerName: "X-Api-Key",
+    valueFormat: "{value}"
   }
 };
 
@@ -154,6 +176,8 @@ export async function openclawSetupSummary(agent: string, options: SetupOptions 
   const model = String(state.default_model || state.model || appEnv.ARMORER_MODEL || OPENCLAW_DEFAULT_MODELS[provider] || "").trim();
   const enabledChannels = stringArray(state.enabled_channels, appEnv.TELEGRAM_BOT_TOKEN ? ["telegram"] : []);
   const enabledSkills = stringArray(state.enabled_skills, []);
+  const skillCatalog = listArmorerSkillCatalog({ configDir: options.configDir });
+  const agentBrowser = await agentBrowserReadinessForAgent(entry, options);
   const providerKey = OPENCLAW_PROVIDER_KEYS[provider] || "";
   const providerCredentialPresent = provider === "openai-codex"
     ? codexAuthUsable()
@@ -186,6 +210,7 @@ export async function openclawSetupSummary(agent: string, options: SetupOptions 
     ok: true,
     agent,
     setup,
+    agent_browser: agentBrowser,
     context: {
       current_config: {
         primary_provider: provider,
@@ -220,7 +245,8 @@ export async function openclawSetupSummary(agent: string, options: SetupOptions 
         },
         provider_default_models: OPENCLAW_DEFAULT_MODELS,
         provider_models: OPENCLAW_PROVIDER_MODELS,
-        skills: [],
+        skills: skillCatalog,
+        agent_browser: agentBrowser,
         skill_runtime: {
           execution_mode: "host",
           os_family: process.platform,
@@ -250,11 +276,15 @@ export async function applyOpenclawSetup(agent: string, payload: JsonRecord, opt
   const model = String(payload.model || OPENCLAW_DEFAULT_MODELS[provider] || "").trim();
   const telegramEnabled = Boolean(payload.telegramEnabled ?? true);
   const enabledChannels = telegramEnabled ? ["telegram"] : [];
-  const enabledSkills = stringArray(payload.enabledSkills, []);
+  const currentState = recordValue(entry.app_config_state) || {};
+  const skillsProvided = Object.hasOwn(payload, "enabledSkills") || Object.hasOwn(payload, "enabled_skills");
+  const enabledSkills = skillsProvided
+    ? stringArray(payload.enabledSkills ?? payload.enabled_skills, [])
+    : stringArray(currentState.enabled_skills, entry.skills_enabled || []);
   const currentVault = recordValue(entry.armorer_vault) || {};
   const connectionGrantIds = await applyConnectionGrantsForAgent(agent, payload, options, stringArray(currentVault.connection_grants));
   const nextState = {
-    ...(recordValue(entry.app_config_state) || {}),
+    ...currentState,
     access_mode: String(payload.accessMode || "local"),
     remote_host: String(payload.remoteHost || ""),
     primary_provider: provider,
@@ -265,6 +295,8 @@ export async function applyOpenclawSetup(agent: string, payload: JsonRecord, opt
   };
   await updateRegistryEntry(agent, {
     ...entry,
+    skills_enabled: enabledSkills,
+    injected_skills: enabledSkills,
     app_config_state: nextState,
     vault_provider: "armorer",
     armorer_vault: {
@@ -288,6 +320,10 @@ export async function applyOpenclawSetup(agent: string, payload: JsonRecord, opt
       source: "openclaw"
     })
   };
+  if (enabledSkills.includes("agent-browser")) {
+    Object.assign(envWrites, agentBrowserEnv({ configDir: options.configDir, ownerAlias: agent }));
+    await ensureAgentBrowserPolicy(options.configDir, envWrites);
+  }
   Object.assign(envWrites, await armorerGuardRuntimeEnv(options.configDir).catch(() => ({})));
   await ensureObservabilityGatewayRuntime({ configDir: options.configDir }).catch(() => undefined);
   const providerKey = OPENCLAW_PROVIDER_KEYS[provider] || "";
@@ -435,11 +471,16 @@ export async function nanoclawSetupSummary(agent: string, options: SetupOptions 
   const telegramAuthorization = telegramPairing.paired
     ? await nanoclawTelegramAuthorizationStatus(resolved.installDir)
     : { needs_repair: false, reason: "not_paired" };
+  const installState = inspectNanoclawInstallState(resolved.installDir);
   const telegramDiagnostics = await nanoclawTelegramPairingDiagnostics(resolved.installDir, null, telegramAuthorization, telegramPairing);
+  const telegramRuntimeError = String(installState.telegram_runtime_error || "");
   const configuredChannels = [telegramConfigured ? "telegram" : "", slackConfigured ? "slack" : "", discordConfigured ? "discord" : ""].filter(Boolean);
   const stateEnabledChannels = Array.isArray(state.enabled_channels) ? stringArray(state.enabled_channels, []) : null;
   const topLevelEnabledChannels = entry.channels_enabled?.length ? stringArray(entry.channels_enabled, []) : null;
   const enabledChannels = stateEnabledChannels ?? topLevelEnabledChannels ?? configuredChannels;
+  const enabledSkills = stringArray(state.enabled_skills, entry.skills_enabled || []);
+  const skillCatalog = listArmorerSkillCatalog({ configDir: options.configDir });
+  const agentBrowser = await agentBrowserReadinessForAgent(entry, options);
   const runtimePairingReady: Record<string, boolean> = {
     telegram: Boolean(telegramPairing.paired && !telegramAuthorization.needs_repair && !telegramDiagnostics.telegram_polling_conflict)
   };
@@ -451,13 +492,46 @@ export async function nanoclawSetupSummary(agent: string, options: SetupOptions 
     total_paired: runtimePairingChannels.filter((channel) => runtimePairingReady[channel]).length,
     pending: pendingPairingChannels
   };
+  const guardChannelIngress = await managedChannelGuardState(options.configDir).catch((error) => ({
+    status: "unavailable",
+    available: false,
+    enabled: true,
+    block_remote_input: true,
+    alerting_enabled: true,
+    reason: error instanceof Error ? error.message : String(error)
+  }));
+  const guardRequiresAttention = enabledChannels.includes("telegram") && Boolean(guardChannelIngress.enabled) && guardChannelIngress.status === "unavailable";
   const databaseSummary = nanoclawDatabaseSummary(resolved.installDir, env.NANOCLAW_DISPLAY_NAME || "");
+  const socketReady = await nanoclawCliSocketReady(agent).catch(() => false);
+  const processState = socketReady ? "running" : installState.runtime_log_cause ? "stopped" : "unknown";
+  const upgradeStateRequired = existsSync(join(resolved.installDir, "scripts", "upgrade-state.ts"));
+  const upgradeRequiresAttention = Boolean(upgradeStateRequired && env.NANOCLAW_DISPLAY_NAME && installState.upgrade_state !== "current");
+  const setupJobStatus = String(state.nanoclaw_setup_status || "").trim().toLowerCase();
+  const setupJobRequiresAttention = ["failed", "running"].includes(setupJobStatus);
+  const agentBrowserRequiresAttention = enabledSkills.includes("agent-browser") && (!Boolean(agentBrowser.available) || !Boolean(agentBrowser.doctor_ok));
+  const telegramRequiresAttention = enabledChannels.includes("telegram") && Boolean(telegramConfigured) && Boolean(telegramRuntimeError);
   const baseRequiresSetup = !managedProvider || !env.NANOCLAW_DISPLAY_NAME || (providerRoute ? !Boolean(secretKeys[providerRoute.key] || reusableProviderKey) : false);
   return {
     ok: true,
     agent,
     install_path: resolved.installDir,
-    runtime: { state: "unknown", summary: "Runtime status is managed by Armorer jobs." },
+    runtime: {
+      state: processState,
+      summary: socketReady
+        ? "NanoClaw CLI socket is reachable."
+        : installState.runtime_log_cause
+          ? `NanoClaw runtime is not ready: ${installState.runtime_log_cause}`
+          : "Runtime status is managed by Armorer jobs.",
+      process_state: processState,
+      socket_ready: socketReady,
+      runtime_log_cause: installState.runtime_log_cause,
+      telegram_runtime_error: telegramRuntimeError,
+      nanoclaw_version: installState.nanoclaw_version,
+      nanoclaw_commit: installState.nanoclaw_commit,
+      upgrade_state: installState.upgrade_state,
+      upgrade_state_version: installState.upgrade_state_version
+    },
+    agent_browser: agentBrowser,
     docker: { available: false, running: false, message: "Docker status is not required for this TypeScript setup read." },
     database: databaseSummary.database,
     groups: databaseSummary.groups,
@@ -474,6 +548,13 @@ export async function nanoclawSetupSummary(agent: string, options: SetupOptions 
       credential_gateway: credentialGateway,
       vault_provider: "armorer",
       provider_secret_keys: Object.keys(secretKeys),
+      nanoclaw_version: installState.nanoclaw_version,
+      nanoclaw_commit: installState.nanoclaw_commit,
+      upgrade_state: installState.upgrade_state,
+      upgrade_state_version: installState.upgrade_state_version,
+      upgrade_state_required: upgradeStateRequired,
+      runtime_log_cause: installState.runtime_log_cause,
+      telegram_runtime_error: telegramRuntimeError,
       credential_reuse: {
         mode: "automatic",
         provider_key: reusableProviderKey || "",
@@ -484,6 +565,7 @@ export async function nanoclawSetupSummary(agent: string, options: SetupOptions 
     },
     channels: {
       enabled: enabledChannels,
+      guard_channel_ingress: guardChannelIngress,
       pairing_summary: pairingSummary,
       options: [
         {
@@ -496,6 +578,9 @@ export async function nanoclawSetupSummary(agent: string, options: SetupOptions 
           setup_mode: "guided",
           pairing_state: telegramDiagnostics.pairing_state,
           adapter_ready: telegramDiagnostics.adapter_ready,
+          bot_valid: telegramDiagnostics.bot_valid ?? !Boolean(telegramRuntimeError),
+          polling_ready: telegramDiagnostics.polling_ready ?? Boolean(telegramDiagnostics.adapter_ready && !telegramDiagnostics.telegram_polling_conflict),
+          runtime_error: telegramRuntimeError,
           authorization_ready: telegramDiagnostics.authorization_ready,
           diagnostics: telegramDiagnostics.diagnostics,
           can_retry: telegramDiagnostics.can_retry
@@ -509,6 +594,8 @@ export async function nanoclawSetupSummary(agent: string, options: SetupOptions 
       installed_providers: nanoclawManagedProviderList(),
       provider_default_models: pickNanoclawManagedProviders(NANOCLAW_DEFAULT_MODELS),
       provider_models: pickNanoclawManagedProviders(NANOCLAW_PROVIDER_MODELS),
+      skills: skillCatalog,
+      agent_browser: agentBrowser,
       provider_addons: [],
       provider_secret_routes: Object.fromEntries(
         Object.entries(NANOCLAW_PROVIDER_SECRET_ROUTES).filter(([key]) => NANOCLAW_ARMORER_MANAGED_PROVIDERS.has(key)).map(([key, route]) => [
@@ -524,11 +611,27 @@ export async function nanoclawSetupSummary(agent: string, options: SetupOptions 
       )
     },
     setup: {
-      requires_setup: baseRequiresSetup || pairingPending,
+      requires_setup: baseRequiresSetup || pairingPending || guardRequiresAttention || upgradeRequiresAttention || setupJobRequiresAttention || agentBrowserRequiresAttention || telegramRequiresAttention,
+      process_state: processState,
+      socket_ready: socketReady,
+      runtime_log_cause: installState.runtime_log_cause,
+      telegram_runtime_error: telegramRuntimeError,
+      nanoclaw_version: installState.nanoclaw_version,
+      nanoclaw_commit: installState.nanoclaw_commit,
+      upgrade_state: installState.upgrade_state,
+      upgrade_requires_attention: upgradeRequiresAttention,
+      setup_job_status: setupJobStatus,
+      setup_job_requires_attention: setupJobRequiresAttention,
+      telegram_requires_attention: telegramRequiresAttention,
+      agent_browser_requires_attention: agentBrowserRequiresAttention,
+      guard_channel_ingress: guardChannelIngress.status,
+      guard_requires_attention: guardRequiresAttention,
       cli_agent_ready: Boolean(env.NANOCLAW_DISPLAY_NAME),
       unsupported_provider: managedProvider ? "" : provider,
       pairing_required: pairingPending,
       pending_pairing_channels: pendingPairingChannels,
+      enabled_skills: enabledSkills,
+      agent_browser: agentBrowser,
       container_ready: false,
       container_images: [],
       service_managed_by_armorer: true,
@@ -541,6 +644,7 @@ export async function nanoclawSetupSummary(agent: string, options: SetupOptions 
       model: managedProvider ? model || NANOCLAW_DEFAULT_MODELS[provider] || "gpt-5.5" : NANOCLAW_DEFAULT_MODELS.codex,
       credential_gateway: credentialGateway,
       enabled_channels: enabledChannels,
+      enabled_skills: enabledSkills,
       timezone: env.TZ || process.env.TZ || "UTC",
       build_container: true,
       init_cli_agent: !env.NANOCLAW_DISPLAY_NAME,
@@ -579,7 +683,7 @@ export async function applyNanoclawSetup(agent: string, payload: JsonRecord, opt
   if (!NANOCLAW_ARMORER_MANAGED_PROVIDERS.has(provider)) {
     return {
       ok: false,
-      message: `NanoClaw provider '${provider}' is not available in Armorer-managed setup yet. Choose Claude or Codex; other NanoClaw providers need their provider add-on installed before Armorer can run them.`
+      message: `NanoClaw provider '${provider}' is not available in Armorer-managed setup yet. Choose Claude, Codex, or MiniMax; other NanoClaw providers need their provider add-on installed before Armorer can run them.`
     };
   }
   const model = String(payload.model || NANOCLAW_DEFAULT_MODELS[provider] || "").trim();
@@ -615,6 +719,7 @@ export async function applyNanoclawSetup(agent: string, payload: JsonRecord, opt
     MODEL: model,
     TZ: String(payload.timezone || "UTC").trim(),
     WEBHOOK_PORT: String(await resolveNanoclawWebhookPort(resolved.installDir, payload.webhookPort)),
+    ARMORER_NANOCLAW_SKIP_ONECLI_GATEWAY: "1",
     ...observabilityEnvForAgent({
       configDir: resolvedConfigDir,
       agentId: "nanoclaw",
@@ -624,9 +729,12 @@ export async function applyNanoclawSetup(agent: string, payload: JsonRecord, opt
   };
   if (provider === "codex") {
     envWrites.CODEX_MODEL = model;
-    envWrites.ARMORER_NANOCLAW_SKIP_ONECLI_GATEWAY = "1";
     envWrites.LOG_LEVEL = "debug";
     envWrites.ARMORER_NANOCLAW_DEBUG_WORKER = "1";
+  }
+  if (provider === "minimax") {
+    envWrites.ANTHROPIC_BASE_URL = NANOCLAW_MINIMAX_ANTHROPIC_BASE_URL;
+    envWrites.MINIMAX_ANTHROPIC_BASE_URL = NANOCLAW_MINIMAX_ANTHROPIC_BASE_URL;
   }
   const channelSecretPayloadKeys = {
     telegramBotToken: "TELEGRAM_BOT_TOKEN",
@@ -637,6 +745,15 @@ export async function applyNanoclawSetup(agent: string, payload: JsonRecord, opt
     discordPublicKey: "DISCORD_PUBLIC_KEY"
   };
   const enabledChannels = stringArray(payload.enabledChannels, []);
+  const currentState = recordValue(entry.app_config_state) || {};
+  const skillsProvided = Object.hasOwn(payload, "enabledSkills") || Object.hasOwn(payload, "enabled_skills");
+  const enabledSkills = skillsProvided
+    ? stringArray(payload.enabledSkills ?? payload.enabled_skills, [])
+    : stringArray(currentState.enabled_skills, entry.skills_enabled || []);
+  if (enabledSkills.includes("agent-browser")) {
+    Object.assign(envWrites, agentBrowserEnv({ configDir: resolvedConfigDir, ownerAlias: agent }));
+    await ensureAgentBrowserPolicy(resolvedConfigDir, envWrites);
+  }
   const channelEnvKeysForEnabled = new Set<string>();
   if (enabledChannels.includes("telegram")) channelEnvKeysForEnabled.add("TELEGRAM_BOT_TOKEN");
   if (enabledChannels.includes("slack")) {
@@ -649,7 +766,7 @@ export async function applyNanoclawSetup(agent: string, payload: JsonRecord, opt
     channelEnvKeysForEnabled.add("DISCORD_PUBLIC_KEY");
   }
   const anthropicBaseUrl = String(payload.anthropicBaseUrl || "").trim();
-  if (anthropicBaseUrl) envWrites.ANTHROPIC_BASE_URL = anthropicBaseUrl;
+  if (provider === "claude" && anthropicBaseUrl) envWrites.ANTHROPIC_BASE_URL = anthropicBaseUrl;
   for (const [payloadKey, envKey] of Object.entries(channelSecretPayloadKeys)) {
     const value = String(payload[payloadKey] || "").trim();
     if (!value) continue;
@@ -674,17 +791,41 @@ export async function applyNanoclawSetup(agent: string, payload: JsonRecord, opt
     const conflict = await findTelegramTokenOwnerConflict(token, { owner_type: "installed_agent", owner_alias: agent }, setupConfigOptions(options));
     if (conflict) return conflict;
   }
+  if (enabledChannels.includes("telegram")) {
+    const telegramVaultKey = nextSecretKeys.TELEGRAM_BOT_TOKEN;
+    if (!telegramVaultKey) {
+      return {
+        ok: false,
+        status: "telegram_token_missing",
+        channel: "telegram",
+        message: "Telegram is enabled, but NanoClaw does not have a Telegram bot token in Armorer Vault yet."
+      };
+    }
+    const token = await store.getKey(telegramVaultKey);
+    const validation = await validateTelegramBotToken(token, options);
+    if (!validation.ok) {
+      return {
+        ok: false,
+        status: validation.status || "telegram_token_invalid",
+        channel: "telegram",
+        bot_valid: false,
+        message: validation.message || "Telegram bot token is invalid or revoked.",
+        sanitized_error: validation.sanitized_error || ""
+      };
+    }
+  }
   const setupSignatureBase = {
     agent,
     displayName,
     agentName: envWrites.NANOCLAW_AGENT_NAME,
     provider,
     model,
-    runtime_auth_mode: provider === "codex" ? "codex-auth-mount-v1" : "onecli-gateway-v1",
+    runtime_auth_mode: "armorer-vault-runtime-env-v1",
     credentialGateway,
     timezone: envWrites.TZ,
     webhookPort: envWrites.WEBHOOK_PORT,
     enabledChannels: [...enabledChannels].sort(),
+    enabledSkills: [...enabledSkills].sort(),
     secretKeys: Object.keys(nextSecretKeys).sort()
   };
   const requestedConnectionGrants = nanoclawSetupConnectionGrantsRequested(payload);
@@ -694,8 +835,16 @@ export async function applyNanoclawSetup(agent: string, payload: JsonRecord, opt
     ...setupSignatureBase,
     connectionGrantIds: currentConnectionGrantIds
   });
-  const currentState = recordValue(entry.app_config_state) || {};
-  if (!requestedConnectionGrants && !explicitSecrets && currentState.nanoclaw_setup_signature === completedSignature && currentState.nanoclaw_setup_status === "completed") {
+  const currentInstallState = inspectNanoclawInstallState(resolved.installDir);
+  const currentUpgradeStateRequired = existsSync(join(resolved.installDir, "scripts", "upgrade-state.ts"));
+  const currentUpgradeStateReady = !currentUpgradeStateRequired || currentInstallState.upgrade_state === "current";
+  if (
+    currentUpgradeStateReady &&
+    !requestedConnectionGrants &&
+    !explicitSecrets &&
+    currentState.nanoclaw_setup_signature === completedSignature &&
+    currentState.nanoclaw_setup_status === "completed"
+  ) {
     const completedJob = await completedNanoclawSetupJob(storage, resolved.installDir, String(currentState.nanoclaw_setup_job_id || ""));
     if (completedJob) {
       return nanoclawSetupJobReuseResponse(agent, completedJob, "NanoClaw is already configured with this setup. Armorer reused the last successful verification job instead of running setup again.", true);
@@ -721,12 +870,15 @@ export async function applyNanoclawSetup(agent: string, payload: JsonRecord, opt
     name: String(entry.name || agent),
     install_path: resolved.installDir,
     channels_enabled: enabledChannels,
+    skills_enabled: enabledSkills,
+    injected_skills: enabledSkills,
     app_config_state: {
       ...(recordValue(entry.app_config_state) || {}),
       primary_provider: provider,
       default_model: model,
       credential_gateway: credentialGateway,
       enabled_channels: enabledChannels,
+      enabled_skills: enabledSkills,
       nanoclaw_setup_signature: setupSignature,
       nanoclaw_setup_status: "running"
     },
@@ -752,13 +904,14 @@ export async function applyNanoclawSetup(agent: string, payload: JsonRecord, opt
     command: ["bash", "-lc", [
       "set -euo pipefail",
       "printf '%s\\n' '[armorer] NanoClaw setup saved. Verifying provider/runtime pieces...'",
-      provider === "codex" ? nanoclawProviderAddonScript("codex") : "printf '%s\\n' '[armorer] Native provider does not require an add-on build.'",
+      provider === "codex" || provider === "minimax" ? nanoclawProviderAddonScript(provider) : "printf '%s\\n' '[armorer] Native provider does not require an add-on build.'",
       "printf '%s\\n' '[armorer] Using Armorer Vault for NanoClaw credentials.'",
       provider === "codex" ? "printf '%s\\n' '[armorer] Container image prepared by Codex provider add-on.'" : nanoclawEnsureContainerScript(),
       nanoclawEnsureCliAgentScript(displayName, envWrites.NANOCLAW_AGENT_NAME),
       nanoclawSyncProviderScript(provider, model, envWrites.NANOCLAW_AGENT_NAME),
       nanoclawShortSocketPatchAndBuildScript(),
       nanoclawNormalizeRuntimePermissionsScript(),
+      nanoclawUpgradeStateStampAndVerifyScript(),
       nanoclawManagedRuntimeScript({
         alias: agent,
         hostStateDir,
@@ -813,7 +966,7 @@ export async function installNanoclawProviderAddon(agent: string, provider: stri
   const resolved = await resolveInstalledApp(agent, "nanoclaw", options.configDir);
   if (!resolved.ok) return resolved;
   const normalized = String(provider || "").trim().toLowerCase();
-  if (!["codex", "opencode", "ollama"].includes(normalized)) return { ok: false, message: `NanoClaw provider add-on '${normalized}' is not supported.` };
+  if (!["codex", "minimax", "opencode", "ollama"].includes(normalized)) return { ok: false, message: `NanoClaw provider add-on '${normalized}' is not supported.` };
   const job = await runCommandJob({
     type: "nanoclaw_provider_addon",
     command: ["bash", "-lc", [
@@ -1109,6 +1262,7 @@ async function runNanoclawTelegramAdapterRepairJob(
   const script = [
     ...nanoclawTelegramRuntimeBootstrapScript(),
     nanoclawFlushTelegramBacklogScript(),
+    nanoclawUpgradeStateStampAndVerifyScript(),
     nanoclawManagedRuntimeScript({
       alias: agent,
       hostStateDir,
@@ -1183,6 +1337,7 @@ async function runNanoclawTelegramPairingJob(
   const pidPath = join(resolved.installDir, ".armorer-run.pid");
   const script = [
     ...nanoclawTelegramRuntimeBootstrapScript(),
+    nanoclawUpgradeStateStampAndVerifyScript(),
     nanoclawManagedRuntimeScript({
       alias: agent,
       hostStateDir,
@@ -1260,6 +1415,7 @@ function nanoclawTelegramRuntimeBootstrapScript(): string[] {
     "bash setup/add-telegram.sh",
     nanoclawPersistTelegramBotUsernameScript(),
     nanoclawPatchTelegramPairingRuntimeScript(),
+    nanoclawTelegramGuardRuntimePatchScript(),
     nanoclawShortSocketPatchAndBuildScript(),
     nanoclawNormalizeRuntimePermissionsScript()
   ];
@@ -1550,12 +1706,73 @@ function recordValue(value: unknown): JsonRecord | null {
 }
 
 function stringArray(value: unknown, fallback: string[] = []): string[] {
-  const raw = Array.isArray(value) ? value : fallback;
-  return [...new Set(raw.map((item) => String(item || "").trim()).filter(Boolean))];
+  if (Array.isArray(value)) return [...new Set(value.flatMap((item) => stringArray(item, [])).filter(Boolean))];
+  if (value && typeof value === "object") {
+    const record = value as JsonRecord;
+    const nested = record.items ?? record.values ?? record.selected ?? record.choices;
+    if (nested !== undefined) return stringArray(nested, fallback);
+    const scalar = record.value ?? record.item ?? record.key ?? record.id ?? record.choice_value;
+    if (scalar !== undefined) return stringArray(scalar, fallback);
+    return [...new Set(fallback.map((item) => String(item || "").trim()).filter(Boolean))];
+  }
+  const text = String(value ?? "").trim();
+  if (!text) return [...new Set(fallback.map((item) => String(item || "").trim()).filter(Boolean))];
+  if (text.toLowerCase() === "none") return [];
+  return [...new Set(text.split(",").map((item) => item.trim()).filter(Boolean).filter((item) => item.toLowerCase() !== "none"))];
 }
 
 function stringValue(value: unknown): string {
   return typeof value === "string" || typeof value === "number" || typeof value === "boolean" ? String(value).trim() : "";
+}
+
+async function validateTelegramBotToken(token: string, options: SetupOptions): Promise<TelegramTokenValidation> {
+  const trimmed = String(token || "").trim();
+  if (!trimmed) {
+    return { ok: false, bot_valid: false, status: "telegram_token_missing", message: "Telegram is enabled, but NanoClaw does not have a Telegram bot token in Armorer Vault yet." };
+  }
+  if (!/^\d{6,}:[A-Za-z0-9_-]{20,}$/.test(trimmed)) {
+    return { ok: false, bot_valid: false, status: "telegram_token_invalid", message: "Telegram bot token is invalid or revoked.", sanitized_error: "Token format is not a BotFather token." };
+  }
+  const validator = options.telegramTokenValidator || validateTelegramBotTokenWithGetMe;
+  return validator(trimmed);
+}
+
+async function validateTelegramBotTokenWithGetMe(token: string): Promise<TelegramTokenValidation> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8000);
+  try {
+    const response = await fetch(`https://api.telegram.org/bot${token}/getMe`, {
+      method: "GET",
+      signal: controller.signal
+    });
+    const json = await response.json().catch(() => ({})) as JsonRecord;
+    const result = recordValue(json.result) || {};
+    if (response.ok && json.ok === true && result.id) {
+      return {
+        ok: true,
+        bot_valid: true,
+        status: "telegram_token_valid",
+        username: String(result.username || "")
+      };
+    }
+    return {
+      ok: false,
+      bot_valid: false,
+      status: "telegram_token_invalid",
+      message: "Telegram bot token is invalid or revoked.",
+      sanitized_error: String(json.description || response.statusText || `Telegram getMe returned HTTP ${response.status}`).replace(token, "[redacted]")
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      bot_valid: false,
+      status: "telegram_token_validation_unavailable",
+      message: "Armorer could not validate the Telegram bot token right now. Check network access to Telegram, then retry.",
+      sanitized_error: error instanceof Error ? error.message.replace(token, "[redacted]") : String(error).replace(token, "[redacted]")
+    };
+  } finally {
+    clearTimeout(timeout);
+  }
 }
 
 function sleep(ms: number): Promise<void> {
@@ -1568,6 +1785,9 @@ function normalizeNanoclawSetupPayload(payload: JsonRecord): JsonRecord {
     agent_name: "agentName",
     credential_gateway: "credentialGateway",
     enabled_channels: "enabledChannels",
+    channels: "enabledChannels",
+    enabled_skills: "enabledSkills",
+    skills: "enabledSkills",
     provider_secrets: "providerSecrets",
     connection_grants: "connectionGrants",
     build_container: "buildContainer",
@@ -1960,6 +2180,8 @@ async function nanoclawRuntimeEnvForEntry(entry: AppRegistryEntry, storage?: Arm
     "PROVIDER",
     "MODEL",
     "CODEX_MODEL",
+    "ANTHROPIC_BASE_URL",
+    "MINIMAX_ANTHROPIC_BASE_URL",
     "ARMORER_NANOCLAW_SKIP_ONECLI_GATEWAY",
     "LOG_LEVEL",
     "ARMORER_NANOCLAW_DEBUG_WORKER",
@@ -1982,12 +2204,26 @@ async function nanoclawRuntimeEnvForEntry(entry: AppRegistryEntry, storage?: Arm
   Object.assign(env, nanoclawSocketEnv(String(entry.name || "nanoclaw")));
   Object.assign(env, nanoclawProcessEnv());
   Object.assign(env, await armorerGuardRuntimeEnv(resolvedConfigDir).catch(() => ({})));
+  Object.assign(env, agentBrowserEnvForAgentEntry(entry, { configDir: resolvedConfigDir }));
   const secretKeys = recordValue(recordValue(entry.armorer_vault)?.secret_keys) || {};
+  const assignedCredentialEnvKeys = assignedCredentialEnvKeySetForAgentEntry(entry);
   const store = new ArmorerConfigStore({ configDir: resolvedConfigDir });
+  const telegramIdentity = await armorerTelegramIdentity(store).catch(() => null);
+  if (telegramIdentity) {
+    if (telegramIdentity.alert_chat_id) env.TELEGRAM_ALERT_CHAT_ID = String(telegramIdentity.alert_chat_id);
+    if (Array.isArray(telegramIdentity.admin_chat_ids) && telegramIdentity.admin_chat_ids.length) {
+      env.ARMORER_TELEGRAM_ADMIN_CHAT_IDS = telegramIdentity.admin_chat_ids.map(String).join(",");
+    }
+    if (Array.isArray(telegramIdentity.admin_user_ids) && telegramIdentity.admin_user_ids.length) {
+      env.ARMORER_TELEGRAM_ADMIN_USER_IDS = telegramIdentity.admin_user_ids.map(String).join(",");
+    }
+  }
   for (const [envKey, vaultKey] of Object.entries(secretKeys)) {
+    if (assignedCredentialEnvKeys.has(String(envKey))) continue;
     const value = await store.getKey(String(vaultKey || ""));
     if (value) env[String(envKey)] = value;
   }
+  Object.assign(env, await assignedCredentialRuntimeEnvForAgentEntry(entry, { configDir: resolvedConfigDir }));
   return env;
 }
 
@@ -2110,6 +2346,63 @@ function pickNanoclawManagedProviders<T>(record: Record<string, T>): Record<stri
 }
 
 function nanoclawProviderAddonScript(provider: string): string {
+  if (provider === "minimax") {
+    return [
+      "set -euo pipefail",
+      '"${ARMORER_NANOCLAW_NODE_RESOLVED:-node}" --input-type=module <<\'NODE\'',
+      "import fs from 'node:fs';",
+      "function ensureLine(path, line) {",
+      "  const text = fs.existsSync(path) ? fs.readFileSync(path, 'utf8') : '';",
+      "  if (text.includes(line)) return;",
+      "  fs.writeFileSync(path, `${text.trimEnd()}\\n${line}\\n`);",
+      "}",
+      "function writeIfChanged(path, text) {",
+      "  fs.mkdirSync(path.split('/').slice(0, -1).join('/'), { recursive: true });",
+      "  if (fs.existsSync(path) && fs.readFileSync(path, 'utf8') === text) return;",
+      "  fs.writeFileSync(path, text);",
+      "}",
+      `const baseUrl = ${JSON.stringify(NANOCLAW_MINIMAX_ANTHROPIC_BASE_URL)};`,
+      "writeIfChanged('src/providers/minimax.ts', `",
+      "import { readEnvFile } from '../env.js';",
+      "import { registerProviderContainerConfig } from './provider-container-registry.js';",
+      "",
+      "const MINIMAX_ANTHROPIC_BASE_URL = ${JSON.stringify(baseUrl)};",
+      "",
+      "registerProviderContainerConfig('minimax', (ctx) => {",
+      "  const dotenv = readEnvFile(['ANTHROPIC_BASE_URL', 'MINIMAX_ANTHROPIC_BASE_URL']);",
+      "  const anthropicBaseUrl = dotenv.MINIMAX_ANTHROPIC_BASE_URL || dotenv.ANTHROPIC_BASE_URL || MINIMAX_ANTHROPIC_BASE_URL;",
+      "  return {",
+      "    env: {",
+      "      ANTHROPIC_BASE_URL: anthropicBaseUrl,",
+      "      ANTHROPIC_API_KEY: ctx.hostEnv.MINIMAX_API_KEY || ctx.hostEnv.ANTHROPIC_API_KEY || 'placeholder',",
+      "      ANTHROPIC_AUTH_TOKEN: '',",
+      "    },",
+      "  };",
+      "});",
+      "`);",
+      "writeIfChanged('container/agent-runner/src/providers/minimax.ts', `",
+      "import { ClaudeProvider } from './claude.js';",
+      "import { registerProvider } from './provider-registry.js';",
+      "import type { ProviderOptions } from './types.js';",
+      "",
+      "const MINIMAX_ANTHROPIC_BASE_URL = ${JSON.stringify(baseUrl)};",
+      "",
+      "registerProvider('minimax', (opts: ProviderOptions) => new ClaudeProvider({",
+      "  ...opts,",
+      "  env: {",
+      "    ...(opts.env ?? {}),",
+      "    ANTHROPIC_BASE_URL: opts.env?.ANTHROPIC_BASE_URL || process.env.ANTHROPIC_BASE_URL || MINIMAX_ANTHROPIC_BASE_URL,",
+      "    ANTHROPIC_API_KEY: opts.env?.ANTHROPIC_API_KEY || process.env.ANTHROPIC_API_KEY || 'placeholder',",
+      "    ANTHROPIC_AUTH_TOKEN: '',",
+      "  },",
+      "}));",
+      "`);",
+      "ensureLine('src/providers/index.ts', \"import './minimax.js';\");",
+      "ensureLine('container/agent-runner/src/providers/index.ts', \"import './minimax.js';\");",
+      "console.log('[armorer] NanoClaw MiniMax provider wired through Claude SDK compatibility.');",
+      "NODE"
+    ].join("\n");
+  }
   if (provider !== "codex") {
     return [
       "set -euo pipefail",
@@ -2181,6 +2474,46 @@ function nanoclawProviderAddonScript(provider: string): string {
     "    insertAt = text.length;",
     "  }",
     "  fs.writeFileSync(path, `${text.slice(0, insertAt)}\\n${insert}\\n${text.slice(insertAt)}`);",
+    "}",
+    "function ensureAgentBrowserDockerRuntime(path) {",
+    "  let text = fs.readFileSync(path, 'utf8');",
+    "  const marker = '# ARMORER_AGENT_BROWSER_RUNTIME_PATCH';",
+    "  text = text",
+    "    .replace(/agent-browser@latest/g, 'agent-browser@${AGENT_BROWSER_VERSION}')",
+    "    .replace(/\\n?RUN --mount=type=cache,target=\\/root\\/\\.cache\\/pnpm[^\\n]*pnpm install -g \"agent-browser@(?:latest|\\$\\{AGENT_BROWSER_VERSION\\})\"[^\\n]*(?:\\n)?/g, '\\n')",
+    "    .replace(/\\n?RUN[^\\n]*pnpm install -g \"agent-browser@(?:latest|\\$\\{AGENT_BROWSER_VERSION\\})\"[^\\n]*(?:\\n)?/g, '\\n')",
+    "    .replace(/\\n?RUN[^\\n]*agent-browser install --with-deps[^\\n]*(?:\\n)?/g, '\\n');",
+    "  if (text.includes(marker)) {",
+    "    fs.writeFileSync(path, text);",
+    "    return;",
+    "  }",
+    "  const block = `",
+    "${marker}",
+    "ENV AGENT_BROWSER_EXECUTABLE_PATH=/usr/bin/chromium",
+    "RUN set -eux; \\\\",
+    "    apt-get update; \\\\",
+    "    apt-get install -y --no-install-recommends chromium; \\\\",
+    "    rm -rf /var/lib/apt/lists/*; \\\\",
+    "    pnpm install -g \"agent-browser@\\${AGENT_BROWSER_VERSION}\"; \\\\",
+    "    AGENT_BROWSER_EXECUTABLE_PATH=/usr/bin/chromium agent-browser doctor --offline --quick --json",
+    "`.trim();",
+    "  const codexMarker = '@openai/codex@${CODEX_VERSION}';",
+    "  const fallbackMarker = 'ENV PATH=\"/root/.bun/bin:${PATH}\"';",
+    "  const codexIndex = text.indexOf(codexMarker);",
+    "  const fallbackIndex = text.indexOf(fallbackMarker);",
+    "  const firstRun = text.search(/^RUN\\s+/m);",
+    "  let insertAt = text.length;",
+    "  if (codexIndex >= 0) {",
+    "    const lineEnd = text.indexOf('\\n', codexIndex);",
+    "    insertAt = lineEnd < 0 ? text.length : lineEnd + 1;",
+    "  } else if (fallbackIndex >= 0) {",
+    "    const lineEnd = text.indexOf('\\n', fallbackIndex);",
+    "    insertAt = lineEnd < 0 ? text.length : lineEnd + 1;",
+    "  } else if (firstRun >= 0) {",
+    "    const lineEnd = text.indexOf('\\n', firstRun);",
+    "    insertAt = lineEnd < 0 ? text.length : lineEnd + 1;",
+    "  }",
+    "  fs.writeFileSync(path, `${text.slice(0, insertAt)}${insertAt > 0 && !text.slice(0, insertAt).endsWith('\\n') ? '\\n' : ''}${block}\\n${text.slice(insertAt)}`);",
     "}",
     "function ensureVendoredBunDockerfilePatch() {",
     "  const path = 'container/Dockerfile';",
@@ -2279,7 +2612,7 @@ function nanoclawProviderAddonScript(provider: string): string {
     "function shouldSkipOneCliGatewayForCodex(provider: string, providerContribution: ProviderContainerContribution): boolean {",
     "  if (process.env.ARMORER_NANOCLAW_SKIP_ONECLI_GATEWAY !== '1') return false;",
     "  void providerContribution;",
-    "  return provider === 'codex';",
+    "  return ['codex', 'claude', 'minimax', 'opencode'].includes(provider);",
     "}",
     "`;",
     "    const marker = 'async function buildContainerArgs(';",
@@ -2288,7 +2621,9 @@ function nanoclawProviderAddonScript(provider: string): string {
     "  }",
     "  const legacyMountGuard = \"  if (process.env.ARMORER_NANOCLAW_SKIP_ONECLI_GATEWAY !== '1') return false;\\n  if (provider !== 'codex') return false;\\n  return Boolean(providerContribution.mounts?.some((mount) => mount.containerPath === '/home/node/.codex'));\";",
     "  const providerGuard = \"  if (process.env.ARMORER_NANOCLAW_SKIP_ONECLI_GATEWAY !== '1') return false;\\n  void providerContribution;\\n  return provider === 'codex';\";",
-    "  if (text.includes(legacyMountGuard)) text = text.replace(legacyMountGuard, providerGuard);",
+    "  const managedProviderGuard = \"  if (process.env.ARMORER_NANOCLAW_SKIP_ONECLI_GATEWAY !== '1') return false;\\n  void providerContribution;\\n  return ['codex', 'claude', 'minimax', 'opencode'].includes(provider);\";",
+    "  if (text.includes(legacyMountGuard)) text = text.replace(legacyMountGuard, managedProviderGuard);",
+    "  if (text.includes(providerGuard)) text = text.replace(providerGuard, managedProviderGuard);",
     "  const legacyBlock = \"  if (agentIdentifier) {\\n    await onecli.ensureAgent({ name: agentGroup.name, identifier: agentIdentifier });\\n  }\\n  const onecliApplied = await onecli.applyContainerConfig(args, { addHostMapping: false, agent: agentIdentifier });\\n  if (!onecliApplied) {\\n    throw new Error('OneCLI gateway not applied — refusing to spawn container without credentials');\\n  }\\n  relocateOneCliCertMounts(args);\\n  log.info('OneCLI gateway applied', { containerName });\";",
     "  const legacyBlockWithoutLog = \"  if (agentIdentifier) {\\n    await onecli.ensureAgent({ name: agentGroup.name, identifier: agentIdentifier });\\n  }\\n  const onecliApplied = await onecli.applyContainerConfig(args, { addHostMapping: false, agent: agentIdentifier });\\n  if (!onecliApplied) {\\n    throw new Error('OneCLI gateway not applied — refusing to spawn container without credentials');\\n  }\\n  relocateOneCliCertMounts(args);\";",
     "  const legacyApplyOnlyBlock = \"  const onecliApplied = await onecli.applyContainerConfig(args, { addHostMapping: false, agent: agentIdentifier });\\n  if (!onecliApplied) {\\n    throw new Error('OneCLI gateway not applied — refusing to spawn container without credentials');\\n  }\\n  relocateOneCliCertMounts(args);\";",
@@ -2319,14 +2654,48 @@ function nanoclawProviderAddonScript(provider: string): string {
     "  } catch (err) {",
     "    log.warn('OneCLI gateway error — container will have no credentials', { containerName, err });",
     "  }`;",
-    "  const patchedBlock = \"  if (shouldSkipOneCliGatewayForCodex(provider, providerContribution)) {\\n    log.info('Skipping OneCLI gateway for Codex provider; using mounted Codex auth instead.', { containerName, provider });\\n  } else {\\n    if (agentIdentifier) {\\n      await onecli.ensureAgent({ name: agentGroup.name, identifier: agentIdentifier });\\n    }\\n    const onecliApplied = await onecli.applyContainerConfig(args, { addHostMapping: false, agent: agentIdentifier });\\n    if (!onecliApplied) {\\n      throw new Error('OneCLI gateway not applied — refusing to spawn container without credentials');\\n    }\\n    relocateOneCliCertMounts(args);\\n    log.info('OneCLI gateway applied', { containerName });\\n  }\";",
+    "  const legacyCodexPatchedBlock = \"  if (shouldSkipOneCliGatewayForCodex(provider, providerContribution)) {\\n    log.info('Skipping OneCLI gateway for Codex provider; using mounted Codex auth instead.', { containerName, provider });\\n  } else {\\n    if (agentIdentifier) {\\n      await onecli.ensureAgent({ name: agentGroup.name, identifier: agentIdentifier });\\n    }\\n    const onecliApplied = await onecli.applyContainerConfig(args, { addHostMapping: false, agent: agentIdentifier });\\n    if (!onecliApplied) {\\n      throw new Error('OneCLI gateway not applied — refusing to spawn container without credentials');\\n    }\\n    relocateOneCliCertMounts(args);\\n    log.info('OneCLI gateway applied', { containerName });\\n  }\";",
+    "  const patchedBlock = \"  if (shouldSkipOneCliGatewayForCodex(provider, providerContribution)) {\\n    log.info('Skipping OneCLI gateway for Armorer-managed provider; using Armorer Vault/runtime credentials instead.', { containerName, provider });\\n  } else {\\n    if (agentIdentifier) {\\n      await onecli.ensureAgent({ name: agentGroup.name, identifier: agentIdentifier });\\n    }\\n    const onecliApplied = await onecli.applyContainerConfig(args, { addHostMapping: false, agent: agentIdentifier });\\n    if (!onecliApplied) {\\n      throw new Error('OneCLI gateway not applied — refusing to spawn container without credentials');\\n    }\\n    relocateOneCliCertMounts(args);\\n    log.info('OneCLI gateway applied', { containerName });\\n  }\";",
     "  if (!text.includes(patchedBlock)) {",
     "    if (text.includes(legacyBlock)) text = text.replace(legacyBlock, patchedBlock);",
     "    else if (text.includes(legacyBlockWithoutLog)) text = text.replace(legacyBlockWithoutLog, patchedBlock);",
     "    else if (text.includes(legacyApplyOnlyBlock)) text = text.replace(legacyApplyOnlyBlock, patchedBlock);",
     "    else if (text.includes(currentGatewayBlock)) text = text.replace(currentGatewayBlock, patchedBlock);",
     "    else if (text.includes(currentGatewayBlockWithoutRelocation)) text = text.replace(currentGatewayBlockWithoutRelocation, patchedBlock);",
+    "    else if (text.includes(legacyCodexPatchedBlock)) text = text.replace(legacyCodexPatchedBlock, patchedBlock);",
     "    else throw new Error(`Could not find OneCLI gateway block in ${path}`);",
+    "  }",
+    "  fs.writeFileSync(path, text);",
+    "}",
+    "function ensureAssignedCredentialEnvPassthroughPatch() {",
+    "  const path = 'src/container-runner.ts';",
+    "  let text = fs.readFileSync(path, 'utf8');",
+    "  if (!text.includes('ARMORER_ASSIGNED_CREDENTIAL_ENV_PASSTHROUGH_PATCH')) {",
+    "    const helper = String.raw`",
+    "// ARMORER_ASSIGNED_CREDENTIAL_ENV_PASSTHROUGH_PATCH",
+    "function armorerAssignedCredentialEnv(): Record<string, string> {",
+    "  const marker = 'ARMORER_AGENT_ASSIGNED_CREDENTIAL_ENV_KEYS';",
+    "  const env: Record<string, string> = {};",
+    "  for (const key of String(process.env[marker] || '').split(',')) {",
+    "    const normalized = key.trim();",
+    "    if (!/^[A-Z_][A-Z0-9_]*$/.test(normalized)) continue;",
+    "    const value = process.env[normalized];",
+    "    if (value) env[normalized] = value;",
+    "  }",
+    "  return env;",
+    "}",
+    "`;",
+    "    const marker = 'async function buildContainerArgs(';",
+    "    if (!text.includes(marker)) throw new Error(`Could not find ${marker} in ${path}`);",
+    "    text = text.replace(marker, `${helper}\\n\\n${marker}`);",
+    "  }",
+    "  const needle = \"  // OneCLI gateway — injects HTTPS_PROXY + certs so container API calls\";",
+    "  const argsNeedle = \"  const args: string[] = ['run', '--rm', '--name', containerName, '--label', CONTAINER_INSTALL_LABEL];\";",
+    "  const injection = \"  // Armorer-managed credentials assigned to this installed agent.\\n  for (const [key, value] of Object.entries(armorerAssignedCredentialEnv())) {\\n    args.push('-e', `${key}=${value}`);\\n  }\\n\\n\";",
+    "  if (!text.includes('Armorer-managed credentials assigned to this installed agent.')) {",
+    "    if (text.includes(needle)) text = text.replace(needle, `${injection}${needle}`);",
+    "    else if (text.includes(argsNeedle)) text = text.replace(argsNeedle, `${argsNeedle}\\n${injection}`);",
+    "    else throw new Error(`Could not find credential passthrough insertion point in ${path}`);",
     "  }",
     "  fs.writeFileSync(path, text);",
     "}",
@@ -2525,11 +2894,14 @@ function nanoclawProviderAddonScript(provider: string): string {
     "ensureLine('src/providers/index.ts', \"import './codex.js';\");",
     "ensureLine('container/agent-runner/src/providers/index.ts', \"import './codex.js';\");",
     "ensureDockerArg('container/Dockerfile', 'CODEX_VERSION', '0.124.0');",
+    "ensureDockerArg('container/Dockerfile', 'AGENT_BROWSER_VERSION', '0.27.1');",
     "ensureDockerCliInstall('container/Dockerfile', 'pnpm install -g \"@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}\"', 'RUN --mount=type=cache,target=/root/.cache/pnpm pnpm install -g \"@openai/codex@${CODEX_VERSION}\"');",
+    "ensureAgentBrowserDockerRuntime('container/Dockerfile');",
     "ensureVendoredBunDockerfilePatch();",
     "ensureCodexHomeAuthPatch();",
     "ensureOneCliCertRelocationPatch();",
     "ensureManagedCodexGatewayPatch();",
+    "ensureAssignedCredentialEnvPassthroughPatch();",
     "ensureDockerMountRealpathPatch();",
     "ensureWorkerContainerLogCapturePatch();",
     "ensureProviderErrorVisibilityPatch();",
@@ -2537,10 +2909,58 @@ function nanoclawProviderAddonScript(provider: string): string {
     nanoclawPinnedPnpmInstallCommand(),
     "pnpm add -D @types/bun",
     "pnpm rebuild better-sqlite3",
+    nanoclawTelegramGuardRuntimePatchScript(),
     nanoclawShortSocketPatchAndBuildScript(),
     "pnpm run build",
+    nanoclawDockerfileFrontendPreflightScript(),
     "pnpm exec tsx setup/index.ts --step container",
     "printf '%s\\n' '[armorer] NanoClaw Codex provider add-on installed.'"
+  ].join("\n");
+}
+
+function nanoclawDockerfileFrontendPreflightScript(): string {
+  return [
+    "node --input-type=module <<'NODE'",
+    "import { spawn } from 'node:child_process';",
+    "import fs from 'node:fs';",
+    "const dockerfile = 'container/Dockerfile';",
+    "const frontend = 'docker/dockerfile:1.7';",
+    "if (!fs.existsSync(dockerfile) || !fs.readFileSync(dockerfile, 'utf8').includes(frontend)) {",
+    "  process.exit(0);",
+    "}",
+    "console.log(`[armorer] Checking Dockerfile frontend ${frontend}.`);",
+    "const child = spawn('docker', ['pull', frontend], { stdio: ['ignore', 'pipe', 'pipe'], env: process.env });",
+    "let output = '';",
+    "for (const stream of [child.stdout, child.stderr]) {",
+    "  stream.on('data', (chunk) => {",
+    "    output += chunk.toString();",
+    "    if (output.length > 8000) output = output.slice(-8000);",
+    "  });",
+    "}",
+    "const finish = (code) => {",
+    "  if (output.trim()) console.error(output.trim().split(/\\r?\\n/).slice(-20).join('\\n'));",
+    "  process.exit(code);",
+    "};",
+    "const timer = setTimeout(() => {",
+    "  child.kill('SIGTERM');",
+    "  console.error(`[armorer] Docker could not resolve Dockerfile frontend ${frontend} within 45s. Check Docker registry access, then retry.`);",
+    "  finish(124);",
+    "}, 45000);",
+    "child.on('exit', (code, signal) => {",
+    "  clearTimeout(timer);",
+    "  if (code === 0) {",
+    "    console.log(`[armorer] Dockerfile frontend ${frontend} is cached.`);",
+    "    process.exit(0);",
+    "  }",
+    "  console.error(`[armorer] Docker could not pull Dockerfile frontend ${frontend} (exit ${code ?? signal}). Check Docker registry access, then retry.`);",
+    "  finish(code || 1);",
+    "});",
+    "child.on('error', (err) => {",
+    "  clearTimeout(timer);",
+    "  console.error(`[armorer] Could not run docker pull for Dockerfile frontend ${frontend}: ${err.message}`);",
+    "  finish(1);",
+    "});",
+    "NODE"
   ].join("\n");
 }
 
@@ -2551,10 +2971,32 @@ function nanoclawDockerShellExports(): string {
     "export DOCKER_BUILDKIT=1",
     `export PATH="${nodeBin}:/opt/homebrew/bin:/opt/homebrew/sbin:$PATH"`,
     "hash -r 2>/dev/null || true",
-    "if [ \"$(uname -s)\" = \"Darwin\" ] && [ -S \"$HOME/.colima/default/docker.sock\" ]; then",
-    "  export DOCKER_CONTEXT=\"\"",
-    "  export DOCKER_HOST=\"unix://$HOME/.colima/default/docker.sock\"",
-    "  printf '%s\\n' '[armorer] Using Colima Docker socket for NanoClaw.'",
+    "if [ \"$(uname -s)\" = \"Darwin\" ]; then",
+    "  _armorer_colima_socket=\"$HOME/.colima/default/docker.sock\"",
+    "  _armorer_desktop_socket=\"$HOME/.docker/run/docker.sock\"",
+    "  if [ -S \"$_armorer_colima_socket\" ] || [ -d \"$HOME/.colima/default\" ] || docker context inspect colima >/dev/null 2>&1; then",
+    "    export DOCKER_CONTEXT=\"\"",
+    "    export DOCKER_HOST=\"unix://$_armorer_colima_socket\"",
+    "    if ! docker info >/dev/null 2>&1 && command -v colima >/dev/null 2>&1; then",
+    "      printf '%s\\n' '[armorer] Starting Colima for NanoClaw container setup.'",
+    "      colima start >/dev/null 2>&1 || true",
+    "      for _armorer_docker_wait in $(seq 1 45); do",
+    "        docker info >/dev/null 2>&1 && break",
+    "        sleep 2",
+    "      done",
+    "    fi",
+    "    if docker info >/dev/null 2>&1; then",
+    "      printf '%s\\n' '[armorer] Using Colima Docker socket for NanoClaw.'",
+    "    else",
+    "      printf '%s\\n' '[armorer] Colima Docker socket is not ready; falling back to default Docker endpoint.'",
+    "      unset DOCKER_HOST",
+    "      unset DOCKER_CONTEXT",
+    "    fi",
+    "  elif [ -S \"$_armorer_desktop_socket\" ]; then",
+    "    export DOCKER_CONTEXT=\"\"",
+    "    export DOCKER_HOST=\"unix://$_armorer_desktop_socket\"",
+    "    printf '%s\\n' '[armorer] Using Docker Desktop socket for NanoClaw.'",
+    "  fi",
     "fi"
   ].join("\n");
 }
@@ -2580,7 +3022,9 @@ function nanoclawSyncProviderScript(provider: string, model: string, assistantNa
 function nanoclawEnsureContainerScript(): string {
   return [
     "printf '%s\\n' '[armorer] Building/verifying NanoClaw agent container...'",
+    nanoclawDockerShellExports(),
     nanoclawPinnedPnpmInstallCommand(),
+    nanoclawDockerfileFrontendPreflightScript(),
     "pnpm exec tsx setup/index.ts --step container"
   ].join("\n");
 }
