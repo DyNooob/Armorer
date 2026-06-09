@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -31,6 +31,33 @@ import {
 process.env.ARMORER_OBSERVABILITY_AUTOSTART = "0";
 
 const nodeRequire = createRequire(import.meta.url);
+
+async function installFakeGuard(configDir) {
+  const guardBin = join(configDir, "fake-armorer-guard.mjs");
+  await writeFile(
+    guardBin,
+    `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args.includes('--version')) {
+  console.log('armorer-guard 99.0.0');
+  process.exit(0);
+}
+process.stdin.resume();
+process.stdin.on('end', () => {
+  process.stdout.write(JSON.stringify({
+    suspicious: false,
+    sanitized_text: '',
+    reasons: [],
+    confidence: 0,
+    scan_id: 'test-clean'
+  }));
+});
+`
+  );
+  await chmod(guardBin, 0o755);
+  await writeFile(join(configDir, "guard_settings.json"), JSON.stringify({ guard_enabled: true, binary_path: guardBin }));
+  return guardBin;
+}
 
 test("NanoClaw setup stores provider credentials in Armorer Vault", async () => {
   const root = await mkdtemp(join(tmpdir(), "armorer-nanoclaw-vault-"));
@@ -2178,6 +2205,7 @@ test("NanoClaw setup requires pairing when Telegram is enabled but unpaired", as
     const installDir = join(root, "nanoclaw");
     await mkdir(configDir, { recursive: true });
     await mkdir(installDir, { recursive: true });
+    await installFakeGuard(configDir);
     await writeFile(join(installDir, ".env"), "NANOCLAW_DISPLAY_NAME=Operator\nNANOCLAW_PROVIDER=codex\nNANOCLAW_MODEL=gpt-5.5\nTZ=UTC\n");
     await writeFile(
       join(configDir, "registry.json"),
@@ -2232,6 +2260,7 @@ test("NanoClaw setup completes after consumed and authorized Telegram pairing", 
     const dataDir = join(installDir, "data");
     await mkdir(configDir, { recursive: true });
     await mkdir(dataDir, { recursive: true });
+    await installFakeGuard(configDir);
     await writeFile(join(installDir, ".env"), "NANOCLAW_DISPLAY_NAME=Operator\nNANOCLAW_PROVIDER=codex\nNANOCLAW_MODEL=gpt-5.5\nTZ=UTC\n");
     await writeFile(
       join(configDir, "registry.json"),
